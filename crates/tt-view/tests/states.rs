@@ -158,6 +158,26 @@ fn rows_that_were_looked_up_are_not_told_as_so_many_different_ones() {
     assert!(of_a_token.contains("  1 row looked up, "), "{of_a_token}");
 }
 
+/// The smallest window can have room for a single sentence, and another one takes it.
+#[test]
+fn every_page_of_every_window_says_that_numbers_are_missing() {
+    let mut scene = scenes::losses();
+    for paused in [false, true] {
+        scene.paused = paused;
+        for page in [Page::Map, Page::Passes, Page::Sources, Page::Help] {
+            for (width, height) in [(80, 24), (120, 60)] {
+                let mut look = Look::default();
+                look.page = page;
+                let title = &shown(&scene, &mut look, width, height)[0];
+                assert!(title.ends_with(", NUMBERS MISSING"), "{page:?}: {title}");
+            }
+        }
+    }
+    scene.losses = [(Source::Disk, 0)].into();
+    let rows = drawn(&scene).join("\n");
+    assert!(!rows.contains("MISSING"), "{rows}");
+}
+
 /// A sentence that ends in the middle says something else, or nothing.
 #[test]
 fn a_reason_that_is_too_long_for_the_smallest_window_is_looked_up() {

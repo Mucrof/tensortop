@@ -10,8 +10,9 @@ use crate::moment::{Loaded, Moment};
 use crate::paper::columns;
 use crate::words::{self, count, plain, several};
 
-/// The word at the right of the first line. An engine that waits must not look like a source that
-/// went silent, so every state has a word of its own.
+/// The words at the right of the first line. An engine that waits must not look like a source that
+/// went silent, so every state has a word of its own. That something was lost stands here as well,
+/// because this line is on every page, and the sentence about it does not always find room.
 pub(crate) fn word(moment: &Moment) -> String {
     let engine = moment.engine;
     let lasts = words::since(engine.now.0.saturating_sub(engine.since.0));
@@ -43,7 +44,12 @@ pub(crate) fn word(moment: &Moment) -> String {
     if !usual || (moment.origin == Origin::Live && !moment.paused) {
         words.push(&state);
     }
-    words.join(" ")
+    let words = words.join(" ");
+    if moment.losses.values().any(|lost| *lost > 0) {
+        format!("{words}, NUMBERS MISSING")
+    } else {
+        words
+    }
 }
 
 /// Nothing is observed any more, and the engine had not ended when it last was.
