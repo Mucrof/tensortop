@@ -7,7 +7,7 @@
 //! file, reads the counters once a second, and tells the session.
 
 use std::{
-    fs,
+    fs, iter,
     os::fd::AsFd,
     sync::mpsc,
     thread,
@@ -175,6 +175,10 @@ impl Engine {
                 let longest = next.saturating_duration_since(Instant::now());
                 let [ended, stopped, rung] = wait(files, Some(longest))
                     .map_err(|why| Error::System(format!("waiting: {why}")))?;
+                // Whatever waits then is told after the probes are out.
+                if ended || stopped || reader.is_finished() {
+                    break ended;
+                }
                 if rung {
                     news.quiet();
                     for message in messages.try_iter() {
@@ -187,9 +191,6 @@ impl Engine {
                         }
                     }
                 }
-                if ended || stopped || reader.is_finished() {
-                    break ended;
-                }
                 if Instant::now() >= next {
                     next += SECOND;
                     if let Some(alive) = alive(process, story.time(now_ns())) {
@@ -199,8 +200,8 @@ impl Engine {
             };
 
             // The starts go first, so that no call begins whose end nobody sees.
-            drop((on_compute, on_look_up));
-            drop((on_reset, returns));
+            take_out(iter::once(on_compute).chain(on_look_up));
+            take_out(iter::once(on_reset).chain(returns));
             drop(at_the_end);
             let _ = system::go_first(false);
             let read = reader
@@ -227,6 +228,19 @@ impl Engine {
             Ok(())
         })
     }
+}
+
+/// Takes these probes out, all at the same time. For each one the kernel first waits until none of
+/// its programs runs any more, which takes some 40 ms, and only then changes the engine back. When
+/// this program is killed before that, the probe stays in the engine.
+/// KERNEL(7.0, 7.4): kernel/trace/bpf_trace.c perf_event_detach_bpf_prog
+fn take_out(probes: impl Iterator<Item = Attached>) {
+    thread::scope(|scope| {
+        for probe in probes {
+            // When there is no thread for it, it is taken out here.
+            let _ = thread::Builder::new().spawn_scoped(scope, move || drop(probe));
+        }
+    });
 }
 
 fn place_of_return(process: Process, address: Address) -> Result<Place, Error> {

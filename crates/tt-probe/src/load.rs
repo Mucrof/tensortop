@@ -1,7 +1,10 @@
 //! Brings the programs into the kernel and puts them on the functions of an engine.
 //!
 //! Nothing is pinned, and everything hangs on descriptors of this process. So the kernel takes the
-//! programs and their probes away when it ends, also when it is killed.
+//! programs and their probes away when it ends, also when it is killed. There is one exception: a
+//! probe that is being taken away at the moment when the process ends stays in the engine.
+//! KERNEL(7.0, 7.4): mm/gup.c gives up with a deadly signal, and then kernel/events/uprobes.c
+//! uprobe_unregister_nosync leaves the probe where it is
 
 use std::{
     mem::MaybeUninit,
