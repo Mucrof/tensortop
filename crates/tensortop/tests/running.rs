@@ -76,6 +76,12 @@ fn recorded(place: &Path) -> Vec<Observation> {
     all
 }
 
+/// So many passes are asked for, and so many of them at least have an end. That of the first ones is
+/// not seen: only the first call says where the probe for it belongs, and this model is so small that
+/// a dozen passes are over until it is there, more on a busy machine.
+const PASSES: usize = 100;
+const WITH_AN_END: usize = 50;
+
 /// Which experts each layer used in the passes of the recording, in the order of their ends.
 fn ends(recorded: &[Observation]) -> Vec<&PassEnded> {
     fn end(observation: &Observation) -> Option<&PassEnded> {
@@ -149,14 +155,14 @@ fn root_a_recording_is_whole_however_it_ends() {
         let place = place(&format!("record_{signal}"));
         let (_, server) = engine(&place);
         let recording = Recording::start(&place, &[&server.pid().to_string()]);
-        assert!(server.complete(&[1, 2, 3], 40).unwrap());
+        assert!(server.complete(&[1, 2, 3], PASSES).unwrap());
         thread::sleep(Duration::from_millis(200));
         recording.signal(signal);
         let (status, said) = recording.ended();
         assert_eq!(status.code(), Some(0));
         let ends = ends(&recorded(&place)).len();
         assert_eq!(said, format!("recording holds {ends} passes.\n"));
-        assert!(ends >= 30, "{ends} of 40 passes");
+        assert!(ends >= WITH_AN_END, "{ends} of {PASSES} passes");
     }
 
     // The engine goes first.
@@ -194,8 +200,9 @@ fn root_the_live_map_goes_on_until_a_key_ends_it() {
     let command = [PROGRAM, "attach", &pid, "--record", "recording"];
     let mut terminal = Terminal::start(&place, &command);
     wait("the screen", || terminal.shown().on_other_screen());
-    assert!(server.complete(&[1, 2, 3], 40).unwrap());
-    terminal.wait_for("pass 40");
+    assert!(server.complete(&[1, 2, 3], PASSES).unwrap());
+    let last = format!("pass {PASSES}");
+    terminal.wait_for(&last);
     terminal.press("q");
     let ended = terminal.ended();
     assert_eq!(ended.status, "0");
@@ -203,8 +210,8 @@ fn root_the_live_map_goes_on_until_a_key_ends_it() {
     let left = terminal.left();
     assert!(!left.on_other_screen() && !left.cursor_hidden);
     assert_eq!(left.text().trim(), "the end", "nothing went wrong");
-    assert!(ends(&recorded(&place)).len() >= 30);
-    assert!(printed(&place).contains("pass 40"));
+    assert!(ends(&recorded(&place)).len() >= WITH_AN_END);
+    assert!(printed(&place).contains(&last));
     // The engine has not noticed anything.
     assert!(server.complete(&[1, 2, 3], 5).unwrap());
 }
