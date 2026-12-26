@@ -1,0 +1,361 @@
+//! What happens to the pages of some files, period by period: which ones the kernel brings into RAM,
+//! and which it drops again.
+//!
+//! The number in [`Periods::now`] leads through one round after the other:
+//!
+//! - odd: the older set has been taken. A compute call that begins may end the running period, and so
+//!   may [`Pages::end_period`].
+//! - even: a period has just ended. [`Reader::take_period`] waits until nobody writes into its set any
+//!   more, reads the records up to here, takes the set, and makes the number odd.
+//!
+//! Both steps add one. Only one thread takes the second, and a compare-and-exchange decides who takes
+//! the first.
+
+use std::{
+    fs, io,
+    os::fd::{AsFd, AsRawFd},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering::*},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use libbpf_rs::{Link, MapCore, Object, ObjectBuilder, ProgramInput, ProgramMut};
+
+use crate::{
+    load::{Error, Loaded, Reader, refused},
+    shared::{Answer, BLOCK_WORDS, Block, Periods, Shared},
+};
+
+static PROGRAMS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pages.o"));
+
+const EVENTS: [&str; 2] = ["on_added", "on_removed"];
+
+/// A file whose pages are followed. It is mapped into this process from its start on, and stays so.
+#[derive(Clone, Copy, Debug)]
+pub struct MappedFile {
+    pub address: u64,
+    pub pages: u64,
+}
+
+/// What happened to 64 pages that lie side by side. The lowest bit stands for the first of them.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Word {
+    /// The number of the first page, divided by 64.
+    pub at: usize,
+    /// The pages that were added.
+    pub read: u64,
+    /// Those whose removal was the last thing that happened to them.
+    pub gone: u64,
+    /// The first pages of units. It holds only where `read` is set.
+    pub first: u64,
+}
+
+/// A period that is over.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub struct Taken {
+    pub period: u64,
+    /// `CLOCK_MONOTONIC`.
+    pub ended_ns: u64,
+    /// For each file the words in which something happened, in ascending order.
+    pub files: Vec<Vec<Word>>,
+    pub added_pages: u64,
+    /// How many of these another process than the target has added.
+    pub added_by_others: u64,
+}
+
+/// What the kernel's own table says about 4,096 pages of a file, one bit for each.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Table {
+    /// The table holds the page. Its bytes may still be on their way.
+    pub present: [u64; BLOCK_WORDS],
+    /// And its bytes have arrived.
+    pub ready: [u64; BLOCK_WORDS],
+    /// The page is the first of its unit.
+    pub first: [u64; BLOCK_WORDS],
+}
+
+struct Followed {
+    first_block: usize,
+    blocks: usize,
+    /// Where the kernel's table of its pages is.
+    table: u64,
+}
+
+/// The programs for the page cache, at work. Dropping this ends them.
+pub struct Pages {
+    #[allow(dead_code, reason = "they work by being dropped")]
+    attached: Vec<Link>,
+    programs: Object,
+    periods: Shared<Periods>,
+    blocks: Shared<Block>,
+    /// Only one can ask at a time.
+    answer: Mutex<Shared<Answer>>,
+    files: Vec<Followed>,
+}
+
+impl Pages {
+    /// A block says something about so many pages.
+    pub const IN_BLOCK: u64 = 64 * BLOCK_WORDS as u64;
+
+    fn program(&self, name: &str) -> Option<ProgramMut<'_>> {
+        self.programs.progs_mut().find(|p| p.name() == name)
+    }
+
+    /// Runs one of the programs that wait for a request, and gives what it returns. The kernel does
+    /// not skip other programs meanwhile.
+    fn run(&self, name: &str, question: &mut [u8]) -> Result<i32, Error> {
+        let missing = || Error::Refused {
+            what: "a program that runs on request",
+            why: name.to_owned(),
+            log: String::new(),
+        };
+        let input = ProgramInput {
+            context_in: Some(question),
+            ..ProgramInput::default()
+        };
+        let program = self.program(name).ok_or_else(missing)?;
+        let output = program.test_run(input);
+        let output = output.map_err(refused("a program that runs on request"))?;
+        Ok(output.return_value.cast_signed())
+    }
+
+    /// From here on the events of this file are noted in its blocks.
+    fn follow(&mut self, file: MappedFile, first_block: usize, blocks: usize) -> Result<(), Error> {
+        // Another thread of ours can hold the lock of our memory at this moment.
+        for _ in 0..100 {
+            let words = [file.address, first_block as u64, blocks as u64, 0];
+            let mut question = words.map(u64::to_ne_bytes);
+            let failed = self.run("find_file", question.as_flattened_mut())?;
+            if failed == 0 {
+                let table = u64::from_ne_bytes(question[3]);
+                self.files.push(Followed {
+                    first_block,
+                    blocks,
+                    table,
+                });
+                return Ok(());
+            }
+            if failed != -libc::EBUSY {
+                let why = io::Error::from_raw_os_error(-failed);
+                return Err(refused("the look at a model file")(why.into()));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        Err(Error::NotFinished("somebody who changes our memory"))
+    }
+
+    /// Asks the kernel's own table about a block of a file.
+    pub fn table(&self, file: usize, block: u64) -> Result<Table, Error> {
+        let answer = self.answer.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut question = [self.files[file].table, block].map(u64::to_ne_bytes);
+        if self.run("read_table", question.as_flattened_mut())? != 0 {
+            return Err(Error::Refused {
+                what: "a look at its table of pages",
+                why: "it is built in a way that is not known here".to_owned(),
+                log: String::new(),
+            });
+        }
+        let copy = |words: &[AtomicU64; BLOCK_WORDS]| words.each_ref().map(|w| w.load(Relaxed));
+        let answer = &answer[0];
+        Ok(Table {
+            present: copy(&answer.present),
+            ready: copy(&answer.ready),
+            first: copy(&answer.first),
+        })
+    }
+
+    /// Ends the running period, unless a compute call does it at this moment or the older set has not
+    /// been taken yet.
+    pub fn end_period(&self, now_ns: u64) {
+        let periods = &self.periods[0];
+        let now = periods.now.load(SeqCst);
+        let next = |now| periods.now.compare_exchange(now, now + 1, SeqCst, SeqCst);
+        if now % 2 == 1 && next(now).is_ok() {
+            // Nobody takes the set before this, because only the calling thread takes sets.
+            periods.sets[set_of(now / 2)].ended_ns.store(now_ns, SeqCst);
+        }
+    }
+
+    /// How many events were not noted since the start: those that a program could not place, and
+    /// those for which the kernel has not run it. When this has grown, the pages have to be asked for
+    /// again.
+    /// KERNEL(7.0, 7.4): kernel/bpf/syscall.c `bpf_prog_show_fdinfo`
+    pub fn missed(&self) -> Result<u64, Error> {
+        let mut missed = self.periods[0].missed.load(Relaxed);
+        for name in EVENTS {
+            let fd = self.program(name).map(|p| p.as_fd().as_raw_fd());
+            let text = fd.and_then(|fd| fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok());
+            let skipped = text.as_deref().and_then(|text| {
+                let count = text
+                    .lines()
+                    .find_map(|l| l.strip_prefix("recursion_misses:"));
+                count?.trim().parse::<u64>().ok()
+            });
+            missed += skipped.ok_or_else(|| Error::Refused {
+                what: "the number of skipped runs",
+                why: "it does not say it".to_owned(),
+                log: String::new(),
+            })?;
+        }
+        Ok(missed)
+    }
+}
+
+/// The set that a period writes into.
+fn set_of(period: u64) -> usize {
+    usize::from(period % 2 == 1)
+}
+
+impl Loaded<'_> {
+    /// Follows these files through the page cache. What any other process than `pid` adds is counted
+    /// apart.
+    pub fn follow_pages(&self, pid: i32, files: &[MappedFile]) -> Result<Pages, Error> {
+        let in_all = |f: &MappedFile| usize::try_from(f.pages.div_ceil(Pages::IN_BLOCK));
+        let sizes: Result<Vec<usize>, _> = files.iter().map(in_all).collect();
+        let sizes = sizes.unwrap_or_default();
+        let entries = |count: usize| u32::try_from(count.max(1)).unwrap_or(u32::MAX);
+
+        let mut open = ObjectBuilder::default()
+            .open_memory(PROGRAMS)
+            .map_err(refused("the programs for the page cache"))?;
+        for mut map in open.maps_mut() {
+            let done = match map.name().to_str() {
+                Some("blocks") => map.set_max_entries(entries(sizes.iter().sum())),
+                Some("files") => map.set_max_entries(entries(files.len())),
+                Some("periods") => map.reuse_fd(self.periods()),
+                _ => Ok(()),
+            };
+            done.map_err(refused("the memory for the page cache"))?;
+        }
+        let programs = open
+            .load()
+            .map_err(refused("the programs for the page cache"))?;
+        let map = |name: &str| {
+            let map = programs.maps().find(|m| m.name() == name);
+            map.ok_or(io::Error::from(io::ErrorKind::NotFound))
+        };
+        let shared = refused("the memory that is shared with it");
+        let shared = |why: io::Error| shared(why.into());
+        let mut pages = Pages {
+            attached: Vec::new(),
+            periods: map("periods")
+                .and_then(|m| Shared::new(&m))
+                .map_err(shared)?,
+            blocks: map("blocks")
+                .and_then(|m| Shared::new(&m))
+                .map_err(shared)?,
+            answer: Mutex::new(
+                map("answer")
+                    .and_then(|m| Shared::new(&m))
+                    .map_err(shared)?,
+            ),
+            files: Vec::new(),
+            programs,
+        };
+        let mut first_block = 0;
+        for (file, blocks) in files.iter().zip(sizes) {
+            pages.follow(*file, first_block, blocks)?;
+            first_block += blocks;
+        }
+        pages.periods[0]
+            .target
+            .store(u64::from(pid.unsigned_abs()), SeqCst);
+        for name in EVENTS {
+            let link = pages.program(name).map(|program| program.attach());
+            let link = link
+                .transpose()
+                .map_err(refused("a probe on the page cache"))?;
+            pages.attached.extend(link);
+        }
+        // From now on a compute call ends a period.
+        let _ = pages.periods[0].now.compare_exchange(0, 1, SeqCst, SeqCst);
+        Ok(pages)
+    }
+}
+
+/// The kernel gives a processor back within milliseconds. Whoever still writes after so long never
+/// ends.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+impl Reader<'_> {
+    /// Looks until it is so. Whoever is waited for may need this processor, so the looks are not
+    /// close together for long.
+    fn until(
+        &self,
+        who: &'static str,
+        done: impl Fn() -> Result<bool, Error>,
+    ) -> Result<(), Error> {
+        for _ in 0..100 {
+            if done()? {
+                return Ok(());
+            }
+            std::hint::spin_loop();
+        }
+        let start = Instant::now();
+        while !done()? {
+            if start.elapsed() > PATIENCE {
+                return Err(Error::NotFinished(who));
+            }
+            thread::sleep(Duration::from_micros(20));
+        }
+        Ok(())
+    }
+
+    /// Takes what was noted in the period that is over, if there is one that nobody has taken. All
+    /// records of the calls that began or ended in it have been handed over before.
+    ///
+    /// After an error the pages are no longer known.
+    pub fn take_period(&self, pages: &Pages) -> Result<Option<Taken>, Error> {
+        let periods = &pages.periods[0];
+        let now = periods.now.load(SeqCst);
+        if now % 2 == 1 || now == 0 {
+            return Ok(None);
+        }
+        let period = now / 2 - 1;
+        let (which, set) = (set_of(period), &periods.sets[set_of(period)]);
+        let finished = || Ok(set.writers.load(SeqCst) == 0);
+        self.until("a program that notes pages", finished)?;
+        // Whatever the writers of this set have sent lies in front of this place. A record of the
+        // running period that is not finished can stand between them, and the buffer is only read in
+        // order. So that one is waited for too.
+        let (_, reserved) = self.positions();
+        self.until("a program that sends a record", || {
+            self.read()?;
+            Ok(self.positions().0 >= reserved)
+        })?;
+
+        let words = |file: &Followed| {
+            let blocks = &pages.blocks[file.first_block..][..file.blocks];
+            let words = blocks.iter().enumerate().flat_map(|(block, bits)| {
+                let bits = &bits.set[which];
+                (0..BLOCK_WORDS).filter_map(move |word| {
+                    let (read, gone) = (&bits.read[word], &bits.gone[word]);
+                    // Nearly all words are zero, and looking is cheaper than exchanging.
+                    if read.load(Relaxed) | gone.load(Relaxed) == 0 {
+                        return None;
+                    }
+                    Some(Word {
+                        at: block * BLOCK_WORDS + word,
+                        read: read.swap(0, SeqCst),
+                        gone: gone.swap(0, SeqCst),
+                        first: bits.first[word].load(Relaxed),
+                    })
+                })
+            });
+            words.collect()
+        };
+        let taken = Taken {
+            period,
+            ended_ns: set.ended_ns.load(SeqCst),
+            files: pages.files.iter().map(words).collect(),
+            added_pages: set.added.swap(0, SeqCst),
+            added_by_others: set.added_by_others.swap(0, SeqCst),
+        };
+        let taken_now = periods.now.compare_exchange(now, now + 1, SeqCst, SeqCst);
+        taken_now.map_err(|_| Error::NotFinished("somebody else who takes periods"))?;
+        Ok(Some(taken))
+    }
+}

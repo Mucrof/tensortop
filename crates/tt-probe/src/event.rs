@@ -20,15 +20,22 @@ pub struct Event<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum What<'a> {
     /// The engine has entered its compute function. `resets` says how many times a scheduler had
-    /// been reset by then, see [`Resets`](crate::Resets).
+    /// been reset by then, see [`Resets`](crate::Resets). `period` is the first period of page events
+    /// that belongs to this call, and `switched` says that the call has ended the one before.
     Begin {
         scheduler: u64,
         list: u64,
         returns_to: u64,
         resets: u32,
+        period: u64,
+        switched: bool,
     },
-    /// It is at an address that a compute call returns to.
-    Back { address: u64, status: i32 },
+    /// It is at an address that a compute call returns to. `period` is the one that runs.
+    Back {
+        address: u64,
+        status: i32,
+        period: u64,
+    },
     /// It has entered the function that resets a scheduler.
     Reset { scheduler: u64 },
     /// It is about to look up the weights of experts that it has chosen.
@@ -88,12 +95,12 @@ impl<'a> Experts<'a> {
 }
 
 const _: () = assert!(
-    size_of::<tt_event>() == 72,
-    "the programs send records of 72 bytes"
+    size_of::<tt_event>() == 80,
+    "the programs send records of 80 bytes"
 );
 const _: () = assert!(
-    size_of::<tt_numbers>() == 96,
-    "and heads of 96 bytes before the experts"
+    size_of::<tt_numbers>() == 104,
+    "and heads of 104 bytes before the experts"
 );
 
 /// The value at the start of these bytes.
@@ -121,11 +128,14 @@ pub(crate) fn read(bytes: &[u8]) -> Option<Event<'_>> {
                 list,
                 returns_to,
                 resets: e.resets,
+                period: e.period,
+                switched: e.switched != 0,
             }
         }
         tt_kind::TT_BACK => What::Back {
             address: e.address,
             status: e.status,
+            period: e.period,
         },
         tt_kind::TT_RESET => What::Reset { scheduler: e.sched },
         tt_kind::TT_NUMBERS => {
@@ -165,10 +175,10 @@ mod tests {
         }
     }
 
-    /// A record as the kernel lays it out: 72 bytes of an event, 24 more of a look-up, the numbers.
+    /// A record as the kernel lays it out: 80 bytes of an event, 24 more of a look-up, the numbers.
     fn record(used: u32, tokens: u32, numbers: &[i32]) -> Vec<u8> {
-        let mut bytes = vec![0; 72];
-        bytes[48..52].copy_from_slice(&3_u32.to_le_bytes());
+        let mut bytes = vec![0; 80];
+        bytes[56..60].copy_from_slice(&3_u32.to_le_bytes());
         for n in [2, used, 7, 1, tokens, 0] {
             bytes.extend(n.to_le_bytes());
         }

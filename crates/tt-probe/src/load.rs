@@ -14,7 +14,8 @@ use std::{
 };
 
 use libbpf_rs::{
-    Link, MapHandle, PrintLevel, RingBuffer, RingBufferBuilder, UprobeOpts,
+    AsRawLibbpf, Link, MapHandle, PrintLevel, RingBuffer, RingBufferBuilder, UprobeOpts,
+    libbpf_sys,
     skel::{OpenSkel, SkelBuilder},
 };
 
@@ -34,6 +35,8 @@ pub enum Error {
         why: String,
         log: String,
     },
+    /// This has not come to an end within ten seconds.
+    NotFinished(&'static str),
 }
 
 impl std::fmt::Display for Error {
@@ -41,6 +44,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::NotAllowed => f.write_str("the kernel lets only root load programs"),
             Error::Refused { what, why, .. } => write!(f, "the kernel refused {what}: {why}"),
+            Error::NotFinished(who) => write!(f, "{who} does not come to an end"),
         }
     }
 }
@@ -56,7 +60,7 @@ fn listen(_: PrintLevel, text: String) {
     }
 }
 
-fn refused(what: &'static str) -> impl Fn(libbpf_rs::Error) -> Error {
+pub(crate) fn refused(what: &'static str) -> impl Fn(libbpf_rs::Error) -> Error {
     move |why| {
         if why.kind() == libbpf_rs::ErrorKind::PermissionDenied {
             return Error::NotAllowed;
@@ -163,6 +167,11 @@ impl Loaded<'_> {
         link.map(Attached).map_err(refused(what))
     }
 
+    /// The periods of page events, for the programs that are loaded later.
+    pub(crate) fn periods(&self) -> BorrowedFd<'_> {
+        self.programs.maps.periods.as_fd()
+    }
+
     /// The buffer with the records. It can go to another thread.
     pub fn events(&self) -> Result<Events, Error> {
         MapHandle::try_from(&self.programs.maps.events)
@@ -256,5 +265,17 @@ impl Reader<'_> {
     /// Takes out what is there now, in the order in which it happened.
     pub fn read(&self) -> Result<(), Error> {
         self.0.consume().map_err(refused("reading the buffer"))
+    }
+
+    /// How far the buffer has been read, and how far it has been reserved.
+    #[allow(unsafe_code, reason = "the library has no other way")]
+    pub(crate) fn positions(&self) -> (u64, u64) {
+        // SAFETY: the pointer belongs to `self`, and there is one ring in it.
+        let ring = unsafe { libbpf_sys::ring_buffer__ring(self.0.as_libbpf_object().as_ptr(), 0) };
+        // SAFETY: `ring` stays as long as `self`.
+        let read = unsafe { libbpf_sys::ring__consumer_pos(ring) };
+        // SAFETY: as above.
+        let reserved = unsafe { libbpf_sys::ring__producer_pos(ring) };
+        (read, reserved)
     }
 }

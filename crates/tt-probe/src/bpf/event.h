@@ -21,12 +21,13 @@ struct tt_event {
 	__u64 record;  /* begin: the work list. numbers: the tensor record that holds them */
 	__u64 address; /* begin: where the call will return to. back: where the engine is */
 	__u64 stack;   /* the stack pointer, on entry to the function or just after the return */
+	__u64 period;  /* begin: the first period of page events that belongs to the call. back: the last one */
 	enum tt_kind kind;
 	__u32 thread;
 	__s32 status;  /* back: what the call has returned */
 	__u32 lost;    /* how many records without experts have found no room before this one */
 	__u32 resets;  /* how many times a scheduler has been reset */
-	__u32 unused;
+	__u32 switched; /* begin: whether this call has ended the period before */
 };
 
 /* The experts that some tokens use, from one row look-up. Behind it stand TT_USED numbers for each token. */

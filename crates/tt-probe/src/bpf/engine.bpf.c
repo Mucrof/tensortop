@@ -11,9 +11,10 @@
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
 #include "event.h"
+#include "periods.h"
 
-/* A pass that writes one token sends two or three records of 80 bytes, header included, and one of 360 for each layer with
- * experts. A pass over 2,048 tokens sends 16 of 8,296 bytes for each. User space sets the size. */
+/* A pass that writes one token sends two or three records of 88 bytes, header included, and one of 368 for each layer with
+ * experts. A pass over 2,048 tokens sends 16 of 8,304 bytes for each. User space sets the size. */
 struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
 	__uint(max_entries, 4 * 1024 * 1024);
@@ -58,13 +59,38 @@ static __always_inline struct tt_event *reserve(struct pt_regs *ctx, enum tt_kin
 	e->address = 0;
 	/* Neither endbr64 nor the push behind it has moved the stack pointer when a probe on an entry is hit. */
 	e->stack = PT_REGS_SP(ctx);
+	e->period = 0;
 	e->kind = kind;
 	e->thread = (__u32)bpf_get_current_pid_tgid();
 	e->status = 0;
 	e->lost = (__u32)lost;
 	e->resets = (__u32)resets;
-	e->unused = 0;
+	e->switched = 0;
 	return e;
+}
+
+/*
+ * Ends the running period of page events, unless the older set has not been taken yet: then this call shares the period. An odd
+ * number says that it has. When the exchange fails, somebody else has changed the number. That happens twice at most, because the
+ * period after the next cannot begin while the caller is counted as a writer.
+ */
+static __always_inline bool next_period(struct tt_periods *p, __u64 t_ns, __u64 *period)
+{
+	__u64 now = 0;
+	int i;
+
+	for (i = 0; i < 3; i++) {
+		now = READ_ONCE(p->now);
+		if (!(now & 1))
+			break;
+		if (__sync_val_compare_and_swap(&p->now, now, now + 1) == now) {
+			p->sets[now >> 1 & 1].ended_ns = t_ns;
+			*period = (now >> 1) + 1;
+			return true;
+		}
+	}
+	*period = now >> 1;
+	return false;
 }
 
 /* ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_sched_graph_compute_async(sched, graph) */
@@ -72,19 +98,38 @@ SEC("uprobe")
 int on_compute(struct pt_regs *ctx)
 {
 	/* Counted first, so that a record that finds no room leaves a gap in the numbers. */
-	__u64 call = __sync_fetch_and_add(&calls, 1) + 1;
-	struct tt_event *e = reserve(ctx, TT_BEGIN);
+	__u64 call = __sync_fetch_and_add(&calls, 1) + 1, period, first = 0;
+	struct tt_periods *p = the_periods();
+	bool switched = false, counted;
+	struct tt_event *e;
+	void *bell;
 
+	/* Counted in the period that this call may end. So its record is there before that period is taken. */
+	counted = p && enter(p, &period);
+	if (counted)
+		switched = next_period(p, bpf_ktime_get_ns(), &first);
 	in_call = 0;
-	if (!e)
-		return 0;
-	e->call = call;
-	e->sched = PT_REGS_PARM1(ctx);
-	e->record = PT_REGS_PARM2(ctx);
-	if (bpf_probe_read_user(&e->address, sizeof(e->address), (void *)PT_REGS_SP(ctx)))
-		e->address = 0;
-	/* The copy of the work list has to end before the call does: wake the reader now, whatever else is waiting. */
-	bpf_ringbuf_submit(e, BPF_RB_FORCE_WAKEUP);
+	e = reserve(ctx, TT_BEGIN);
+	if (e) {
+		e->call = call;
+		e->sched = PT_REGS_PARM1(ctx);
+		e->record = PT_REGS_PARM2(ctx);
+		if (bpf_probe_read_user(&e->address, sizeof(e->address), (void *)PT_REGS_SP(ctx)))
+			e->address = 0;
+		e->period = first;
+		e->switched = switched;
+		bpf_ringbuf_submit(e, BPF_RB_NO_WAKEUP);
+	}
+	if (counted)
+		leave(p, period);
+	/*
+	 * The copy of the work list has to end before the call does: wake the reader now, whatever else is waiting. This comes last. The
+	 * reader goes before all ordinary threads and can take this processor at once, and were this program still counted as a writer,
+	 * the two would wait for each other.
+	 */
+	bell = bpf_ringbuf_reserve(&events, 8, 0);
+	if (bell)
+		bpf_ringbuf_discard(bell, BPF_RB_FORCE_WAKEUP);
 	return 0;
 }
 
@@ -112,13 +157,21 @@ int on_reset(struct pt_regs *ctx)
 SEC("uprobe")
 int on_return(struct pt_regs *ctx)
 {
-	struct tt_event *e = reserve(ctx, TT_BACK);
+	struct tt_periods *p = the_periods();
+	struct tt_event *e;
+	__u64 period = 0;
+	bool counted;
 
-	if (!e)
-		return 0;
-	e->address = PT_REGS_IP(ctx);
-	e->status = (__s32)PT_REGS_RC(ctx);
-	bpf_ringbuf_submit(e, BPF_RB_NO_WAKEUP);
+	counted = p && enter(p, &period);
+	e = reserve(ctx, TT_BACK);
+	if (e) {
+		e->address = PT_REGS_IP(ctx);
+		e->status = (__s32)PT_REGS_RC(ctx);
+		e->period = period;
+		bpf_ringbuf_submit(e, BPF_RB_NO_WAKEUP);
+	}
+	if (counted)
+		leave(p, period);
 	return 0;
 }
 
@@ -156,12 +209,13 @@ static __always_inline void send(struct tt_numbers *n, __s32 (*numbers)[TT_USED]
 	e->record = l->ids;
 	e->address = 0;
 	e->stack = 0;
+	e->period = 0;
 	e->kind = TT_NUMBERS;
 	e->thread = (__u32)bpf_get_current_pid_tgid();
 	e->status = 0;
 	e->lost = (__u32)lost;
 	e->resets = (__u32)resets;
-	e->unused = 0;
+	e->switched = 0;
 	n->look_up = l->number;
 	n->n_used = l->n_used;
 	n->n_tokens = l->n_tokens;

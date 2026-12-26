@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 libbpf-rs.workspace = true
+libc.workspace = true
 
 [build-dependencies]
 libbpf-cargo.workspace = true

@@ -19,11 +19,17 @@ fn main() {
         "-Wframe-larger-than=48",
         "-mcpu=v3",
     ];
-    let built = libbpf_cargo::SkeletonBuilder::new()
-        .source("src/bpf/engine.bpf.c")
-        .obj(out.join("engine.o"))
-        .clang_args(arguments)
-        .build_and_generate(out.join("engine.skel.rs"));
+    let builder = |name: &str| {
+        let mut builder = libbpf_cargo::SkeletonBuilder::new();
+        builder
+            .source(format!("src/bpf/{name}.bpf.c"))
+            .obj(out.join(format!("{name}.o")))
+            .clang_args(arguments);
+        builder
+    };
+    let built = builder("engine")
+        .build_and_generate(out.join("engine.skel.rs"))
+        .and_then(|()| builder("pages").build());
     if let Err(why) = built {
         // The compiler's words come over several lines, and cargo shows one for each.
         for line in format!("the programs for the kernel do not compile: {why:?}").lines() {

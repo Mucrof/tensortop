@@ -108,6 +108,7 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
                 list,
                 returns_to,
                 resets,
+                ..
             } => {
                 if self.returns.insert(returns_to) {
                     (self.tell)(Message::ReturnsTo(Address(returns_to)));
@@ -116,7 +117,9 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
                 self.running.remove(&event.thread);
                 self.begin(event, Address(scheduler), Address(list), returns_to, resets);
             }
-            What::Back { address, status } => self.end(event, address, status),
+            What::Back {
+                address, status, ..
+            } => self.end(event, address, status),
             What::Reset { scheduler } => {
                 self.current.remove(&Address(scheduler));
                 // A call that still seems to run on this thread is over, or makes its list itself.
@@ -365,6 +368,8 @@ mod tests {
                 list,
                 returns_to,
                 resets: 0,
+                period: 0,
+                switched: false,
             },
         )
     }
@@ -376,6 +381,7 @@ mod tests {
             What::Back {
                 address: BACK,
                 status: 0,
+                period: 0,
             },
         )
     }
@@ -492,6 +498,7 @@ mod tests {
             What::Back {
                 address: BACK,
                 status: -1,
+                period: 0,
             },
         );
         let other_way = event(
@@ -500,6 +507,7 @@ mod tests {
             What::Back {
                 address: BACK,
                 status: 0,
+                period: 0,
             },
         );
         for events in [

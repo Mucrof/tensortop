@@ -1,0 +1,304 @@
+/*
+ * Follows some files through the kernel's page cache. What happens to a page becomes a bit in one of two sets, see periods.h.
+ *
+ * The programs are loaded after those that sit on the engine and share the periods with them. Like these, they use at most 48
+ * bytes of stack, see build.rs.
+ */
+#include "kernel_types.h"
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_core_read.h>
+#include "pages.h"
+#include "periods.h"
+
+/* KERNEL(7.0, 7.4): kernel/bpf/helpers.c bpf_rcu_read_lock */
+extern void bpf_rcu_read_lock(void) __ksym;
+extern void bpf_rcu_read_unlock(void) __ksym;
+
+/* User space sets the number of entries: one for every 4,096 pages of each file. */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(map_flags, BPF_F_MMAPABLE);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct tt_block);
+} blocks SEC(".maps");
+
+/* And here one for each file. Only find_file writes into it. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 1);
+	__type(key, struct tt_file_id);
+	__type(value, struct tt_file);
+} files SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(map_flags, BPF_F_MMAPABLE);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct tt_table);
+} answer SEC(".maps");
+
+/*
+ * Notes what has happened to the pages of one word. For one page the events come one after the other, and the program of one has
+ * ended before the next begins, because the kernel holds the lock of the unit, or that of the table, in between. So the bits of a
+ * page always show the last event. Neighbours in the same word can change at the same time, therefore every change of a bit is an
+ * atomic operation. A look before the change is safe: nobody else changes the bits of these pages now.
+ * KERNEL(7.0, 7.4): mm/filemap.c __filemap_add_folio, filemap_add_folio, __filemap_remove_folio, delete_from_page_cache_batch
+ */
+static __always_inline void note(struct tt_bits *bits, __u32 word, __u64 pages, __u64 first, bool added)
+{
+	word &= TT_BLOCK_WORDS - 1;
+	if (!added) {
+		__sync_fetch_and_or(&bits->gone[word], pages);
+		return;
+	}
+	__sync_fetch_and_or(&bits->read[word], pages);
+	if (bits->gone[word] & pages)
+		__sync_fetch_and_and(&bits->gone[word], ~pages);
+	if (bits->first[word] & pages & ~first)
+		__sync_fetch_and_and(&bits->first[word], ~pages | first);
+	if (first)
+		__sync_fetch_and_or(&bits->first[word], first);
+}
+
+static __always_inline void count_added(struct tt_periods *p, __u64 period, __u64 pages)
+{
+	__sync_fetch_and_add(&p->sets[period & 1].added, pages);
+	if (bpf_get_current_pid_tgid() >> 32 != p->target)
+		__sync_fetch_and_add(&p->sets[period & 1].added_by_others, pages);
+}
+
+static __always_inline int changed(struct trace_event_raw_mm_filemap_op_page_cache *ctx, bool added)
+{
+	struct tt_file_id id = { ctx->i_ino, ctx->s_dev };
+	struct tt_periods *p;
+	struct tt_block *block;
+	struct tt_file *file;
+	__u64 index, period;
+	__u32 order, key, i;
+
+	/* The pages of all files come by here. */
+	file = bpf_map_lookup_elem(&files, &id);
+	p = the_periods();
+	if (!file || !p)
+		return 0;
+	index = ctx->index;
+	order = ctx->order;
+	key = (__u32)(file->first_block + index / TT_BLOCK_PAGES);
+	/* A unit that is too large or lies crooked, or a page behind the end that the file had at the start. */
+	block = order > TT_LARGEST_ORDER || index & ((1ULL << order) - 1) || index / TT_BLOCK_PAGES >= file->blocks
+			? 0
+			: bpf_map_lookup_elem(&blocks, &key);
+	if (!block) {
+		__sync_fetch_and_add(&p->missed, 1);
+		return 0;
+	}
+	if (!enter(p, &period))
+		return 0;
+	if (added)
+		count_added(p, period, 1ULL << order);
+	/* A unit of fewer than 64 pages lies inside one word. A larger one fills whole words. */
+	if (order < 6) {
+		note(&block->set[period & 1], index >> 6, ((1ULL << (1U << order)) - 1) << (index & 63), 1ULL << (index & 63), added);
+	} else {
+		for (i = 0; i < 1U << (TT_LARGEST_ORDER - 6) && i < 1U << (order - 6); i++)
+			note(&block->set[period & 1], (__u32)(index >> 6) + i, ~0ULL, i == 0, added);
+	}
+	leave(p, period);
+	return 0;
+}
+
+/* The oldest kind of tracepoint program. The newer ones can be interrupted by themselves, and the kernel then drops the second
+ * run. */
+SEC("tp/filemap/mm_filemap_add_to_page_cache")
+int on_added(struct trace_event_raw_mm_filemap_op_page_cache *ctx)
+{
+	return changed(ctx, true);
+}
+
+SEC("tp/filemap/mm_filemap_delete_from_page_cache")
+int on_removed(struct trace_event_raw_mm_filemap_op_page_cache *ctx)
+{
+	return changed(ctx, false);
+}
+
+struct found {
+	struct tt_file_id id;
+	__u64 table;
+};
+
+static long look(struct task_struct *task, struct vm_area_struct *vma, struct found *found)
+{
+	struct file *file = vma->vm_file;
+
+	(void)task;
+	if (!file)
+		return 0;
+	found->id.ino = file->f_inode->i_ino;
+	found->id.dev = file->f_inode->i_sb->s_dev;
+	found->table = (__u64)file->f_mapping;
+	return 0;
+}
+
+/*
+ * Runs on request, once for each file. Finds out how the page events name the file that user space has mapped at this address, and
+ * from then on it is followed. Asked this way it also fits file systems on which "stat" gives other numbers.
+ */
+SEC("syscall")
+int find_file(struct tt_mapped *mapped)
+{
+	struct found found = {};
+	long failed;
+
+	failed = bpf_find_vma(bpf_get_current_task_btf(), mapped->address, look, &found, 0);
+	if (failed)
+		return failed;
+	mapped->table = found.table;
+	if (!found.table)
+		return 0;
+	/* The rest of the question is what the map holds for a file. */
+	{
+		struct tt_file file = { mapped->first_block, mapped->blocks };
+
+		return bpf_map_update_elem(&files, &found.id, &file, 0);
+	}
+}
+
+/* The entries of the kernel's table are pointers whose two lowest bits say what they are.
+ * KERNEL(7.0, 7.4): include/linux/xarray.h xa_is_value, xa_is_internal, xa_is_node, xa_to_node, xa_is_sibling */
+#define IS_OLD(entry) ((entry) & 1) /* nothing here but a note about a page that was evicted */
+#define IS_INTERNAL(entry) (((entry) & 3) == 2)
+#define IS_NODE(entry) (IS_INTERNAL(entry) && (entry) > 4096)
+#define NODE(entry) ((struct xa_node *)((entry) - 2))
+#define IS_SAME_AS_BEFORE(entry) (IS_INTERNAL(entry) && (entry) < (63 << 2 | 2)) /* belongs to a unit that began earlier */
+
+/* One node of the table, copied, and how many pages an entry in it stands for, as a power of two. Only one thread asks at a time. */
+static __u64 upper[64], lower[64], level;
+
+static __always_inline bool is_ready(__u64 entry)
+{
+	unsigned long flags = 0;
+
+	bpf_core_read(&flags, sizeof(flags), &((struct folio *)entry)->flags);
+	return flags >> bpf_core_enum_value(enum pageflags, PG_uptodate) & 1;
+}
+
+/* Down to the node that has one entry for each word of the block, or as far as the table goes. */
+static __noinline __u64 go_down(struct address_space *file, __u64 index)
+{
+	__u64 entry = 0;
+	__u8 shift = 0;
+	int i;
+
+	bpf_core_read(&entry, sizeof(entry), &file->i_pages.xa_head);
+	bpf_for(i, 0, 11) {
+		if (!IS_NODE(entry))
+			break;
+		bpf_core_read(&shift, sizeof(shift), &NODE(entry)->shift);
+		/* The uppermost node ends the table: the pages behind it are not there. */
+		if (shift > 58 || (i == 0 && index >> shift > 63))
+			return 0;
+		if (shift <= 6)
+			break;
+		bpf_core_read(&entry, sizeof(entry), &NODE(entry)->slots[index >> shift & 63]);
+	}
+	level = shift;
+	return entry;
+}
+
+/* The 64 pages of one word, from the node that holds one entry for each. */
+static __noinline int read_word(struct tt_table *table, __u32 word, __u64 node)
+{
+	__u64 ready = 0;
+	int i;
+
+	word &= TT_BLOCK_WORDS - 1;
+	if (bpf_core_read(lower, sizeof(lower), &NODE(node)->slots))
+		return 0;
+	bpf_for(i, 0, 64) {
+		__u64 entry = lower[i & 63];
+
+		if (!entry || IS_OLD(entry))
+			continue;
+		if (!IS_INTERNAL(entry)) {
+			table->first[word] |= 1ULL << (i & 63);
+			ready = is_ready(entry);
+		} else if (!IS_SAME_AS_BEFORE(entry)) {
+			continue; /* it is being changed */
+		}
+		table->present[word] |= 1ULL << (i & 63);
+		table->ready[word] |= ready << (i & 63);
+	}
+	return 0;
+}
+
+/* The words of a block, from the node that holds one entry for each. */
+static __noinline int read_words(struct tt_table *table, __u64 node)
+{
+	__u64 ready = 0;
+	int i;
+
+	if (bpf_core_read(upper, sizeof(upper), &NODE(node)->slots))
+		return 0;
+	bpf_for(i, 0, 64) {
+		__u64 entry = upper[i & 63];
+
+		if (!entry || IS_OLD(entry))
+			continue;
+		if (IS_NODE(entry)) {
+			read_word(table, i, entry);
+			continue;
+		}
+		if (!IS_INTERNAL(entry)) {
+			table->first[i & 63] = 1;
+			ready = is_ready(entry) ? ~0ULL : 0;
+		} else if (!IS_SAME_AS_BEFORE(entry)) {
+			continue;
+		}
+		table->present[i & 63] = ~0ULL;
+		table->ready[i & 63] = ready;
+	}
+	return 0;
+}
+
+/*
+ * Runs on request. Reads from the kernel's own table which pages of one block it holds, and in which units. It changes nothing. The
+ * page cache can be asked about its pages by a system call too. But that answer does not tell a page that is absent from one whose
+ * read has not ended, and it says nothing about the units.
+ */
+SEC("syscall")
+int read_table(struct tt_question *question)
+{
+	__u64 block = question->block, entry;
+	struct tt_table *table;
+	__u32 only = 0;
+	int i;
+
+	table = bpf_map_lookup_elem(&answer, &only);
+	/* Another number of places in a node would mean another table. */
+	if (!table || bpf_core_field_size(((struct xa_node *)0)->slots) != sizeof(upper))
+		return 1;
+	bpf_for(i, 0, TT_BLOCK_WORDS) {
+		table->present[i & 63] = 0;
+		table->ready[i & 63] = 0;
+		table->first[i & 63] = 0;
+	}
+	bpf_rcu_read_lock();
+	entry = go_down((struct address_space *)question->table, block * TT_BLOCK_PAGES);
+	if (IS_NODE(entry)) {
+		if (level == 6)
+			read_words(table, entry);
+		else if (level == 0)
+			read_word(table, 0, entry); /* a table of at most 64 pages */
+	} else if (entry && !IS_INTERNAL(entry) && !IS_OLD(entry) && block == 0) {
+		/* A table that holds nothing but the first page has no node. */
+		table->present[0] = 1;
+		table->first[0] = 1;
+		table->ready[0] = is_ready(entry);
+	}
+	bpf_rcu_read_unlock();
+	return 0;
+}
+
+char LICENSE[] SEC("license") = "Dual BSD/GPL";

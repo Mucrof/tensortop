@@ -1,4 +1,5 @@
-//! The programs in the kernel that see when an engine computes and which experts it uses.
+//! The programs in the kernel that see when an engine computes, which experts it uses, and what the
+//! kernel reads of its files.
 //!
 //! They are written in C and stand in `src/bpf`. This crate loads them, puts them where it is told
 //! to, and hands over what they send. It knows neither what the numbers mean nor where the
@@ -6,9 +7,12 @@
 
 mod event;
 mod load;
+mod pages;
+mod shared;
 
 pub use event::{Event, Experts, What};
 pub use load::{Attached, Counts, Error, Events, Fields, Loaded, Program, Reader, Resets, with};
+pub use pages::{MappedFile, Pages, Table, Taken, Word};
 
 /// The Rust side of the programs, written by the build.
 #[allow(
