@@ -9,7 +9,7 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 
 use tt_fixtures::{Made, MadeTensor, Place, Read, Row};
-use tt_model::{ByteRange, FileNo, Kind, Model, Piece, Reading, SetNo, Tensor, TensorNo};
+use tt_model::{ByteRange, FileNo, Kind, Model, Piece, Reading, SetNo, Tensor, TensorNo, Words};
 
 fn open(made: &Made) -> Model {
     tt_model::open(&made.files[0]).unwrap_or_else(|why| panic!("{}: {why}", made.label))
@@ -71,6 +71,23 @@ fn the_reader_finds_no_tensor_that_nobody_wrote() {
         let sizes: Vec<u64> = model.files().iter().map(|file| file.size_bytes).collect();
         let on_disk = made.files.iter().map(|path| path.metadata().unwrap().len());
         assert_eq!(sizes, on_disk.collect::<Vec<u64>>(), "{}", made.label);
+    }
+}
+
+#[test]
+fn the_words_are_in_the_first_file() {
+    // An engine loads no model without words.
+    for made in common::models().iter().filter(|made| made.engine_loads) {
+        let words =
+            Words::read(&made.files[0]).unwrap_or_else(|why| panic!("{}: {why}", made.label));
+        for no in [0, 1, 20] {
+            let word = format!("token {no}");
+            assert_eq!(words.get(no), Some(word.as_bytes()), "{}", made.label);
+        }
+        for file in &made.files[1..] {
+            let why = Words::read(file).err().unwrap();
+            assert_eq!(why.to_string(), "it has no words", "{}", made.label);
+        }
     }
 }
 

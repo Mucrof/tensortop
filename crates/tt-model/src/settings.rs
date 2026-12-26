@@ -7,8 +7,16 @@ use crate::Error;
 use crate::error::shown;
 use crate::input::Input;
 
-/// The settings that somebody asks for. The others, such as the list of word pieces, are passed
-/// over without being kept.
+/// One setting of a file, whose value has not been read yet.
+pub(crate) struct Setting {
+    pub key: String,
+    storage: Storage,
+    /// How many values it has.
+    count: u64,
+}
+
+/// The settings that somebody asks for. The others, such as the list of words, are passed over
+/// without being kept.
 pub(crate) struct Settings(HashMap<String, Value>);
 
 enum Value {
@@ -63,38 +71,93 @@ fn wanted(key: &str) -> bool {
     KEYS.contains(&key) || ENDINGS.iter().any(|ending| key.ends_with(ending))
 }
 
+/// Hands over so many settings, one after the other. Each has to be read or skipped.
+pub(crate) fn each<R: Read + Seek>(
+    input: &mut Input<R>,
+    count: u64,
+    mut take: impl FnMut(&mut Input<R>, Setting) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if count > MOST {
+        return Err(Error::new(format!(
+            "it states {count} settings, which is more than any model needs"
+        )));
+    }
+    (0..count).try_for_each(|_| {
+        let key = input.text(LONGEST_NAME_BYTES)?.unwrap_or_default();
+        let (storage, count) = read_storage(input, &key)?;
+        let setting = Setting {
+            key,
+            storage,
+            count,
+        };
+        take(input, setting)
+    })
+}
+
+impl Setting {
+    pub(crate) fn skip<R: Read + Seek>(&self, input: &mut Input<R>) -> Result<(), Error> {
+        skip(input, self.storage, self.count)
+    }
+
+    /// The texts of a list. One that is far too long for a word or a name is empty.
+    pub(crate) fn texts<R: Read + Seek>(
+        &self,
+        input: &mut Input<R>,
+        most: u64,
+    ) -> Result<Vec<String>, Error> {
+        match self.storage {
+            Storage::Text if self.count <= most => (0..self.count)
+                .map(|_| Ok(input.text(LONGEST_NAME_BYTES)?.unwrap_or_default()))
+                .collect(),
+            _ => Err(unusable(&self.key, "is no list of words")),
+        }
+    }
+
+    /// The numbers of a list, as four bytes each, whatever their sign.
+    pub(crate) fn numbers<R: Read + Seek>(
+        &self,
+        input: &mut Input<R>,
+        most: u64,
+    ) -> Result<Vec<u32>, Error> {
+        match self.storage {
+            Storage::Whole { bytes: 4, .. } if self.count <= most => {
+                (0..self.count).map(|_| input.u32()).collect()
+            }
+            _ => Err(unusable(&self.key, "is no list of numbers")),
+        }
+    }
+
+    fn value<R: Read + Seek>(&self, input: &mut Input<R>) -> Result<Value, Error> {
+        match self.storage {
+            Storage::Whole { bytes, signed } => read_numbers(input, self.count, bytes, signed),
+            Storage::Text if self.count == 1 => Ok(Value::Text(
+                input.text(LONGEST_NAME_BYTES)?.unwrap_or_default(),
+            )),
+            _ => {
+                self.skip(input)?;
+                Ok(Value::Other("is no whole number"))
+            }
+        }
+    }
+}
+
 impl Settings {
     pub(crate) fn read<R: Read + Seek>(input: &mut Input<R>, count: u64) -> Result<Self, Error> {
-        if count > MOST {
-            return Err(Error::new(format!(
-                "it states {count} settings, which is more than any model needs"
-            )));
-        }
         let mut kept = HashMap::new();
-        for _ in 0..count {
-            let key = input.text(LONGEST_NAME_BYTES)?.unwrap_or_default();
-            let (storage, count) = read_storage(input, &key)?;
-            if !wanted(&key) {
-                skip(input, storage, count)?;
-                continue;
+        each(input, count, |input, setting| {
+            if !wanted(&setting.key) {
+                return setting.skip(input);
             }
-            let value = match storage {
-                Storage::Whole { bytes, signed } => read_numbers(input, count, bytes, signed)?,
-                Storage::Text if count == 1 => {
-                    Value::Text(input.text(LONGEST_NAME_BYTES)?.unwrap_or_default())
-                }
-                _ => {
-                    skip(input, storage, count)?;
-                    Value::Other("is no whole number")
-                }
-            };
-            if kept.insert(key.clone(), value).is_some() {
-                return Err(Error::new(format!("it states {} twice", shown(&key))));
+            let value = setting.value(input)?;
+            if kept.insert(setting.key.clone(), value).is_some() {
+                let key = shown(&setting.key);
+                return Err(Error::new(format!("it states {key} twice")));
             }
             if kept.len() > MOST_KEPT {
                 return Err(Error::new("it has the settings of too many models"));
             }
-        }
+            Ok(())
+        })?;
         Ok(Settings(kept))
     }
 

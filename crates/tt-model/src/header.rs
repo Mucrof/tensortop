@@ -20,14 +20,26 @@ pub(crate) struct Header {
 /// The length of the name, the number of dimensions, the type and the place.
 const LEAST_TENSOR_BYTES: u64 = 8 + 4 + 4 + 8;
 
+/// How many tensors a file lists, and how many settings stand before them.
+pub(crate) struct Counts {
+    pub tensors: u64,
+    pub settings: u64,
+}
+
+/// Reads the beginning of a file. The settings follow.
+pub(crate) fn begin<R: Read + Seek>(input: &mut Input<R>) -> Result<Counts, Error> {
+    check_version(input)?;
+    let tensors = input.count("tensors", LEAST_TENSOR_BYTES)?;
+    check_count(tensors)?;
+    let settings = input.count("settings", LEAST_SETTING_BYTES)?;
+    Ok(Counts { tensors, settings })
+}
+
 /// Reads the header of a file of this size.
 // ENGINE(llama.cpp b13710): ggml/src/gguf.cpp gguf_init_from_reader
 pub(crate) fn read<R: Read + Seek>(from: R, size_bytes: u64) -> Result<Header, Error> {
     let mut input = Input::new(from, size_bytes);
-    check_version(&mut input)?;
-    let tensors = input.count("tensors", LEAST_TENSOR_BYTES)?;
-    check_count(tensors)?;
-    let settings = input.count("settings", LEAST_SETTING_BYTES)?;
+    let Counts { tensors, settings } = begin(&mut input)?;
     let settings = Settings::read(&mut input, settings)?;
     let mut listed = Vec::new();
     for _ in 0..tensors {

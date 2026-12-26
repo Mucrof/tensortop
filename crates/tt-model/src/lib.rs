@@ -21,6 +21,7 @@ mod tensor;
 mod tensor_type;
 mod title;
 mod types;
+mod words;
 
 pub use error::Error;
 pub use kind::{AttentionPart, Kind, Reading};
@@ -31,3 +32,4 @@ pub use table::{ModelFile, Table, TableEntry};
 pub use tensor::Tensor;
 pub use tensor_type::{Block, TensorType};
 pub use types::{ByteRange, FileNo, SetNo, TensorNo};
+pub use words::Words;
