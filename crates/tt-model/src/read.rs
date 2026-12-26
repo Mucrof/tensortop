@@ -1,9 +1,9 @@
 //! Opens a model: one GGUF file, or all parts of a split one.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::error::shown;
 use crate::header::{self, Header, check_count};
@@ -14,111 +14,118 @@ use crate::{Error, FileNo, Model, ModelFile, Table, TableEntry};
 /// Reads the header of a model file, and of its other parts when the model is split. Any part can
 /// be named, and the others have to lie beside it.
 pub fn open(path: &Path) -> Result<Model, Error> {
-    let part = Part::read(path)?;
-    let count = part.header.settings.number("split.count")?.unwrap_or(1);
-    let table = if count > 1 {
-        let no = part.header.settings.number("split.no")?.unwrap_or(0);
-        let names = Names::of(path, no, count)?;
-        let mut parts = Vec::new();
-        for no in 0..count {
-            parts.push(names.read(no)?);
-        }
-        join(parts, names.stem())?
-    } else {
-        let name = part.file.name.clone();
-        join(vec![part], name)?
-    };
-    Model::new(table)
+    let part = read(path)?;
+    let mut parts = Vec::new();
+    for no in (0..part.count).filter(|no| *no != part.no) {
+        parts.push(part.read_other(no, path)?);
+    }
+    parts.push(part);
+    join(parts)
 }
 
-/// One file with its header.
-struct Part {
-    file: ModelFile,
+fn read(path: &Path) -> Result<Part, Error> {
+    // This comes before opening it: a pipe would wait for somebody who writes, and a device can do
+    // something when it is opened.
+    let about = std::fs::metadata(path).map_err(|why| unreadable(&why))?;
+    if !about.is_file() {
+        return Err(Error::new("it is no ordinary file"));
+    }
+    let file = File::open(path).map_err(|why| unreadable(&why))?;
+    Part::read(path.file_name().unwrap_or_default(), &file)
+}
+
+/// One file of a model whose header was read: the whole model, or a part of a split one. A part says
+/// itself which one it is, so its name can be anything.
+pub struct Part {
+    name: OsString,
+    size_bytes: u64,
     header: Header,
+    no: u64,
+    count: u64,
+    total_tensors: Option<u64>,
 }
 
 impl Part {
-    fn read(path: &Path) -> Result<Part, Error> {
-        // This comes before opening it: a pipe would wait for somebody who writes, and a device
-        // can do something when it is opened.
-        let about = std::fs::metadata(path).map_err(|why| unreadable(&why))?;
-        if !about.is_file() {
-            return Err(Error::new("it is no ordinary file"));
-        }
-        let file = File::open(path).map_err(|why| unreadable(&why))?;
+    /// Reads the header of an open file. `name` is what the file is called, without its directory.
+    pub fn read(name: &OsStr, file: &File) -> Result<Part, Error> {
         let about = file.metadata().map_err(|why| unreadable(&why))?;
         let header = header::read(file, about.len())?;
-        let name = path.file_name().unwrap_or_default();
-        Ok(Part {
-            file: ModelFile {
-                name: name.to_string_lossy().into_owned(),
-                size_bytes: about.len(),
-            },
-            header,
-        })
-    }
-}
-
-/// The names of all parts of a split model.
-struct Names<'a> {
-    /// A path in the directory that holds them.
-    beside: &'a Path,
-    /// What the names begin with.
-    stem: Vec<u8>,
-    count: u64,
-}
-
-impl<'a> Names<'a> {
-    /// The names, after that of the part with this number, which counts from 0.
-    fn of(path: &'a Path, no: u64, count: u64) -> Result<Names<'a>, Error> {
+        let number = |key| header.settings.number(key);
+        let count = number("split.count")?.unwrap_or(1).max(1);
+        let no = match count {
+            1 => 0,
+            _ => number("split.no")?.unwrap_or(0),
+        };
         if no >= count {
             return Err(Error::new(format!(
                 "it says that it is part {} of {count}",
                 no.saturating_add(1)
             )));
         }
-        let ending = ending(no, count);
-        let name = path.file_name().unwrap_or_default().as_bytes();
-        let stem = name.strip_suffix(ending.as_bytes()).ok_or_else(|| {
+        Ok(Part {
+            name: name.to_owned(),
+            size_bytes: about.len(),
+            no,
+            count,
+            total_tensors: number("split.tensors.count")?,
+            header,
+        })
+    }
+
+    /// Which part it is, counted from 0.
+    pub fn no(&self) -> u64 {
+        self.no
+    }
+
+    /// How many parts the model has.
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// How many tensors all parts have together. None when this one does not say it.
+    pub fn total_tensors(&self) -> Option<u64> {
+        self.total_tensors
+    }
+
+    pub fn size_bytes(&self) -> u64 {
+        self.size_bytes
+    }
+
+    /// What the part with this number is called. None when this one does not have the usual name, from
+    /// which that of the others follows.
+    pub fn name_of(&self, no: u64) -> Option<OsString> {
+        let mut name = self.stem()?.to_vec();
+        name.extend(ending(no, self.count).into_bytes());
+        Some(OsString::from_vec(name))
+    }
+
+    /// What the names of all parts begin with.
+    fn stem(&self) -> Option<&[u8]> {
+        let ending = ending(self.no, self.count);
+        self.name.as_bytes().strip_suffix(ending.as_bytes())
+    }
+
+    /// The part with this number, from the directory in which this one lies at `path`.
+    fn read_other(&self, no: u64, path: &Path) -> Result<Part, Error> {
+        let name = self.name_of(no).ok_or_else(|| {
+            let ending = ending(self.no, self.count);
             Error::new(format!(
                 "it is one part of a model, and the others can only be found when its name ends in {ending}"
             ))
         })?;
-        Ok(Names {
-            beside: path,
-            stem: stem.to_vec(),
-            count,
-        })
-    }
-
-    fn stem(&self) -> String {
-        String::from_utf8_lossy(&self.stem).into_owned()
-    }
-
-    fn path(&self, no: u64) -> PathBuf {
-        let mut name = OsString::from_vec(self.stem.clone());
-        name.push(ending(no, self.count));
-        self.beside.with_file_name(name)
-    }
-
-    fn read(&self, no: u64) -> Result<Part, Error> {
-        let path = self.path(no);
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let name = shown(&name);
+        let path = path.with_file_name(&name);
+        let name = shown(&name.to_string_lossy());
         if path.try_exists().is_ok_and(|exists| !exists) {
             return Err(Error::new(format!("its part {name} is missing")));
         }
-        let wrong = |why: Error| Error::new(format!("its part {name} cannot be used: {why}"));
-        let part = Part::read(&path).map_err(wrong)?;
-        let settings = &part.header.settings;
-        if settings.number("split.no").map_err(wrong)? != Some(no)
-            || settings.number("split.count").map_err(wrong)? != Some(self.count)
-        {
+        let other = read(&path)
+            .map_err(|why| Error::new(format!("its part {name} cannot be used: {why}")))?;
+        if (other.no, other.count) != (no, self.count) {
             return Err(Error::new(format!(
                 "its part {name} says that it is another part, or belongs to another model"
             )));
         }
-        Ok(part)
+        Ok(other)
     }
 }
 
@@ -128,11 +135,17 @@ fn ending(no: u64, count: u64) -> String {
     format!("-{:05}-of-{count:05}.gguf", no.saturating_add(1))
 }
 
-/// One table for all parts. Only the first part has the settings of the model.
-fn join(parts: Vec<Part>, name_of_files: String) -> Result<Table, Error> {
+/// Makes a model of its parts, which can come in any order. Only the first part has the settings of
+/// the model.
+pub fn join(mut parts: Vec<Part>) -> Result<Model, Error> {
+    parts.sort_by_key(|part| part.no);
     let Some(first) = parts.first() else {
         return Err(Error::new("it has no parts"));
     };
+    let is_whole = (0..first.count).eq(parts.iter().map(|part| part.no));
+    if !is_whole || parts.iter().any(|part| part.count != first.count) {
+        return Err(Error::new("its parts do not make up one model"));
+    }
     let settings = &first.header.settings;
     let architecture = settings
         .text("general.architecture")?
@@ -149,13 +162,21 @@ fn join(parts: Vec<Part>, name_of_files: String) -> Result<Table, Error> {
     let value_experts_used = used("attention.value_expert_used_count")?;
     let name = match settings.text("general.name")? {
         Some(name) => title(name, settings.number("general.file_type")?),
-        None => name_of_files,
+        None => {
+            // What the names of several files share stands for the model.
+            let shared = first.stem().filter(|_| first.count > 1);
+            let name = shared.unwrap_or(first.name.as_bytes());
+            String::from_utf8_lossy(name).into_owned()
+        }
     };
-    let stated = settings.number("split.tensors.count")?;
+    let stated = first.total_tensors;
     let mut files = Vec::new();
     let mut entries = Vec::new();
     for (file, part) in (0..).map(FileNo).zip(parts) {
-        files.push(part.file);
+        files.push(ModelFile {
+            name: part.name.to_string_lossy().into_owned(),
+            size_bytes: part.size_bytes,
+        });
         let tensors = part.header.tensors.into_iter();
         entries.extend(tensors.map(|entry| TableEntry { file, ..entry }));
     }
@@ -169,7 +190,7 @@ fn join(parts: Vec<Part>, name_of_files: String) -> Result<Table, Error> {
             "its parts hold {found} tensors together, and the first part speaks of {stated}"
         )));
     }
-    Ok(Table {
+    Model::new(Table {
         name,
         architecture,
         files,

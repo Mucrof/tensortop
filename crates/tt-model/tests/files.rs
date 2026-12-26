@@ -5,11 +5,12 @@
 
 mod common;
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::bytes::{Listed, header, list, number_setting, setting, text_setting, write_sparse};
-use tt_model::Model;
+use tt_model::{Model, Part, join};
 
 const F32: u32 = 0;
 /// A number that no type has.
@@ -61,13 +62,13 @@ fn a_model_has_the_name_that_the_file_states_or_that_of_the_file() {
     }
 }
 
-/// Writes one part of a split model, whose number counts from 0.
+/// Writes one part of a split model with one tensor in each part. The number counts from 0.
 fn write_part(directory: &Path, name: &str, no: u32, count: u32, tensor: &str) -> PathBuf {
     let path = directory.join(name);
     let settings = [
         number_setting("split.no", no),
         number_setting("split.count", count),
-        number_setting("split.tensors.count", 2),
+        number_setting("split.tensors.count", count),
     ];
     write(&path, &settings, &[(tensor, &[64], F32, 0)], 256);
     path
@@ -118,6 +119,48 @@ fn a_part_with_another_name_says_how_its_name_has_to_end() {
     assert!(refused(&path).ends_with("when its name ends in -00002-of-00003.gguf"));
     let path = write_part(&directory, "beyond.gguf", 3, 3, "two");
     assert_eq!(refused(&path), "it says that it is part 4 of 3");
+}
+
+/// A part that somebody else has opened.
+fn part(path: &Path) -> Part {
+    let part = Part::read(path.file_name().unwrap(), &File::open(path).unwrap());
+    part.unwrap_or_else(|why| panic!("{path:?}: {why}"))
+}
+
+#[test]
+fn open_parts_are_joined_by_their_numbers_whatever_their_names() {
+    let directory = common::directory("open-parts");
+    let write = |name, no, tensor| write_part(&directory, name, no, 3, tensor);
+    let blobs = [
+        write("c", 1, "two"),
+        write("a", 2, "three"),
+        write("b", 0, "one"),
+    ];
+    let model = join(blobs.iter().map(|path| part(path)).collect()).unwrap();
+    let names = model.tensors().map(|(_, tensor)| tensor.name.as_str());
+    assert_eq!(names.collect::<Vec<_>>(), ["one", "two", "three"]);
+    let files = model.files().iter().map(|file| file.name.as_str());
+    assert_eq!(files.collect::<Vec<_>>(), ["b", "c", "a"]);
+    assert_eq!(model.name(), "b", "nothing better is known");
+
+    let about = part(&blobs[0]);
+    let said = (about.no(), about.count(), about.total_tensors());
+    assert_eq!(said, (1, 3, Some(3)));
+    assert_eq!(about.name_of(0), None);
+    let usual = part(&write("tiny-00002-of-00003.gguf", 1, "two"));
+    assert_eq!(usual.name_of(0).unwrap(), "tiny-00001-of-00003.gguf");
+
+    let refused = |paths: &[&PathBuf]| join(paths.iter().map(|path| part(path)).collect());
+    let another = write_part(&directory, "d", 1, 2, "two");
+    for wrong in [
+        &[][..],
+        &[&blobs[2]],
+        &[&blobs[0], &blobs[1]],
+        &[&blobs[0], &blobs[1], &blobs[2], &blobs[0]],
+        &[&blobs[2], &another, &blobs[1]],
+    ] {
+        assert!(refused(wrong).is_err(), "{wrong:?}");
+    }
 }
 
 #[test]

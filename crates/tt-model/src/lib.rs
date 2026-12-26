@@ -27,7 +27,7 @@ pub use error::Error;
 pub use kind::{AttentionPart, Kind, Reading};
 pub use model::{ExpertSet, Layer, Model, OneToken, Piece};
 pub use pages::{PageRange, PageSize};
-pub use read::open;
+pub use read::{Part, join, open};
 pub use table::{ModelFile, Table, TableEntry};
 pub use tensor::Tensor;
 pub use tensor_type::{Block, TensorType};
