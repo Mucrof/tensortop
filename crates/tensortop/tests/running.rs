@@ -416,7 +416,14 @@ fn listed(command: &mut Command) -> String {
     list.to_owned()
 }
 
-/// The list can hold other engines too, which have nothing to do with the test.
+/// Whether a list names this engine, with its model. The list can hold other engines too, which have
+/// nothing to do with the test, and its columns are as wide as they need.
+fn names(list: &str, pid: u32) -> bool {
+    let line = format!("{pid} llama-server 3.0 MiB routed-6.gguf");
+    let mut lines = list.lines();
+    lines.any(|words| words.split_whitespace().eq(line.split(' ')))
+}
+
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_several_engines_are_listed() {
@@ -432,9 +439,8 @@ fn root_several_engines_are_listed() {
     let said = String::from_utf8(output.stderr).unwrap();
     let list = listed(&mut Command::new(PROGRAM));
     for server in [one, two] {
-        let line = format!("  {}  llama-server  3.0 MiB  routed-6.gguf\n", server.pid());
-        assert!(said.contains(&line), "{line:?} in {said}");
-        assert!(list.contains(&line), "{line:?} in {list}");
+        assert!(names(&said, server.pid()), "{said}");
+        assert!(names(&list, server.pid()), "{list}");
     }
     let last = "Several engines run, and these are they. Name one of them by its number.\n";
     assert!(said.ends_with(last), "{said}");
@@ -459,8 +465,7 @@ fn engine_of_our_own_is_listed_without_root() {
     let (_, server) = engine(&place);
     let pid = server.pid().to_string();
     let list = listed(&mut Command::new(PROGRAM));
-    let line = format!("  {pid}  llama-server  3.0 MiB  routed-6.gguf\n");
-    assert!(list.contains(&line), "{line:?} in {list}");
+    assert!(names(&list, server.pid()), "{list}");
     assert!(list.contains("shown to root only"), "{list}");
 
     let output = Command::new(PROGRAM)
