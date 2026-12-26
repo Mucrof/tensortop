@@ -1,12 +1,12 @@
   14 █ ████ ????????????????????????????????????????????????????????????????
- end █ █    token table  1 of 201,088 rows used, 100 % in RAM
+ end █ █    token table  1 row looked up, 100 % in RAM
  █ used  ? use not known
  The GPU computes the experts, so tensortop cannot see which ones ran.
  To see them, start the engine with --cpu-moe. That changes its speed.
  ↑↓ layer 0-14 of 36  space pause  ←→ pass  w window  s sources  ? help  q quit
 --------------------------------------------------------------------------------
   .. a aaaa aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
- ... a a    bbbbb bbbbb  . .. ....... .... ..... ... . .. ...
+ ... a a    bbbbb bbbbb  . ... ...... ... ... . .. ...
  . bbbb  . bbb bbb bbbbb
  ... ... ........ ... ........ .. ......... ...... ... ..... .... ....
  .. ... ..... ..... ... ...... .... .......... .... ....... ... ......

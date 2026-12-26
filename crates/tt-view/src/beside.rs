@@ -14,7 +14,7 @@ use crate::moment::Loaded;
 use crate::palette::{Place, of_word};
 use crate::paper::{FAINT, PLAIN, Paper};
 use crate::seen::{Seen, rows_are_hidden};
-use crate::words::{bytes, count, percent};
+use crate::words::{bytes, percent, several};
 
 pub(crate) struct Beside<'a> {
     pub loaded: &'a Loaded<'a>,
@@ -75,7 +75,7 @@ impl Beside<'_> {
         }
     }
 
-    /// `1 of 50,304 rows used, 35 % in RAM`
+    /// `512 rows looked up, 35 % in RAM`
     fn table(&self, no: TensorNo, tensor: &Tensor) -> String {
         let table = [Piece::Tensor(no)];
         let facts = (self.loaded.facts)(&table);
@@ -88,7 +88,7 @@ impl Beside<'_> {
             let passes = self.loaded.window.passes;
             return format!("used by {} of {passes} passes, {in_ram}", uses.used);
         }
-        let mut parts = vec![rows_used(tensor, &facts.used), in_ram];
+        let mut parts = vec![looked_up(tensor, &facts.used), in_ram];
         if let Some(disk) = facts.disk.filter(|disk| disk.read_bytes > 0) {
             parts.push(format!("{} from disk", bytes(disk.read_bytes)));
         }
@@ -140,17 +140,21 @@ fn homes(homes: &Homes, colours: Colours) -> Line<'static> {
     line
 }
 
-fn rows_used(tensor: &Tensor, used: &Use) -> String {
+/// How many rows of a table the engine looked up. It does not tell which, so some of them can be the
+/// same one.
+fn looked_up(tensor: &Tensor, used: &Use) -> String {
     let (Reading::ByRow { rows } | Reading::ByRowAndWhole { rows }) = tensor.reading else {
         return String::new();
     };
-    let row_bytes = (tensor.range.len_bytes() / rows.max(1)).max(1);
-    let of = |bytes: u64| format!("{} of {} rows used", count(bytes / row_bytes), count(rows));
+    let size_bytes = tensor.range.len_bytes();
+    let row_bytes = (size_bytes / rows.max(1)).max(1);
+    let looked_up = |bytes: u64| several(bytes / row_bytes, "row looked up", "rows looked up");
     match used {
         Use::No => "not used".to_owned(),
-        Use::Yes(Amount::Exactly(bytes)) => of(*bytes),
-        Use::Yes(Amount::AtLeast(bytes)) => format!("at least {}", of(*bytes)),
-        Use::Unknown(_) => "rows used: not known".to_owned(),
+        // However often somebody looks into a table, no more bytes count than it has.
+        Use::Yes(Amount::Exactly(bytes)) if *bytes < size_bytes => looked_up(*bytes),
+        Use::Yes(amount) => format!("at least {}", looked_up(amount.bytes())),
+        Use::Unknown(_) => "rows looked up: not known".to_owned(),
     }
 }
 

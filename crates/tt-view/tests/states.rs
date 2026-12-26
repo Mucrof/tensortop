@@ -145,6 +145,19 @@ fn a_pass_whose_end_nobody_saw_is_not_called_broken() {
     assert_eq!(words, [">", "122", "not", "seen", "1"], "{pass}");
 }
 
+/// The engine tells how many rows it looked up. Whether they were different ones it does not tell.
+#[test]
+fn rows_that_were_looked_up_are_not_told_as_so_many_different_ones() {
+    let row = |scene: Scene| drawn(&scene)[21].clone();
+    let of_a_prompt = row(scenes::prompt());
+    assert!(
+        of_a_prompt.contains("  512 rows looked up, "),
+        "{of_a_prompt}"
+    );
+    let of_a_token = row(scenes::low_memory());
+    assert!(of_a_token.contains("  1 row looked up, "), "{of_a_token}");
+}
+
 /// A sentence that ends in the middle says something else, or nothing.
 #[test]
 fn a_reason_that_is_too_long_for_the_smallest_window_is_looked_up() {
@@ -239,7 +252,7 @@ fn what_is_not_known_is_never_drawn_as_nothing() {
     // The experts of the first layer, and what is read whole.
     assert_eq!(rows[5], format!("   0 █ ████ {}", "?".repeat(64)));
     assert!(
-        rows[21].ends_with("1 of 50,304 rows used, in RAM: not known"),
+        rows[21].ends_with("  1 row looked up, in RAM: not known"),
         "{}",
         rows[21]
     );
