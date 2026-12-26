@@ -1,6 +1,6 @@
 //! Where the tensors of a model lie, and which bytes of them a question is about.
 
-use tt_model::{Model, PageSize, Piece};
+use tt_model::{Model, PageSize, Piece, Reading};
 
 use crate::numbers::{count, place};
 
@@ -16,6 +16,8 @@ pub(crate) struct Place {
     /// The pages of its file.
     pub file: (u32, u32),
     pub row_bytes: u64,
+    /// Its name says that an engine looks up rows of it.
+    pub has_rows: bool,
     /// The set of its experts, and how many it has. A tensor without a set counts as one expert.
     pub set: Option<usize>,
     pub experts: u64,
@@ -98,6 +100,10 @@ impl Places {
                 own_pages,
                 file,
                 row_bytes: size_bytes.checked_div(rows).unwrap_or(0),
+                has_rows: matches!(
+                    tensor.reading,
+                    Reading::ByRow { .. } | Reading::ByRowAndWhole { .. }
+                ),
                 set,
                 experts: u64::from(experts),
                 slice_bytes: size_bytes.checked_div(u64::from(experts)).unwrap_or(0),

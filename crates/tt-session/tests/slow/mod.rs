@@ -82,6 +82,8 @@ struct Memory {
     pages: BTreeMap<(u32, u64), (bool, u8)>,
     hidden: BTreeMap<TensorNo, u64>,
     copies: BTreeMap<TensorNo, Vec<(u64, u64)>>,
+    /// The tensors with rows. Of their copies only the number of bytes was told.
+    tables: BTreeSet<TensorNo>,
 }
 
 impl Slow {
@@ -703,6 +705,7 @@ impl Slow {
                 for table in &ram.tables {
                     *memory.hidden.entry(table.tensor).or_default() += table.bytes;
                 }
+                memory.tables = self.tables_before(model, of, at);
                 memory.copies.clear();
                 for tensor in self.copies_named_before(model, at) {
                     memory.copies.insert(tensor, Vec::new());
@@ -746,6 +749,42 @@ impl Slow {
             }
         }
         pages
+    }
+
+    /// The tensors that a list reads by row, or that every engine reads so.
+    fn tables_before(&self, model: ModelNo, of: &Model, line: usize) -> BTreeSet<TensorNo> {
+        let by_name = of.tensors().filter(|(_, tensor)| {
+            use tt_model::Reading::{ByRow, ByRowAndWhole};
+            matches!(tensor.reading, ByRow { .. } | ByRowAndWhole { .. })
+        });
+        let mut tables: BTreeSet<TensorNo> = by_name.map(|(no, _)| no).collect();
+        for (at, list) in self.lists.values() {
+            if *at < line && list.model == model {
+                let rows = list.reads.iter().filter(|read| read.how == How::Rows);
+                tables.extend(rows.map(|read| read.tensor));
+            }
+        }
+        tables
+    }
+
+    /// The bytes in RAM of a part of a copy, and those of which nobody knows it.
+    fn of_copy(
+        &self,
+        memory: &Memory,
+        tensor: TensorNo,
+        size: u64,
+        asked: &[(u64, u64)],
+    ) -> (u64, u64) {
+        let all = length(asked);
+        let Some(copy) = memory.copies.get(&tensor) else {
+            return (0, all);
+        };
+        let there = merged(copy.clone());
+        let is_part_of_it = 0 < length(&there) && length(&there) < size;
+        if memory.tables.contains(&tensor) && is_part_of_it && all < size {
+            return (0, all);
+        }
+        (shared(asked, &there), 0)
     }
 
     fn copies_named_before(&self, model: ModelNo, line: usize) -> BTreeSet<TensorNo> {
@@ -1114,10 +1153,9 @@ impl Slow {
                     Home::Gpu => (&mut homes.gpu, known(all, 0)),
                     Home::Unknown => (&mut homes.unknown, known(0, all)),
                     Home::Converted | Home::Copied => {
-                        let part = match memory.copies.get(tensor) {
-                            Some(copy) => known(shared(ranges, &merged(copy.clone())), 0),
-                            None => known(0, all),
-                        };
+                        let size = size_of(model, *tensor).expect("it was asked for");
+                        let (in_ram, unknown) = self.of_copy(&memory, *tensor, size, ranges);
+                        let part = known(in_ram, unknown);
                         let converted = *home == Home::Converted;
                         (
                             if converted {

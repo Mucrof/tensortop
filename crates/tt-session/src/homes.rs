@@ -1,7 +1,7 @@
 //! Where the bytes that the engine reads are, and how many of them are in RAM.
 
 use crate::list::{WHOLE, at};
-use crate::loaded::Loaded;
+use crate::loaded::{InCopy, Loaded};
 use crate::past::Line;
 use crate::places::{Asked, OfTensor};
 use crate::{AtHome, Home, Homes};
@@ -33,10 +33,8 @@ impl Loaded {
                 beside_copy_bytes += in_ram;
             }
             if is_at(Home::Converted) || is_at(Home::Copied) {
-                let copy = match self.in_copy(&tensor, ram) {
-                    Some(in_ram) => split(in_ram, 0),
-                    None => split(0, tensor.bytes),
-                };
+                let (in_ram, unknown) = self.in_copy(&tensor, ram);
+                let copy = split(in_ram, unknown);
                 if is_at(Home::Converted) {
                     add(&mut homes.converted, copy);
                 }
@@ -93,11 +91,21 @@ impl Loaded {
         self.ram.bytes_in_ram(line, from + start, from + end)
     }
 
-    /// None when nobody has looked at the copy.
-    fn in_copy(&self, tensor: &OfTensor, line: Option<Line>) -> Option<u64> {
-        let copy = self.tensors.get(tensor.no)?.copy.at(line?)?.as_ref()?;
-        let ranges = copy.iter().flat_map(|range| tensor.within(*range));
-        Some(ranges.map(|(start, end)| end - start).sum())
+    /// The bytes of a copy that are in RAM, and those of which nobody knows it.
+    fn in_copy(&self, tensor: &OfTensor, line: Option<Line>) -> (u64, u64) {
+        let known = self.tensors.get(tensor.no).zip(line);
+        let copy = known.and_then(|(known, line)| known.copy.at(line));
+        match copy.unwrap_or(&InCopy::NotKnown) {
+            InCopy::NotKnown => (0, tensor.bytes),
+            InCopy::These(ranges) => {
+                let ranges = ranges.iter().flat_map(|range| tensor.within(*range));
+                (ranges.map(|(start, end)| end - start).sum(), 0)
+            }
+            InCopy::SoMany(bytes) if tensor.is_whole() => (*bytes, 0),
+            InCopy::SoMany(0) => (0, 0),
+            InCopy::SoMany(bytes) if *bytes == tensor.place.size_bytes => (tensor.bytes, 0),
+            InCopy::SoMany(_) => (0, tensor.bytes),
+        }
     }
 }
 

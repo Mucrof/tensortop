@@ -15,8 +15,16 @@ use crate::places::Places;
 use crate::ram::{Pages, Ram, in_order};
 use crate::{DiskPeriod, Home, InRam, PageRun, PassNo, SchedulerNo, Time};
 
-/// The bytes of a copy that are in RAM. None when nobody has looked for it.
-type InCopy = Option<Box<[(u64, u64)]>>;
+/// What is in RAM of a copy.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub(crate) enum InCopy {
+    /// Nobody has looked for it.
+    #[default]
+    NotKnown,
+    These(Box<[(u64, u64)]>),
+    /// So many bytes of a table. Which ones says which rows were read, so nobody tells it.
+    SoMany(u64),
+}
 
 /// What is known about one tensor.
 #[derive(Default, Debug)]
@@ -362,12 +370,18 @@ impl Loaded {
             {
                 self.old.push_back((line, Old::Hidden(no)));
             }
-            // Where no copy was named, nobody has looked for one.
-            let copy: InCopy = match look.copies.remove(&no) {
-                Some(ranges) => Some(ranges.into()),
-                None => known.has_copy.then(Box::default),
+            let has_rows = self.places.tensors.get(no).is_some_and(|of| of.has_rows);
+            let is_table = has_rows || known.by_row.is_some();
+            let copy = match look.copies.remove(&no) {
+                // Where no copy was named, nobody has looked for one.
+                None if !known.has_copy => InCopy::NotKnown,
+                ranges if is_table => {
+                    let ranges = ranges.unwrap_or_default();
+                    InCopy::SoMany(ranges.iter().map(|(start, end)| end - start).sum())
+                }
+                ranges => InCopy::These(ranges.unwrap_or_default().into()),
             };
-            if known.copy.now().unwrap_or(&None) != &copy {
+            if known.copy.now().unwrap_or(&InCopy::NotKnown) != &copy {
                 self.old_bytes += copy_bytes(&copy);
                 if known.copy.set(line, copy) {
                     self.old.push_back((line, Old::Copy(no)));
@@ -577,5 +591,9 @@ impl Loaded {
 }
 
 fn copy_bytes(copy: &InCopy) -> usize {
-    size_of::<(Line, InCopy)>() + copy.as_ref().map_or(0, |ranges| size_of_val(&**ranges))
+    let ranges = match copy {
+        InCopy::These(ranges) => size_of_val(&**ranges),
+        InCopy::NotKnown | InCopy::SoMany(_) => 0,
+    };
+    size_of::<(Line, InCopy)>() + ranges
 }

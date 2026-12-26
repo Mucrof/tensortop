@@ -136,3 +136,39 @@ fn a_context_that_is_not_used_any_more_makes_room_for_another() {
         }
     }
 }
+
+/// A pass whose input is no text looks up no rows, and still the token table is one. So nobody knows
+/// which part of its copy is in RAM. The norm has no rows.
+#[test]
+fn a_copy_of_a_table_is_only_counted_whatever_a_list_says() {
+    let mut session = after(&[
+        START,
+        MODEL,
+        r#"{"list":7,"model":1,"scheduler":1,"reads":[[0,"whole","copied"],[3,"whole","copied"]],"experts":[],"matched":2}"#,
+    ]);
+    for (table, norm, wanted) in [
+        ("[0,0,8192],", "[3,0,128]", [0, 0, 8192]),
+        ("[0,0,32768],", "[3,0,128]", [8192, 0, 0]),
+        ("", "[3,0,128]", [0, 8192, 0]),
+    ] {
+        let ram = format!(r#"{{"ram":1,"at":0,"pages":[],"copies":[{table}{norm}],"tables":[]}}"#);
+        play(&mut session, &ram);
+        let copied = |piece| {
+            let facts = session.now(THIS).unwrap().facts(&[piece]);
+            let copied = facts.homes.copied;
+            [
+                copied.in_ram_bytes,
+                copied.not_in_ram_bytes,
+                copied.unknown_bytes,
+            ]
+        };
+        let bytes = |tensor, start, end| Piece::Bytes {
+            tensor: TensorNo(tensor),
+            start,
+            end,
+        };
+        assert_eq!(copied(bytes(0, 0, 8192)), wanted, "{ram}");
+        assert_eq!(copied(bytes(3, 0, 64)), [64, 0, 0]);
+        assert_eq!(copied(bytes(3, 128, 256)), [0, 128, 0]);
+    }
+}

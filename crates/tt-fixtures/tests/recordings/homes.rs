@@ -125,9 +125,14 @@ fn a_home_can_be_found_later_than_the_tensor() {
 #[test]
 fn a_shared_table_keeps_both_homes() {
     let table = |pass| after("homes", 1, pass, &tensor("token_embd.weight"));
-    let copy = in_ram(32768, 0);
-    assert_eq!(table(3).homes[..2], [in_ram(20480, 12288), copy]);
-    assert_eq!(table(4).homes[..2], [in_ram(24576, 8192), copy]);
+    assert_eq!(
+        table(3).homes[..2],
+        [in_ram(20480, 12288), in_ram(32768, 0)]
+    );
+    assert_eq!(
+        table(4).homes[..2],
+        [in_ram(24576, 8192), in_ram(8192, 24576)]
+    );
     assert_eq!(table(3).used, exactly(32768));
     assert_eq!(table(4).used, exactly(2 * 256));
 }
@@ -143,6 +148,13 @@ fn nobody_says_which_rows() {
     let listed = after("homes", 1, 1, &rows("token_embd.weight", 0, 8));
     assert_eq!(listed.homes[0], in_ram(2048, 0));
     assert_eq!(listed.used, Used::Unknown(Why::RowsAreText));
+    // Of the copy the same holds. After pass 4 a quarter of it is in RAM, and before that all of it.
+    let of_the_copy = |pass, rows| after("homes", 1, pass, &rows).homes[1];
+    let first = || rows("token_embd.weight", 0, 8);
+    assert_eq!(of_the_copy(3, first()), in_ram(2048, 0));
+    assert_eq!(of_the_copy(4, first()), unknown(2048));
+    let others = rows("token_embd.weight", 120, 8);
+    assert_eq!(of_the_copy(4, others), unknown(2048));
 }
 
 #[test]

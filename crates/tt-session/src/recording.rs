@@ -114,8 +114,13 @@
 //! nobody knows what is, and a `disk` line does not change that. Copies are found through the work
 //! lists. So when a `ram` line does not list a copy, it is not in RAM if a `list` line had named it
 //! before. Otherwise nobody knows it until the next `ram` line. The periods that led to this state
-//! have their `disk` lines before the `ram` line. Of a copy of a table only the number of bytes is
-//! told, as if they lay at its start.
+//! have their `disk` lines before the `ram` line.
+//!
+//! Which rows of a table were read is the text itself, and so is which of its bytes are in RAM. A
+//! **table** is a tensor that a `list` line before reads by row, or whose name says that engines do,
+//! like `token_embd.weight`. Of a copy of a table only the number of bytes in RAM is told, as if they
+//! lay at its start. So about some of its rows nobody knows it, unless all of the copy is in RAM or
+//! nothing of it.
 //!
 //! `disk` tells what the page cache did during a period that ended at `at`. The period belongs to
 //! all passes that are named, or lies between two passes when none is. `read` are pages that were

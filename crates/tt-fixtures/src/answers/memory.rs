@@ -15,6 +15,9 @@ pub(super) struct Memory {
     copies: Vec<(usize, u64, u64)>,
     /// The tensors that had a copy in a work list when somebody last looked.
     looked_for: BTreeSet<usize>,
+    /// Those that were read by row by then. Of a copy of one the bytes are told as if they lay at its
+    /// start.
+    tables: BTreeSet<usize>,
 }
 
 impl Memory {
@@ -38,7 +41,9 @@ impl Memory {
 
     fn told_by(ram: &Ram, before: &[Event]) -> Memory {
         let reads = lists(before, ram.model).flat_map(|list| &list.reads);
+        let by_row = reads.clone().filter(|read| read.how == How::Rows);
         Memory {
+            tables: by_row.map(|read| read.tensor).collect(),
             pages: ram.pages.iter().flat_map(pages_in).collect(),
             unlisted: ram.tables.iter().copied().collect(),
             copies: ram.copies.clone(),
@@ -111,6 +116,11 @@ impl Memory {
                 in_ram_bytes += last.saturating_sub(first);
             }
         }
+        let told_bytes: u64 = ranges().map(|(_, start, end)| end - start).sum();
+        let is_mixed = 0 < told_bytes && told_bytes < asked.tensor.size_bytes;
+        if self.tables.contains(&asked.number) && is_mixed && !asked.is_whole() {
+            return unknown(asked);
+        }
         InMemory {
             in_ram_bytes,
             not_in_ram_bytes: asked.bytes() - in_ram_bytes,
@@ -173,7 +183,7 @@ pub(super) fn is_listed(lines: &[Event], model: u32, tensor: usize) -> bool {
     !reads.is_empty() && !reads.contains(&How::Rows)
 }
 
-fn lists(lines: &[Event], model: u32) -> impl Iterator<Item = &List> {
+fn lists(lines: &[Event], model: u32) -> impl Iterator<Item = &List> + Clone {
     lines.iter().filter_map(move |event| match event {
         Event::List(list) if list.model == model => Some(list),
         _ => None,

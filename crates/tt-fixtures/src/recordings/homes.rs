@@ -168,6 +168,20 @@ pub(super) fn homes() -> Story {
         ..quiet(1, &[answer])
     });
     tell.end(again, vec![known(&[1, 2])], vec![(0, 2)]);
+    // Without an output nobody reads the copy of the token table, and most of it is swapped out.
+    tell.ram(Ram {
+        model: 1,
+        at: 0,
+        pages: vec![
+            pages(0, 1),
+            pages(8, 1),
+            pages(10, 1),
+            pages(19, 12),
+            pages(32, 1),
+        ],
+        copies: vec![(0, 0, 8192), (1, 0, 16384), (2, 0, 24576), (4, 4096, 16384)],
+        tables: vec![(0, 16384), (7, 8192)],
+    });
     tell.wait();
     tell.disk(Disk {
         tables: vec![(0, 4096, 0)],
