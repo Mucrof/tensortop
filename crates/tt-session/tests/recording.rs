@@ -217,3 +217,51 @@ fn a_line_is_read_as_the_form_says() {
         assert!(from_line(line).is_err(), "{line}");
     }
 }
+
+/// The lines that the description of the form shows, in their order.
+fn examples() -> Vec<String> {
+    let description = include_str!("../src/recording.rs");
+    let mut lines = Vec::new();
+    let (mut shown, mut line) = (false, String::new());
+    for text in description
+        .lines()
+        .filter_map(|text| text.strip_prefix("//!"))
+    {
+        match text.trim() {
+            "```json" => shown = true,
+            "```" => shown = false,
+            // A long line is broken for the reader.
+            part if shown => {
+                line.push_str(part);
+                if serde_json::from_str::<serde_json::Value>(&line).is_ok() {
+                    lines.push(std::mem::take(&mut line));
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(line, "", "an example is no JSON");
+    lines
+}
+
+#[test]
+fn the_examples_in_the_description_are_right() {
+    let mut kinds = std::collections::HashSet::new();
+    let mut session = Session::new(1 << 20);
+    for line in examples() {
+        let observation = match from_line(&line) {
+            Ok(Some(observation)) => observation,
+            other => panic!("{line}: {other:?}"),
+        };
+        assert_eq!(
+            from_line(&to_line(&observation)),
+            Ok(Some(observation.clone())),
+            "{line}"
+        );
+        kinds.insert(std::mem::discriminant(&observation));
+        if let Err(why) = session.observe(observation) {
+            panic!("{line}: {why}");
+        }
+    }
+    assert_eq!(kinds.len(), 12, "every kind of line has an example");
+}
