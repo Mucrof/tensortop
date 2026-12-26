@@ -508,10 +508,12 @@ impl<T: FnMut(Observation)> Story<T> {
         list: &List,
         time: Time,
     ) -> Option<(SchedulerNo, ModelNo, usize)> {
-        if let Some(known) = self.schedulers.get(&at) {
+        // Where one was thrown away, another can come to lie that computes another model.
+        let on_disk = self.best_model(list)?;
+        let known = self.schedulers.get(&at);
+        if let Some(known) = known.filter(|known| known.on_disk == on_disk) {
             return Some((known.no, known.model, known.on_disk));
         }
-        let on_disk = self.best_model(list)?;
         let model = self.model(on_disk, time);
         let no = SchedulerNo(self.next_scheduler);
         self.next_scheduler += 1;
@@ -616,6 +618,33 @@ mod tests {
         list::Product,
         system::Mapped,
     };
+
+    /// The memory of a scheduler that was thrown away is used again, for one of another model.
+    #[test]
+    fn a_scheduler_at_a_used_address_can_compute_another_model() {
+        let (small, large) = (
+            Loaded::new("dense", "reuse"),
+            Loaded::new("many-layers", "reuse"),
+        );
+        let name = "blk.1.attn_q.weight";
+        let told = told(vec![
+            news(vec![large.weight(name), small.weight(name)]),
+            began(1, 1, &whole(&[0])),
+            began(2, 1, &whole(&[1])),
+        ]);
+        let lists = lists(&told);
+        let of: Vec<_> = lists
+            .iter()
+            .map(|l| (l.scheduler, l.model, l.matched))
+            .collect();
+        assert_eq!(
+            of,
+            [
+                (SchedulerNo(1), ModelNo(1), 1),
+                (SchedulerNo(2), ModelNo(2), 1)
+            ]
+        );
+    }
 
     /// A model that this process has mapped. It stands in the place of an engine.
     struct Loaded {
