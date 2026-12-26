@@ -22,10 +22,17 @@ use crate::{
 /// bytes before it is one of them.
 const NEAR_BYTES: u64 = 64 << 10;
 /// Records that lie closer together than this are read in one piece, with what lies between them.
-const JOIN_BYTES: u64 = 4096;
-/// Bounds for what a list may claim. A real list has a few thousand records.
-const MOST_RECORDS: usize = 1 << 20;
-const MOST_BYTES: usize = 1 << 30;
+const JOIN_BYTES: u64 = 1024;
+/// Bounds for what a list may claim, because any process can pretend to be an engine. A real list
+/// has a few thousand records.
+const MOST_RECORDS: usize = 1 << 17;
+const MOST_BYTES: usize = 64 << 20;
+/// The records outside of the lists: those of the model and of the cache. A model file may list half
+/// as many tensors.
+const MOST_KNOWN: usize = 1 << 17;
+/// A view leads to the record that owns the memory, and in a real list one step does it.
+/// ENGINE(llama.cpp b13710): ggml/src/ggml.c ggml_new_tensor_impl
+const MOST_VIEWS: usize = 8;
 
 /// The number of a weight, in the order in which they were first seen.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -325,7 +332,8 @@ impl Lists {
         // The engine clears the head before it does anything else to a list. Every list that is
         // whole has operations and something that they work on.
         let empty = n_nodes == 0 || n_leafs == 0;
-        if empty || n_nodes > room || n_leafs > room || room > MOST_RECORDS {
+        let most = room.min(MOST_RECORDS);
+        if empty || n_nodes > most || n_leafs > most {
             return Err(format!(
                 "the list claims {n_nodes} operations and {n_leafs} inputs"
             ));
@@ -398,9 +406,10 @@ impl Lists {
                 match how {
                     How::Whole => {}
                     How::Rows => {
-                        let rows = other(1).map_or(0, |sizes| sizes.iter().product());
+                        let all = |sizes: [u64; 4]| sizes.into_iter().fold(1, u64::saturating_mul);
+                        let rows: u64 = other(1).map_or(0, all);
                         match list.rows.iter_mut().find(|r| r.0 == weight) {
-                            Some(known) => known.1 += rows,
+                            Some(known) => known.1 = known.1.saturating_add(rows),
                             None => list.rows.push((weight, rows)),
                         }
                     }
@@ -442,14 +451,28 @@ impl Lists {
     ) -> Result<(), String> {
         let bytes = self.layout.tensor_bytes;
         let mut found: HashMap<Address, Vec<u8>> = HashMap::new();
+        strange.sort_unstable();
+        strange.dedup();
         let asked = strange.clone();
-        // A view names the record that it shows a part of, and that one is no view.
-        for _ in 0..8 {
+        let mut known = self.known.records.len() + self.known.inputs.len();
+        if known + strange.len() > MOST_KNOWN {
+            // What is no weight can be looked up again. An engine that goes on making caches leaves
+            // the records of old ones behind.
+            self.known.records.retain(|_, weight| weight.is_some());
+            self.known.inputs.clear();
+            self.known.cache.clear();
+            known = self.known.records.len();
+        }
+        // A view names the record that it shows a part of.
+        for _ in 0..MOST_VIEWS {
             strange.retain(|a| !a.is_none() && !found.contains_key(a));
             strange.sort_unstable();
             strange.dedup();
             if strange.is_empty() {
                 break;
+            }
+            if known + found.len() + strange.len() > MOST_KNOWN {
+                return Err("it names more records than any model has".to_owned());
             }
             let read = self
                 .records(&strange)
@@ -465,19 +488,14 @@ impl Lists {
             .buffers(&found)
             .map_err(|why| format!("the buffers of the model: {why}"))?;
 
-        let mut asked: Vec<Address> = asked;
-        asked.sort_unstable();
-        asked.dedup();
         for at in asked {
             let mut base = at;
-            while let Some(next) = found
-                .get(&base)
-                .map(|r| Record(r).view_of())
-                .filter(|v| !v.is_none())
-            {
-                if next == base {
+            // No longer than above: the records of a made-up list can lead in a circle.
+            for _ in 0..MOST_VIEWS {
+                let view_of = found.get(&base).map(|r| Record(r).view_of());
+                let Some(next) = view_of.filter(|v| !v.is_none()) else {
                     break;
-                }
+                };
                 base = next;
             }
             let known = self.known.records.get(&base).copied();
@@ -495,7 +513,8 @@ impl Lists {
             self.known.records.insert(base, weight);
             self.known.records.insert(at, weight);
         }
-        news.cache_bytes = Some(self.known.cache.values().sum());
+        let sizes = self.known.cache.values().copied();
+        news.cache_bytes = Some(sizes.fold(0, u64::saturating_add));
         Ok(())
     }
 
@@ -747,7 +766,7 @@ mod tests {
             let mut head = [0; graph::BYTES];
             let mut set =
                 |at: usize, value: &[u8]| head[at..at + value.len()].copy_from_slice(value);
-            set(graph::ROOM, &64_u32.to_le_bytes());
+            set(graph::ROOM, &n_nodes.max(64).to_le_bytes());
             set(graph::N_NODES, &n_nodes.to_le_bytes());
             set(graph::N_LEAFS, &n_leafs.to_le_bytes());
             set(graph::NODES, &nodes.0.to_le_bytes());
@@ -920,6 +939,83 @@ mod tests {
         // It looks right, but the engine has begun a new one before all of it was copied.
         let (list, news) = lists().read(small_list().list, || false);
         assert!(list.is_err() && news == News::default());
+    }
+
+    /// Any process can pretend to be an engine, and this one is read with the highest priority.
+    #[test]
+    fn a_made_up_list_does_no_harm() {
+        let mut m = Memory::new();
+        let model = m.buffer(1 << 20, HOLDS_WEIGHTS);
+        let huge = m.buffer(u64::MAX, 0);
+        let new = |name, buffer, view_of| New {
+            name,
+            sizes: [8, 4, 1, 1],
+            buffer,
+            view_of,
+            ..New::default()
+        };
+        // Two records that are views of each other.
+        let one = m.record(&new("one", model, Address::NONE));
+        let two = m.record(&new("two", model, one));
+        let at = m.place(one) + tensor::VIEW_OF;
+        m.write(at, &two.0.to_le_bytes());
+        // Buffers of the cache whose sizes do not fit into a number together.
+        let of_cache = ["cache_k_l0", "cache_v_l0"].map(|name| new(name, huge, Address::NONE));
+        let of_cache = of_cache.map(|new| m.record(&new));
+        let cache = m.buffer(1, 0);
+        let more = m.record(&new("cache_k_l1", cache, Address::NONE));
+        // The list lies far away from all of them, as in every engine.
+        m.used += 100 << 10;
+        // Numbers of rows that do not fit either.
+        let rows = m.record(&New::default());
+        let at = m.place(rows) + tensor::SIZES;
+        m.write(at, &[(1_u64 << 40).to_le_bytes(); 4].concat());
+        let table = m.record(&new("table", model, Address::NONE));
+        let looks_up = [table, rows];
+        let multiplies = [&[one, two], &of_cache[..], &[more]].concat();
+        let node = |operation, sources| New {
+            operation,
+            sizes: [1; 4],
+            sources,
+            ..New::default()
+        };
+        let look_up = m.record(&node(LOOK_UP, &looks_up));
+        let multiply = m.record(&node(MULTIPLY, &multiplies));
+        let list = m.list(&[look_up, multiply, look_up], &[rows]);
+        let (list, news) = lists().read(list, || true);
+        assert_eq!(list.unwrap().rows[0].1, u64::MAX);
+        assert_eq!(news.cache_bytes, Some(u64::MAX));
+    }
+
+    /// Everything that a list names is looked at and remembered.
+    #[test]
+    fn a_list_with_more_records_than_a_model_has_is_refused() {
+        let mut m = Memory {
+            bytes: vec![0; 8 << 20],
+            used: 1 << 20,
+        };
+        let one = |i: usize| m.address(i);
+        let addresses: Vec<Address> = (0..=MOST_KNOWN).map(one).collect();
+        let new = |sources| New {
+            operation: MULTIPLY,
+            sizes: [1; 4],
+            sources,
+            ..New::default()
+        };
+        let all = addresses.chunks(tensor::MOST_SOURCES).map(new);
+        let nodes: Vec<Address> = all.map(|new| m.record(&new)).collect();
+        let input = &nodes[..1];
+        let (all, few) = (m.list(&nodes, input), m.list(input, input));
+        assert!(lists().read(few, || true).0.is_ok());
+        assert!(lists().read(all, || true).0.is_err());
+        // Together these are too many as well. But none of them is a weight, so the first ones are
+        // forgotten.
+        let most = nodes.split_at(nodes.len() / 3);
+        let mut lists = lists();
+        for nodes in [most.1, most.0] {
+            let list = m.list(nodes, input);
+            assert!(lists.read(list, || true).0.is_ok());
+        }
     }
 
     impl Small {

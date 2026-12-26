@@ -355,10 +355,9 @@ impl<T: FnMut(Observation)> Story<T> {
                 .rows
                 .iter()
                 .filter(|r| r.0 == *weight)
-                .map(|r| r.1)
-                .sum();
+                .fold(0, |sum: u64, r| sum.saturating_add(r.1));
             match rows.iter_mut().find(|r| r.tensor == *tensor) {
-                Some(known) => known.rows += looked_up,
+                Some(known) => known.rows = known.rows.saturating_add(looked_up),
                 None => rows.push(TableRows {
                     tensor: *tensor,
                     rows: looked_up,
