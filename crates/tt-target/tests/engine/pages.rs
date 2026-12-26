@@ -166,7 +166,7 @@ fn root_what_a_pass_reads_from_the_disk_is_known() {
     let lost = seen
         .all
         .iter()
-        .find(|o| matches!(o, Observation::Lost { .. }));
+        .find(|o| matches!(o, Observation::Lost { source, .. } if *source == Source::Disk));
     assert_eq!(lost, None);
     assert!(read > 0);
     assert_eq!(told_as_read(&seen), read);
@@ -249,7 +249,10 @@ fn root_a_file_in_memory_is_never_read_from_a_disk() {
     let state = |source| session.sources().get(&source).cloned();
     assert_eq!(state(Source::Ram), Some(SourceState::Working));
     assert!(matches!(state(Source::Disk), Some(SourceState::Missing(_))));
-    let strange = |o: &&Observation| matches!(o, Observation::Disk(_) | Observation::Lost { .. });
+    let strange = |o: &&Observation| match o {
+        Observation::Lost { source, .. } => *source == Source::Disk,
+        o => matches!(o, Observation::Disk(_)),
+    };
     assert_eq!(seen.all.iter().find(strange), None);
     drop(server);
     fs::remove_dir_all(&dir).unwrap();

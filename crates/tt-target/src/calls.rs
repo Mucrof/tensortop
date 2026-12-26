@@ -15,7 +15,7 @@
 //! in it or that still ran when it began, and it is told after the beginnings of all of them.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, hash_map::Entry},
     sync::Arc,
 };
 
@@ -105,7 +105,8 @@ pub struct Calls<L, T> {
     current: HashMap<Address, (Address, Arc<List>)>,
     /// Why nobody sees which experts are used, when nobody does.
     unseen: Option<Reason>,
-    returns: HashSet<u64>,
+    /// Where calls return to, and whether an end was ever seen there.
+    returns: HashMap<u64, bool>,
     /// How many records were lost before the last one that came.
     pub lost: u32,
     /// The calls that a period to come can still belong to.
@@ -123,7 +124,7 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
             running,
             current,
             unseen,
-            returns: HashSet::new(),
+            returns: HashMap::new(),
             lost: 0,
             spans: Vec::new(),
             period: 0,
@@ -141,11 +142,11 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
                 period,
                 switched,
             } => {
-                if self.returns.insert(returns_to) {
+                if let Entry::Vacant(new) = self.returns.entry(returns_to) {
+                    new.insert(false);
                     (self.tell)(Message::ReturnsTo(Address(returns_to)));
                 }
-                // An error that was thrown out of the call before has jumped over its end.
-                self.running.remove(&event.thread);
+                self.left(event);
                 let before = period.saturating_sub(u64::from(switched));
                 self.is_over(event.thread, before);
                 self.period = self.period.max(period);
@@ -169,7 +170,7 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
                 self.current.remove(&Address(scheduler));
                 // A call that still seems to run on this thread is over, or makes its list itself.
                 // Neither way is it known what it computes.
-                self.running.remove(&event.thread);
+                self.left(event);
                 self.is_over(event.thread, self.period);
             }
             What::Experts(experts) => self.experts(event.thread, &experts),
@@ -190,6 +191,20 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
         self.current.clear();
         for span in &mut self.spans {
             span.last.get_or_insert(self.period);
+        }
+    }
+
+    /// The call before this event has no end. An error that is thrown out of it jumps over the end.
+    /// But as long as no end was seen at all, the probe for it may have come too late, and then the
+    /// end of a healthy call is missing.
+    fn left(&mut self, event: &Event<'_>) {
+        if let Some(run) = self.running.remove(&event.thread)
+            && self.returns.get(&run.returns_to) != Some(&true)
+        {
+            (self.tell)(Message::Lost {
+                count: 1,
+                at_ns: event.at_ns,
+            });
         }
     }
 
@@ -276,6 +291,7 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
         // An ordinary instruction stands at the address that a call returns to, and other paths
         // through the code can reach it too. The return has taken the address from the stack, which
         // are eight bytes.
+        self.returns.insert(address, true);
         let is_end = |call: &Running| call.returns_to == address && call.stack + 8 == event.stack;
         if !self.running.get(&event.thread).is_some_and(is_end) {
             return;
@@ -593,13 +609,32 @@ mod tests {
             vec![begin(1), other_way],
             vec![begin(1), reset(1), back(1)],
         ] {
-            assert_eq!(told(vec![list(0)], &events), ["1: Some(0) tokens"]);
+            let events = [vec![begin(0), back(0)], events].concat();
+            assert_eq!(told(vec![list(0)], &events)[2..], ["1: Some(0) tokens"]);
         }
-        let after_an_error = told(vec![list(0)], &[begin(1), begin(2), back(2)]);
+        let events = [begin(0), back(0), begin(1), begin(2), back(2)];
+        let after_an_error = told(vec![list(0)], &events);
         assert_eq!(
-            after_an_error[1..],
-            ["2: Some(0) tokens", "2 took 0: [([], None)]"]
+            after_an_error[2..],
+            [
+                "1: Some(0) tokens",
+                "2: Some(0) tokens",
+                "2 took 0: [([], None)]"
+            ]
         );
+    }
+
+    #[test]
+    fn an_end_before_the_probe_for_it_is_a_loss() {
+        let last = "3 took 0: [([], None)]";
+        for (over, lists) in [(begin(2), 1), (reset(1), 2)] {
+            let told = told(
+                (0..lists).map(|_| list(0)).collect(),
+                &[begin(1), over, begin(3), back(3)],
+            );
+            assert_eq!(told[..2], ["1: Some(0) tokens", "lost 1"]);
+            assert_eq!(told.last().map(String::as_str), Some(last));
+        }
     }
 
     #[test]
