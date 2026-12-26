@@ -68,7 +68,10 @@ pub(crate) struct Found<'a> {
 pub(crate) fn sentences(moment: &Moment, found: Option<Found>) -> Vec<String> {
     let mut lines = moment.notes.clone();
     match (&moment.model, moment.paused) {
-        (Some(loaded), true) => lines.push(looking_back(loaded)),
+        (Some(loaded), true) => {
+            lines.push(looking_back(loaded));
+            lines.extend(loaded.pass.and_then(end_not_seen));
+        }
         _ if lost_sight(moment) => {}
         _ => lines.extend(about_engine(moment)),
     }
@@ -137,7 +140,7 @@ fn about_engine(moment: &Moment) -> Option<String> {
         _ => None,
     };
     Some(match moment.engine.state {
-        EngineState::Live => return pass.and_then(broken_off),
+        EngineState::Live => return pass.and_then(end_not_seen),
         EngineState::Waiting | EngineState::NoPasses if sees_nothing.is_some() => {
             return sees_nothing;
         }
@@ -146,7 +149,7 @@ fn about_engine(moment: &Moment) -> Option<String> {
         EngineState::Working => {
             "This pass still runs, and its numbers grow until it ends.".to_owned()
         }
-        EngineState::Idle => match pass.and_then(broken_off) {
+        EngineState::Idle => match pass.and_then(end_not_seen) {
             Some(sentence) => sentence,
             None => "The engine waits for a request. The map shows the last pass.".to_owned(),
         },
@@ -164,10 +167,11 @@ fn about_engine(moment: &Moment) -> Option<String> {
     })
 }
 
-fn broken_off(pass: &Pass) -> Option<String> {
-    (pass.end == PassEnd::BrokenOff).then(|| {
-        "An error broke this pass off. Nobody saw how much of the model it used.".to_owned()
-    })
+/// An error in the engine can have ended the pass. The first passes after attaching can also have
+/// ended before anybody looked for it, so no reason is given.
+fn end_not_seen(pass: &Pass) -> Option<String> {
+    (pass.end == PassEnd::BrokenOff)
+        .then(|| "Nobody saw the end of this pass, so what it used is not known.".to_owned())
 }
 
 fn ended(loaded: Option<&Loaded>) -> String {
@@ -227,7 +231,7 @@ pub(crate) fn why(reason: &Reason) -> String {
         Reason::Lost { records } => {
             format!("{} lost", several(*records, "record was", "records were"))
         }
-        Reason::NotEnded => "the pass has not ended".to_owned(),
+        Reason::NotEnded => "nobody has seen the end of the pass".to_owned(),
         Reason::RowsAreText => "the rows are the text itself".to_owned(),
         Reason::NotAsked => "they were left out with --no-experts".to_owned(),
     }

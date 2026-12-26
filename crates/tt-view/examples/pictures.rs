@@ -174,9 +174,9 @@ const DRAWINGS: &[Drawing] = &[
         Of::Running(scenes::idle, map),
     ),
     small(
-        "broken-off",
-        "An error in the engine broke a pass off.",
-        Of::Running(scenes::broken_off, map),
+        "end-not-seen",
+        "Nobody saw the end of this pass, as of the first ones after attaching.",
+        Of::Running(scenes::end_not_seen, map),
     ),
     small(
         "busy-without-passes",

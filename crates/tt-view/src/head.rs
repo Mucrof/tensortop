@@ -291,7 +291,7 @@ fn time(pass: &Pass) -> String {
     match pass.end {
         PassEnd::Took { ns } => duration(ns),
         PassEnd::Running => "still runs".to_owned(),
-        PassEnd::BrokenOff => "broken off".to_owned(),
+        PassEnd::BrokenOff => "end not seen".to_owned(),
     }
 }
 

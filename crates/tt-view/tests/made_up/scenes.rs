@@ -172,7 +172,8 @@ pub fn idle() -> Scene {
     scene
 }
 
-pub fn broken_off() -> Scene {
+/// The next pass began, and nobody had seen the end of this one.
+pub fn end_not_seen() -> Scene {
     let mut scene = low_memory();
     scene.latest().end = PassEnd::BrokenOff;
     scene

@@ -118,7 +118,7 @@ fn line(paper: &mut Paper, row: u16, loaded: &Loaded, pass: &Pass, style: Style)
     let time = match pass.end {
         PassEnd::Took { ns } => duration(ns),
         PassEnd::Running => "runs".to_owned(),
-        PassEnd::BrokenOff => "broken off".to_owned(),
+        PassEnd::BrokenOff => "not seen".to_owned(),
     };
     number(TIME, &time);
 

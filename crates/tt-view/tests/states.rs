@@ -91,9 +91,9 @@ fn every_state_of_the_engine_has_a_word_and_a_sentence_of_its_own() {
             "12 passes back. Press End to return.",
         ),
         (
-            scenes::broken_off(),
+            scenes::end_not_seen(),
             "LIVE",
-            "An error broke this pass off. Nobody saw how much of the model it used.",
+            "Nobody saw the end of this pass, so what it used is not known.",
         ),
         (
             scenes::not_followed(),
@@ -121,6 +121,28 @@ fn a_recording_and_a_pause_say_so_beside_the_state() {
     scene.paused = true;
     scene.start.made_up = true;
     assert_eq!(told(&scene).0, "MADE UP REPLAY PAUSED ENDED");
+}
+
+/// The first passes after attaching can end before anybody looks for it, and nothing is wrong with
+/// them. So no page says that an error ended the pass.
+#[test]
+fn a_pass_whose_end_nobody_saw_is_not_called_broken() {
+    let mut scene = scenes::end_not_seen();
+    let head = &drawn(&scene)[1];
+    assert!(
+        head.starts_with(" pass 122    end not seen  1 token "),
+        "{head}"
+    );
+    assert!(head.contains(" used: not known "), "{head}");
+    scene.paused = true;
+    let text = shown(&scene, &mut Look::default(), 80, 30).join("\n");
+    assert!(text.contains("Nobody saw the end of this pass"), "{text}");
+    let mut look = Look::default();
+    look.page = Page::Passes;
+    let rows = shown(&scene, &mut look, 80, 24);
+    let pass = rows.iter().find(|row| row.starts_with(">")).unwrap();
+    let words: Vec<&str> = pass.split_whitespace().take(5).collect();
+    assert_eq!(words, [">", "122", "not", "seen", "1"], "{pass}");
 }
 
 /// A sentence that ends in the middle says something else, or nothing.
