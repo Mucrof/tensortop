@@ -924,6 +924,7 @@ impl Slow {
         }
         let of = self.model(model)?;
         let mut sum = FromDisk::default();
+        let (mut used_bytes, mut used_more) = (0u64, false);
         // The bytes of the rows that a pass looked up, and that were not found among those read yet.
         let mut left: BTreeMap<(TensorNo, usize), u64> = BTreeMap::new();
         for period in periods {
@@ -931,10 +932,7 @@ impl Slow {
                 let begin = &self.begins[*place].1;
                 self.list_of(begin).model == model && period.calls.contains(&begin.call)
             };
-            let passes: Vec<usize> = (0..self.begins.len())
-                .filter(ran)
-                .filter(|place| self.has_ended(*place))
-                .collect();
+            let passes: Vec<usize> = (0..self.begins.len()).filter(ran).collect();
             let (read_pages, gone_pages) =
                 (self.pages(of, &period.read), self.pages(of, &period.gone));
             let mut moved = 0;
@@ -963,9 +961,23 @@ impl Slow {
                 let read = in_pages(&read_pages, ranges) + hidden_read;
                 let gone = in_pages(&gone_pages, ranges) + hidden_gone;
                 let mut parts = Vec::new();
+                let mut more = false;
                 for pass in &passes {
                     for how in self.hows(*pass, *tensor, Some(Home::File)) {
+                        if !self.has_ended(*pass) {
+                            more = true;
+                            continue;
+                        }
                         parts.extend(self.known_parts(of, *pass, *tensor, how, ranges));
+                        more |= match how {
+                            How::Whole => false,
+                            How::Rows => !whole && self.rows(*pass, *tensor) > 0,
+                            // Bytes that are only counted can belong to any expert.
+                            How::Experts => {
+                                let (all_known, some) = self.experts_known(*pass, *tensor);
+                                !all_known || (some && hidden_read > 0)
+                            }
+                        };
                     }
                 }
                 let parts = merged(parts);
@@ -992,13 +1004,28 @@ impl Slow {
                     }
                 }
                 sum.read_bytes = sum.read_bytes.saturating_add(read);
-                sum.used_bytes = sum.used_bytes.saturating_add(used);
+                used_bytes = used_bytes.saturating_add(used);
+                used_more |= more && used < read;
                 sum.dropped_bytes = sum.dropped_bytes.saturating_add(gone);
                 moved += read + gone;
             }
             sum.uncertain |= period.uncertain && moved > 0;
         }
+        sum.used = match used_more {
+            true => Amount::AtLeast(used_bytes),
+            false => Amount::Exactly(used_bytes),
+        };
         Some(sum)
+    }
+
+    /// Of a pass that has ended: whether all experts are known that it used of this tensor, and
+    /// whether any is.
+    fn experts_known(&self, place: usize, tensor: TensorNo) -> (bool, bool) {
+        let begin = &self.begins[place].1;
+        let (chosen, per_token) = self.chosen(place, tensor, &self.ends[&begin.call].1);
+        let seen = chosen.seen.len();
+        let of_one_token = begin.tokens == 1 && per_token > 0 && seen >= per_token;
+        (chosen.missing.is_none() || of_one_token, seen > 0)
     }
 
     /// The bytes of a tensor that an ended pass is known to have read in one way.

@@ -139,6 +139,11 @@ const DRAWINGS: &[Drawing] = &[
         Of::Running(scenes::shared_disk, map),
     ),
     small(
+        "nobody-saw-what-was-used",
+        "The same, and the second one has no end. So nobody knows how much of it was used.",
+        Of::Running(scenes::shared_without_an_end, map),
+    ),
+    small(
         "list-of-passes",
         "The key p: every pass with its time, what it used, and what it read from the disk.",
         Of::Running(scenes::low_memory, passes),

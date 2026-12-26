@@ -2,7 +2,7 @@
 
 use tt_fixtures::{Ended, Part, Traffic, Used, Why};
 
-use crate::{after, exactly, expert, in_ram, moved, pass, tensor};
+use crate::{after, exactly, expert, in_ram, moved, moved_at_least, pass, tensor};
 
 /// Pass 3 looked up two rows of 256 bytes. In its first period two pages of the table left RAM, in
 /// each of the other two one came back.
@@ -38,7 +38,7 @@ fn an_error_leaves_open_what_was_used() {
     assert_eq!(pass("passes", 1, 6).ended, Ended::BrokenOff);
     let stack = after("passes", 1, 6, &tensor("blk.0.ffn_down_exps.weight"));
     assert_eq!(stack.used, Used::Unknown(Why::NotEnded));
-    assert_eq!(stack.traffic, moved(4096, 0, 0));
+    assert_eq!(stack.traffic, moved_at_least(4096, 0, 0));
 }
 
 /// Page 7 was in RAM before pass 7 and afterwards, but in between it came from the disk.
@@ -59,6 +59,7 @@ fn time_between_passes_belongs_to_none() {
     let between = Traffic {
         read_bytes: 4096,
         used_bytes: 0,
+        at_least: false,
         dropped_bytes: 2 * 4096,
         uncertain: true,
     };
@@ -82,6 +83,7 @@ fn only_what_moved_can_be_uncertain() {
     let uncertain = Traffic {
         read_bytes: 4096,
         used_bytes: 4096,
+        at_least: false,
         dropped_bytes: 4096,
         uncertain: true,
     };

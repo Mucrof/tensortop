@@ -263,6 +263,8 @@ pub struct Traffic {
     /// How many of these are known to have been used from the file, by a pass that ran while they
     /// were read. A row that a pass looked up counts once, also when it had several periods.
     pub used_bytes: u64,
+    /// More of them may have been used.
+    pub at_least: bool,
     pub dropped_bytes: u64,
     /// Another program may have caused some of it. Never so when nothing came or went.
     pub uncertain: bool,

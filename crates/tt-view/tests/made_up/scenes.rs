@@ -145,6 +145,13 @@ pub fn shared_disk() -> Scene {
     scene
 }
 
+/// The same, and nobody saw the end of the second one.
+pub fn shared_without_an_end() -> Scene {
+    let mut scene = shared_disk();
+    scene.latest().end = PassEnd::BrokenOff;
+    scene
+}
+
 pub fn waiting() -> Scene {
     let mut scene = olmoe();
     scene.state(EngineState::Waiting, 3);

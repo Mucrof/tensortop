@@ -495,6 +495,15 @@ impl Scene {
             used,
             disk: (works(Source::Disk) && !self.done.is_empty()).then_some(FromDisk {
                 uncertain: self.disk_uncertain,
+                used: match self.done.last() {
+                    Some(done)
+                        if sum.disk.read_bytes > 0
+                            && (self.experts_hidden.is_some() || broken_off(done)) =>
+                    {
+                        Amount::AtLeast(0)
+                    }
+                    _ => Amount::Exactly(sum.used_from_disk_bytes),
+                },
                 ..sum.disk
             }),
             last_use: sum.last_use.map(PassNo),
@@ -561,7 +570,7 @@ impl Scene {
             sum.homes.file.not_in_ram_bytes += bytes - in_ram_bytes;
             let read_bytes = bytes / PARTS * expert.parts_read;
             sum.disk.read_bytes += read_bytes;
-            sum.disk.used_bytes += if used { read_bytes } else { 0 };
+            sum.used_from_disk_bytes += if used { read_bytes } else { 0 };
         } else {
             sum.elsewhere(self.home(no), bytes);
         }
@@ -633,6 +642,7 @@ struct Sum {
     at_least: bool,
     unknown: Option<()>,
     disk: FromDisk,
+    used_from_disk_bytes: u64,
     last_use: Option<u64>,
 }
 

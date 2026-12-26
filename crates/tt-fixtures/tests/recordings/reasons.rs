@@ -2,7 +2,7 @@
 
 use tt_fixtures::{Ended, Part, Used, Why};
 
-use crate::{after, at_least, exactly, expert, moved, pass, tensor};
+use crate::{after, at_least, exactly, expert, moved, moved_at_least, pass, tensor};
 
 const FIRST: [&str; 2] = ["blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight"];
 const SECOND: &str = "blk.1.ffn_down_exps.weight";
@@ -49,7 +49,10 @@ fn a_lost_record_leaves_one_expert_open() {
     assert_eq!(of(3).last_use, Some(3));
     let stack = after("reasons", 1, 4, &tensor(FIRST[0]));
     assert_eq!(stack.used, exactly(2 * 4096));
-    assert_eq!(stack.traffic, moved(2 * 4096, 4096, 0));
+    // Two experts were used and two came from the disk. Only one is known to be in both.
+    assert_eq!(stack.traffic, moved_at_least(2 * 4096, 4096, 0));
+    assert_eq!(of(1).traffic, moved(4096, 4096, 0));
+    assert_eq!(of(3).traffic, moved_at_least(4096, 0, 0));
 }
 
 #[test]

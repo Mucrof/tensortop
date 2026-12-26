@@ -54,10 +54,24 @@ pub enum Amount {
 }
 
 impl Amount {
+    /// So many bytes are known, and perhaps it was more.
+    pub(crate) fn known(bytes: u64, may_be_more: bool) -> Amount {
+        match may_be_more {
+            true => Amount::AtLeast(bytes),
+            false => Amount::Exactly(bytes),
+        }
+    }
+
     pub fn bytes(self) -> u64 {
         match self {
             Amount::Exactly(bytes) | Amount::AtLeast(bytes) => bytes,
         }
+    }
+}
+
+impl Default for Amount {
+    fn default() -> Amount {
+        Amount::Exactly(0)
     }
 }
 
@@ -117,8 +131,10 @@ pub struct FromDisk {
     /// What was read twice counts twice.
     pub read_bytes: u64,
     /// How many of these the same pass, or one of those that share the numbers, used from the file.
-    /// Of a table that is read by row, at most the bytes of the rows that were looked up.
-    pub used_bytes: u64,
+    /// Of a table that is read by row, at most the bytes of the rows that were looked up. A lower
+    /// bound when one of these passes has no end, or when the experts or rows that it used are not
+    /// all known.
+    pub used: Amount,
     pub dropped_bytes: u64,
     /// Another program may have caused some of it.
     pub uncertain: bool,

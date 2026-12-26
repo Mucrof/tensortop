@@ -185,9 +185,8 @@ fn root_what_a_pass_reads_from_the_disk_is_known() {
             let bytes = facts.size_bytes;
             let from_disk = FromDisk {
                 read_bytes: bytes,
-                used_bytes: bytes,
-                dropped_bytes: 0,
-                uncertain: false,
+                used: Amount::Exactly(bytes),
+                ..FromDisk::default()
             };
             assert_eq!(facts.used, Use::Yes(Amount::Exactly(bytes)));
             assert_eq!(facts.disk, Some(from_disk), "layer {of_layer}, {expert}");

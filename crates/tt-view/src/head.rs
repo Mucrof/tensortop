@@ -11,13 +11,17 @@ use tt_session::{
 use crate::Colours;
 use crate::moment::{Loaded, Moment, Total};
 use crate::palette::{Light, Place, of_sign, of_word};
-use crate::paper::{FAINT, PLAIN, Paper, Part, STRONG, cut};
+use crate::paper::{FAINT, PLAIN, Paper, Part, STRONG, columns, cut};
 use crate::sources::memory;
 use crate::state;
 use crate::words::{self, bytes, duration, list, percent, plain, rate, several};
 
 /// The column of the first value in a line, behind the name of the line.
 const VALUES: u16 = 13;
+/// Blank columns between what one pass read from the disk and the bars for the last passes.
+const BEFORE_BARS: u16 = 3;
+/// When fewer bars than these find room, the words beside them get shorter.
+const LEAST_BARS: u16 = 16;
 /// From nothing to the largest amount that is shown.
 const BARS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
@@ -117,11 +121,17 @@ impl Head<'_> {
         let Some(pass) = self.loaded.pass else {
             return;
         };
-        let text = from_disk(pass, self.whole.disk);
         paper.text(1, row, "from disk", self.word(Place::Disk));
-        let behind = paper.text(VALUES, row, &text, PLAIN) + 3;
         let end = self.width.saturating_sub(1);
-        let room = usize::from(end.saturating_sub(behind));
+        let room = |text: &str| end.saturating_sub(VALUES + columns(text) + BEFORE_BARS);
+        let [full, short] = from_disk(pass, self.whole.disk);
+        let text = if room(&full) < LEAST_BARS {
+            short
+        } else {
+            full
+        };
+        paper.text(VALUES, row, &text, PLAIN);
+        let room = usize::from(room(&text));
         let read: Vec<Option<u64>> = self
             .loaded
             .up_to_this()
@@ -314,28 +324,31 @@ fn work(pass: &Pass) -> Vec<String> {
     ]
 }
 
-/// `100 MiB, 90 MiB of it used`, `210 MiB in passes 121 and 122, all of it used`
-fn from_disk(pass: &Pass, disk: Option<FromDisk>) -> String {
+/// `100 MiB, 90 MiB of it used`, `210 MiB in passes 121 and 122, all of it used`, in full and in
+/// short.
+fn from_disk(pass: &Pass, disk: Option<FromDisk>) -> [String; 2] {
     let running = pass.end == PassEnd::Running;
     let Some(disk) = disk else {
-        return if running {
-            "not known yet"
-        } else {
-            "not known"
-        }
-        .to_owned();
+        let yet = if running { " yet" } else { "" };
+        return [(); 2].map(|()| format!("not known{yet}"));
     };
     let read = disk.read_bytes;
     let so_far = if running { " so far" } else { "" };
-    let mut text = format!("{}{so_far}{}", bytes(read), shared(pass));
-    if read > 0 && !running {
-        text.push_str(&match disk.used_bytes {
-            0 => ", none of it used".to_owned(),
-            used if used >= read => ", all of it used".to_owned(),
-            used => format!(", {} of it used", bytes(used)),
-        });
+    let text = format!("{}{so_far}{}", bytes(read), shared(pass));
+    if read == 0 || running {
+        return [text.clone(), text];
     }
-    text
+    let of_it = |least: &str, used| format!("{least}{} of it used", bytes(used));
+    let used = match disk.used {
+        Amount::Exactly(0) => ["none of it used"; 2].map(str::to_owned),
+        Amount::Exactly(used) if used >= read => ["all of it used"; 2].map(str::to_owned),
+        Amount::Exactly(used) => [""; 2].map(|exactly| of_it(exactly, used)),
+        Amount::AtLeast(0) => {
+            ["how much of it was used is not known", "used: not known"].map(str::to_owned)
+        }
+        Amount::AtLeast(used) => AT_LEAST.map(|least| of_it(least, used)),
+    };
+    used.map(|used| format!("{text}, {used}"))
 }
 
 /// Names all passes that share these numbers.
@@ -387,6 +400,8 @@ fn bars(amounts: &[Option<u64>]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use tt_session::{CallNo, ModelNo, PassNo, Time};
+
     use super::*;
 
     #[test]
@@ -395,5 +410,60 @@ mod tests {
         assert_eq!(bars(&read), " ▁▄█?");
         assert_eq!(bars(&[Some(0), Some(0)]), "  ");
         assert_eq!(bars(&[Some(u64::MAX)]), "█");
+    }
+
+    /// "None of it used" says that the kernel reads in vain. Nobody may say that of a pass whose
+    /// experts were not seen.
+    #[test]
+    fn only_what_is_known_of_a_pass_is_said_of_the_bytes_that_it_read() {
+        let pass = |end| Pass {
+            no: PassNo(3),
+            call: CallNo(3),
+            model: ModelNo(1),
+            kind: PassKind::Generating,
+            began: Time(0),
+            end,
+            tokens: 1,
+            outputs: 1,
+            helpers: 0,
+            disk_shared_with: Vec::new(),
+            text: None,
+        };
+        let ended = pass(PassEnd::Took { ns: 1 });
+        const MIB: u64 = 1 << 20;
+        let said = |pass: &Pass, read, used| {
+            let disk = FromDisk {
+                read_bytes: read * MIB,
+                used,
+                ..FromDisk::default()
+            };
+            from_disk(pass, Some(disk))
+        };
+        let same = |text: &str| [text; 2].map(str::to_owned);
+        let nothing = Amount::Exactly(0);
+        assert_eq!(said(&ended, 0, nothing), same("0"));
+        assert_eq!(said(&ended, 9, nothing), same("9 MiB, none of it used"));
+        let all = Amount::Exactly(9 * MIB);
+        assert_eq!(said(&ended, 9, all), same("9 MiB, all of it used"));
+        let some = Amount::Exactly(8 * MIB);
+        assert_eq!(said(&ended, 9, some), same("9 MiB, 8 MiB of it used"));
+        assert_eq!(
+            said(&ended, 9, Amount::AtLeast(8 * MIB)),
+            [
+                "9 MiB, at least 8 MiB of it used",
+                "9 MiB, ≥ 8 MiB of it used"
+            ]
+        );
+        assert_eq!(
+            said(&ended, 9, Amount::AtLeast(0)),
+            [
+                "9 MiB, how much of it was used is not known",
+                "9 MiB, used: not known"
+            ]
+        );
+        let running = pass(PassEnd::Running);
+        assert_eq!(said(&running, 9, Amount::AtLeast(0)), same("9 MiB so far"));
+        assert_eq!(from_disk(&running, None), same("not known yet"));
+        assert_eq!(from_disk(&ended, None), same("not known"));
     }
 }

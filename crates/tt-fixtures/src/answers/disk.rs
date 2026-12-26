@@ -53,29 +53,40 @@ pub(super) fn traffic(lines: &[Event], question: &[Asked], periods: &[&Disk]) ->
                 .iter()
                 .map(|piece| in_pages(&gone, piece))
                 .sum();
+            // Of these pages nobody says which they were.
+            let mut counted_bytes = 0;
             for (tensor, read, gone) in &period.tables {
                 if *tensor == asked.number && (*read, *gone) != (0, 0) {
                     if !asked.is_whole() {
                         return None;
                     }
-                    read_bytes += read;
+                    counted_bytes += read;
                     gone_bytes += gone;
                 }
             }
+            read_bytes += counted_bytes;
             let used = use_of(asked, &passes, Some(Home::File));
             let whole = used.pieces.iter().map(|piece| piece.size()).sum::<u64>() == asked.bytes();
-            moved.used_bytes += if whole {
+            let used_bytes = if whole {
                 read_bytes
             } else {
                 let pieces: u64 = used.pieces.iter().map(|piece| in_pages(&read, piece)).sum();
                 pieces + look_ups.take(asked, &passes, read_bytes)
             };
+            // Experts or rows that somebody used and nobody saw. And of an expert that was seen, the
+            // pages that are only counted.
+            let is_open = used.unseen_bytes > 0
+                || used.perhaps_bytes > 0
+                || (counted_bytes > 0 && !used.pieces.is_empty());
+            moved.used_bytes += used_bytes;
+            moved.at_least |= is_open && used_bytes < read_bytes;
             moved.read_bytes += read_bytes;
             moved.dropped_bytes += gone_bytes;
         }
         sum.uncertain |= period.uncertain && moved != Traffic::default();
         sum.read_bytes += moved.read_bytes;
         sum.used_bytes += moved.used_bytes;
+        sum.at_least |= moved.at_least;
         sum.dropped_bytes += moved.dropped_bytes;
     }
     Some(sum)

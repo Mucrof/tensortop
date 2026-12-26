@@ -99,8 +99,18 @@ fn moved(read_bytes: u64, used_bytes: u64, dropped_bytes: u64) -> Option<Traffic
     Some(Traffic {
         read_bytes,
         used_bytes,
+        at_least: false,
         dropped_bytes,
         uncertain: false,
+    })
+}
+
+/// The same when more than that may have been used.
+fn moved_at_least(read_bytes: u64, used_bytes: u64, dropped_bytes: u64) -> Option<Traffic> {
+    let exactly = moved(read_bytes, used_bytes, dropped_bytes);
+    exactly.map(|traffic| Traffic {
+        at_least: true,
+        ..traffic
     })
 }
 
@@ -128,6 +138,7 @@ const NO_PASSES: PassRun = PassRun {
     traffic: Some(Traffic {
         read_bytes: 0,
         used_bytes: 0,
+        at_least: false,
         dropped_bytes: 0,
         uncertain: false,
     }),

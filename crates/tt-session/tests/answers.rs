@@ -78,7 +78,8 @@ fn why(reason: &Reason) -> Why {
 fn traffic(disk: FromDisk) -> Traffic {
     Traffic {
         read_bytes: disk.read_bytes,
-        used_bytes: disk.used_bytes,
+        used_bytes: disk.used.bytes(),
+        at_least: matches!(disk.used, Amount::AtLeast(_)),
         dropped_bytes: disk.dropped_bytes,
         uncertain: disk.uncertain,
     }

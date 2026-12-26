@@ -62,8 +62,7 @@ impl Loaded {
         match (sum, why) {
             (0, None) => Use::No,
             (0, Some(reason)) => Use::Unknown(reason.clone()),
-            (bytes, None) => Use::Yes(Amount::Exactly(bytes)),
-            (bytes, Some(_)) => Use::Yes(Amount::AtLeast(bytes)),
+            (bytes, doubt) => Use::Yes(Amount::known(bytes, doubt.is_some())),
         }
     }
 
@@ -164,10 +163,7 @@ impl Loaded {
             }
         }
         WorkingSet {
-            used: match is_more {
-                true => Amount::AtLeast(used_bytes),
-                false => Amount::Exactly(used_bytes),
-            },
+            used: Amount::known(used_bytes, is_more),
             held_bytes: line.map(|_| pages_in(held_pages) * self.places.page_bytes + held_bytes),
         }
     }

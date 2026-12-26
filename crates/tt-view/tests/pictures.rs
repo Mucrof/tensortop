@@ -150,6 +150,11 @@ fn the_views_look_as_they_did() {
             2..=2,
         ),
         (
+            "shared-disk-not-known",
+            map(&scenes::shared_without_an_end(), of16, as_it_is),
+            2..=2,
+        ),
+        (
             "passes",
             map(&low, of16, |look| look.page = Page::Passes),
             2..=6,
