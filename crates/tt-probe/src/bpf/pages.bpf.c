@@ -165,13 +165,17 @@ int find_file(struct tt_mapped *mapped)
 	}
 }
 
-/* The entries of the kernel's table are pointers whose two lowest bits say what they are.
- * KERNEL(7.0, 7.4): include/linux/xarray.h xa_is_value, xa_is_internal, xa_is_node, xa_to_node, xa_is_sibling */
-#define IS_OLD(entry) ((entry) & 1) /* nothing here but a note about a page that was evicted */
+/*
+ * The entries of the kernel's table are pointers whose two lowest bits say what they are. The first entry of a unit points to it.
+ * The others only say where the first one is, and they stay when the unit is evicted: then the first one is a note about that.
+ * KERNEL(7.0, 7.4): include/linux/xarray.h xa_is_value, xa_is_internal, xa_is_node, xa_to_node, xa_is_sibling
+ * KERNEL(7.0, 7.4): mm/filemap.c page_cache_delete, lib/xarray.c xas_store
+ */
 #define IS_INTERNAL(entry) (((entry) & 3) == 2)
 #define IS_NODE(entry) (IS_INTERNAL(entry) && (entry) > 4096)
 #define NODE(entry) ((struct xa_node *)((entry) - 2))
-#define IS_SAME_AS_BEFORE(entry) (IS_INTERNAL(entry) && (entry) < (63 << 2 | 2)) /* belongs to a unit that began earlier */
+#define IS_UNIT(entry) ((entry) && ((entry) & 3) == 0)
+#define IS_SAME_AS_BEFORE(entry) (IS_INTERNAL(entry) && (entry) < (63 << 2 | 2))
 
 /* One node of the table, copied, and how many pages an entry in it stands for, as a power of two. Only one thread asks at a time. */
 static __u64 upper[64], lower[64], level;
@@ -210,7 +214,7 @@ static __noinline __u64 go_down(struct address_space *file, __u64 index)
 /* The 64 pages of one word, from the node that holds one entry for each. */
 static __noinline int read_word(struct tt_table *table, __u32 word, __u64 node)
 {
-	__u64 ready = 0;
+	__u64 present = 0, ready = 0;
 	int i;
 
 	word &= TT_BLOCK_WORDS - 1;
@@ -219,15 +223,12 @@ static __noinline int read_word(struct tt_table *table, __u32 word, __u64 node)
 	bpf_for(i, 0, 64) {
 		__u64 entry = lower[i & 63];
 
-		if (!entry || IS_OLD(entry))
-			continue;
-		if (!IS_INTERNAL(entry)) {
-			table->first[word] |= 1ULL << (i & 63);
-			ready = is_ready(entry);
-		} else if (!IS_SAME_AS_BEFORE(entry)) {
-			continue; /* it is being changed */
+		if (!IS_SAME_AS_BEFORE(entry)) {
+			present = IS_UNIT(entry);
+			ready = present && is_ready(entry);
+			table->first[word] |= present << (i & 63);
 		}
-		table->present[word] |= 1ULL << (i & 63);
+		table->present[word] |= present << (i & 63);
 		table->ready[word] |= ready << (i & 63);
 	}
 	return 0;
@@ -236,7 +237,7 @@ static __noinline int read_word(struct tt_table *table, __u32 word, __u64 node)
 /* The words of a block, from the node that holds one entry for each. */
 static __noinline int read_words(struct tt_table *table, __u64 node)
 {
-	__u64 ready = 0;
+	bool present = false, ready = false;
 	int i;
 
 	if (bpf_core_read(upper, sizeof(upper), &NODE(node)->slots))
@@ -244,20 +245,17 @@ static __noinline int read_words(struct tt_table *table, __u64 node)
 	bpf_for(i, 0, 64) {
 		__u64 entry = upper[i & 63];
 
-		if (!entry || IS_OLD(entry))
-			continue;
 		if (IS_NODE(entry)) {
 			read_word(table, i, entry);
 			continue;
 		}
-		if (!IS_INTERNAL(entry)) {
-			table->first[i & 63] = 1;
-			ready = is_ready(entry) ? ~0ULL : 0;
-		} else if (!IS_SAME_AS_BEFORE(entry)) {
-			continue;
+		if (!IS_SAME_AS_BEFORE(entry)) {
+			present = IS_UNIT(entry);
+			ready = present && is_ready(entry);
+			table->first[i & 63] = present;
 		}
-		table->present[i & 63] = ~0ULL;
-		table->ready[i & 63] = ready;
+		table->present[i & 63] = present ? ~0ULL : 0;
+		table->ready[i & 63] = ready ? ~0ULL : 0;
 	}
 	return 0;
 }
@@ -291,7 +289,7 @@ int read_table(struct tt_question *question)
 			read_words(table, entry);
 		else if (level == 0)
 			read_word(table, 0, entry); /* a table of at most 64 pages */
-	} else if (entry && !IS_INTERNAL(entry) && !IS_OLD(entry) && block == 0) {
+	} else if (IS_UNIT(entry) && block == 0) {
 		/* A table that holds nothing but the first page has no node. */
 		table->present[0] = 1;
 		table->first[0] = 1;

@@ -72,6 +72,42 @@ impl Holes {
         self.advise(page, pages, libc::POSIX_FADV_DONTNEED);
     }
 
+    /// Evicts all pages as the kernel does when memory is short. It leaves notes about them behind.
+    fn evict(&self) {
+        let bytes = usize::try_from(self.mapped.pages * PAGE).unwrap();
+        let (none, rights) = (std::ptr::null_mut(), libc::PROT_READ);
+        let (shared, fd) = (libc::MAP_SHARED, self.file.as_raw_fd());
+        // SAFETY: the kernel chooses the place, and the file is not changed.
+        let start = unsafe { libc::mmap(none, bytes, rights, shared, fd, 0) };
+        assert_ne!(start, libc::MAP_FAILED);
+        // Only a page that is mapped is thrown out.
+        for advice in [libc::MADV_POPULATE_READ, libc::MADV_PAGEOUT] {
+            // SAFETY: this is the mapping from above, and its bytes stay as they are.
+            let failed = unsafe { libc::madvise(start, bytes, advice) };
+            assert_eq!(failed, 0);
+        }
+        // SAFETY: nobody has a pointer into the mapping.
+        let failed = unsafe { libc::munmap(start, bytes) };
+        assert_eq!(failed, 0);
+    }
+
+    /// Which pages are in RAM, 64 in each word, after another part of the kernel.
+    fn in_ram(&self) -> Vec<u64> {
+        let mut pages = vec![0_u8; usize::try_from(self.mapped.pages).unwrap()];
+        let start = std::ptr::without_provenance_mut(usize::try_from(self.mapped.address).unwrap());
+        let bytes = pages.len() * usize::try_from(PAGE).unwrap();
+        // SAFETY: the kernel writes one byte for each page, and there is room for them.
+        let failed = unsafe { libc::mincore(start, bytes, pages.as_mut_ptr()) };
+        assert_eq!(failed, 0);
+        let word = |pages: &[u8]| {
+            pages
+                .iter()
+                .rev()
+                .fold(0, |bits, page| bits << 1 | u64::from(page & 1))
+        };
+        pages.chunks(64).map(word).collect()
+    }
+
     fn read(&self, page: u64, pages: u64) {
         let mut bytes = vec![0; usize::try_from(pages * PAGE).unwrap()];
         self.file.read_exact_at(&mut bytes, page * PAGE).unwrap();
@@ -243,6 +279,40 @@ fn root_units_are_those_of_the_kernel() {
         let gone: u32 = gone.files[0].iter().map(|w| w.gone.count_ones()).sum();
         assert_eq!(gone, 3000);
         assert_eq!(pages.missed().unwrap(), 0);
+    });
+    done.unwrap();
+}
+
+/// The kernel's table keeps something of a unit that was evicted. It must not be taken for pages.
+#[test]
+#[ignore = "needs root"]
+fn root_a_unit_that_was_evicted_is_not_there() {
+    let file = Holes::new("evicted", 3000);
+    file.advise(0, 3000, libc::POSIX_FADV_SEQUENTIAL);
+    let done = with(FIELDS, 1 << 16, |programs| {
+        let events = programs.events().unwrap();
+        let reader = events.reader(|_| {}).unwrap();
+        let pages = programs.follow_pages(1, &[file.mapped]).unwrap();
+        (0..3000).for_each(|page| file.read(page, 1));
+        let words = 3000_usize.div_ceil(64);
+        let units = |first: &[u64]| first.iter().map(|word| word.count_ones()).sum::<u32>();
+        let before = pages.table(0, 0).unwrap();
+        println!("{} units", units(&before.first));
+        file.evict();
+        // One page of each quarter comes back. The others of its unit do not.
+        (0..4).for_each(|quarter| file.read(quarter * 750, 1));
+        let after = pages.table(0, 0).unwrap();
+        let there = file.in_ram();
+        assert_eq!(after.present[..words], there);
+        assert_eq!(after.ready[..words], there);
+        pages.end_period(1);
+        let taken = take(&reader, &pages).unwrap();
+        let mut told = vec![0; words];
+        for word in &taken.files[0] {
+            told[word.at] = word.read & !word.gone;
+        }
+        assert_eq!(told, there);
+        assert!(units(&there) < 1000, "most pages are gone");
     });
     done.unwrap();
 }
