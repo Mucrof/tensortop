@@ -1,0 +1,18 @@
+ What tensortop can see of this engine
+ used tensors   yes  From the work list of llama.cpp. 190 of 190 tensors in it
+                     match the model.
+ used experts   no   The engine's structures are not the known ones
+                     (ggml_compute_params).
+ in RAM         no   That needs root.
+ from disk      off  It was not asked for.
+--------------------------------------------------------------------------------
+ aaaa aaaaaaaaa aaa aaa aa aaaa aaaaaa
+ bbbb bbbbbbb   ...  .... ... .... .... .. .......... ... .. ... ....... .. ..
+                     ..... ... ......
+ bbbb bbbbbbb   ..   ... ........ .......... ... ... ... ..... ....
+                     ......................
+ bb bbb         ..   .... ..... .....
+ bbbb bbbb      ...  .. ... ... ..... ....
+--------------------------------------------------------------------------------
+a: bold
+b: faint

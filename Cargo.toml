@@ -10,11 +10,14 @@ publish = false
 
 [workspace.dependencies]
 tt-model = { path = "crates/tt-model" }
+tt-session = { path = "crates/tt-session" }
 tt-fixtures = { path = "crates/tt-fixtures" }
 
 libbpf-cargo = "0.28"
 libbpf-rs = "0.28"
+ratatui = "0.30"
 serde_json = "1"
+signal-hook = "0.3"
 zstd = "0.14"
 
 [workspace.lints.rust]

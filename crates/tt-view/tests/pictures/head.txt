@@ -1,0 +1,14 @@
+ tensortop   llama-server 4711   OLMoE-1B-7B Q4_K_M   3.92 GiB             LIVE
+ pass 122    0.40 s   2.5 tokens/s   used 0.69 GiB 18 %    in RAM 2.01 GiB 51 %
+ from disk   85 MiB, 80 MiB of it used   ▁▁▁▁▁ ▂▂▂▂▁▂▁▁▁▁ ▁▁▂▂▁▁▁▁▁▂▂▁▁▂▂▅██▅▄▆
+ last 64 passes   used 2.51 GiB 64 %  held 2.60 GiB 66 %      K/V cache 123 MiB
+--------------------------------------------------------------------------------
+ aaaaaaaaa   ............ ....   bbbbbbbbbbb bbbbbb   .... ...             bbbb
+ aaaa ...    .... .   ... ........   aaaa .... ... .. .    cc ccc .... ... .. .
+ dddd dddd   .. .... .. ... .. .. ....   ddddd dddddddddd ddddddddddddddddddddd
+ aaaa aa aaaaaa   aaaa .... ... .. .  aaaa .... ... .. .      aaa aaaaa ... ...
+--------------------------------------------------------------------------------
+a: faint
+b: bold
+c: LightBlue
+d: LightYellow

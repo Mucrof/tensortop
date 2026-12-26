@@ -1,0 +1,278 @@
+//! What a reader is told in every state of the engine, and what must never be said at once.
+
+// The setting that lets tests unwrap does not reach the functions beside them.
+#![allow(clippy::unwrap_used)]
+
+// Every program of tests uses another part of it.
+#[allow(dead_code)]
+mod made_up;
+
+use made_up::{Like, ONE_TOKEN, Scene, models, scenes};
+use ratatui::buffer::Buffer;
+use tt_session::{EngineState, Home, PassKind, Reason, Source, SourceState};
+use tt_view::{Colours, Look, Origin, Page, picture};
+
+fn rows(buffer: &Buffer) -> Vec<String> {
+    let width = usize::from(buffer.area.width);
+    let rows = buffer.content.chunks(width);
+    rows.map(|row| {
+        row.iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    })
+    .collect()
+}
+
+fn drawn(scene: &Scene) -> Vec<String> {
+    shown(scene, &mut Look::default(), 80, 24)
+}
+
+fn shown(scene: &Scene, look: &mut Look, width: u16, height: u16) -> Vec<String> {
+    rows(&picture(
+        &scene.moment(),
+        look,
+        Colours::Full,
+        width,
+        height,
+    ))
+}
+
+/// The word at the right of the first line, and the line above the keys.
+fn told(scene: &Scene) -> (String, String) {
+    let rows = drawn(scene);
+    let (_, word) = rows[0].rsplit_once("  ").unwrap();
+    let below = rows[1..23].iter().rev().find(|row| !row.is_empty());
+    (word.trim().to_owned(), below.unwrap().trim().to_owned())
+}
+
+#[test]
+fn every_state_of_the_engine_has_a_word_and_a_sentence_of_its_own() {
+    for (scene, word, sentence) in [
+        (
+            scenes::waiting(),
+            "WAITING",
+            "Attached. Send the engine a request and the map fills.",
+        ),
+        (
+            scenes::working(),
+            "WORKING 12 s",
+            "This pass still runs, and its numbers grow until it ends.",
+        ),
+        (
+            scenes::idle(),
+            "IDLE 3 min",
+            "The engine waits for a request. The map shows the last pass.",
+        ),
+        (
+            scenes::no_passes(),
+            "NO PASSES",
+            "The engine is busy, but tensortop sees no pass. It may be loading a model.",
+        ),
+        (
+            scenes::no_model(),
+            "NO MODEL",
+            "ollama has no model loaded. Ask it something and the map appears.",
+        ),
+        (
+            scenes::loading(),
+            "LOADING",
+            "The engine loads a model. The history starts again.",
+        ),
+        (
+            scenes::ended(),
+            "ENDED",
+            "The engine ended after 1,842 passes. You can go back as far as pass 943.",
+        ),
+        (
+            scenes::paused(),
+            "PAUSED",
+            "12 passes back. Press End to return.",
+        ),
+        (
+            scenes::broken_off(),
+            "LIVE",
+            "An error broke this pass off. Nobody saw how much of the model it used.",
+        ),
+        (
+            scenes::not_followed(),
+            "NOT FOLLOWED",
+            "tensortop no longer follows the engine: a program in the kernel ended.",
+        ),
+        (
+            scenes::cut_recording(),
+            "REPLAY",
+            "The recording breaks off here. Its end is missing.",
+        ),
+    ] {
+        assert_eq!(told(&scene), (word.to_owned(), sentence.to_owned()));
+    }
+    let (word, legend) = told(&scenes::low_memory());
+    assert_eq!(word, "LIVE");
+    assert!(legend.starts_with("█ used"), "{legend}");
+}
+
+#[test]
+fn a_recording_and_a_pause_say_so_beside_the_state() {
+    let mut scene = scenes::ended();
+    scene.origin = Origin::Recording;
+    assert_eq!(told(&scene).0, "REPLAY ENDED");
+    scene.paused = true;
+    scene.start.made_up = true;
+    assert_eq!(told(&scene).0, "MADE UP REPLAY PAUSED ENDED");
+}
+
+/// A sentence that ends in the middle says something else, or nothing.
+#[test]
+fn a_reason_that_is_too_long_for_the_smallest_window_is_looked_up() {
+    let mut scene = scenes::sources_missing();
+    let (_, sentence) = told(&scene);
+    assert_eq!(
+        sentence,
+        "Which experts ran is not known. Press s to see why."
+    );
+    scene.experts_hidden = Some(Reason::NotAsked);
+    let (_, sentence) = told(&scene);
+    assert_eq!(
+        sentence,
+        "Which experts ran is not known: they were left out with --no-experts."
+    );
+}
+
+#[test]
+fn without_the_right_to_look_a_waiting_engine_is_not_said_to_be_ready() {
+    let mut scene = scenes::waiting();
+    let missing = SourceState::Missing(Reason::NeedsRoot);
+    scene.sources.insert(Source::Tensors, missing);
+    let (_, sentence) = told(&scene);
+    assert_eq!(
+        sentence,
+        "tensortop cannot see what the engine uses: that needs root."
+    );
+}
+
+/// In a large window there is room for all sentences, so all that can meet do.
+#[test]
+fn sentences_come_in_the_order_of_their_weight() {
+    let mut scene = scenes::losses();
+    scene.notes = vec!["The disk is full, so the recording ended.".into()];
+    let rows = shown(&scene, &mut Look::default(), 100, 40);
+    let sentences: Vec<&str> = rows[21..39]
+        .iter()
+        .map(|row| row.trim())
+        .filter(|row| row.ends_with('.'))
+        .collect();
+    assert_eq!(
+        sentences,
+        [
+            "The disk is full, so the recording ended.",
+            "13 observations are missing. Press s to see of what.",
+            "Some of these bytes were read for another program.",
+            "Model 1 of 2. Press m to see the other.",
+        ]
+    );
+}
+
+#[test]
+fn a_note_stands_on_every_page_that_can_hide_the_map() {
+    let scene = scenes::not_followed();
+    for page in [Page::Map, Page::Passes, Page::Sources] {
+        let mut look = Look::default();
+        look.page = page;
+        let text = shown(&scene, &mut look, 80, 24).join("\n");
+        assert!(
+            text.contains("tensortop no longer follows the engine"),
+            "{page:?}: {text}"
+        );
+    }
+}
+
+/// When it is over, nobody knows what the engine does, unless it had ended before.
+#[test]
+fn an_engine_that_is_no_longer_followed_is_not_called_live_or_idle() {
+    for state in [
+        EngineState::Waiting,
+        EngineState::Live,
+        EngineState::Working,
+        EngineState::Idle,
+        EngineState::Loading,
+    ] {
+        let mut scene = scenes::low_memory();
+        scene.state(state, 1);
+        scene.over = true;
+        assert_eq!(told(&scene).0, "NOT FOLLOWED", "{state:?}");
+    }
+    let mut scene = scenes::ended();
+    scene.over = true;
+    assert_eq!(told(&scene).0, "ENDED");
+}
+
+#[test]
+fn what_is_not_known_is_never_drawn_as_nothing() {
+    let rows = drawn(&scenes::sources_missing());
+    assert!(rows[1].ends_with("in RAM: not known"), "{}", rows[1]);
+    assert_eq!(rows[2], " from disk   not known");
+    assert!(rows[3].contains("held ≥ "), "{}", rows[3]);
+    // The experts of the first layer, and what is read whole.
+    assert_eq!(rows[5], format!("   0 █ ████ {}", "?".repeat(64)));
+    assert!(
+        rows[21].ends_with("1 of 50,304 rows used, in RAM: not known"),
+        "{}",
+        rows[21]
+    );
+}
+
+#[test]
+fn keys_that_do_nothing_now_are_not_offered() {
+    let keys = |scene: &Scene| drawn(scene)[23].clone();
+    assert_eq!(keys(&scenes::no_model()), " s sources   ? help   q quit");
+    assert!(!keys(&scenes::waiting()).contains("space"));
+    assert!(!keys(&scenes::low_memory()).contains("other model"));
+    assert!(keys(&scenes::losses()).contains("m other model"));
+    assert!(keys(&scenes::paused()).contains("space go on"));
+}
+
+/// A number that is cut off at its end is another number.
+#[test]
+fn no_number_about_a_pass_is_cut_however_much_there_is_to_say() {
+    let prompt = Like {
+        tokens: 131_072,
+        kind: PassKind::Prompt,
+        ..ONE_TOKEN
+    };
+    let helped = Like {
+        tokens: 64,
+        helpers: 63,
+        ..ONE_TOKEN
+    };
+    for like in [ONE_TOKEN, prompt, helped] {
+        for (hidden, layers_on_gpu) in [(false, 0), (false, 7), (true, 7), (true, 14)] {
+            let model = models::olmoe();
+            let on_gpu =
+                |tensor: &tt_model::Tensor| tensor.layer.is_some_and(|layer| layer < layers_on_gpu);
+            let on_gpu: Vec<_> = model
+                .tensors()
+                .filter(|(_, tensor)| on_gpu(tensor))
+                .map(|(no, _)| no)
+                .collect();
+            let mut scene = Scene::new(model, 1 << 30)
+                .counted_from(12_345_678)
+                .at_home(Home::Gpu, &on_gpu);
+            if hidden {
+                scene.experts_hidden = Some(Reason::ComputedOnGpu);
+            }
+            let scene = scene.run(3, like);
+            let row = &drawn(&scene)[1];
+            let (_, used) = row.split_once("used ").unwrap_or_else(|| panic!("{row}"));
+            let used: Vec<&str> = used
+                .split_whitespace()
+                .filter(|word| !["≥", "at", "least"].contains(word))
+                .collect();
+            assert!(used[0].parse::<f64>().is_ok(), "{row}");
+            assert!(["GiB", "MiB", "%"].contains(&used[1]), "{row}");
+            assert!(row.ends_with(" %"), "{row}");
+            assert!(row.contains("in RAM") || row.contains("GPU"), "{row}");
+        }
+    }
+}

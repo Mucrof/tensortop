@@ -1,0 +1,20 @@
+ pass 70     0.024 s  42 tokens/s    used 0.69 GiB 18 %  in RAM 3.89 GiB 99.1 %
+ from disk   0           2.94 GiB of the file lie unused in RAM beside the copy
+ last 64 passes   used 3.22 GiB 82 %  held 3.34 GiB 85 %      K/V cache 123 MiB
+     n qkvo 0               16              32              48            63
+   0 █ ████ ··▒··▒····▒··▒·█····█·▒·····█···▒···█▒···█·▒···█·█▒······█··▒···
+   1 █ ████ ····██····▒▒········█······▒··█▒····█·······▒··▒▒█·▒·····▒█··█··
+   2 █ ████ ▒█···▒··█··█···▒·····▒▒··█·····█···▒·····▒▒····▒····█··▒▒·█▒···█
+--------------------------------------------------------------------------------
+ aaaa ..     ..... .  .. ........    aaaa .... ... .. .  bb bbb .... ... .... .
+ cccc cccc   .           .... ... .. ddd dddd ... ...... .. ... ...... bbb bbbb
+ aaaa aa aaaaaa   aaaa .... ... .. .  aaaa .... ... .. .      aaa aaaaa ... ...
+     a aaaa a               aa              aa              aa            aa
+   . d bbdb bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+   . d bbdb bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+   . d bbbb bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+--------------------------------------------------------------------------------
+a: faint
+b: LightMagenta
+c: LightYellow
+d: LightBlue

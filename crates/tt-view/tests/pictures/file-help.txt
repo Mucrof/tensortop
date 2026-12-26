@@ -1,0 +1,36 @@
+ tensortop   OLMoE-1B-7B Q4_K_M   3.92 GiB               computed, not measured
+ In a cell                                 Keys
+ █  the largest cells                      ↑ ↓  other layers
+ ▇  at least half as many bytes
+ ▆  at least a quarter, and so on
+ ▅  bright: every token reads it all
+ ▅  dim: a token reads a part, or none
+
+ Above the columns
+ n     norms, router, other small tensors
+ qkvo  the matrices of the attention
+ attn  the same, when there are others
+ s     experts that every token uses
+ ffn   in a layer without experts
+ 0-63  experts, by their numbers
+
+--------------------------------------------------------------------------------
+ aaaaaaaaa   bbbbbbbbbbb bbbbbb   .... ...               ......... ... ........
+ bb b bbbb                                 bbbb
+ .  ... ....... .....                      . .  ..... ......
+ .  .. ..... .... .. .... .....
+ .  .. ..... . ........ ... .. ..
+ b  ....... ..... ..... ..... .. ...
+ a  .... . ..... ..... . ..... .. ....
+
+ bbbbb bbb bbbbbbb
+ .     ...... ....... ..... ..... .......
+ ....  ... ........ .. ... .........
+ ....  ... ..... .... ..... ... ......
+ .     ....... .... ..... ..... ....
+ ...   .. . ..... ....... .......
+ ....  ........ .. ..... .......
+
+--------------------------------------------------------------------------------
+a: faint
+b: bold

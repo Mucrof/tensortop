@@ -1,0 +1,267 @@
+//! The screen over a session that is filled from recordings: what the keys do, and that a picture
+//! says what is known from the recording.
+
+// The setting that lets tests unwrap does not reach the functions beside them.
+#![allow(clippy::unwrap_used)]
+
+use ratatui::buffer::Buffer;
+use tt_fixtures::{MadeRecording, Part, Used, recordings};
+use tt_session::recording::Reader;
+use tt_session::{Observation, PassNo, Session};
+use tt_view::{Colours, Key, Origin, Screen, Wish};
+
+fn observations(recording: &MadeRecording) -> Vec<Observation> {
+    let reader = Reader::new(recording.text.as_bytes()).unwrap();
+    reader.map(Result::unwrap).collect()
+}
+
+fn empty() -> Session {
+    Session::new(64 << 20)
+}
+
+fn played(recording: &MadeRecording) -> Session {
+    let mut session = empty();
+    for observation in observations(recording) {
+        session.observe(observation).unwrap();
+    }
+    session
+}
+
+fn recording(label: &str) -> MadeRecording {
+    let found = recordings().into_iter().find(|made| made.label == label);
+    found.unwrap()
+}
+
+fn rows(buffer: &Buffer) -> Vec<String> {
+    let rows = buffer.content.chunks(usize::from(buffer.area.width));
+    rows.map(|row| {
+        row.iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    })
+    .collect()
+}
+
+fn live() -> Screen {
+    Screen::new(Colours::Full, Origin::Live)
+}
+
+fn drawn(screen: &mut Screen, session: &Session) -> Vec<String> {
+    rows(&screen.picture(session, 80, 24))
+}
+
+/// A long recording is looked at so many times, and a short one after each observation.
+const LOOKS: usize = 200;
+
+#[test]
+fn every_moment_of_a_recording_can_be_drawn() {
+    for made in recordings() {
+        let mut session = empty();
+        let mut screens = [' ', 'w', 'h', 'p', 's'].map(|key| {
+            let mut screen = live();
+            if key != ' ' {
+                screen.press(Key::Character(key), &session);
+            }
+            screen
+        });
+        let observations = observations(&made);
+        let every = observations.len().div_ceil(LOOKS);
+        for (no, observation) in observations.into_iter().enumerate() {
+            session.observe(observation).unwrap();
+            if no % every != 0 {
+                continue;
+            }
+            // One after the other, so that all of them see something of every recording.
+            let screen = &mut screens[no / every % 5];
+            let rows = drawn(screen, &session);
+            let what = format!("{}, observation {no}", made.label);
+            assert!(rows[0].starts_with(" tensortop"), "{what}: {}", rows[0]);
+            assert!(rows[23].ends_with("q quit"), "{what}: {}", rows[23]);
+        }
+    }
+}
+
+/// An amount in the unit of the whole, for the sizes that the made-up passes have.
+fn amount(bytes: u64, whole: u64) -> String {
+    assert!((10 << 10..1 << 20).contains(&bytes), "{bytes}");
+    if whole < 1 << 20 {
+        format!("{} KiB", (bytes + 512) / 1024)
+    } else {
+        format!("0.{:02} MiB", (bytes * 100 + (1 << 19)) >> 20)
+    }
+}
+
+fn percent(part: u64, whole: u64) -> String {
+    format!("{} %", (part * 100 + whole / 2) / whole)
+}
+
+#[test]
+fn the_head_says_about_a_pass_what_is_known_from_the_recording() {
+    let mut compared = 0;
+    for made in recordings() {
+        let session = played(&made);
+        let whole = made
+            .answers
+            .iter()
+            .filter(|answer| answer.part == Part::Everything);
+        for answer in whole.filter(|answer| Some(&answer.model) == made.models.first()) {
+            let mut screen = live();
+            screen.stay_at(PassNo(answer.pass));
+            let rows = drawn(&mut screen, &session);
+            let what = format!("{}, pass {}: {rows:#?}", made.label, answer.pass);
+            assert!(
+                rows[1].starts_with(&format!(" pass {} ", answer.pass)),
+                "{what}"
+            );
+            let least = match answer.used {
+                Used::Yes { at_least: true, .. } => "≥ ",
+                _ => "",
+            };
+            // Where there is little room, one of the two numbers has to do.
+            let [first, second] = match answer.used {
+                Used::No => ["used 0".to_owned(), "used 0".to_owned()],
+                Used::Yes { bytes, .. } => [
+                    amount(bytes, answer.size_bytes),
+                    percent(bytes, answer.size_bytes),
+                ]
+                .map(|amount| format!("used {least}{amount}")),
+                Used::Unknown(_) => ["used: not known".to_owned(), "used: not known".to_owned()],
+            };
+            let row = rows[1].replace("at least", "≥");
+            assert!(
+                row.contains(&first) || row.contains(&second),
+                "{first} {what}"
+            );
+            let disk = match answer.traffic {
+                None => " from disk   not known",
+                Some(disk) if disk.read_bytes == 0 => " from disk   0",
+                Some(_) => " from disk   ",
+            };
+            assert!(rows[2].starts_with(disk), "{what}");
+            compared += 1;
+        }
+    }
+    assert!(compared > 10, "only {compared} passes were compared");
+}
+
+/// The first line without its left side, and the number of the pass.
+fn state(screen: &mut Screen, session: &Session) -> (String, u64) {
+    let rows = drawn(screen, session);
+    let (_, word) = rows[0].rsplit_once("  ").unwrap();
+    let pass = rows[1].split_whitespace().nth(1).unwrap();
+    (word.trim().to_owned(), pass.parse().unwrap())
+}
+
+#[test]
+fn the_user_can_stop_at_a_pass_and_go_through_the_others() {
+    let made = recording("first");
+    let session = played(&made);
+    let latest = made.passes.last().unwrap().pass;
+    let mut screen = live();
+    let following = ("MADE UP LIVE".to_owned(), latest);
+    let paused = |pass| ("MADE UP PAUSED".to_owned(), pass);
+    assert_eq!(state(&mut screen, &session), following);
+    for (key, expected) in [
+        (Key::Character(' '), paused(latest)),
+        (Key::Left, paused(latest - 1)),
+        (Key::Left, paused(latest - 2)),
+        (Key::Right, paused(latest - 1)),
+        (Key::Right, paused(latest)),
+        // There is no later one.
+        (Key::Right, paused(latest)),
+        (Key::Character(' '), following.clone()),
+        (Key::Left, paused(latest - 1)),
+        (Key::End, following.clone()),
+    ] {
+        assert_eq!(screen.press(key, &session), Wish::GoOn);
+        assert_eq!(state(&mut screen, &session), expected, "{key:?}");
+    }
+    for _ in 0..latest + 3 {
+        screen.press(Key::Left, &session);
+    }
+    assert_eq!(state(&mut screen, &session).1, 1);
+}
+
+#[test]
+fn a_page_opens_and_closes_with_its_key() {
+    let session = played(&recording("first"));
+    let mut screen = live();
+    let map = drawn(&mut screen, &session);
+    for (key, words) in [
+        ('p', "from disk  of used"),
+        ('s', "What tensortop can see of this engine"),
+        ('?', "Above the columns"),
+    ] {
+        for back in [Key::Character(key), Key::Escape, Key::Enter] {
+            screen.press(Key::Character(key), &session);
+            let page = drawn(&mut screen, &session).join("\n");
+            assert!(page.contains(words), "{key}: {page}");
+            screen.press(back, &session);
+            assert_eq!(drawn(&mut screen, &session), map);
+        }
+    }
+    assert_eq!(screen.press(Key::Character('q'), &session), Wish::Quit);
+}
+
+/// In the list the latest pass stands at the top, so the way down leads back.
+#[test]
+fn a_pass_that_is_chosen_in_the_list_is_the_one_on_the_map() {
+    let made = recording("first");
+    let session = played(&made);
+    let latest = made.passes.last().unwrap().pass;
+    let mut screen = live();
+    screen.press(Key::Character('p'), &session);
+    screen.press(Key::Down, &session);
+    let rows = drawn(&mut screen, &session);
+    let chosen = rows.iter().find(|row| row.starts_with('>')).unwrap();
+    assert_eq!(
+        chosen.split_whitespace().nth(1),
+        Some(&*(latest - 1).to_string())
+    );
+    screen.press(Key::Enter, &session);
+    assert_eq!(state(&mut screen, &session).1, latest - 1);
+}
+
+/// A name of a file or an error can hold what a terminal obeys.
+#[test]
+fn a_sentence_from_outside_is_shown_until_the_end_and_cannot_command_the_terminal() {
+    let session = played(&recording("first"));
+    let mut screen = live();
+    let notes = screen.notes();
+    let elsewhere = notes.clone();
+    std::thread::spawn(move || elsewhere.say("The recording ended: no\x1b[2Jspace."))
+        .join()
+        .unwrap();
+    let text = drawn(&mut screen, &session).join("\n");
+    assert!(
+        text.contains("The recording ended: no\\u{1b}[2Jspace."),
+        "{text}"
+    );
+    let (before, _) = state(&mut screen, &session);
+    assert_ne!(before, "NOT FOLLOWED");
+
+    notes.say_last("Following ended: the engine is stuck.");
+    let rows = rows(&screen.picture(&session, 80, 40));
+    let place = |start: &str| rows.iter().position(|row| row.contains(start)).unwrap();
+    // The latest one comes first.
+    assert!(place("Following ended") < place("The recording ended"));
+}
+
+#[test]
+fn a_session_without_any_observation_has_a_picture() {
+    let session = empty();
+    let mut screen = live();
+    for key in [
+        Key::Left,
+        Key::Right,
+        Key::Down,
+        Key::Character(' '),
+        Key::Character('m'),
+    ] {
+        screen.press(key, &session);
+        let rows = drawn(&mut screen, &session);
+        assert!(rows[0].ends_with("NO MODEL"), "{}", rows[0]);
+    }
+}

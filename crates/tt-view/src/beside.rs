@@ -1,0 +1,169 @@
+//! The words beside the cells of a running model: at the start of a row, behind the name of a
+//! table, and in the room that a model without experts leaves free.
+
+use std::cmp::Reverse;
+
+use ratatui::text::{Line, Span};
+use tt_model::{Piece, Reading, Tensor, TensorNo};
+use tt_session::{Amount, AtHome, Facts, Home, Homes, Use};
+
+use crate::Colours;
+use crate::layout::{self, About};
+use crate::map::Map;
+use crate::moment::Loaded;
+use crate::palette::{Place, of_word};
+use crate::paper::{FAINT, PLAIN, Paper};
+use crate::seen::{Seen, rows_are_hidden};
+use crate::words::{bytes, count, percent};
+
+pub(crate) struct Beside<'a> {
+    pub loaded: &'a Loaded<'a>,
+    pub map: &'a Map<'a>,
+    pub seen: &'a Seen,
+    /// The map shows the last passes together.
+    pub window: bool,
+}
+
+/// What stands at the start of a row when there are no colours.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Letter {
+    Copy,
+    Gpu,
+}
+
+impl Beside<'_> {
+    fn lines(&self) -> impl Iterator<Item = (&layout::Line, &Facts)> {
+        self.map.layout.lines.iter().zip(&self.seen.lines)
+    }
+
+    /// Without colours, a letter says where most of the bytes of a row are: `c` for a copy, `g` for
+    /// the memory of the GPU, nothing for the file. Returns the letters that it has written.
+    pub(crate) fn letters(&self, paper: &mut Paper) -> Vec<Letter> {
+        let mut written = Vec::new();
+        for (line, facts) in self.lines() {
+            let homes = &facts.homes;
+            let copies = homes.converted.bytes() + homes.copied.bytes();
+            let (file, gpu) = (homes.file.bytes(), homes.gpu.bytes());
+            let (sign, letter) = if copies > file.max(gpu) {
+                ("c", Letter::Copy)
+            } else if gpu > file {
+                ("g", Letter::Gpu)
+            } else {
+                continue;
+            };
+            paper.text(0, self.map.row_of(line), sign, PLAIN);
+            if !written.contains(&letter) {
+                written.push(letter);
+            }
+        }
+        written
+    }
+
+    /// Where nobody knows which rows of a table were read, numbers stand in the place of its cells.
+    pub(crate) fn tables(&self, paper: &mut Paper) {
+        for line in &self.map.layout.lines {
+            let hidden = |no: &TensorNo| rows_are_hidden(self.loaded.model, *no);
+            let Some(no) = line.table.filter(hidden) else {
+                continue;
+            };
+            let Some(tensor) = self.loaded.model.tensor(no) else {
+                continue;
+            };
+            let column = self.map.layout.columns.rows;
+            let text = self.table(no, tensor);
+            paper.text(column, self.map.row_of(line), &text, PLAIN);
+        }
+    }
+
+    /// `1 of 50,304 rows used, 35 % in RAM`
+    fn table(&self, no: TensorNo, tensor: &Tensor) -> String {
+        let table = [Piece::Tensor(no)];
+        let facts = (self.loaded.facts)(&table);
+        let in_ram = match share_in_ram(&facts.homes) {
+            Some(share) => format!("{share} in RAM"),
+            None => "in RAM: not known".to_owned(),
+        };
+        if self.window {
+            let uses = (self.loaded.uses)(&table);
+            let passes = self.loaded.window.passes;
+            return format!("used by {} of {passes} passes, {in_ram}", uses.used);
+        }
+        let mut parts = vec![rows_used(tensor, &facts.used), in_ram];
+        if let Some(disk) = facts.disk.filter(|disk| disk.read_bytes > 0) {
+            parts.push(format!("{} from disk", bytes(disk.read_bytes)));
+        }
+        parts.join(", ")
+    }
+
+    /// A model without experts uses all of its layers for every token, so what is left to see is
+    /// where the bytes are.
+    pub(crate) fn layers(&self, paper: &mut Paper, colours: Colours) {
+        let at = self.map.layout.columns.words;
+        let [in_ram_at, disk_at, reads_at] = [at, at + 10, at + 21];
+        let above = self.map.row;
+        paper.text(in_ram_at, above, "in RAM", FAINT);
+        paper.text(disk_at, above, "from disk", FAINT);
+        paper.text(reads_at, above, "the engine reads", FAINT);
+        let room = paper.width().saturating_sub(reads_at + 1);
+        for (line, facts) in self.lines() {
+            let About::Layer(_) = line.about else {
+                continue;
+            };
+            let row = self.map.row_of(line);
+            let unknown = || "not known".to_owned();
+            let in_ram = share_in_ram(&facts.homes).unwrap_or_else(unknown);
+            paper.text(in_ram_at, row, &in_ram, PLAIN);
+            let disk = facts.disk.map(|disk| bytes(disk.read_bytes));
+            paper.text(disk_at, row, &disk.unwrap_or_else(unknown), PLAIN);
+            paper.line(reads_at, row, &homes(&facts.homes, colours), room);
+        }
+    }
+}
+
+/// `113 MiB converted, 29 MiB file`
+fn homes(homes: &Homes, colours: Colours) -> Line<'static> {
+    let mut homes = homes.all();
+    homes.sort_by_key(|(_, at)| Reverse(at.bytes()));
+    let mut line = Line::default();
+    for (home, at) in homes.iter().filter(|(_, at)| at.bytes() > 0) {
+        let (name, place) = match home {
+            Home::File => ("file", Place::File),
+            Home::Converted => ("converted", Place::Copy),
+            Home::Copied => ("copied", Place::Copy),
+            Home::Gpu => ("GPU", Place::Gpu),
+            Home::Unknown => ("unknown place", Place::Unknown),
+        };
+        let gap = if line.spans.is_empty() { "" } else { ", " };
+        line.push_span(format!("{gap}{} ", bytes(at.bytes())));
+        line.push_span(Span::styled(name, of_word(place, colours, PLAIN)));
+    }
+    line
+}
+
+fn rows_used(tensor: &Tensor, used: &Use) -> String {
+    let (Reading::ByRow { rows } | Reading::ByRowAndWhole { rows }) = tensor.reading else {
+        return String::new();
+    };
+    let row_bytes = (tensor.range.len_bytes() / rows.max(1)).max(1);
+    let of = |bytes: u64| format!("{} of {} rows used", count(bytes / row_bytes), count(rows));
+    match used {
+        Use::No => "not used".to_owned(),
+        Use::Yes(Amount::Exactly(bytes)) => of(*bytes),
+        Use::Yes(Amount::AtLeast(bytes)) => format!("at least {}", of(*bytes)),
+        Use::Unknown(_) => "rows used: not known".to_owned(),
+    }
+}
+
+/// The share of these bytes that is in RAM, or None when nobody knows anything about it. What the
+/// GPU has in its memory counts as well.
+fn share_in_ram(homes: &Homes) -> Option<String> {
+    let sum =
+        |bytes: fn(&AtHome) -> u64| -> u64 { homes.all().iter().map(|(_, at)| bytes(at)).sum() };
+    let (in_ram, unknown) = (sum(|at| at.in_ram_bytes), sum(|at| at.unknown_bytes));
+    let share = percent(in_ram, sum(AtHome::bytes));
+    match (unknown, in_ram) {
+        (0, _) => Some(share),
+        (_, 0) => None,
+        _ => Some(format!("≥ {share}")),
+    }
+}

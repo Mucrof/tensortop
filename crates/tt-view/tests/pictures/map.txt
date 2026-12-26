@@ -1,0 +1,18 @@
+     n qkvo 0               16              32              48            63
+   0 █ ████ ···▒  █ ··█- · ·▒ ▒·▒█    ▒  ●▒  ▒ ▒█▒·█     ▒··▒·· ▒█   ▒ ··▒▒█
+   1 █ ████     █·▒·  ▒·  · ▒·   █  █ ·· █ ▒  ▒ ▒·  ▒█ ▒█   ▒ ●· ··  ▒▒  █
+   2 █ ████ ·█  ▒·▒··  ▒   ●-█·   █ ·▒    ··▒  █- ▒  ▒·▒█▒  ▒ ·▒▒ ▒▒··█▒- █
+   3 █ ████  ▒▒   · ··  █   ▒ █▒ ··   ▒  · ██▒  █-   ▒-█ ▒▒     ···-█  ▒-··█
+   4 █ ████ █     █ ▒█▒  ▒  ·█▒-█  ·   ▒  █  ▒  ·  █▒  -  ▒▒ ··  █·  ▒ ·▒ ·▒
+--------------------------------------------------------------------------------
+     a aaaa a               aa              aa              aa            aa
+   . b bbbb bbbb  b bbbc b bb bbbb    b  db  b bbbbb     bbbbbb bb   b bbbbb
+   . b bbbb     bbbb  bb  b bb   b  b bb b b  b bb  bb bb   b db bb  bb  b
+   . b bbbb bb  bbbbb  b   dcbb   b bb    bbb  bc b  bbbbb  b bbb bbbbbbc b
+   . b bbbb  bb   b bb  b   b bb bb   b  b bbb  bc   bcb bb     bbbcb  bcbbb
+   . b bbbb b     b bbb  b  bbbcb  b   b  b  b  b  bb  c  bb bb  bb  b bb bb
+--------------------------------------------------------------------------------
+a: faint
+b: LightBlue
+c: DarkGray
+d: LightYellow

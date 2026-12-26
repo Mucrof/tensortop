@@ -71,6 +71,30 @@ lints() {
     fi
 }
 
+# Everything that draws stands in one crate, so that the look can change without the rest, and the
+# facts can be tested without a screen.
+drawing() {
+    if cargo tree --workspace --locked --edges normal,build,dev --no-dedupe --depth 1 --prefix depth | awk '
+        { print; name = substr($1, 2) }
+        /^0/ { crate = name }
+        /^1(ratatui|crossterm)/ && crate == "tt-view" { drawn = 1 }
+        /^1(ratatui|crossterm)/ && crate != "tt-view" { wrong[++n] = crate " uses " name }
+        /^1tt-/ && crate == "tt-view" && name !~ /^tt-(model|session|fixtures)$/ {
+            wrong[++n] = crate " uses " name
+        }
+        END {
+            print ""
+            for (i = 1; i <= n; i++) print wrong[i]
+            exit n > 0 || !drawn
+        }'
+    then
+        echo "only tt-view uses ratatui, and it uses only the crates that hold the facts"
+    else
+        echo "Only tt-view may use ratatui, and of our crates it may use tt-model and tt-session."
+        return 1
+    fi
+}
+
 # The crates that hold the facts do not even have words for how something looks. Comments do not
 # count, and neither do the types of Rust that are called Cell.
 words() {
@@ -161,6 +185,8 @@ builds() {
 
 check format format &
 jobs=$!
+check drawing drawing &
+jobs+=" $!"
 check words words &
 jobs+=" $!"
 builds &

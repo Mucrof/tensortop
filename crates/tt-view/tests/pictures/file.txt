@@ -1,0 +1,18 @@
+ tensortop   OLMoE-1B-7B Q4_K_M   3.92 GiB               computed, not measured
+ one token   reads 0.69 GiB 18 %: 8 of 64 experts in each layer, one row of the
+             token table, and everything else whole
+ at load     default options on x86 without a GPU copy 2.94 GiB of it
+     n qkvo 0               16              32              48            63
+   0 ▁ ▃▃▃▃ ▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃
+   1 ▁ ▃▃▃▃ ▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃
+--------------------------------------------------------------------------------
+ aaaaaaaaa   bbbbbbbbbbb bbbbbb   .... ...               ......... ... ........
+ aaa aaaaa   ..... .... ... .. .. . .. .. ....... .. .... ...... ... ... .. ...
+             ..... ...... ... .......... .... .....
+ aa aaaa     ....... ....... .. ... ....... . ... .... .... ... .. ..
+     a aaaa a               aa              aa              aa            aa
+   . b bbbb aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+   . b bbbb aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+--------------------------------------------------------------------------------
+a: faint
+b: bold

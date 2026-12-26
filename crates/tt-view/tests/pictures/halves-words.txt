@@ -1,0 +1,16 @@
+ end █ █        token table  1 of 129,280 rows used, 33 % in RAM
+ █ used  █ used lately  █ not used lately
+ █ in RAM, from the file  █ from the disk in this pass  █ not in RAM
+ Every cell stands for 4 experts.
+--------------------------------------------------------------------------------
+ ... a a        bbbbb bbbbb  . .. ....... .... ..... .. . .. ...
+ a bbbb  c bbbb bbbbbb  d bbb bbbb bbbbbb
+ a bb bbbb bbbb bbb bbbb  e bbbb bbb bbbb bb bbbb bbbb  f bbb bb bbb
+ ..... .... ...... ... . ........
+--------------------------------------------------------------------------------
+a: 69
+b: faint
+c: 26
+d: 24
+e: 208
+f: 59

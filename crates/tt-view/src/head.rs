@@ -1,0 +1,399 @@
+//! The lines above the map of a running model: which pass is shown, what it read from the disk, and
+//! what the last passes used together.
+
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use tt_model::{Reading, Tensor};
+use tt_session::{
+    Amount, AtHome, Facts, FromDisk, Machine, Pass, PassEnd, PassKind, Use, WorkingSet,
+};
+
+use crate::Colours;
+use crate::moment::{Loaded, Moment, Total};
+use crate::palette::{Light, Place, of_sign, of_word};
+use crate::paper::{FAINT, PLAIN, Paper, Part, STRONG, cut};
+use crate::sources::memory;
+use crate::state;
+use crate::words::{self, bytes, duration, list, percent, plain, rate, several};
+
+/// The column of the first value in a line, behind the name of the line.
+const VALUES: u16 = 13;
+/// From nothing to the largest amount that is shown.
+const BARS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+/// The first line of every view: what is observed, and what it does.
+pub(crate) fn title(paper: &mut Paper, moment: &Moment, width: u16) {
+    let target = moment.start.and_then(|start| start.target.as_ref());
+    let program = target.map(|target| format!("{} {}", plain(&target.program), target.pid));
+    let program = program.map(|program| cut(&program, 40)).unwrap_or_default();
+    let model = moment.model.as_ref().map(|loaded| loaded.model);
+    let name = model.map(state::name).unwrap_or_default();
+    let size = model.map(|model| bytes(model.size_bytes()));
+    let parts = [
+        Part::next([Line::styled("tensortop", FAINT), Line::default()]),
+        Part::next([Line::from(program), Line::default()]),
+        Part::next([60, 36, 24].map(|width| Line::styled(cut(&name, width), STRONG))),
+        Part::next([Line::from(size.unwrap_or_default())]),
+        Part::at_end([Line::styled(state::word(moment), STRONG)]),
+    ];
+    paper.parts(0, width, &parts, &[2, 0, 1, 2]);
+}
+
+/// What the lines below the title are about.
+pub(crate) struct Head<'a> {
+    pub loaded: &'a Loaded<'a>,
+    /// Stands above the others when the engine reads the whole model from the GPU's memory.
+    pub machine: Option<&'a Machine>,
+    /// About all tensors together.
+    pub whole: &'a Facts,
+    pub colours: Colours,
+    pub width: u16,
+}
+
+impl Head<'_> {
+    /// How many lines there are. It is the same for all pictures of a model, so that the map stays
+    /// in its place.
+    pub(crate) fn rows(&self) -> u16 {
+        if self.on_gpu() { 2 } else { 3 }
+    }
+
+    /// The GPU has everything that a pass reads from end to end or by expert. An engine leaves the
+    /// token table where the processor can read it. Then hardly anything comes from the disk, and
+    /// how the memory is shared out matters more.
+    // ENGINE(llama.cpp b13710): src/llama-model.cpp llama_model_base::load_tensors
+    fn on_gpu(&self) -> bool {
+        let read = |tensor: &Tensor| match tensor.reading {
+            Reading::ByRow { .. } => 0,
+            _ if tensor.skipped => 0,
+            _ => tensor.range.len_bytes(),
+        };
+        let all: u64 = self.loaded.model.tensors().map(|(_, t)| read(t)).sum();
+        let gpu = self.whole.homes.gpu.bytes();
+        gpu > 0 && gpu >= all && self.machine.is_some()
+    }
+
+    pub(crate) fn draw(&self, paper: &mut Paper, row: u16) {
+        match self.machine {
+            Some(machine) if self.on_gpu() => {
+                self.memory(paper, row, machine);
+                self.pass(paper, row + 1);
+            }
+            _ => {
+                self.pass(paper, row);
+                self.disk(paper, row + 1);
+                self.last_passes(paper, row + 2);
+            }
+        }
+    }
+
+    /// `memory      128 GiB installed, 64 GiB of it only for the GPU`
+    fn memory(&self, paper: &mut Paper, row: u16, machine: &Machine) {
+        paper.text(1, row, "memory", FAINT);
+        paper.text(VALUES, row, &memory(machine), PLAIN);
+    }
+
+    /// `pass 122    0.40 s   2.5 tokens/s   used 0.69 GiB 18 %    in RAM 2.10 GiB 54 %`
+    fn pass(&self, paper: &mut Paper, row: u16) {
+        let in_ram = Part::at_end(self.in_ram());
+        let Some(pass) = self.loaded.pass else {
+            let none = Part::at(VALUES, [Line::from("none seen yet")]);
+            let name = Part::at(1, [Line::styled("pass", FAINT)]);
+            return paper.parts(row, self.width, &[name, none, in_ram], &[2]);
+        };
+        let parts = [
+            Part::at(1, [named("pass", &pass.no.0.to_string())]),
+            Part::at(VALUES, [Line::from(time(pass)), Line::default()]),
+            Part::at(22, work(pass).into_iter().map(Line::from)),
+            Part::at(37, self.used(&self.whole.used)),
+            in_ram,
+        ];
+        let [time, work, used, in_ram] = [1, 2, 3, 4];
+        let shorten = [work, in_ram, work, work, used, used, in_ram, time];
+        paper.parts(row, self.width, &parts, &shorten);
+    }
+
+    /// `from disk   100 MiB, 93 MiB of it used    ▂▁▃▂▆▄▅▁▂▁▄▂▂▃▆█▃▄▂▂▂▅▆▄▂▅▂▄▂▂▄▅█▄▄▂`
+    fn disk(&self, paper: &mut Paper, row: u16) {
+        let Some(pass) = self.loaded.pass else {
+            return;
+        };
+        let text = from_disk(pass, self.whole.disk);
+        paper.text(1, row, "from disk", self.word(Place::Disk));
+        let behind = paper.text(VALUES, row, &text, PLAIN) + 3;
+        let end = self.width.saturating_sub(1);
+        let room = usize::from(end.saturating_sub(behind));
+        let read: Vec<Option<u64>> = self
+            .loaded
+            .up_to_this()
+            .rev()
+            .take(room)
+            .map(|pass| (self.loaded.disk)(pass.no).map(|disk| disk.read_bytes))
+            .collect();
+        let beside = self.whole.beside_copy_bytes;
+        if read.iter().all(|read| *read == Some(0)) && beside > 0 {
+            let named = |name, place| Span::styled(name, of_word(place, self.colours, PLAIN));
+            let text = Line::from(vec![
+                Span::raw(format!("{} of ", bytes(beside))),
+                named("the file", Place::File),
+                Span::raw(" lie unused in RAM beside "),
+                named("the copy", Place::Copy),
+            ]);
+            return paper.parts(row, self.width, &[Part::at_end([text])], &[]);
+        }
+        if read.iter().all(Option::is_none) {
+            return;
+        }
+        let bars: String = bars(&read).chars().rev().collect();
+        let style = Style::new().fg(of_sign(Place::Disk, Light::Bright, self.colours));
+        paper.text_before(end, row, &bars, style);
+    }
+
+    /// `last 64 passes   used 3.16 GiB 81 %   held 3.28 GiB 84 %    K/V cache 0.12 GiB`
+    fn last_passes(&self, paper: &mut Paper, row: u16) {
+        let cache = self.loaded.cache_bytes.map(bytes);
+        let mut parts = Vec::new();
+        if let Some((name, total)) = self.run() {
+            parts = vec![
+                Part::at(1, [Line::styled(name, FAINT)]),
+                Part::at(18, self.used(&Use::Yes(total.used.used))),
+                Part::at(38, held(&total.used, self.whole.size_bytes)),
+            ];
+        } else if self.loaded.pass.is_some() {
+            return;
+        }
+        if let Some(cache) = cache {
+            parts.push(Part::at_end([
+                named("K/V cache", &cache),
+                named("K/V", &cache),
+                Line::default(),
+            ]));
+        }
+        let [used, held, cache] = [1, 2, 3];
+        paper.parts(row, self.width, &parts, &[cache, held, cache, used]);
+    }
+
+    /// The passes that are added up, with the name of the line.
+    fn run(&self) -> Option<(String, Total)> {
+        let several = |total: Total| several(total.passes.into(), "pass", "passes");
+        match self.loaded.prompt {
+            Some(prompt) if prompt.passes > 1 => {
+                Some((format!("this prompt, {}", several(prompt)), prompt))
+            }
+            Some(prompt) => Some(("this prompt".to_owned(), prompt)),
+            None => match self.loaded.window {
+                Total { passes: 0, .. } => None,
+                window @ Total { passes: 1, .. } => Some(("last pass".to_owned(), window)),
+                window => Some((format!("last {}", several(window)), window)),
+            },
+        }
+    }
+
+    /// How much of what the engine reads is in RAM, or in the memory of the GPU.
+    fn in_ram(&self) -> Vec<Line<'static>> {
+        let homes = &self.whole.homes;
+        let sum =
+            |at: fn(&AtHome) -> u64| -> u64 { homes.all().iter().map(|(_, home)| at(home)).sum() };
+        let whole = sum(AtHome::bytes);
+        let gpu = homes.gpu.bytes();
+        let ram = sum(|at| at.in_ram_bytes).saturating_sub(homes.gpu.in_ram_bytes);
+        let unknown = sum(|at| at.unknown_bytes);
+        if unknown == whole {
+            return vec![named("in RAM:", "not known")];
+        }
+        let copies = homes.converted.in_ram_bytes + homes.copied.in_ram_bytes;
+        let most = if copies > homes.file.in_ram_bytes {
+            Place::Copy
+        } else {
+            Place::File
+        };
+        let [full, short] = if unknown > 0 { AT_LEAST } else { ["", ""] };
+        let in_ram =
+            |least, amount: String| self.placed("in RAM", most, format!("{least}{amount}"));
+        let gpu_memory = |name, amount| self.placed(name, Place::Gpu, amount);
+        let both = |mut ram: Line<'static>, gpu: Line<'static>| {
+            ram.push_span("  ");
+            ram.extend(gpu);
+            ram
+        };
+        let percent = |bytes| percent(bytes, whole);
+        let part = |bytes| words::part(bytes, whole);
+        match (ram, gpu) {
+            (_, 0) => vec![in_ram(full, part(ram)), in_ram(short, percent(ram))],
+            (0, _) => vec![
+                gpu_memory("on the GPU", part(gpu)),
+                gpu_memory("GPU", percent(gpu)),
+            ],
+            _ => vec![
+                both(in_ram(full, part(ram)), gpu_memory("on the GPU", part(gpu))),
+                both(in_ram(short, percent(ram)), gpu_memory("GPU", percent(gpu))),
+                // One of the two says nothing wrong without the other.
+                if ram >= gpu {
+                    in_ram(short, percent(ram))
+                } else {
+                    gpu_memory("GPU", percent(gpu))
+                },
+            ],
+        }
+    }
+
+    /// The style of a word that names a place, at the start of a value.
+    fn word(&self, place: Place) -> Style {
+        of_word(place, self.colours, FAINT)
+    }
+
+    /// The name of a place in its colour, and an amount.
+    fn placed(&self, name: &'static str, place: Place, value: String) -> Line<'static> {
+        Line::from(vec![
+            Span::styled(name, self.word(place)),
+            Span::raw(format!(" {value}")),
+        ])
+    }
+
+    fn used(&self, used: &Use) -> Vec<Line<'static>> {
+        let whole = self.whole.size_bytes;
+        let ([full, short], bytes) = match used {
+            Use::No => return vec![named("used", "0")],
+            Use::Unknown(_) => return vec![named("used:", "not known")],
+            Use::Yes(Amount::Exactly(bytes)) => (["", ""], *bytes),
+            Use::Yes(Amount::AtLeast(bytes)) => (AT_LEAST, *bytes),
+        };
+        let forms = [
+            format!("{full}{}", words::part(bytes, whole)),
+            format!("{short}{}", words::like(bytes, whole)),
+            format!("{short}{}", percent(bytes, whole)),
+        ];
+        forms.map(|form| named("used", &form)).into()
+    }
+}
+
+/// Before an amount that can be larger, in full and in short.
+const AT_LEAST: [&str; 2] = ["at least ", "≥ "];
+
+/// A word and its value. The word stands back, so that the eye finds the value.
+fn named(name: &str, value: &str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{name} "), FAINT),
+        Span::styled(value.to_owned(), PLAIN),
+    ])
+}
+
+fn time(pass: &Pass) -> String {
+    match pass.end {
+        PassEnd::Took { ns } => duration(ns),
+        PassEnd::Running => "still runs".to_owned(),
+        PassEnd::BrokenOff => "broken off".to_owned(),
+    }
+}
+
+/// What the pass worked on. Tokens in a second are given only when every token is one of the
+/// answer: with a helper model some are only proposed, and thrown away again.
+fn work(pass: &Pass) -> Vec<String> {
+    let tokens = several(pass.tokens.into(), "token", "tokens");
+    let rate = |thing: &str| match pass.end {
+        PassEnd::Took { ns } => rate(1, ns).map(|rate| format!("{rate} {thing}")),
+        PassEnd::Running | PassEnd::BrokenOff => None,
+    };
+    if pass.kind == PassKind::Prompt {
+        return vec![
+            format!("reading the prompt, {tokens}"),
+            format!("{tokens} of a prompt"),
+        ];
+    }
+    if pass.tokens == 1 && pass.helpers == 0 {
+        return vec![rate("tokens/s").unwrap_or(tokens)];
+    }
+    let speed = rate("passes/s, ").unwrap_or_default();
+    if pass.helpers == 0 || pass.tokens < 2 {
+        return vec![format!("{speed}{tokens} each"), format!("{speed}{tokens}")];
+    }
+    let helpers = several(pass.helpers.into(), "helper pass", "helper passes");
+    vec![
+        format!("{speed}{tokens} each, some only proposed in {helpers}"),
+        format!("{speed}{tokens} each, some only proposed"),
+        format!("{tokens}, some only proposed"),
+    ]
+}
+
+/// `100 MiB, 93 MiB of it used`, `210 MiB in passes 121 and 122, all of it used`
+fn from_disk(pass: &Pass, disk: Option<FromDisk>) -> String {
+    let running = pass.end == PassEnd::Running;
+    let Some(disk) = disk else {
+        return if running {
+            "not known yet"
+        } else {
+            "not known"
+        }
+        .to_owned();
+    };
+    let read = disk.read_bytes;
+    let so_far = if running { " so far" } else { "" };
+    let mut text = format!("{}{so_far}{}", bytes(read), shared(pass));
+    if read > 0 && !running {
+        text.push_str(&match disk.used_bytes {
+            0 => ", none of it used".to_owned(),
+            used if used >= read => ", all of it used".to_owned(),
+            used => format!(", {} of it used", bytes(used)),
+        });
+    }
+    text
+}
+
+/// Names all passes that share these numbers.
+fn shared(pass: &Pass) -> String {
+    let mut passes: Vec<u64> = pass.disk_shared_with.iter().map(|pass| pass.0).collect();
+    passes.push(pass.no.0);
+    passes.sort_unstable();
+    passes.dedup();
+    let in_a_row = passes.windows(2).all(|two| two[1] - two[0] == 1);
+    match passes.as_slice() {
+        [_] => String::new(),
+        [first, _, .., last] if in_a_row && passes.len() > 2 => {
+            format!(" in passes {first} to {last}")
+        }
+        _ => {
+            let numbers: Vec<String> = passes.iter().map(u64::to_string).collect();
+            format!(" in passes {}", list(&numbers))
+        }
+    }
+}
+
+fn held(used: &WorkingSet, whole: u64) -> Vec<Line<'static>> {
+    let [full, short] = match used.used {
+        Amount::Exactly(_) => ["", ""],
+        Amount::AtLeast(_) => AT_LEAST,
+    };
+    match used.held_bytes {
+        None => vec![named("held:", "not known"), Line::default()],
+        Some(held) => vec![
+            named("held", &format!("{full}{}", words::part(held, whole))),
+            named("held", &format!("{short}{}", words::like(held, whole))),
+        ],
+    }
+}
+
+/// One character for each amount, in proportion to the largest. What is not known is a `?`.
+fn bars(amounts: &[Option<u64>]) -> String {
+    let largest = amounts.iter().flatten().max().copied().unwrap_or(0);
+    let bar = |amount: &Option<u64>| match amount {
+        None => '?',
+        Some(amount) => {
+            let step = (u128::from(*amount) * 8).div_ceil(u128::from(largest.max(1)));
+            let step = usize::try_from(step).unwrap_or(usize::MAX);
+            BARS.get(step).copied().unwrap_or('█')
+        }
+    };
+    amounts.iter().map(bar).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bars_are_in_proportion_and_the_smallest_amount_is_not_nothing() {
+        let read = [Some(0), Some(1), Some(400), Some(800), None];
+        assert_eq!(bars(&read), " ▁▄█?");
+        assert_eq!(bars(&[Some(0), Some(0)]), "  ");
+        assert_eq!(bars(&[Some(u64::MAX)]), "█");
+    }
+}

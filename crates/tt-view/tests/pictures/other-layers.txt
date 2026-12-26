@@ -1,0 +1,18 @@
+     n attn   s 0               64              128             192          255
+   0 █ ██████   ███
+   1 █ ██████   ███
+   2 █ ██████   ███
+   3 █ ██████ █ ▒▒▒- -▒▒ ---█-●------▒▒--●█-█------ ▒▒▒▒●▒-▒▒-▒---- -●------▒- -
+   4 █ ██████ █  --▒●-----▒--●-▒ █-- -- -█-----█-▒▒█ -▒--▒----▒▒-▒----    ▒-█▒▒-
+--------------------------------------------------------------------------------
+     a aaaa   a a               aa              aaa             aaa          aaa
+   . b bbbbbb   bbb
+   . b bbbbbb   bbb
+   . b bbbbbb   bbb
+   . b bbbbbb b bbbb bbb ccbbcdcccbbbbbbcdbcbbbcccb bbbbdbcbbbbbbcb cdccbcbcbc c
+   . b bbbbbb b  bbbdcbcccbbbdbb bbc bb bbccccbbbbbb cbccbbbccbbbbbbbc    bcbbbb
+--------------------------------------------------------------------------------
+a: faint
+b: LightBlue
+c: DarkGray
+d: LightYellow

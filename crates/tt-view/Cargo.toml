@@ -1,0 +1,19 @@
+[package]
+name = "tt-view"
+description = "Everything that a person reads: the map of a model and the words around it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tt-model.workspace = true
+tt-session.workspace = true
+ratatui.workspace = true
+signal-hook.workspace = true
+
+[dev-dependencies]
+tt-fixtures.workspace = true
