@@ -82,13 +82,19 @@ struct task_struct {
 	int pid;
 };
 
-/* KERNEL(7.0, 7.4): include/linux/mm_types.h struct folio, memdesc_flags_t. Before 6.18 "flags" is a plain number. */
+/* KERNEL(7.0, 7.4): include/linux/mm_types.h struct folio, memdesc_flags_t */
 typedef struct {
 	unsigned long f;
 } memdesc_flags_t;
 
 struct folio {
 	memdesc_flags_t flags;
+};
+
+/* KERNEL(6.12): include/linux/mm_types.h struct folio. The same field is a plain number there. For the loader a name ends before
+ * three underscores. */
+struct folio___with_a_number {
+	unsigned long flags;
 };
 
 #pragma clang attribute pop

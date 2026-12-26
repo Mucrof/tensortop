@@ -180,12 +180,27 @@ int find_file(struct tt_mapped *mapped)
 /* One node of the table, copied, and how many pages an entry in it stands for, as a power of two. Only one thread asks at a time. */
 static __u64 upper[64], lower[64], level;
 
-static __always_inline bool is_ready(__u64 entry)
-{
-	unsigned long flags = 0;
+/*
+ * What the last entry said that did not only repeat the one before: whether it was a unit, and whether its bytes had arrived. All
+ * bits are set for yes. These stand in memory because of the kernel's checker. It goes through a program, and every value that a
+ * register or a place on the stack can have is a case of its own. A loop then has so many cases that kernel 6.12 gives up after a
+ * million steps. About memory it assumes nothing.
+ */
+static volatile __u64 present, ready;
+static unsigned long flags;
 
-	bpf_core_read(&flags, sizeof(flags), &((struct folio *)entry)->flags);
-	return flags >> bpf_core_enum_value(enum pageflags, PG_uptodate) & 1;
+static __always_inline void look_at(__u64 entry)
+{
+	present = ready = 0;
+	if (!IS_UNIT(entry))
+		return;
+	present = ~0ULL;
+	if (bpf_core_field_exists(((struct folio *)0)->flags.f))
+		bpf_core_read(&flags, sizeof(flags), &((struct folio *)entry)->flags.f);
+	else
+		bpf_core_read(&flags, sizeof(flags), &((struct folio___with_a_number *)entry)->flags);
+	if (flags >> bpf_core_enum_value(enum pageflags, PG_uptodate) & 1)
+		ready = ~0ULL;
 }
 
 /* Down to the node that has one entry for each word of the block, or as far as the table goes. */
@@ -211,51 +226,54 @@ static __noinline __u64 go_down(struct address_space *file, __u64 index)
 	return entry;
 }
 
-/* The 64 pages of one word, from the node that holds one entry for each. */
-static __noinline int read_word(struct tt_table *table, __u32 word, __u64 node)
+/*
+ * The 64 pages of one word, from the node that holds one entry for each. This function and the next one are not static, so the
+ * kernel checks each of them once and by itself. A static one it checks anew for every case that its caller can be in.
+ */
+__noinline int read_word(struct tt_table *table, __u32 word, __u64 node)
 {
-	__u64 present = 0, ready = 0;
 	int i;
 
 	word &= TT_BLOCK_WORDS - 1;
-	if (bpf_core_read(lower, sizeof(lower), &NODE(node)->slots))
+	if (!table || bpf_core_read(lower, sizeof(lower), &NODE(node)->slots))
 		return 0;
+	look_at(0);
 	bpf_for(i, 0, 64) {
-		__u64 entry = lower[i & 63];
+		__u64 entry = lower[i & 63], page = 1ULL << (i & 63);
 
 		if (!IS_SAME_AS_BEFORE(entry)) {
-			present = IS_UNIT(entry);
-			ready = present && is_ready(entry);
-			table->first[word] |= present << (i & 63);
+			look_at(entry);
+			table->first[word] |= present & page;
 		}
-		table->present[word] |= present << (i & 63);
-		table->ready[word] |= ready << (i & 63);
+		table->present[word] |= present & page;
+		table->ready[word] |= ready & page;
 	}
 	return 0;
 }
 
 /* The words of a block, from the node that holds one entry for each. */
-static __noinline int read_words(struct tt_table *table, __u64 node)
+__noinline int read_words(struct tt_table *table, __u64 node)
 {
-	bool present = false, ready = false;
 	int i;
 
-	if (bpf_core_read(upper, sizeof(upper), &NODE(node)->slots))
+	if (!table || bpf_core_read(upper, sizeof(upper), &NODE(node)->slots))
 		return 0;
+	look_at(0);
 	bpf_for(i, 0, 64) {
 		__u64 entry = upper[i & 63];
 
 		if (IS_NODE(entry)) {
 			read_word(table, i, entry);
+			/* Only what is no node is ever repeated. */
+			look_at(0);
 			continue;
 		}
 		if (!IS_SAME_AS_BEFORE(entry)) {
-			present = IS_UNIT(entry);
-			ready = present && is_ready(entry);
-			table->first[i & 63] = present;
+			look_at(entry);
+			table->first[i & 63] = present & 1;
 		}
-		table->present[i & 63] = present ? ~0ULL : 0;
-		table->ready[i & 63] = ready ? ~0ULL : 0;
+		table->present[i & 63] = present;
+		table->ready[i & 63] = ready;
 	}
 	return 0;
 }
@@ -291,9 +309,10 @@ int read_table(struct tt_question *question)
 			read_word(table, 0, entry); /* a table of at most 64 pages */
 	} else if (IS_UNIT(entry) && block == 0) {
 		/* A table that holds nothing but the first page has no node. */
-		table->present[0] = 1;
-		table->first[0] = 1;
-		table->ready[0] = is_ready(entry);
+		look_at(entry);
+		table->present[0] = present & 1;
+		table->first[0] = present & 1;
+		table->ready[0] = ready & 1;
 	}
 	bpf_rcu_read_unlock();
 	return 0;
