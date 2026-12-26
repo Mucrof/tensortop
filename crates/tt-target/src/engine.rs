@@ -1,6 +1,10 @@
 //! Looks into a process, and understands the engine in it before anything is attached.
 
-use std::{fs::File, io, path::PathBuf};
+use std::{
+    fs::{self, File},
+    io,
+    path::PathBuf,
+};
 
 use tt_session::Start;
 
@@ -15,7 +19,7 @@ use crate::{
 };
 
 /// Computes a work list. Every pass goes through it.
-const COMPUTE: &str = "ggml_backend_sched_graph_compute_async";
+pub const COMPUTE: &str = "ggml_backend_sched_graph_compute_async";
 /// Resets a scheduler, before a new list is written.
 const RESET: &str = "ggml_backend_sched_reset";
 /// Looks up rows of a table, and the weights of the experts that a token uses. It lies in the
@@ -29,6 +33,15 @@ pub struct Places {
     pub reset: Place,
     /// None when the engine does not have the function.
     pub look_up: Option<Place>,
+}
+
+/// Whether we lack the right to read this memory. An ordinary user sees what their own processes have
+/// mapped, but on many systems not what stands there. The kernel looks at this right first, so any
+/// address will do.
+/// KERNEL(7.0, 7.4): mm/process_vm_access.c process_vm_rw_core
+fn is_closed(process: Process) -> bool {
+    let read = process.read::<1>(Address::NONE);
+    read.is_err_and(|why| why.kind() == io::ErrorKind::PermissionDenied)
 }
 
 /// An engine that is understood and can be followed.
@@ -60,7 +73,15 @@ impl Engine {
         let end = system::end_of(process.0).map_err(failed("waiting for its end"))?;
         let maps = process.mappings().map_err(failed("its memory"))?;
         if maps.is_empty() {
-            return Err(Error::FirstThreadEnded);
+            // The memory of a process goes with its first thread. The threads of the kernel have none
+            // either, nor does a process that has ended and still stands in the list.
+            // KERNEL(7.0, 7.4): fs/proc/base.c proc_mem_open
+            let threads = fs::read_dir(process.file("task")).map_or(0, Iterator::count);
+            return Err(if threads > 1 {
+                Error::FirstThreadEnded
+            } else {
+                Error::NoEngine
+            });
         }
         let images = images(process, &maps);
         let has = |image: &Image, name: &str| image.function(process, name).ok().flatten();
@@ -71,11 +92,18 @@ impl Engine {
             .filter_map(|i| Some((i, has(i, COMPUTE)?, has(i, RESET)?)));
         let engines: Vec<(&Image, Address, Address)> = engines.collect();
         let (library, compute, reset) = match engines.as_slice() {
+            [] if is_closed(process) => return Err(Error::NeedsRoot),
             [] => return Err(Error::NoEngine),
             [one] => *one,
             several => return Err(Error::SeveralEngines(several.len())),
         };
         let layout = ggml::compare(process, library).map_err(Error::UnknownLayout)?;
+        if let Some(mapping) = maps.at(compute) {
+            // Only root can follow the link to its file, and without that there is no probe.
+            // KERNEL(7.0, 7.4): fs/proc/base.c proc_map_files_get_link
+            let link = format!("map_files/{:x}-{:x}", mapping.start.0, mapping.end.0);
+            fs::metadata(process.file(&link)).map_err(failed("the link to its library"))?;
+        }
         let look_ups: Vec<Address> = images.iter().filter_map(|i| has(i, LOOK_UP)).collect();
         let place = |at| place::of_function(process, &maps, at).map_err(Error::NoPlace);
         let look_up = match look_ups.as_slice() {
@@ -146,5 +174,61 @@ impl Engine {
             )),
             sources: Vec::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{env, os::unix::process::parent_id, process::Command, thread, time::Duration};
+
+    use tt_fixtures::{Server, routed};
+
+    use super::*;
+
+    fn why_not(pid: u32) -> Option<Error> {
+        Engine::open(pid, &[]).err()
+    }
+
+    #[test]
+    fn a_process_that_has_ended_is_no_engine() {
+        // It stays in the list of processes until somebody asks how it has ended.
+        let mut ended = Command::new("true").spawn().unwrap();
+        let stat = format!("/proc/{}/stat", ended.id());
+        while !fs::read_to_string(&stat).unwrap().contains(") Z ") {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(why_not(ended.id()), Some(Error::NoEngine));
+        ended.wait().unwrap();
+    }
+
+    /// The process that has started the tests belongs to the same user, and is none of our own
+    /// children. Most systems let only root read the memory of such a process.
+    #[test]
+    fn a_process_that_only_root_can_read_may_be_an_engine() {
+        let is_root = fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .contains("Uid:\t0\t");
+        let rule = fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope");
+        let is_open = is_root || rule.map_or(true, |rule| rule.trim() == "0");
+        let expected = if is_open {
+            Error::NoEngine
+        } else {
+            Error::NeedsRoot
+        };
+        assert_eq!(why_not(parent_id()), Some(expected));
+    }
+
+    /// We may read the memory of a process that we have started ourselves, and still have no probe in
+    /// it. On some systems this holds for all processes of a user.
+    #[test]
+    #[ignore = "needs the engine"]
+    fn engine_that_can_be_read_is_not_followed_without_root() {
+        let place = env::temp_dir().join(format!("tensortop-{}", std::process::id()));
+        fs::create_dir(&place).unwrap();
+        let model = routed(&place, 1).unwrap();
+        let server = Server::start(&model.file, &[], &[]).unwrap();
+        assert_eq!(why_not(server.pid()), Some(Error::NeedsRoot));
+        drop(server);
+        fs::remove_dir_all(&place).unwrap();
     }
 }
