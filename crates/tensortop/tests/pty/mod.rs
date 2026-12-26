@@ -1,13 +1,15 @@
 //! A terminal for tests. The program `script` of util-linux makes a pseudo-terminal, and a shell in
 //! it runs one command. The standard library cannot make a terminal.
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use rustix::termios::{Winsize, tcsetwinsize};
 
 /// How long a test waits for something that has to happen. It takes a moment only, but other
 /// programs can keep the machine busy.
@@ -83,17 +85,19 @@ impl Terminal {
         self.keys.flush().unwrap();
     }
 
+    /// Sets the size and nothing else. The program `stty` also sets the modes of the terminal. For that
+    /// it waits as long as a write of the command does, and when it is killed meanwhile, the kernel does
+    /// not let it end.
+    /// KERNEL(7.0, 7.4): drivers/tty/tty_ioctl.c set_termios
     pub fn resize(&self, columns: u16, rows: u16) {
-        assert!(self.resizing(columns, rows).wait().unwrap().success());
-    }
-
-    /// Changes the size, and then sets the modes of the terminal to what they are. That can wait: as
-    /// long as a write of the command waits for somebody who reads.
-    fn resizing(&self, columns: u16, rows: u16) -> Child {
-        let size = ["rows", &rows.to_string(), "cols", &columns.to_string()];
-        let mut stty = Command::new("stty");
-        stty.args(["-F", &self.told("name")]).args(size);
-        stty.spawn().unwrap()
+        let size = Winsize {
+            ws_row: rows,
+            ws_col: columns,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let terminal = File::open(self.told("name")).unwrap();
+        tcsetwinsize(terminal, size).unwrap();
     }
 
     /// The number of the command's process.
@@ -116,15 +120,12 @@ impl Terminal {
         let start = Instant::now();
         for columns in 100.. {
             let before = self.written_bytes();
-            let mut resizing = self.resizing(columns, 40);
+            self.resize(columns, 40);
             // A picture takes much less than this second.
             let second = Instant::now() + Duration::from_secs(1);
             while self.written_bytes() == before && Instant::now() < second {
                 thread::sleep(Duration::from_millis(1));
             }
-            // Later it would put back the modes that the command has changed in the meantime.
-            let _ = resizing.kill();
-            let _ = resizing.wait();
             if self.written_bytes() == before {
                 return;
             }

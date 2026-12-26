@@ -20,3 +20,4 @@ signal-hook.workspace = true
 
 [dev-dependencies]
 tt-fixtures.workspace = true
+rustix.workspace = true
