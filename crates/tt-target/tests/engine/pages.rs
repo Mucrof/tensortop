@@ -82,6 +82,19 @@ fn read_bytes(pid: u32) -> u64 {
     line.unwrap().parse().unwrap()
 }
 
+/// Every page is thrown out, and then the engine answers. Returns what it read from any disk for
+/// this answer.
+fn read_for_an_answer(server: &Server, file: &Path, tokens: &[u32], written: usize) -> u64 {
+    // What it does for the first time can need parts of its own code that were never read before.
+    for _ in 0..2 {
+        assert!(server.complete(tokens, written).unwrap());
+    }
+    throw_out(server.pid(), file);
+    let before = read_bytes(server.pid());
+    assert!(server.complete(tokens, written).unwrap());
+    read_bytes(server.pid()) - before
+}
+
 /// All that the observations of the work say about the disk, counted in bytes of pages.
 fn told_as_read(seen: &Seen) -> u64 {
     let of_one = |o: &Observation| match o {
@@ -147,10 +160,7 @@ fn root_what_a_pass_reads_from_the_disk_is_known() {
     let server = Server::start(&made.file, &["--no-repack"], &[]).unwrap();
     let mut read = 0;
     let mut seen = follow(&server, vec![engine(&server)], || {
-        throw_out(server.pid(), &made.file);
-        read = read_bytes(server.pid());
-        assert!(server.complete(&[TOKEN], 1).unwrap());
-        read = read_bytes(server.pid()) - read;
+        read = read_for_an_answer(&server, &made.file, &[TOKEN], 1);
     });
     let seen = seen.remove(0);
     let lost = seen
@@ -197,10 +207,7 @@ fn root_a_copy_is_in_ram_while_the_file_is_not() {
     let server = Server::start(&made.file, &[], &[]).unwrap();
     let mut read = 0;
     let mut seen = follow(&server, vec![engine(&server)], || {
-        throw_out(server.pid(), &made.file);
-        read = read_bytes(server.pid());
-        assert!(server.complete(&[1, 2, 3], 20).unwrap());
-        read = read_bytes(server.pid()) - read;
+        read = read_for_an_answer(&server, &made.file, &[1, 2, 3], 20);
     });
     let seen = seen.remove(0);
     assert_eq!(told_as_read(&seen), read);
