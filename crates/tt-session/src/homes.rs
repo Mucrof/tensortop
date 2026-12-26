@@ -89,17 +89,8 @@ impl Loaded {
 
     /// How many of these bytes of a tensor lie in listed pages that are in RAM.
     fn listed_in_ram(&self, tensor: &OfTensor, line: Line, (start, end): (u64, u64)) -> u64 {
-        let page_bytes = self.places.page_bytes;
-        let (first, last) = self.places.touched(tensor.place, start, end);
-        let (start, end) = (tensor.place.start + start, tensor.place.start + end);
-        let mut bytes = 0;
-        self.ram.each(line, first, last, |run, in_ram| {
-            if in_ram {
-                let from = (u64::from(run.first) * page_bytes).max(start);
-                bytes += (u64::from(run.end) * page_bytes).min(end) - from;
-            }
-        });
-        bytes
+        let from = tensor.place.start;
+        self.ram.bytes_in_ram(line, from + start, from + end)
     }
 
     /// None when nobody has looked at the copy.

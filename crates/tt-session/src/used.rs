@@ -2,7 +2,7 @@
 
 use crate::list::{EXPERTS, List, ROWS, WHOLE, at};
 use crate::loaded::Loaded;
-use crate::passes::{End, Record, Together};
+use crate::passes::{End, Of, Record, Together};
 use crate::past::Line;
 use crate::places::{Asked, OfTensor, all_ones, seen_bytes, seen_parts};
 use crate::ram::pages_in;
@@ -67,43 +67,51 @@ impl Loaded {
         }
     }
 
+    /// Whether some passes together may have used any of the tensors that one of their lists reads.
+    fn may_have_used<'a>(&'a self, passes: &Together, tensors: &mut OneOfEach<'a>) -> bool {
+        passes.lists.iter().any(|no| {
+            tensors.of_list(self, *no).iter().any(|tensor| {
+                let ways = self.lists.get(*no).map_or(0, |list| list.ways(tensor.no));
+                let seen = self.places.of_set(tensor.place, &passes.seen);
+                ways & (WHOLE | ROWS) != 0 || passes.is_unsure || seen_bytes(tensor, seen) > 0
+            })
+        })
+    }
+
     pub(crate) fn uses(&self, run: &[u64], asked: &Asked) -> Uses {
         let mut uses = Uses::default();
-        for pass in self.records(run) {
-            let (mut is_used, mut is_unknown) = (false, false);
-            for tensor in asked.tensors(&self.places) {
-                let (sure, doubt) = self.used_of(pass, &tensor);
-                is_used |= sure > 0;
+        let Some(passes) = self.passes() else {
+            return uses;
+        };
+        let mut tensors = OneOfEach::new(asked);
+        passes.each(run, |of| {
+            let pass = match of {
+                Of::Several(passes) => return self.may_have_used(passes, &mut tensors),
+                Of::One(pass) => pass,
+            };
+            let mut is_unknown = false;
+            let is_used = tensors.of_list(self, pass.list).iter().any(|tensor| {
+                let (sure, doubt) = self.used_of(pass, tensor);
                 is_unknown |= doubt.is_some();
-            }
+                sure > 0
+            });
             uses.used += u32::from(is_used);
             uses.unknown += u32::from(is_unknown && !is_used);
-        }
+            is_used
+        });
         uses
     }
 
     /// The latest kept pass, up to this one, that surely used something of what is asked for.
     pub(crate) fn last_use(&self, up_to: u64, asked: &Asked) -> Option<PassNo> {
-        let may_have = |together: &Together| {
-            asked.tensors(&self.places).any(|tensor| {
-                let mut ways = together
-                    .lists
-                    .iter()
-                    .filter_map(|list| self.lists.get(*list));
-                let ways = ways
-                    .by_ref()
-                    .fold(0, |ways, list| ways | list.ways(tensor.no));
-                let seen = self.places.of_set(tensor.place, &together.seen);
-                ways & (WHOLE | ROWS) != 0
-                    || (ways & EXPERTS != 0
-                        && (together.is_unsure || seen_bytes(&tensor, seen) > 0))
-            })
-        };
-        let has = |pass: &Record| {
-            let mut tensors = asked.tensors(&self.places);
-            tensors.any(|tensor| self.used_of(pass, &tensor).0 > 0)
-        };
-        let last = self.passes()?.latest(up_to, may_have, has)?;
+        let mut tensors = OneOfEach::new(asked);
+        let last = self.passes()?.latest(up_to, |of| match of {
+            Of::Several(passes) => self.may_have_used(passes, &mut tensors),
+            Of::One(pass) => {
+                let mut tensors = tensors.of_list(self, pass.list).iter();
+                tensors.any(|tensor| self.used_of(pass, tensor).0 > 0)
+            }
+        })?;
         Some(PassNo(last + 1))
     }
 
@@ -204,7 +212,7 @@ impl Loaded {
                     .unseen
                     .resize(self.places.sets.len(), Unseen::default());
                 let unseen = &mut share.unseen[no];
-                unseen.least = unseen.least.max(per_token);
+                unseen.least = per_token;
                 unseen.more = unseen.more.saturating_add(more);
             }
         }
@@ -261,6 +269,38 @@ impl Loaded {
             let page = |page: u64| u32::try_from(u64::from(first) + page).unwrap_or(last);
             held.push((page(start), page(end).min(last)));
         });
+    }
+}
+
+/// The tensors of a question that a list reads. An expert has slices in several tensors, and where
+/// all of them are read alike, the first one answers for all. Passes that follow each other nearly
+/// always have the same list.
+struct OneOfEach<'a> {
+    asked: &'a Asked,
+    list: Option<usize>,
+    tensors: Vec<OfTensor<'a>>,
+}
+
+impl<'a> OneOfEach<'a> {
+    fn new(asked: &'a Asked) -> OneOfEach<'a> {
+        OneOfEach {
+            asked,
+            list: None,
+            tensors: Vec::new(),
+        }
+    }
+
+    fn of_list(&mut self, model: &'a Loaded, no: usize) -> &[OfTensor<'a>] {
+        if self.list.replace(no) != Some(no) {
+            let list = model.lists.get(no);
+            let ways = |tensor: &OfTensor| list.map_or(0, |list| list.ways(tensor.no));
+            let read = self.asked.tensors(&model.places);
+            self.tensors.clear();
+            self.tensors.extend(read.filter(|tensor| ways(tensor) != 0));
+            self.tensors
+                .dedup_by(|next, last| next.has_experts_of(last) && ways(next) == ways(last));
+        }
+        &self.tensors
     }
 }
 
@@ -342,11 +382,7 @@ impl ReadBy {
         } else {
             seen
         };
-        let experts = tensor
-            .place
-            .size_bytes
-            .checked_div(tensor.place.slice_bytes);
-        let at_most = (seen + self.unseen.more).min(experts.unwrap_or(0));
+        let at_most = (seen + self.unseen.more).min(tensor.place.experts);
         self.has_open || at_most > surely || (self.rows > 0 && !tensor.is_whole())
     }
 }

@@ -1,6 +1,6 @@
-//! The passes of one scheduler. They stand in groups of 64, and each group knows what its passes
-//! used together. So a search for the last use of something that was not used for a long time looks
-//! at few of them.
+//! The passes of one scheduler. They stand in small groups, and each group knows what its passes used
+//! together. So a search for the last use of something that was not used for a long time looks at few
+//! of them.
 
 use std::cmp::Ordering;
 use std::collections::VecDeque;
@@ -10,9 +10,10 @@ use crate::numbers::count;
 use crate::past::Line;
 use crate::{CallNo, Pass, PassEnd, PassNo, Reason};
 
-const GROUP: u64 = 64;
-/// So many passes stand in 64 groups.
-const LARGE_GROUP: u64 = GROUP * GROUP;
+/// So many passes stand in a group.
+const GROUP: u64 = 16;
+/// Many groups together know it once more.
+const LARGE_GROUP: u64 = 64 * GROUP;
 
 /// A pass and what it takes to answer questions about it.
 #[derive(Debug)]
@@ -91,11 +92,25 @@ impl Together {
         }
         self.is_unsure |= !end.unsure.is_empty();
     }
+
+    fn bytes(&self) -> usize {
+        size_of::<Together>()
+            + self.lists.capacity() * size_of::<usize>()
+            + self.seen.capacity() * size_of::<u64>()
+    }
+}
+
+/// One pass, or several together.
+pub(crate) enum Of<'a> {
+    One(&'a Record),
+    Several(&'a Together),
 }
 
 #[derive(Debug)]
 struct Group {
     records: Vec<Record>,
+    /// So many of them have ended.
+    ended: usize,
     together: Together,
 }
 
@@ -138,8 +153,8 @@ impl Passes {
 
     /// Also finds a pass that cannot be asked for any more, as long as a period names it.
     pub(crate) fn get(&self, no: u64) -> Option<&Record> {
-        let group = (no / GROUP).checked_sub(self.stored / GROUP)?;
-        self.groups.get(at(group))?.records.get(at(no % GROUP))
+        let (_, group) = self.group_of(no)?;
+        group.records.get(at(no % GROUP))
     }
 
     fn get_mut(&mut self, no: u64) -> Option<&mut Record> {
@@ -176,10 +191,13 @@ impl Passes {
         self.bytes += record.bytes();
         if self.end.is_multiple_of(LARGE_GROUP) {
             self.large.push_back(Together::default());
+            self.bytes += size_of::<Together>();
         }
         if self.end.is_multiple_of(GROUP) {
+            self.bytes += size_of::<Together>();
             self.groups.push_back(Group {
                 records: Vec::with_capacity(at(GROUP)),
+                ended: 0,
                 together: Together::default(),
             });
         }
@@ -206,11 +224,18 @@ impl Passes {
         };
         let group = (no / GROUP).checked_sub(self.stored / GROUP);
         let large = (no / LARGE_GROUP).checked_sub(self.stored / LARGE_GROUP);
+        let bytes = &mut self.bytes;
+        let mut add = |together: &mut Together| {
+            let before = together.bytes();
+            together.add(list, &end);
+            *bytes += together.bytes() - before;
+        };
         if let Some(group) = group.and_then(|group| self.groups.get_mut(at(group))) {
-            group.together.add(list, &end);
+            add(&mut group.together);
+            group.ended += 1;
         }
         if let Some(large) = large.and_then(|large| self.large.get_mut(at(large))) {
-            large.add(list, &end);
+            add(large);
         }
         self.change(no, |record| {
             record.pass.end = PassEnd::Took { ns: took_ns };
@@ -227,36 +252,55 @@ impl Passes {
         }
     }
 
-    /// The latest pass up to this one that has something. A group is passed over when all of its
-    /// passes together cannot have it.
-    pub(crate) fn latest(
-        &self,
-        up_to: u64,
-        may_have: impl Fn(&Together) -> bool,
-        has: impl Fn(&Record) -> bool,
-    ) -> Option<u64> {
+    /// The latest pass up to this one of which `is_it` is true. It is asked about groups as well,
+    /// and none of the passes of one is looked at when it says no.
+    pub(crate) fn latest(&self, up_to: u64, mut is_it: impl FnMut(Of) -> bool) -> Option<u64> {
         let mut end = up_to.saturating_add(1).min(self.end);
         while end > self.kept {
             let large = (end - 1) / LARGE_GROUP;
             let passes = self.large.get(at(large - self.stored / LARGE_GROUP))?;
-            if !may_have(passes) {
+            if !is_it(Of::Several(passes)) {
                 end = large * LARGE_GROUP;
                 continue;
             }
-            let group = (end - 1) / GROUP;
-            let passes = self.groups.get(at(group - self.stored / GROUP))?;
-            let first = (group * GROUP).max(self.kept);
-            if may_have(&passes.together) {
-                let records = passes
+            let (no, group) = self.group_of(end - 1)?;
+            let first = (no * GROUP).max(self.kept);
+            if is_it(Of::Several(&group.together)) {
+                let records = group
                     .records
                     .get(at(first % GROUP)..=at((end - 1) % GROUP))?;
-                if let Some(found) = records.iter().rposition(&has) {
+                if let Some(found) = records.iter().rposition(|pass| is_it(Of::One(pass))) {
                     return Some(first + count(found));
                 }
             }
             end = first;
         }
         None
+    }
+
+    /// Tells these passes, which stand in ascending order. Before those of a group come, `tell` is
+    /// asked whether it wants them. When some of them have not ended, it gets them in any case.
+    pub(crate) fn each(&self, run: &[u64], mut tell: impl FnMut(Of) -> bool) {
+        for run in run.chunk_by(|one, other| one / GROUP == other / GROUP) {
+            let Some((_, group)) = run.first().and_then(|no| self.group_of(*no)) else {
+                continue;
+            };
+            if group.ended == group.records.len() && !tell(Of::Several(&group.together)) {
+                continue;
+            }
+            for no in run {
+                if let Some(pass) = group.records.get(at(no % GROUP)) {
+                    tell(Of::One(pass));
+                }
+            }
+        }
+    }
+
+    /// The group in which a pass stands, and its number.
+    fn group_of(&self, no: u64) -> Option<(u64, &Group)> {
+        let group = no / GROUP;
+        let stored = group.checked_sub(self.stored / GROUP)?;
+        Some((group, self.groups.get(at(stored))?))
     }
 
     /// The oldest pass cannot be asked for any more.
@@ -280,12 +324,17 @@ impl Passes {
             self.bytes = self.bytes.saturating_sub(bytes);
             self.forgotten = Some(call);
             self.stored += 1;
+            let mut gone = 0;
             if self.stored.is_multiple_of(GROUP) {
-                self.groups.pop_front();
+                gone += self
+                    .groups
+                    .pop_front()
+                    .map_or(0, |group| group.together.bytes());
             }
             if self.stored.is_multiple_of(LARGE_GROUP) {
-                self.large.pop_front();
+                gone += self.large.pop_front().map_or(0, |large| large.bytes());
             }
+            self.bytes = self.bytes.saturating_sub(gone);
         }
     }
 
@@ -293,7 +342,10 @@ impl Passes {
     #[cfg(test)]
     pub(crate) fn counted(&self) -> usize {
         let stored = (self.stored..self.end).filter_map(|no| self.get(no));
-        stored.map(Record::bytes).sum()
+        let records: usize = stored.map(Record::bytes).sum();
+        let groups = self.groups.iter().map(|group| &group.together);
+        let together: usize = groups.chain(&self.large).map(Together::bytes).sum();
+        records + together
     }
 }
 
@@ -349,24 +401,23 @@ mod tests {
             };
             passes.has_ended(no, end, 1, None);
         }
-        let forget = |passes: &mut Passes, first: u64| {
+        for first in [0, 1, 15, 16, 773, 1_023, 1_024, 5_000] {
             while passes.kept().start < first {
                 passes.forget_oldest();
             }
-            passes.free(0);
-        };
-        for first in [0, 1, 63, 64, 700, 4_095, 4_096, 5_000] {
-            forget(&mut passes, first);
+            // Pass 771 used something that 773 did not. It is still there, but not found any more.
+            if first != 773 {
+                passes.free(0);
+            }
             assert_eq!(passes.first().map(|pass| pass.line), Some(first));
             assert_eq!(passes.bytes(), passes.counted());
-            for up_to in [first, 5_001, 5_120, 8_191, 8_192, 20_000] {
+            for up_to in [first, 5_001, 5_119, 5_120, 8_207, 20_000] {
                 for thing in (0..64).step_by(3) {
                     let is_used = |seen: &[u64]| seen.iter().any(|bits| bits >> thing & 1 == 1);
-                    let found = passes.latest(
-                        up_to,
-                        |together| is_used(&together.seen),
-                        |pass| pass.end.as_ref().is_some_and(|end| is_used(&end.seen)),
-                    );
+                    let found = passes.latest(up_to, |of| match of {
+                        Of::Several(passes) => is_used(&passes.seen),
+                        Of::One(pass) => pass.end.as_ref().is_some_and(|end| is_used(&end.seen)),
+                    });
                     let all = first..=up_to.min(8_999);
                     let wanted = all.rev().find(|no| used[at(*no)] >> thing & 1 == 1);
                     assert_eq!(found, wanted, "thing {thing} from {first} to {up_to}");

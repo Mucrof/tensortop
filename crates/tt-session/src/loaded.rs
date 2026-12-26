@@ -119,7 +119,7 @@ impl Stream {
 impl Loaded {
     pub(crate) fn new(model: Model, places: Places, line: Line, at: Time, begun: u64) -> Loaded {
         Loaded {
-            ram: Ram::new(places.pages()),
+            ram: Ram::new(places.pages(), places.page_bytes),
             tensors: places.tensors.iter().map(|_| Known::default()).collect(),
             model,
             places,

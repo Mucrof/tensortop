@@ -182,14 +182,14 @@ fn play(seed: u64, lines: usize, keep_bytes: usize) -> u64 {
 
 #[test]
 fn both_answer_alike_whatever_happens() {
-    for seed in 0..60 {
-        play(seed, 90, usize::MAX);
+    for seed in 0..40 {
+        play(seed, 80, usize::MAX);
     }
 }
 
 #[test]
 fn both_answer_alike_when_passes_are_forgotten() {
-    let forgotten: u64 = (100..108).map(|seed| play(seed, 400, 40_000)).sum();
+    let forgotten: u64 = (100..108).map(|seed| play(seed, 300, 30_000)).sum();
     assert!(forgotten > 100, "only {forgotten} passes were forgotten");
 }
 

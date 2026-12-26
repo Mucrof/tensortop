@@ -6,8 +6,9 @@
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
-use tt_session::Observation;
+use tt_model::{Piece, SetNo};
 use tt_session::recording::{ReadError, Reader, Writer, from_line, to_line};
+use tt_session::{Observation, PassNo, Session};
 
 /// The observations of every recording that was made by hand.
 fn recordings() -> Vec<(String, Vec<Observation>)> {
@@ -76,6 +77,106 @@ fn a_file_that_was_cut_off_is_read_up_to_the_last_flush() {
         assert_eq!(read, observations[..read.len()], "cut at {cut}");
         assert_eq!(reader.cut_off(), cut < bytes.len(), "cut at {cut}");
     }
+}
+
+/// The line with a mistake in one place. It is most often a number, because then the line still has
+/// its form and the mistake gets further.
+fn damaged(line: &str, next: &mut impl FnMut(usize) -> usize) -> String {
+    let is_digit = |at: &usize| line.as_bytes()[*at].is_ascii_digit();
+    let is_first = |at: &usize| is_digit(at) && (*at == 0 || !is_digit(&(at - 1)));
+    let numbers: Vec<usize> = (0..line.len()).filter(is_first).collect();
+    if !numbers.is_empty() && next(4) > 0 {
+        let start = numbers[next(numbers.len())];
+        let end = (start..line.len()).find(|at| !is_digit(at));
+        let powers = [0, 1, 8, 16, 31, 32, 40, 53, 60, 63];
+        let number = (1u64 << powers[next(powers.len())]) - u64::from(next(2) == 0);
+        return format!(
+            "{}{number}{}",
+            &line[..start],
+            &line[end.unwrap_or(line.len())..]
+        );
+    }
+    let mut bytes = line.as_bytes().to_vec();
+    let at = next(bytes.len());
+    match next(3) {
+        0 => bytes[at] = b' ' + u8::try_from(next(95)).unwrap(),
+        1 => _ = bytes.remove(at),
+        _ => bytes.truncate(at),
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Asks for everything, now and after two passes.
+fn ask(session: &Session) {
+    session.engine();
+    for no in session.models() {
+        let model = session.model(no).unwrap();
+        let mut pieces: Vec<Piece> = model.tensors().map(|(no, _)| Piece::Tensor(no)).collect();
+        for (set, of) in (0..).zip(model.expert_sets()) {
+            pieces.extend((0..of.experts.min(4)).map(|expert| Piece::Expert {
+                set: SetNo(set),
+                expert,
+            }));
+        }
+        let kept: Vec<PassNo> = session.passes(no).map(|pass| pass.no).collect();
+        let some = [kept.first(), kept.get(kept.len() / 2)];
+        let after = some
+            .into_iter()
+            .flatten()
+            .map(|pass| session.after(no, *pass));
+        for after in after.chain([session.now(no)]).flatten() {
+            after.facts(&pieces);
+            after.read_afterwards(&pieces);
+            for piece in &pieces {
+                after.facts(&[*piece]);
+            }
+            for run in [after.window(64), after.prompt()] {
+                run.uses(&pieces);
+                run.working_set(&pieces);
+            }
+        }
+    }
+}
+
+/// Every line of every recording comes twice, first with a mistake. None may stop the program or
+/// make it take memory for something that is not there.
+#[test]
+fn a_damaged_recording_does_no_harm() {
+    let mut number = 1u64;
+    let mut next = |most: usize| {
+        number = number
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(number >> 33).unwrap() % most
+    };
+    let (mut lines, mut read, mut taken) = (0, 0, 0);
+    for recording in tt_fixtures::recordings() {
+        for _ in 0..6 {
+            let mut session = Session::new(1 << 20);
+            for line in recording.text.lines() {
+                lines += 1;
+                if let Ok(Some(observation)) = from_line(&damaged(line, &mut next)) {
+                    read += 1;
+                    if session.observe(observation).is_ok() {
+                        taken += 1;
+                        if next(8) == 0 {
+                            ask(&session);
+                        }
+                    }
+                }
+                if let Ok(Some(observation)) = from_line(line) {
+                    // It does not have to fit any more.
+                    _ = session.observe(observation);
+                }
+            }
+            ask(&session);
+        }
+    }
+    // Otherwise the mistakes would be of the wrong kind.
+    assert!(
+        read * 2 > lines && taken * 10 > lines,
+        "{lines} {read} {taken}"
+    );
 }
 
 #[test]

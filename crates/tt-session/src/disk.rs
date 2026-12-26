@@ -1,5 +1,6 @@
 //! What came from the disk, and what left RAM.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::list::{EXPERTS, List, ROWS, WHOLE, at};
@@ -7,7 +8,7 @@ use crate::loaded::Loaded;
 use crate::passes::{End, Record};
 use crate::periods::{PassOf, Period};
 use crate::places::{Asked, OfTensor, seen_bytes, seen_parts};
-use crate::ram::bytes_in;
+use crate::ram::Listed;
 use crate::used::{row_bytes, rows_of};
 use crate::{FromDisk, Home, Time};
 
@@ -19,15 +20,21 @@ impl Loaded {
     /// What some passes read. A period that several of them share counts once. None when a period of
     /// one of them is not known.
     pub(crate) fn disk(&self, run: &[u64], asked: &Asked) -> Option<FromDisk> {
-        let mut periods: BTreeMap<u64, &Period> = BTreeMap::new();
-        for no in run {
+        let own = |no: u64| {
             let pass = PassOf {
                 stream: self.main,
-                no: *no,
+                no,
             };
-            let (first, last) = self.passes()?.get(*no)?.periods?;
+            let (first, last) = self.passes()?.get(no)?.periods?;
             let own = self.periods.between(first, last)?;
-            periods.extend(own.filter(|(_, period)| period.passes.contains(&pass)));
+            Some(own.filter(move |(_, period)| period.passes.contains(&pass)))
+        };
+        if let [pass] = run {
+            return self.moved(own(*pass)?.map(|(_, period)| period), asked);
+        }
+        let mut periods: BTreeMap<u64, &Period> = BTreeMap::new();
+        for pass in run {
+            periods.extend(own(*pass)?);
         }
         self.moved(periods.into_values(), asked)
     }
@@ -67,10 +74,15 @@ impl Loaded {
         let mut rows = Rows::new();
         for period in periods.filter(|period| !period.is_quiet()) {
             let mut has_moved = false;
+            let mut all_read = Listed::new(&period.read, self.places.page_bytes);
+            let mut all_gone = Listed::new(&period.gone, self.places.page_bytes);
             for tensor in asked.tensors(&self.places) {
-                let whole = || tensor.parts.iter().map(|part| (part.start, part.end));
-                let mut read = self.listed(&period.read, &tensor, whole());
-                let mut gone = self.listed(&period.gone, &tensor, whole());
+                let from = tensor.place.start;
+                let (mut read, mut gone) = (0, 0);
+                for part in tensor.parts {
+                    read += all_read.bytes(from + part.start, from + part.end);
+                    gone += all_gone.bytes(from + part.start, from + part.end);
+                }
                 let table = period
                     .tables
                     .binary_search_by_key(&tensor.no, |table| table.tensor);
@@ -83,7 +95,7 @@ impl Loaded {
                 }
                 has_moved |= read > 0 || gone > 0;
                 let used = if read > 0 {
-                    self.used_of_read(period, &tensor, read, &mut rows)
+                    self.used_of_read(period, &tensor, read, &mut all_read, &mut rows)
                 } else {
                     0
                 };
@@ -96,25 +108,18 @@ impl Loaded {
         Some(sum)
     }
 
-    /// How many bytes of a tensor lie in some pages of a period.
-    fn listed(
-        &self,
-        pages: &[(u32, u32)],
-        tensor: &OfTensor,
-        parts: impl Iterator<Item = (u64, u64)>,
-    ) -> u64 {
-        if pages.is_empty() {
-            return 0;
-        }
-        let start = tensor.place.start;
-        let bytes = |(from, to)| bytes_in(pages, self.places.page_bytes, start + from, start + to);
-        parts.map(bytes).sum()
-    }
-
     /// How many of the bytes that were read any pass of the period used. Nobody knows for which of
     /// them a page was read.
-    fn used_of_read(&self, period: &Period, tensor: &OfTensor, read: u64, rows: &mut Rows) -> u64 {
-        let mut seen: Vec<u64> = Vec::new();
+    fn used_of_read(
+        &self,
+        period: &Period,
+        tensor: &OfTensor,
+        read: u64,
+        all_read: &mut Listed,
+        rows: &mut Rows,
+    ) -> u64 {
+        // Nearly always there is one pass.
+        let mut seen: Cow<[u64]> = Cow::Borrowed(&[]);
         for (_, list, end) in self.ended_in(period) {
             let ways = list.ways(tensor.no) & at(Home::File);
             if ways & WHOLE != 0 {
@@ -122,8 +127,11 @@ impl Loaded {
             }
             if ways & EXPERTS != 0 {
                 let of_pass = self.places.of_set(tensor.place, &end.seen);
-                seen.resize(of_pass.len(), 0);
-                for (all, seen) in seen.iter_mut().zip(of_pass) {
+                if seen.is_empty() {
+                    seen = Cow::Borrowed(of_pass);
+                    continue;
+                }
+                for (all, seen) in seen.to_mut().iter_mut().zip(of_pass) {
                     *all |= seen;
                 }
             }
@@ -132,8 +140,8 @@ impl Loaded {
             return read;
         }
         let mut used = 0;
-        seen_parts(tensor, &seen, |from, to| {
-            used += self.listed(&period.read, tensor, std::iter::once((from, to)));
+        seen_parts(tensor, &seen, |start, end| {
+            used += all_read.bytes(tensor.place.start + start, tensor.place.start + end);
         });
         if !tensor.is_whole() {
             return used;
