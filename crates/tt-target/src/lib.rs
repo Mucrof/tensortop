@@ -1,0 +1,24 @@
+//! Everything that is learned from a running engine: which passes it computes, which tensors and
+//! experts they use, and where these are.
+//!
+//! This is the only crate that interprets the memory of an engine. It hands over observations.
+
+mod about;
+mod calls;
+mod engine;
+mod error;
+mod files;
+mod find;
+mod follow;
+mod ggml;
+mod image;
+mod list;
+mod memory;
+mod place;
+mod story;
+mod system;
+
+pub use engine::Engine;
+pub use error::Error;
+pub use find::{Found, find};
+pub use follow::Stop;

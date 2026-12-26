@@ -1,0 +1,19 @@
+[package]
+name = "tt-target"
+description = "What is learned from a running engine: its passes, the tensors and experts they use, and where these are"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+libc.workspace = true
+tt-model.workspace = true
+tt-probe.workspace = true
+tt-session.workspace = true
+
+[dev-dependencies]
+tt-fixtures.workspace = true

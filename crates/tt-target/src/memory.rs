@@ -1,0 +1,208 @@
+//! The memory of the engine: what is mapped where, and reading it.
+
+use std::{fs, io, path::PathBuf};
+
+use crate::system;
+
+/// An address in the engine.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Address(pub u64);
+
+impl Address {
+    pub const NONE: Address = Address(0);
+
+    /// Such an address may come from memory that is being written, so it can be anything.
+    pub fn plus(self, bytes: u64) -> Address {
+        Address(self.0.wrapping_add(bytes))
+    }
+
+    pub fn is_none(self) -> bool {
+        self == Address::NONE
+    }
+}
+
+impl std::fmt::Debug for Address {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#x}", self.0)
+    }
+}
+
+impl std::fmt::Display for Address {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#x}", self.0)
+    }
+}
+
+/// A file as the list of mappings names it: the device and the number of the file on it. `stat`
+/// can name another device for the same file.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct FileId {
+    pub device: String,
+    pub inode: u64,
+}
+
+/// One line of `/proc/PID/maps`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Mapping {
+    pub start: Address,
+    pub end: Address,
+    pub executable: bool,
+    /// Where in the file it begins.
+    pub offset_bytes: u64,
+    /// None for ordinary memory.
+    pub file: Option<FileId>,
+    pub path: String,
+}
+
+impl Mapping {
+    pub fn holds(&self, address: Address) -> bool {
+        (self.start..self.end).contains(&address)
+    }
+
+    /// The place in the file that lies at this address.
+    pub fn in_file(&self, address: Address) -> u64 {
+        address
+            .0
+            .wrapping_sub(self.start.0)
+            .wrapping_add(self.offset_bytes)
+    }
+}
+
+/// All mappings of a process, in ascending order.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub struct Mappings(Vec<Mapping>);
+
+impl Mappings {
+    pub fn parse(text: &str) -> Mappings {
+        let hex = |text: &str| u64::from_str_radix(text, 16).ok();
+        let line = |line: &str| {
+            // The path is the rest of the line and can hold spaces.
+            let mut parts = line.splitn(6, ' ');
+            let (start, end) = parts.next()?.split_once('-')?;
+            let (rights, offset) = (parts.next()?, parts.next()?);
+            let (device, inode) = (parts.next()?.to_string(), parts.next()?.parse().ok()?);
+            Some(Mapping {
+                start: Address(hex(start)?),
+                end: Address(hex(end)?),
+                executable: rights.contains('x'),
+                offset_bytes: hex(offset)?,
+                file: (inode != 0).then_some(FileId { device, inode }),
+                path: parts.next().unwrap_or("").trim_start().to_string(),
+            })
+        };
+        Mappings(text.lines().filter_map(line).collect())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Mapping> {
+        self.0.iter()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn at(&self, address: Address) -> Option<&Mapping> {
+        let after = self.0.partition_point(|m| m.start <= address);
+        self.0[..after].last().filter(|m| m.holds(address))
+    }
+
+    /// The mappings that begin at this one, up to the end.
+    pub fn from(&self, index: usize) -> &[Mapping] {
+        self.0.get(index..).unwrap_or_default()
+    }
+}
+
+/// A process, by its number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Process(pub i32);
+
+/// A piece of its memory: where it begins, and how many bytes it has.
+pub type Piece = (Address, usize);
+
+impl Process {
+    /// This one.
+    #[cfg(test)]
+    pub fn own() -> Process {
+        Process(i32::try_from(std::process::id()).unwrap())
+    }
+
+    /// What it was started with, the name of the program first.
+    pub fn arguments(self) -> Vec<String> {
+        let line = fs::read(self.file("cmdline")).unwrap_or_default();
+        let argument = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        let line = line.strip_suffix(b"\0").unwrap_or(&line);
+        line.split(|byte| *byte == 0).map(argument).collect()
+    }
+
+    /// Something under `/proc/PID`.
+    pub fn file(self, name: &str) -> PathBuf {
+        PathBuf::from(format!("/proc/{}/{name}", self.0))
+    }
+
+    pub fn mappings(self) -> io::Result<Mappings> {
+        fs::read_to_string(self.file("maps")).map(|text| Mappings::parse(&text))
+    }
+
+    pub fn read_pieces(self, pieces: &[Piece], into: &mut [u8]) -> io::Result<()> {
+        let pieces: Vec<(u64, usize)> = pieces.iter().map(|(at, bytes)| (at.0, *bytes)).collect();
+        system::read_memory(self.0, &pieces, into)
+    }
+
+    pub fn read<const N: usize>(self, at: Address) -> io::Result<[u8; N]> {
+        let mut bytes = [0; N];
+        self.read_pieces(&[(at, N)], &mut bytes)?;
+        Ok(bytes)
+    }
+
+    pub fn u64(self, at: Address) -> io::Result<u64> {
+        self.read(at).map(u64::from_le_bytes)
+    }
+
+    pub fn u32(self, at: Address) -> io::Result<u32> {
+        self.read(at).map(u32::from_le_bytes)
+    }
+
+    pub fn address(self, at: Address) -> io::Result<Address> {
+        self.u64(at).map(Address)
+    }
+
+    /// A text that ends with a zero, of at most 128 bytes.
+    pub fn text(self, at: Address) -> io::Result<String> {
+        let mut text = Vec::new();
+        for place in 0..128 {
+            // One byte at a time, because the memory behind the zero need not be there.
+            match self.read::<1>(at.plus(place))?[0] {
+                0 => {
+                    return String::from_utf8(text).map_err(|_| io::ErrorKind::InvalidData.into());
+                }
+                byte => text.push(byte),
+            }
+        }
+        Err(io::ErrorKind::InvalidData.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_keeps_a_path_with_spaces() {
+        let maps = Mappings::parse(
+            "7f0000000000-7f0000001000 r-xp 00002000 08:01 1234                       /a b/lib x.so\n\
+             7f0000002000-7f0000003000 rw-p 00000000 00:00 0 \n\
+             7f0000004000-7f0000005000 rw-p 00000000 00:00 0                          [heap]\n",
+        );
+        let lines: Vec<&Mapping> = maps.iter().collect();
+        assert_eq!((lines.len(), lines[0].path.as_str()), (3, "/a b/lib x.so"));
+        assert!(lines[0].executable && lines[1].path.is_empty() && lines[2].path == "[heap]");
+        assert_eq!(lines[1].file, None);
+        let (last, behind) = (Address(0x7f00_0000_0fff), Address(0x7f00_0000_1000));
+        assert_eq!(
+            maps.at(last).and_then(|m| m.file.as_ref()).map(|f| f.inode),
+            Some(1234)
+        );
+        assert_eq!(lines[0].in_file(last), 0x2fff);
+        assert_eq!(maps.at(behind), None);
+    }
+}

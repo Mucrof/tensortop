@@ -1862,6 +1862,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tt-target"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tt-fixtures",
+ "tt-model",
+ "tt-probe",
+ "tt-session",
+]
+
+[[package]]
 name = "tt-view"
 version = "0.1.0"
 dependencies = [
