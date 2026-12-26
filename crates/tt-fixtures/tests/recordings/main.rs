@@ -1,5 +1,6 @@
 //! The answers beside the recordings, against numbers that were worked out by hand.
 
+use std::fs;
 use std::sync::LazyLock;
 
 use tt_fixtures::{Answer, InMemory, MadePass, MadeRecording, Part, PassRun, Traffic, Used};
@@ -131,3 +132,16 @@ const NO_PASSES: PassRun = PassRun {
         uncertain: false,
     }),
 };
+
+#[test]
+fn the_example_in_the_repository_is_what_the_generator_writes() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../tt-session/tests/example.ttrec"
+    );
+    let file = fs::read_to_string(path).unwrap_or_else(|why| panic!("{path}: {why}"));
+    assert!(
+        file == recording("example").text,
+        "write it again: cargo run -p tt-fixtures --example write_example"
+    );
+}

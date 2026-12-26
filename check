@@ -1,7 +1,8 @@
 #!/bin/bash
 # Is the program in order? One line for each check: "ok", "skip", or "ERROR" with the reason.
 #
-#   ./check          the form of the code, the lints, and all tests that need nothing else
+#   ./check          the form of the code, the lints, the borders between the crates, and all tests
+#                    that need nothing else
 #   ./check --full   also the tests that need the engine, and the oldest compiler that has to do
 #
 # The tests with the engine look for its programs in the directory TENSORTOP_ENGINE_DIR.
@@ -66,6 +67,24 @@ lints() {
     fi
 }
 
+# The crates that hold the facts do not even have words for how something looks. Comments do not
+# count, and neither do the types of Rust that are called Cell.
+words() {
+    local look file found=0
+    look='(^|[^[:alpha:]])([Cc]ell|CELL|[Cc]olou?r|COLOU?R|[Ll]egend|LEGEND|[Gg]lyph|GLYPH)'
+    look+='|[a-z](Cell|Colou?r|Legend|Glyph)'
+    while read -r file; do
+        sed -E 's,//.*,,; s/\b(Once|Lazy|Ref|Unsafe)?Cell\b|\b(std|core)::cell\b//g' "$file" |
+            grep -HnE --label="$file" "$look" && found=1
+    done < <(find crates/tt-model crates/tt-session -name '*.rs' -not -path '*/target/*')
+    if [ $found = 0 ]; then
+        echo "tt-model and tt-session do not speak of cells and colours"
+    else
+        echo "tt-model and tt-session speak of the look, which belongs to tt-view."
+        return 1
+    fi
+}
+
 # tests ARGUMENTS...: adds up what all test programs count. A run without any test is a failure.
 tests() {
     cargo test --workspace --locked --no-fail-fast --message-format short "$@" 2>&1 | awk '
@@ -126,6 +145,8 @@ builds() {
 
 check format format &
 jobs=$!
+check words words &
+jobs+=" $!"
 builds &
 jobs+=" $!"
 if [ -n "$full" ]; then

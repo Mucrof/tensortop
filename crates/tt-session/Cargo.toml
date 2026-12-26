@@ -1,0 +1,18 @@
+[package]
+name = "tt-session"
+description = "What is known about a running model, pass by pass, and recordings of it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tt-model.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tt-fixtures.workspace = true
