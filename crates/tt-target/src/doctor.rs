@@ -441,6 +441,8 @@ fn own_file() -> Result<(File, u64), Error> {
         let file = file.and_then(|file| {
             fs::remove_file(&path)?;
             file.set_len(PAGES * page_bytes)?;
+            // Not every file system can map a file.
+            Mapped::new(&file, 1)?;
             Ok(file)
         });
         match file {
