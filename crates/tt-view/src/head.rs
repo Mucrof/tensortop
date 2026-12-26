@@ -112,7 +112,7 @@ impl Head<'_> {
         paper.parts(row, self.width, &parts, &shorten);
     }
 
-    /// `from disk   100 MiB, 93 MiB of it used    ▂▁▃▂▆▄▅▁▂▁▄▂▂▃▆█▃▄▂▂▂▅▆▄▂▅▂▄▂▂▄▅█▄▄▂`
+    /// `from disk   100 MiB, 90 MiB of it used   ▁▂▂▃▃▇▄▆▂▃▂▄▂▂▄▇█▄▅▂▂▂▆▇▅▃▆▃▄▂▂▅▆█▄▄▃`
     fn disk(&self, paper: &mut Paper, row: u16) {
         let Some(pass) = self.loaded.pass else {
             return;
@@ -148,7 +148,7 @@ impl Head<'_> {
         paper.text_before(end, row, &bars, style);
     }
 
-    /// `last 64 passes   used 3.16 GiB 81 %   held 3.28 GiB 84 %    K/V cache 0.12 GiB`
+    /// `last 64 passes   used 3.16 GiB 81 %  held 3.19 GiB 81 %      K/V cache 128 MiB`
     fn last_passes(&self, paper: &mut Paper, row: u16) {
         let cache = self.loaded.cache_bytes.map(bytes);
         let mut parts = Vec::new();
@@ -314,7 +314,7 @@ fn work(pass: &Pass) -> Vec<String> {
     ]
 }
 
-/// `100 MiB, 93 MiB of it used`, `210 MiB in passes 121 and 122, all of it used`
+/// `100 MiB, 90 MiB of it used`, `210 MiB in passes 121 and 122, all of it used`
 fn from_disk(pass: &Pass, disk: Option<FromDisk>) -> String {
     let running = pass.end == PassEnd::Running;
     let Some(disk) = disk else {
