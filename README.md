@@ -25,8 +25,8 @@ in the terminal. The model is a map with one row per layer. The map shows:
   than the pass used, because the kernel reads ahead;
 - how much of the model the last passes used in total (*used* in the picture),
   and how much memory the kernel has to keep for that (*held*). The kernel keeps
-  memory in pieces. With small ones, as in the picture, that is a few percent
-  more. With pieces of 2 MiB it can be more than twice as much.
+  memory in pieces. With small ones, as in the picture, that is about one
+  percent more. With pieces of 2 MiB it can be more than twice as much.
 
 To attach, tensortop needs no patch, no special build and no restart of the
 engine. Some of the views need an engine that was started with an option; the
@@ -40,8 +40,8 @@ than it wants.
 ```
  tensortop   llama-server 4711   OLMoE-1B-7B Q4_K_M   3.92 GiB            LIVE
  pass 122    0.40 s   2.5 tokens/s  used 0.69 GiB 18 %    in RAM 2.10 GiB 54 %
- from disk   100 MiB, 93 MiB of it used    ▂▁▃▂▆▄▅▁▂▁▄▂▂▃▆█▃▄▂▂▂▅▆▄▂▅▂▄▂▂▄▅█▄▄▂
- last 64 passes   used 3.16 GiB 81 %  held 3.28 GiB 84 %    K/V cache 0.12 GiB
+ from disk   100 MiB, 90 MiB of it used    ▂▁▃▂▆▄▅▁▂▁▄▂▂▃▆█▃▄▂▂▂▅▆▄▂▅▂▄▂▂▄▅█▄▄▂
+ last 64 passes   used 3.16 GiB 81 %  held 3.19 GiB 81 %    K/V cache 0.12 GiB
      n qkvo 0               16              32              48            63
    0 █ ████ --▒█· ▒▒ -▒-·  ▒  -▒▒▒·-·▒-▒-●▒●█·-▒▒  █▒·  -█·-·  -●▒ -●-····-▒
    1 █ ████ █ █▒ -█▒-·█   ·    ·   -▒-●-█-···▒··-·▒▒   █-·▒     -·-▒█   ·▒▒▒
