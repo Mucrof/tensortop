@@ -1,8 +1,11 @@
 use std::{
+    fs::{self, File},
     io::{Error, Read, Result, Write},
     net::{TcpListener, TcpStream},
+    os::unix::fs::FileExt,
     path::Path,
     process::{Child, Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -74,6 +77,63 @@ impl Server {
         );
         let answer = self.ask("POST /completion", &body)?;
         Ok(answer.starts_with("HTTP/1.1 200 "))
+    }
+
+    /// Lets it write all the time while this is done, and to its end also when this fails.
+    pub fn busy_during<T>(&self, work: impl FnOnce() -> T) -> T {
+        let over = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                while !over.load(Ordering::Relaxed) {
+                    assert!(self.complete(&[1, 2, 3], 100).is_ok_and(|did| did));
+                }
+            });
+            let _over = SetAtEnd(&over);
+            work()
+        })
+    }
+
+    /// The bytes of its code that are others in its memory than in its files. A probe is one. Only
+    /// root can read this memory.
+    pub fn changed_code(&self) -> Result<Vec<String>> {
+        let own = |name: &str| format!("/proc/{}/{name}", self.pid());
+        let program = fs::read_link(own("exe"))?;
+        let memory = File::open(own("mem"))?;
+        let number = |text: &str| u64::from_str_radix(text, 16).map_err(Error::other);
+        let (mut changed, mut compared) = (Vec::new(), 0);
+        for line in fs::read_to_string(own("maps"))?.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            let [place, rights, offset, _, _, path] = parts[..] else {
+                continue;
+            };
+            // The libraries of an engine lie beside its program, or it has none and holds everything.
+            if !rights.contains('x') || Path::new(path).parent() != program.parent() {
+                continue;
+            }
+            let (start, end) = place.split_once('-').unwrap_or_default();
+            let (start, end) = (number(start)?, number(end)?);
+            let mut there = vec![0; usize::try_from(end - start).unwrap_or(0)];
+            memory.read_exact_at(&mut there, start)?;
+            // The last page of the memory goes on behind the end of the file.
+            let mut here = vec![0; there.len()];
+            let bytes = File::open(path)?.read_at(&mut here, number(offset)?)?;
+            let differs = |at: &usize| there[*at] != here[*at];
+            let told = |at| format!("{path} at {at:#x}: {:#x}", there[at]);
+            changed.extend((0..bytes).filter(differs).map(told));
+            compared += 1;
+        }
+        if compared == 0 {
+            return Err(Error::other("nothing of the engine was compared"));
+        }
+        Ok(changed)
+    }
+}
+
+struct SetAtEnd<'a>(&'a AtomicBool);
+
+impl Drop for SetAtEnd<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 

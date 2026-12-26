@@ -4,15 +4,7 @@
 
 mod pages;
 
-use std::{
-    fs,
-    os::unix::fs::FileExt,
-    path::{Path, PathBuf},
-    process::Command,
-    sync::Mutex,
-    thread,
-    time::Duration,
-};
+use std::{fs, path::Path, process::Command, sync::Mutex, thread, time::Duration};
 
 use tt_fixtures::{Routed, Server, routed};
 use tt_model::{Kind, Model};
@@ -297,36 +289,6 @@ fn root_survives_an_error_while_it_is_followed() {
     assert_eq!(passes.iter().filter(|(.., end)| end.is_none()).count(), 1);
 }
 
-/// The code of the engine as it lies in its memory, and as it is in the files.
-fn code(pid: u32) -> Vec<(PathBuf, bool)> {
-    let maps = fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
-    let memory = fs::File::open(format!("/proc/{pid}/mem")).unwrap();
-    let of_line = |line: &str| {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        let [place, rights, offset, _, _, path] = parts.as_slice() else {
-            return None;
-        };
-        if !rights.contains('x') || !path.contains("ggml") {
-            return None;
-        }
-        let number = |text: &str| u64::from_str_radix(text, 16).unwrap();
-        let (start, end) = place.split_once('-').unwrap();
-        let (start, end) = (number(start), number(end));
-        let (mut there, mut here) = (
-            vec![0; (end - start) as usize],
-            vec![0; (end - start) as usize],
-        );
-        memory.read_exact_at(&mut there, start).unwrap();
-        // The last page of the memory goes on behind the end of the file.
-        let bytes = fs::File::open(path)
-            .unwrap()
-            .read_at(&mut here, number(offset))
-            .unwrap();
-        Some((PathBuf::from(path), there[..bytes] == here[..bytes]))
-    };
-    maps.lines().filter_map(of_line).collect()
-}
-
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_a_hundred_attachments_leave_its_code_as_it_was() {
@@ -334,16 +296,7 @@ fn root_a_hundred_attachments_leave_its_code_as_it_was() {
     let server = Server::start(&made.file, &[], &[]).unwrap();
     let maps = || fs::read_to_string(format!("/proc/{}/maps", server.pid())).unwrap();
     let before = maps();
-    let done = Mutex::new(false);
-    thread::scope(|scope| {
-        let busy = scope.spawn(|| {
-            let mut requests = 0;
-            while !*done.lock().unwrap() {
-                assert!(server.complete(&[1, 2, 3], 100).unwrap());
-                requests += 1;
-            }
-            requests
-        });
+    server.busy_during(|| {
         for _ in 0..100 {
             let stop = Stop::new().unwrap();
             let end_at_start = |o| {
@@ -353,14 +306,8 @@ fn root_a_hundred_attachments_leave_its_code_as_it_was() {
             };
             engine(&server).follow(&stop, end_at_start).unwrap();
         }
-        *done.lock().unwrap() = true;
-        assert!(busy.join().unwrap() > 0);
     });
-    let code = code(server.pid());
-    assert!(
-        code.len() >= 2 && code.iter().all(|(_, same)| *same),
-        "{code:?}"
-    );
+    assert_eq!(server.changed_code().unwrap(), [""; 0]);
     // The kernel keeps one page for the instructions that it had to carry out elsewhere.
     let after = maps();
     let new: Vec<&str> = after

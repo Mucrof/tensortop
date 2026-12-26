@@ -10,10 +10,9 @@ mod pty;
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -216,38 +215,6 @@ fn root_the_live_map_goes_on_until_a_key_ends_it() {
     assert!(server.complete(&[1, 2, 3], 5).unwrap());
 }
 
-/// The code of the engine that lies in its memory otherwise than in its files. A probe is a changed
-/// byte in it.
-fn changed_code(pid: u32) -> Vec<String> {
-    let maps = fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
-    let memory = File::open(format!("/proc/{pid}/mem")).unwrap();
-    let number = |text: &str| u64::from_str_radix(text, 16).unwrap();
-    let mut changed = Vec::new();
-    let mut compared = 0;
-    for line in maps.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        let [place, rights, offset, _, _, path] = parts[..] else {
-            continue;
-        };
-        if !rights.contains('x') || !path.contains("ggml") {
-            continue;
-        }
-        let (start, end) = place.split_once('-').unwrap();
-        let bytes = usize::try_from(number(end) - number(start)).unwrap();
-        let (mut there, mut here) = (vec![0; bytes], vec![0; bytes]);
-        memory.read_exact_at(&mut there, number(start)).unwrap();
-        // The last page of the memory goes on behind the end of the file.
-        let of_file = File::open(path).unwrap();
-        let bytes = of_file.read_at(&mut here, number(offset)).unwrap();
-        compared += 1;
-        for at in (0..bytes).filter(|at| there[*at] != here[*at]) {
-            changed.push(format!("{path} at {at:#x}: {:#x}", there[at]));
-        }
-    }
-    assert!(compared >= 2, "{compared} libraries of the engine compared");
-    changed
-}
-
 /// How often the kernel has given up taking a probe away, since it was started or since its log has
 /// been emptied.
 fn probes_left_behind() -> usize {
@@ -299,15 +266,10 @@ fn root_no_probe_stays_however_and_whenever_the_program_ends() {
     let place = place("leave");
     let (_, server) = engine(&place);
     let pid = server.pid().to_string();
-    let (before, over) = (probes_left_behind(), AtomicBool::new(false));
+    let before = probes_left_behind();
     let mut dice = Dice::new();
     let mut wrong = Vec::new();
-    thread::scope(|scope| {
-        scope.spawn(|| {
-            while !over.load(Ordering::Relaxed) {
-                server.complete(&[1, 2, 3], 200).unwrap();
-            }
-        });
+    server.busy_during(|| {
         // Three times each way with each signal.
         for round in 0..45 {
             let place = self::place("leave_once");
@@ -361,13 +323,12 @@ fn root_no_probe_stays_however_and_whenever_the_program_ends() {
                     format!("attach, {what}")
                 }
             };
-            let changed = changed_code(server.pid());
+            let changed = server.changed_code().unwrap();
             if !changed.is_empty() {
                 wrong.push(format!("round {round}, {what}: {}", changed.join(", ")));
                 break;
             }
         }
-        over.store(true, Ordering::Relaxed);
     });
     assert_eq!(wrong, [""; 0]);
     assert_eq!(probes_left_behind(), before, "the kernel log says so");
