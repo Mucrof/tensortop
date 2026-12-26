@@ -1,0 +1,140 @@
+#!/bin/bash
+# Is the program in order? One line for each check: "ok", "skip", or "ERROR" with the reason.
+#
+#   ./check          the form of the code, the lints, and all tests that need nothing else
+#   ./check --full   also the tests that need the engine, and the oldest compiler that has to do
+#
+# The tests with the engine look for its programs in the directory TENSORTOP_ENGINE_DIR.
+# Everything that the commands print is kept in target/check.
+set -u -o pipefail
+
+case "$*" in
+    "") full= ;;
+    --full) full=yes ;;
+    *) echo "ERROR  ./check takes no option but --full."; exit 2 ;;
+esac
+# The tests run in other directories.
+[ -z "${TENSORTOP_ENGINE_DIR:-}" ] || export TENSORTOP_ENGINE_DIR=$(realpath "$TENSORTOP_ENGINE_DIR")
+cd "$(dirname "$0")" || exit 1
+export CARGO_TERM_COLOR=never
+target=${CARGO_TARGET_DIR:-target}
+logs=$target/check
+mkdir -p "$logs" || exit 1
+
+# A check says that it could not be tried by ending with this status.
+SKIPPED=77
+
+# check NAME COMMAND...: the last line that the command prints is the result. When the command fails,
+# the lines above it, up to an empty one, are the reason.
+check() {
+    # A shell makes its background jobs deaf to Ctrl+C.
+    trap - INT
+    local name=$1 log="$logs/${1// /-}.log" word=ok reason='' status
+    shift
+    "$@" >"$log" 2>&1
+    status=$?
+    if [ $status = $SKIPPED ]; then
+        word=skip
+    elif [ $status != 0 ]; then
+        word=ERROR
+        reason=$(awk '
+            NF == 0 { n = 0; next }
+            { line[++n] = $0 }
+            END { for (i = 1; i < n && i <= 12; i++) print "\n       " substr(line[i], 1, 160) }
+        ' ORS='' "$log")
+    fi
+    # In one piece, because others print at the same time.
+    printf '%-6s %-16s %s%s\n' "$word" "$name" "$(tail -n 1 "$log")" "$reason"
+    [ $word != ERROR ]
+}
+
+format() {
+    if cargo fmt --all --check -- -l | sed "s,^$PWD/,,"; then
+        echo "as cargo fmt writes it"
+    else
+        echo 'These files are not formatted. "cargo fmt" does it.'
+        return 1
+    fi
+}
+
+lints() {
+    if cargo clippy --workspace --all-targets --locked --quiet --message-format short -- -D warnings; then
+        echo "clippy has nothing to say"
+    else
+        echo "clippy finds something, or the code does not compile."
+        return 1
+    fi
+}
+
+# tests ARGUMENTS...: adds up what all test programs count. A run without any test is a failure.
+tests() {
+    cargo test --workspace --locked --no-fail-fast --message-format short "$@" 2>&1 | awk '
+        { print }
+        /^test result:/ { passed += $4; failed += $6; ignored += $8 }
+        # Below such a line stands what a test that failed has printed: its place and its message.
+        /^---- .* ----$/ { wanted = 4; next }
+        /^failures:$|^note: run with/ { wanted = 0; next }
+        # From the compiler, from cargo itself, and about a test program that a signal ended.
+        /: error(\[E[0-9]+\])?: |^error: the |process didn.t exit successfully/ { wanted = 1 }
+        wanted > 0 && NF > 0 { reason[++n] = $0; wanted-- }
+        END {
+            print ""
+            for (i = 1; i <= n; i++) print reason[i]
+            printf "%d passed, %d failed, %d ignored", passed, failed, ignored
+            print passed + failed == 0 ? ": no test ran" : ""
+            exit passed + failed == 0
+        }'
+}
+
+has_engine() {
+    if [ -z "${TENSORTOP_ENGINE_DIR:-}" ]; then
+        echo "TENSORTOP_ENGINE_DIR is not set. Name the directory that holds llama-server."
+        return 1
+    fi
+}
+
+# Their names begin with engine_, and a plain run ignores them.
+engine_tests() {
+    has_engine && tests -- --ignored engine_
+}
+
+oldest_compiler() {
+    local version toolchain
+    version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+    toolchain=$(rustup toolchain list | grep -oE "^${version//./\\.}[-.][^ ]*" | head -n 1)
+    if [ -z "$toolchain" ]; then
+        echo "Rust $version is not installed. \"rustup toolchain install $version\" does it."
+        return $SKIPPED
+    fi
+    if cargo "+$toolchain" check --workspace --locked --quiet --message-format short \
+        --target-dir "$target/oldest"; then
+        echo "Rust $version can build it"
+    else
+        echo "Rust $version cannot build it."
+        return 1
+    fi
+}
+
+# One after another, because they wait for each other's build.
+builds() {
+    local failed=0
+    check lints lints || failed=1
+    check tests tests || failed=1
+    [ -z "$full" ] || check "engine tests" engine_tests || failed=1
+    return $failed
+}
+
+check format format &
+jobs=$!
+builds &
+jobs+=" $!"
+if [ -n "$full" ]; then
+    check "oldest compiler" oldest_compiler &
+    jobs+=" $!"
+fi
+failed=0
+for job in $jobs; do
+    wait "$job" || failed=1
+done
+[ $failed = 0 ] || echo "The whole output is in $logs."
+exit $failed

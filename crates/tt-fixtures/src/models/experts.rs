@@ -1,0 +1,233 @@
+//! Models with experts.
+
+use super::plan::{HEADS, Layer, Plan, WIDTH, ends, keys, number, plan};
+use crate::gguf::Type::{F32, Mxfp4, Q4_0, Q4K, Q6K, Q8_0};
+use crate::gguf::Value;
+
+/// Two layers with eight experts, of which a token uses three. An expert has another size in the
+/// tensor `ffn_down_exps` than in the other two.
+// ENGINE(llama.cpp b13710): src/models/olmoe.cpp load_arch_tensors
+pub(super) fn experts() -> Plan {
+    // A block of these types has 256 numbers.
+    const WIDTH: u64 = 256;
+    const ALL: u64 = 8;
+    const USED: u32 = 3;
+    let mut tensors = ends(Q4K, WIDTH);
+    for number in 0..2 {
+        let mut layer = Layer::new(number);
+        layer.attention(1, "attn_k.weight", Q4K, &[WIDTH, WIDTH]);
+        layer.small("attn_k_norm.weight", &[WIDTH]);
+        layer.small("attn_norm.weight", &[WIDTH]);
+        layer.attention(3, "attn_output.weight", Q4K, &[WIDTH, WIDTH]);
+        layer.attention(0, "attn_q.weight", Q4K, &[WIDTH, WIDTH]);
+        layer.small("attn_q_norm.weight", &[WIDTH]);
+        layer.attention(2, "attn_v.weight", Q6K, &[WIDTH, WIDTH]);
+        layer.experts(USED, "ffn_down_exps.weight", Q6K, &[WIDTH, WIDTH, ALL]);
+        layer.experts(USED, "ffn_gate_exps.weight", Q4K, &[WIDTH, WIDTH, ALL]);
+        layer.small("ffn_gate_inp.weight", &[WIDTH, ALL]);
+        layer.small("ffn_norm.weight", &[WIDTH]);
+        layer.experts(USED, "ffn_up_exps.weight", Q4K, &[WIDTH, WIDTH, ALL]);
+        tensors.extend(layer.tensors);
+    }
+    let more = [
+        ("feed_forward_length", number(WIDTH)),
+        ("expert_count", number(ALL)),
+        ("expert_used_count", Value::u32(USED)),
+    ];
+    plan("experts", "olmoe", keys("olmoe", WIDTH, 2, &more), tensors)
+}
+
+/// More experts than a narrow window has columns, and a number that no usual width divides.
+// ENGINE(llama.cpp b13710): src/models/qwen3moe.cpp load_arch_tensors
+pub(super) fn many_experts() -> Plan {
+    const HIDDEN: u64 = 32;
+    const ALL: u64 = 130;
+    const USED: u32 = 5;
+    const HEAD: u64 = WIDTH / HEADS;
+    let mut tensors = ends(Q8_0, WIDTH);
+    for number in 0..2 {
+        let mut layer = Layer::new(number);
+        layer.attention(1, "attn_k.weight", Q8_0, &[WIDTH, WIDTH]);
+        layer.small("attn_k_norm.weight", &[HEAD]);
+        layer.small("attn_norm.weight", &[WIDTH]);
+        layer.attention(3, "attn_output.weight", Q8_0, &[WIDTH, WIDTH]);
+        layer.attention(0, "attn_q.weight", Q8_0, &[WIDTH, WIDTH]);
+        layer.small("attn_q_norm.weight", &[HEAD]);
+        layer.attention(2, "attn_v.weight", Q8_0, &[WIDTH, WIDTH]);
+        layer.experts(USED, "ffn_down_exps.weight", Q4_0, &[HIDDEN, WIDTH, ALL]);
+        layer.experts(USED, "ffn_gate_exps.weight", Q4_0, &[WIDTH, HIDDEN, ALL]);
+        layer.small("ffn_gate_inp.weight", &[WIDTH, ALL]);
+        layer.small("ffn_norm.weight", &[WIDTH]);
+        layer.experts(USED, "ffn_up_exps.weight", Q4_0, &[WIDTH, HIDDEN, ALL]);
+        tensors.extend(layer.tensors);
+    }
+    let more = [
+        ("feed_forward_length", number(HIDDEN)),
+        ("expert_count", number(ALL)),
+        ("expert_used_count", Value::u32(USED)),
+        ("expert_feed_forward_length", number(HIDDEN)),
+    ];
+    let keys = keys("qwen3moe", WIDTH, 2, &more);
+    plan("many-experts", "qwen3moe", keys, tensors)
+}
+
+/// Every expert has a bias beside its matrices, in stacks with two lengths instead of three.
+// ENGINE(llama.cpp b13710): src/models/openai-moe.cpp load_arch_tensors
+pub(super) fn expert_biases(label: &'static str) -> Plan {
+    const HIDDEN: u64 = 96;
+    const ALL: u64 = 4;
+    const USED: u32 = 2;
+    let mut tensors = ends(Q8_0, WIDTH);
+    for number in 0..2 {
+        let mut layer = Layer::new(number);
+        layer.small("attn_k.bias", &[WIDTH]);
+        layer.attention(1, "attn_k.weight", Q8_0, &[WIDTH, WIDTH]);
+        layer.small("attn_norm.weight", &[WIDTH]);
+        layer.small("attn_output.bias", &[WIDTH]);
+        layer.attention(3, "attn_output.weight", Q8_0, &[WIDTH, WIDTH]);
+        layer.small("attn_q.bias", &[WIDTH]);
+        layer.attention(0, "attn_q.weight", Q8_0, &[WIDTH, WIDTH]);
+        layer.small("attn_sinks.weight", &[HEADS]);
+        layer.small("attn_v.bias", &[WIDTH]);
+        layer.attention(2, "attn_v.weight", Q8_0, &[WIDTH, WIDTH]);
+        layer.experts(USED, "ffn_down_exps.bias", F32, &[WIDTH, ALL]);
+        layer.experts(USED, "ffn_down_exps.weight", Mxfp4, &[HIDDEN, WIDTH, ALL]);
+        layer.experts(USED, "ffn_gate_exps.bias", F32, &[HIDDEN, ALL]);
+        layer.experts(USED, "ffn_gate_exps.weight", Mxfp4, &[WIDTH, HIDDEN, ALL]);
+        layer.small("ffn_gate_inp.bias", &[ALL]);
+        layer.small("ffn_gate_inp.weight", &[WIDTH, ALL]);
+        layer.experts(USED, "ffn_up_exps.bias", F32, &[HIDDEN, ALL]);
+        layer.experts(USED, "ffn_up_exps.weight", Mxfp4, &[WIDTH, HIDDEN, ALL]);
+        layer.small("post_attention_norm.weight", &[WIDTH]);
+        tensors.extend(layer.tensors);
+    }
+    let more = [
+        ("feed_forward_length", number(HIDDEN)),
+        ("attention.sliding_window", Value::u32(128)),
+        ("expert_count", number(ALL)),
+        ("expert_used_count", Value::u32(USED)),
+        ("expert_feed_forward_length", number(HIDDEN)),
+    ];
+    plan(label, "gpt-oss", keys("gpt-oss", WIDTH, 2, &more), tensors)
+}
+
+/// The second layer chooses among six experts in the attention and among five behind it.
+// ENGINE(llama.cpp b13710): src/models/k2-horizon.cpp load_arch_tensors
+pub(super) fn two_expert_sets() -> Plan {
+    const DENSE_HIDDEN: u64 = 128;
+    const HIDDEN: u64 = 64;
+    const ALL: u64 = 5;
+    const USED: u32 = 2;
+    const ALL_VALUES: u64 = 6;
+    const USED_VALUES: u32 = 3;
+    let mut first = Layer::new(0);
+    first.small("attn_norm.weight", &[WIDTH]);
+    first.attention(0, "attn_q.weight", Q8_0, &[WIDTH, WIDTH]);
+    first.attention(1, "attn_k.weight", Q8_0, &[WIDTH, WIDTH]);
+    first.small("attn_q_norm.weight", &[WIDTH]);
+    first.small("attn_k_norm.weight", &[WIDTH]);
+    first.attention(2, "attn_v.weight", Q8_0, &[WIDTH, WIDTH]);
+    first.attention(3, "attn_output.weight", Q8_0, &[WIDTH, WIDTH]);
+    first.small("ffn_norm.weight", &[WIDTH]);
+    first.feed_forward(0, "ffn_gate.weight", Q8_0, &[WIDTH, DENSE_HIDDEN]);
+    first.feed_forward(1, "ffn_down.weight", Q8_0, &[DENSE_HIDDEN, WIDTH]);
+    first.feed_forward(2, "ffn_up.weight", Q8_0, &[WIDTH, DENSE_HIDDEN]);
+    let mut second = Layer::new(1);
+    second.small("attn_norm.weight", &[WIDTH]);
+    second.attention(0, "attn_q.weight", Q8_0, &[WIDTH, WIDTH]);
+    second.attention(1, "attn_k.weight", Q8_0, &[WIDTH, WIDTH]);
+    second.small("attn_v_gate.weight", &[WIDTH, ALL_VALUES]);
+    second.experts(
+        USED_VALUES,
+        "attn_v_exps.weight",
+        Q8_0,
+        &[WIDTH, WIDTH, ALL_VALUES],
+    );
+    second.attention(2, "attn_output.weight", Q8_0, &[WIDTH, WIDTH]);
+    second.small("ffn_norm.weight", &[WIDTH]);
+    second.small("ffn_gate_inp.weight", &[WIDTH, ALL]);
+    second.small("exp_probs_b.bias", &[ALL]);
+    second.experts(USED, "ffn_up_exps.weight", Q8_0, &[WIDTH, HIDDEN, ALL]);
+    second.experts(USED, "ffn_gate_exps.weight", Q8_0, &[WIDTH, HIDDEN, ALL]);
+    second.experts(USED, "ffn_down_exps.weight", Q8_0, &[HIDDEN, WIDTH, ALL]);
+    let mut tensors = ends(Q8_0, WIDTH);
+    tensors.extend(first.tensors);
+    tensors.extend(second.tensors);
+    let more = [
+        ("feed_forward_length", number(DENSE_HIDDEN)),
+        ("leading_dense_block_count", Value::u32(1)),
+        ("expert_count", number(ALL)),
+        ("expert_used_count", Value::u32(USED)),
+        ("expert_feed_forward_length", number(HIDDEN)),
+        ("attention.value_expert_count", number(ALL_VALUES)),
+        ("attention.value_expert_used_count", Value::u32(USED_VALUES)),
+    ];
+    plan(
+        "two-expert-sets",
+        "k2-horizon",
+        keys("k2-horizon", WIDTH, 2, &more),
+        tensors,
+    )
+}
+
+/// A layer does only one thing here. The first keeps a state and has neither an attention nor
+/// experts. The second is an attention. The other two have experts and differ in their number, in
+/// the number that a token uses, and in the size of an expert. The file says so in lists with one
+/// number for each layer.
+// ENGINE(llama.cpp b13710): src/models/nemotron-h.cpp load_arch_tensors
+pub(super) fn experts_per_layer() -> Plan {
+    const SHARED_HIDDEN: u64 = 64;
+    const MOST: u64 = 8;
+    const STATE: u64 = 16;
+    const GROUPS: u64 = 2;
+    const INNER: u64 = 128;
+    const CONVOLVED: u64 = INNER + 2 * GROUPS * STATE;
+    let mut state = Layer::new(0);
+    state.small("attn_norm.weight", &[WIDTH]);
+    state.small("ssm_a", &[1, HEADS]);
+    state.small("ssm_conv1d.bias", &[CONVOLVED]);
+    state.small("ssm_conv1d.weight", &[4, CONVOLVED]);
+    state.small("ssm_d", &[1, HEADS]);
+    state.small("ssm_dt.bias", &[HEADS]);
+    state.small("ssm_in.weight", &[WIDTH, INNER + CONVOLVED + HEADS]);
+    state.small("ssm_norm.weight", &[INNER / GROUPS, GROUPS]);
+    state.small("ssm_out.weight", &[INNER, WIDTH]);
+    let mut attention = Layer::new(1);
+    attention.attention(1, "attn_k.weight", Q8_0, &[WIDTH, WIDTH]);
+    attention.small("attn_norm.weight", &[WIDTH]);
+    attention.attention(3, "attn_output.weight", Q8_0, &[WIDTH, WIDTH]);
+    attention.attention(0, "attn_q.weight", Q8_0, &[WIDTH, WIDTH]);
+    attention.attention(2, "attn_v.weight", Q8_0, &[WIDTH, WIDTH]);
+    let mut tensors = ends(Q8_0, WIDTH);
+    tensors.extend(state.tensors);
+    tensors.extend(attention.tensors);
+    for (number, all, used, hidden) in [(2, MOST, 2, 32), (3, 6, 4, 64)] {
+        let mut layer = Layer::new(number);
+        layer.small("attn_norm.weight", &[WIDTH]);
+        layer.small("exp_probs_b.bias", &[all]);
+        layer.experts(used, "ffn_down_exps.weight", Q8_0, &[hidden, WIDTH, all]);
+        layer.shared("ffn_down_shexp.weight", Q8_0, &[SHARED_HIDDEN, WIDTH]);
+        layer.small("ffn_gate_inp.weight", &[WIDTH, all]);
+        layer.experts(used, "ffn_up_exps.weight", Q8_0, &[WIDTH, hidden, all]);
+        layer.shared("ffn_up_shexp.weight", Q8_0, &[WIDTH, SHARED_HIDDEN]);
+        tensors.extend(layer.tensors);
+    }
+    let by_layer = |values: [i32; 4]| Value::list(&values.map(Value::i32));
+    let more = [
+        ("attention.layer_norm_epsilon", Value::f32(1e-5)),
+        ("attention.head_count_kv", by_layer([0, 4, 0, 0])),
+        ("feed_forward_length", by_layer([0, 0, 64, 64])),
+        ("ssm.conv_kernel", Value::u32(4)),
+        ("ssm.inner_size", number(INNER)),
+        ("ssm.state_size", number(STATE)),
+        ("ssm.time_step_rank", number(HEADS)),
+        ("ssm.group_count", number(GROUPS)),
+        ("expert_count", number(MOST)),
+        ("expert_used_count", by_layer([0, 0, 2, 4])),
+        ("expert_feed_forward_length", by_layer([0, 0, 32, 64])),
+        ("expert_shared_count", Value::u32(1)),
+        ("expert_shared_feed_forward_length", number(SHARED_HIDDEN)),
+    ];
+    let keys = keys("nemotron_h_moe", WIDTH, 4, &more);
+    plan("experts-per-layer", "nemotron_h_moe", keys, tensors)
+}
