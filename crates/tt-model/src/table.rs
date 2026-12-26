@@ -46,9 +46,6 @@ impl Table {
     /// itself: a tensor outside of its file, two tensors that share a byte, tensors that are not in
     /// the order of the files. After this, no sum over tensors can overflow.
     pub(crate) fn places(&self) -> Result<Vec<ByteRange>, Error> {
-        if u32::try_from(self.entries.len()).is_err() {
-            return Err(Error::new("it lists too many tensors"));
-        }
         if self
             .files
             .iter()

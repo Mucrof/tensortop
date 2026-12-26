@@ -269,3 +269,25 @@ fn a_table_that_contradicts_itself_is_no_model() {
         assert!(why.contains(expected), "{expected}: {why}");
     }
 }
+
+/// A small recording can name millions of them, and each takes memory.
+#[test]
+fn a_table_lists_no_more_tensors_than_any_engine_can_load() {
+    let entry = |no: u64| TableEntry {
+        name: no.to_string(),
+        ty: TensorType(F32),
+        shape: vec![1],
+        file: FileNo(0),
+        offset_bytes: 4 * no,
+        size_bytes: 4,
+    };
+    let mut table = made("llama", &[]);
+    table.files[0].size_bytes = 1 << 20;
+    table.entries = (0..1 << 16).map(entry).collect();
+    assert!(Model::new(table.clone()).is_ok());
+    table.entries.push(entry(1 << 16));
+    assert_eq!(
+        Model::new(table).unwrap_err().to_string(),
+        "it lists 65537 tensors, which is more than any engine can load"
+    );
+}

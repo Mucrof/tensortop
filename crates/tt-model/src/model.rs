@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::error::shown;
+use crate::header::check_count;
 use crate::kind::{Family, Name, family, guesses_ahead, never_loaded, scores_with_token_table};
 use crate::{ByteRange, Error, Kind, ModelFile, Reading, SetNo, Table, Tensor, TensorNo};
 
@@ -88,9 +89,11 @@ pub struct Model {
 }
 
 impl Model {
-    /// Fails when the table contradicts itself: a tensor outside of its file, two tensors that
-    /// share a byte, a name that stands twice, tensors that are not in the order of the files.
+    /// Fails when the table lists more tensors than any engine can load, or contradicts itself: a
+    /// tensor outside of its file, two tensors that share a byte, a name that stands twice, tensors
+    /// that are not in the order of the files.
     pub fn new(table: Table) -> Result<Model, Error> {
+        check_count(u64::try_from(table.entries.len()).unwrap_or(u64::MAX))?;
         let places = table.places()?;
         let mut by_name = HashMap::new();
         for (no, entry) in (0..).map(TensorNo).zip(&table.entries) {
