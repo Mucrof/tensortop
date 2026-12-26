@@ -26,7 +26,7 @@ use libbpf_rs::{Link, MapCore, Object, ObjectBuilder, ProgramInput, ProgramMut};
 
 use crate::{
     load::{Error, Loaded, Reader, refused},
-    shared::{Answer, BLOCK_WORDS, Block, Periods, Shared},
+    shared::{Answer, BLOCK_WORDS, Block, Counts, Periods, Shared, Touched},
 };
 
 static PROGRAMS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pages.o"));
@@ -53,17 +53,25 @@ pub struct Word {
     pub first: u64,
 }
 
+/// What happened to the pages of one file.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub struct InFile {
+    /// The words in which something happened, in ascending order.
+    pub words: Vec<Word>,
+    /// How many pages were added. One that was dropped and added again counts twice.
+    pub added: u64,
+    /// How many of these another process than the target has added.
+    pub added_by_others: u64,
+}
+
 /// A period that is over.
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub struct Taken {
     pub period: u64,
     /// `CLOCK_MONOTONIC`.
     pub ended_ns: u64,
-    /// For each file the words in which something happened, in ascending order.
-    pub files: Vec<Vec<Word>>,
-    pub added_pages: u64,
-    /// How many of these another process than the target has added.
-    pub added_by_others: u64,
+    /// One for each file that is followed.
+    pub files: Vec<InFile>,
 }
 
 /// What the kernel's own table says about 4,096 pages of a file, one bit for each.
@@ -91,6 +99,9 @@ pub struct Pages {
     programs: Object,
     periods: Shared<Periods>,
     blocks: Shared<Block>,
+    /// Where to look for them.
+    touched: Shared<Touched>,
+    counts: Shared<Counts>,
     /// Only one can ask at a time.
     answer: Mutex<Shared<Answer>>,
     files: Vec<Followed>,
@@ -125,12 +136,13 @@ impl Pages {
     /// From here on the events of this file are noted in its blocks.
     fn follow(&mut self, file: MappedFile, first_block: usize, blocks: usize) -> Result<(), Error> {
         // Another thread of ours can hold the lock of our memory at this moment.
+        let number = self.files.len() as u64;
         for _ in 0..100 {
-            let words = [file.address, first_block as u64, blocks as u64, 0];
+            let words = [file.address, first_block as u64, blocks as u64, number, 0];
             let mut question = words.map(u64::to_ne_bytes);
             let failed = self.run("find_file", question.as_flattened_mut())?;
             if failed == 0 {
-                let table = u64::from_ne_bytes(question[3]);
+                let table = u64::from_ne_bytes(question[4]);
                 self.files.push(Followed {
                     first_block,
                     blocks,
@@ -179,6 +191,23 @@ impl Pages {
         }
     }
 
+    /// The blocks in which something was noted in this set, in ascending order. After this the set
+    /// says that there are none.
+    fn touched(&self, set: usize) -> impl Iterator<Item = usize> {
+        self.touched.iter().enumerate().flat_map(move |(at, of)| {
+            let mut bits = match of.set[set].load(Relaxed) {
+                // Looking is cheaper than exchanging.
+                0 => 0,
+                _ => of.set[set].swap(0, SeqCst),
+            };
+            std::iter::from_fn(move || {
+                let bit = (bits != 0).then(|| bits.trailing_zeros() as usize)?;
+                bits &= bits - 1;
+                Some(at * 64 + bit)
+            })
+        })
+    }
+
     /// How many events were not noted since the start: those that a program could not place, and
     /// those for which the kernel has not run it. When this has grown, the pages have to be asked for
     /// again.
@@ -216,6 +245,7 @@ impl Loaded<'_> {
         let in_all = |f: &MappedFile| usize::try_from(f.pages.div_ceil(Pages::IN_BLOCK));
         let sizes: Result<Vec<usize>, _> = files.iter().map(in_all).collect();
         let sizes = sizes.unwrap_or_default();
+        let blocks: usize = sizes.iter().sum();
         let entries = |count: usize| u32::try_from(count.max(1)).unwrap_or(u32::MAX);
 
         let mut open = ObjectBuilder::default()
@@ -223,8 +253,9 @@ impl Loaded<'_> {
             .map_err(refused("the programs for the page cache"))?;
         for mut map in open.maps_mut() {
             let done = match map.name().to_str() {
-                Some("blocks") => map.set_max_entries(entries(sizes.iter().sum())),
-                Some("files") => map.set_max_entries(entries(files.len())),
+                Some("blocks") => map.set_max_entries(entries(blocks)),
+                Some("touched") => map.set_max_entries(entries(blocks.div_ceil(64))),
+                Some("counts" | "files") => map.set_max_entries(entries(files.len())),
                 Some("periods") => map.reuse_fd(self.periods()),
                 _ => Ok(()),
             };
@@ -245,6 +276,12 @@ impl Loaded<'_> {
                 .and_then(|m| Shared::new(&m))
                 .map_err(shared)?,
             blocks: map("blocks")
+                .and_then(|m| Shared::new(&m))
+                .map_err(shared)?,
+            touched: map("touched")
+                .and_then(|m| Shared::new(&m))
+                .map_err(shared)?,
+            counts: map("counts")
                 .and_then(|m| Shared::new(&m))
                 .map_err(shared)?,
             answer: Mutex::new(
@@ -327,32 +364,39 @@ impl Reader<'_> {
             Ok(self.positions().0 >= reserved)
         })?;
 
-        let words = |file: &Followed| {
-            let blocks = &pages.blocks[file.first_block..][..file.blocks];
-            let words = blocks.iter().enumerate().flat_map(|(block, bits)| {
-                let bits = &bits.set[which];
-                (0..BLOCK_WORDS).filter_map(move |word| {
-                    let (read, gone) = (&bits.read[word], &bits.gone[word]);
-                    // Nearly all words are zero, and looking is cheaper than exchanging.
-                    if read.load(Relaxed) | gone.load(Relaxed) == 0 {
-                        return None;
-                    }
-                    Some(Word {
-                        at: block * BLOCK_WORDS + word,
-                        read: read.swap(0, SeqCst),
-                        gone: gone.swap(0, SeqCst),
-                        first: bits.first[word].load(Relaxed),
-                    })
-                })
-            });
-            words.collect()
+        let mut touched = pages.touched(which).peekable();
+        let in_file = |(file, counts): (&Followed, &Counts)| {
+            let mut words = Vec::new();
+            while let Some(block) = touched.next_if(|at| *at < file.first_block + file.blocks) {
+                let bits = &pages.blocks[block].set[which];
+                let before = (block - file.first_block) * BLOCK_WORDS;
+                let word = |word: usize| Word {
+                    at: before + word,
+                    read: bits.read[word].swap(0, SeqCst),
+                    gone: bits.gone[word].swap(0, SeqCst),
+                    first: bits.first[word].load(Relaxed),
+                };
+                // Looking is cheaper than exchanging.
+                let any = |word: &usize| {
+                    bits.read[*word].load(Relaxed) | bits.gone[*word].load(Relaxed) != 0
+                };
+                words.extend((0..BLOCK_WORDS).filter(any).map(word));
+            }
+            InFile {
+                words,
+                added: counts.set[which].pages.swap(0, SeqCst),
+                added_by_others: counts.set[which].by_others.swap(0, SeqCst),
+            }
         };
         let taken = Taken {
             period,
             ended_ns: set.ended_ns.load(SeqCst),
-            files: pages.files.iter().map(words).collect(),
-            added_pages: set.added.swap(0, SeqCst),
-            added_by_others: set.added_by_others.swap(0, SeqCst),
+            files: pages
+                .files
+                .iter()
+                .zip(pages.counts.iter())
+                .map(in_file)
+                .collect(),
         };
         let taken_now = periods.now.compare_exchange(now, now + 1, SeqCst, SeqCst);
         taken_now.map_err(|_| Error::NotFinished("somebody else who takes periods"))?;

@@ -10,11 +10,9 @@
 #pragma once
 
 struct tt_set {
-	__u64 writers;         /* the programs that write into this set at this moment */
-	__u64 added;           /* how many pages were added */
-	__u64 added_by_others; /* and how many of them by another process than the target */
-	__u64 ended_ns;        /* when the period ended. Written by whoever ended it */
-	__u64 padding[4];      /* so that processors which write into different sets do not slow each other down */
+	__u64 writers;    /* the programs that write into this set at this moment */
+	__u64 ended_ns;   /* when the period ended. Written by whoever ended it */
+	__u64 padding[6]; /* so that processors which write into different sets do not slow each other down */
 };
 
 struct tt_periods {

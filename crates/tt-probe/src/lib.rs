@@ -12,7 +12,7 @@ mod shared;
 
 pub use event::{Event, Experts, What};
 pub use load::{Attached, Counts, Error, Events, Fields, Loaded, Program, Reader, Resets, with};
-pub use pages::{MappedFile, Pages, Table, Taken, Word};
+pub use pages::{InFile, MappedFile, Pages, Table, Taken, Word};
 
 /// The Rust side of the programs, written by the build.
 #[allow(

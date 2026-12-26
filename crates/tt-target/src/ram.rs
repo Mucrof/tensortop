@@ -384,7 +384,7 @@ fn in_both(one: &[Bytes], other: &[Bytes]) -> Vec<Bytes> {
 mod tests {
     use std::sync::mpsc::{Receiver, channel};
 
-    use tt_probe::Word;
+    use tt_probe::{InFile, Word};
 
     use super::*;
     use crate::cache::{
@@ -517,7 +517,10 @@ mod tests {
             first: 1 << 9,
         };
         ram.moved(&Taken {
-            files: vec![vec![word]],
+            files: vec![InFile {
+                words: vec![word],
+                ..InFile::default()
+            }],
             ended_ns: 3 * SECOND,
             ..Taken::default()
         });
@@ -616,12 +619,15 @@ mod tests {
         let told = [true, false, false].map(|own| ram.is_news(0, &nothing, own));
         assert_eq!(told, [true, true, false]);
         let moved = &ram.moved(&Taken {
-            files: vec![vec![Word {
-                at: 0,
-                read: 1,
-                gone: 0,
-                first: 1,
-            }]],
+            files: vec![InFile {
+                words: vec![Word {
+                    at: 0,
+                    read: 1,
+                    gone: 0,
+                    first: 1,
+                }],
+                ..InFile::default()
+            }],
             ..Taken::default()
         })[0];
         let told = [moved, &nothing, &nothing].map(|moved| ram.is_news(0, moved, false));

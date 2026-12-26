@@ -246,7 +246,7 @@ impl<T: FnMut(Observation)> Story<T> {
         };
         let known = || passes().filter_map(|(call, model)| Some((call, model?)));
         let ran: Vec<(u64, ModelNo)> = known().take(MOST_PASSES).collect();
-        let by_others = others || taken.added_by_others > 0 || passes().count() > ran.len();
+        let unknown = others || passes().count() > ran.len();
         for (on_disk, moved) in moved.into_iter().enumerate() {
             let own = |model: &&ModelNo| ran.iter().any(|(_, of)| of == *model);
             let model = self.models.get(&on_disk);
@@ -262,7 +262,7 @@ impl<T: FnMut(Observation)> Story<T> {
                 read: moved.read,
                 gone: moved.gone,
                 tables: moved.tables,
-                uncertain: has_read && by_others,
+                uncertain: has_read && (unknown || moved.by_others),
             }));
         }
         // No later period belongs to a call before these.
@@ -617,7 +617,7 @@ mod tests {
 
     use tt_fixtures::Made;
     use tt_model::{PageSize, Piece};
-    use tt_probe::Word;
+    use tt_probe::{InFile, Word};
     use tt_session::{Session, TableTraffic};
 
     use super::*;
@@ -995,8 +995,11 @@ mod tests {
             Message::Period {
                 taken: Taken {
                     ended_ns,
-                    files: vec![read.iter().map(word).collect()],
-                    added_by_others,
+                    files: vec![InFile {
+                        words: read.iter().map(word).collect(),
+                        added: read.len() as u64,
+                        added_by_others,
+                    }],
                     ..Taken::default()
                 },
                 calls: calls.to_vec(),

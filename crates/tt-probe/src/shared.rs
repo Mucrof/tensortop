@@ -22,10 +22,8 @@ pub unsafe trait Words {}
 #[repr(C)]
 pub struct Set {
     pub writers: AtomicU64,
-    pub added: AtomicU64,
-    pub added_by_others: AtomicU64,
     pub ended_ns: AtomicU64,
-    padding: [AtomicU64; 4],
+    padding: [AtomicU64; 6],
 }
 
 #[repr(C)]
@@ -49,6 +47,23 @@ pub struct Block {
     pub set: [Bits; 2],
 }
 
+/// Of 64 blocks those in which something was noted, for each set.
+#[repr(C)]
+pub struct Touched {
+    pub set: [AtomicU64; 2],
+}
+
+#[repr(C)]
+pub struct Added {
+    pub pages: AtomicU64,
+    pub by_others: AtomicU64,
+}
+
+#[repr(C)]
+pub struct Counts {
+    pub set: [Added; 2],
+}
+
 #[repr(C)]
 pub struct Answer {
     pub present: [AtomicU64; BLOCK_WORDS],
@@ -60,6 +75,10 @@ pub struct Answer {
 unsafe impl Words for Periods {}
 // SAFETY: as above.
 unsafe impl Words for Block {}
+// SAFETY: as above.
+unsafe impl Words for Touched {}
+// SAFETY: as above.
+unsafe impl Words for Counts {}
 // SAFETY: as above.
 unsafe impl Words for Answer {}
 

@@ -19,7 +19,7 @@ use std::{
 };
 
 use common::attach;
-use tt_probe::{Fields, MappedFile, Pages, Program, Reader, Taken, What, Word, with};
+use tt_probe::{Fields, InFile, MappedFile, Pages, Program, Reader, Taken, What, Word, with};
 
 const FIELDS: Fields = Fields {
     sources: 0,
@@ -137,6 +137,14 @@ fn low(read: u64, gone: u64) -> Word {
     }
 }
 
+fn in_file(words: Vec<Word>, added: u64, added_by_others: u64) -> InFile {
+    InFile {
+        words,
+        added,
+        added_by_others,
+    }
+}
+
 fn take(reader: &Reader<'_>, pages: &Pages) -> Option<Taken> {
     reader.take_period(pages).unwrap()
 }
@@ -186,8 +194,8 @@ fn root_every_page_is_noted_in_the_period_of_its_call() {
             foreign.read(0, 50);
         });
         let before = take(&reader, &pages).unwrap();
-        assert_eq!((before.period, before.added_pages), (0, 0));
-        assert_eq!(before.files, [vec![], vec![]]);
+        assert_eq!(before.period, 0);
+        assert_eq!(before.files, [InFile::default(), InFile::default()]);
         assert_eq!(take(&reader, &pages), None);
 
         // A page that is read and dropped, one that is dropped and read again, one that was there.
@@ -202,30 +210,28 @@ fn root_every_page_is_noted_in_the_period_of_its_call() {
         pass(&|| small.read(6, 1));
         pages.end_period(1);
         let first = take(&reader, &pages).unwrap();
-        assert_eq!(
-            (first.period, first.added_pages, first.added_by_others),
-            (1, 3, 0)
-        );
         let far = Word {
             at: 64,
             read: 2,
             gone: 0,
             first: 2,
         };
-        assert_eq!(first.files, [vec![low(0b1_1000, 0)], vec![far]]);
+        assert_eq!(first.period, 1);
+        assert_eq!(
+            first.files,
+            [
+                in_file(vec![low(0b1_1000, 0)], 2, 0),
+                in_file(vec![far], 1, 0)
+            ]
+        );
         assert!(first.ended_ns > 1_000_000);
         assert_eq!(take(&reader, &pages), None);
 
         pages.end_period(77);
         let second = take(&reader, &pages).unwrap();
-        assert_eq!(
-            (second.period, second.added_pages, second.ended_ns),
-            (2, 3, 77)
-        );
-        assert_eq!(
-            second.files,
-            [vec![low(0b0110_1000, 0b10_0010_0000)], vec![]]
-        );
+        assert_eq!((second.period, second.ended_ns), (2, 77));
+        let of_small = vec![low(0b0110_1000, 0b10_0010_0000)];
+        assert_eq!(second.files, [in_file(of_small, 3, 0), InFile::default()]);
 
         // What is there now: 3, 4 and 6 of one file, and of the other the page behind its first block.
         let (one, other) = (pages.table(0, 0).unwrap(), pages.table(1, 1).unwrap());
@@ -263,7 +269,7 @@ fn root_units_are_those_of_the_kernel() {
             (0..3000).for_each(|page| file.read(page, 1));
             pages.end_period(1);
             let all = take(&reader, &pages).unwrap();
-            if all.files[0].iter().all(|word| word.gone == 0) {
+            if all.files[0].words.iter().all(|word| word.gone == 0) {
                 return Some(all);
             }
             // Another program needs the memory just now, and the kernel takes pages back that it has
@@ -276,10 +282,11 @@ fn root_units_are_those_of_the_kernel() {
         let all = (0..20)
             .find_map(read)
             .expect("a moment without a shortage of memory");
-        assert_eq!((all.added_pages, all.added_by_others), (3000, 3000));
+        let (added, by_others) = (all.files[0].added, all.files[0].added_by_others);
+        assert_eq!((added, by_others), (3000, 3000));
         let table = pages.table(0, 0).unwrap();
         let known = |word: &Word| (table.present[word.at], 0, table.first[word.at]);
-        let words = &all.files[0];
+        let words = &all.files[0].words;
         assert_eq!(words.len(), 3000_usize.div_ceil(64));
         for word in words {
             assert_eq!((word.read, word.gone, word.first), known(word), "{word:?}");
@@ -290,7 +297,8 @@ fn root_units_are_those_of_the_kernel() {
         file.drop(0, 3000);
         pages.end_period(2);
         let gone = take(&reader, &pages).unwrap();
-        let gone: u32 = gone.files[0].iter().map(|w| w.gone.count_ones()).sum();
+        let gone = gone.files[0].words.iter().map(|w| w.gone.count_ones());
+        let gone: u32 = gone.sum();
         assert_eq!(gone, 3000);
         assert_eq!(pages.missed().unwrap(), 0);
     });
@@ -322,7 +330,7 @@ fn root_a_unit_that_was_evicted_is_not_there() {
         pages.end_period(1);
         let taken = take(&reader, &pages).unwrap();
         let mut told = vec![0; words];
-        for word in &taken.files[0] {
+        for word in &taken.files[0].words {
             told[word.at] = word.read & !word.gone;
         }
         assert_eq!(told, there);

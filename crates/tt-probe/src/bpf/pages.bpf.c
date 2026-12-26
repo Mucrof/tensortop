@@ -23,7 +23,25 @@ struct {
 	__type(value, struct tt_block);
 } blocks SEC(".maps");
 
-/* And here one for each file. Only find_file writes into it. */
+/* One for every 64 of those. */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(map_flags, BPF_F_MMAPABLE);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct tt_touched);
+} touched SEC(".maps");
+
+/* One for each file. */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(map_flags, BPF_F_MMAPABLE);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct tt_counts);
+} counts SEC(".maps");
+
+/* And here again. Only find_file writes into it. */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 1);
@@ -62,11 +80,27 @@ static __always_inline void note(struct tt_bits *bits, __u32 word, __u64 pages, 
 		__sync_fetch_and_or(&bits->first[word], first);
 }
 
-static __always_inline void count_added(struct tt_periods *p, __u64 period, __u64 pages)
+/* This function and the next one have a stack of their own, because that of their caller is full. */
+static __noinline void count_added(__u32 file, __u64 target, __u64 period, __u64 pages)
 {
-	__sync_fetch_and_add(&p->sets[period & 1].added, pages);
-	if (bpf_get_current_pid_tgid() >> 32 != p->target)
-		__sync_fetch_and_add(&p->sets[period & 1].added_by_others, pages);
+	struct tt_counts *of = bpf_map_lookup_elem(&counts, &file);
+
+	if (!of)
+		return;
+	__sync_fetch_and_add(&of->set[period & 1].pages, pages);
+	if (bpf_get_current_pid_tgid() >> 32 != target)
+		__sync_fetch_and_add(&of->set[period & 1].by_others, pages);
+}
+
+static __noinline void touch(__u32 block, __u64 period)
+{
+	__u32 at = block / 64;
+	__u64 bit = 1ULL << (block & 63);
+	struct tt_touched *of = bpf_map_lookup_elem(&touched, &at);
+
+	/* Most events hit a block that others have hit in the same period. */
+	if (of && !(READ_ONCE(of->set[period & 1]) & bit))
+		__sync_fetch_and_or(&of->set[period & 1], bit);
 }
 
 static __always_inline int changed(struct trace_event_raw_mm_filemap_op_page_cache *ctx, bool added)
@@ -97,7 +131,8 @@ static __always_inline int changed(struct trace_event_raw_mm_filemap_op_page_cac
 	if (!enter(p, &period))
 		return 0;
 	if (added)
-		count_added(p, period, 1ULL << order);
+		count_added((__u32)file->number, p->target, period, 1ULL << order);
+	touch(key, period);
 	/* A unit of fewer than 64 pages lies inside one word. A larger one fills whole words. */
 	if (order < 6) {
 		note(&block->set[period & 1], index >> 6, ((1ULL << (1U << order)) - 1) << (index & 63), 1ULL << (index & 63), added);
@@ -148,6 +183,8 @@ static long look(struct task_struct *task, struct vm_area_struct *vma, struct fo
 SEC("syscall")
 int find_file(struct tt_mapped *mapped)
 {
+	/* The kernel does not take the question itself as the value of a map. */
+	struct tt_file file = mapped->file;
 	struct found found = {};
 	long failed;
 
@@ -157,12 +194,7 @@ int find_file(struct tt_mapped *mapped)
 	mapped->table = found.table;
 	if (!found.table)
 		return 0;
-	/* The rest of the question is what the map holds for a file. */
-	{
-		struct tt_file file = { mapped->first_block, mapped->blocks };
-
-		return bpf_map_update_elem(&files, &found.id, &file, 0);
-	}
+	return bpf_map_update_elem(&files, &found.id, &file, 0);
 }
 
 /*

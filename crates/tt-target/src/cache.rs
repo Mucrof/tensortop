@@ -86,6 +86,8 @@ pub struct Moved {
     pub read: Vec<PageRun>,
     pub gone: Vec<PageRun>,
     pub tables: Vec<TableTraffic>,
+    /// Another process than the engine has added some of the pages.
+    pub by_others: bool,
 }
 
 impl Moved {
@@ -318,8 +320,9 @@ impl Cache {
     /// question whose answer is still to come.
     pub fn apply(&mut self, taken: &Taken, is_new: bool) -> Vec<Moved> {
         let mut all = vec![Moved::default(); self.models];
-        for (file, words) in self.files.iter_mut().zip(&taken.files) {
-            let moved = &mut all[file.model];
+        for (file, taken) in self.files.iter_mut().zip(&taken.files) {
+            let (moved, words) = (&mut all[file.model], &taken.words);
+            moved.by_others |= taken.added_by_others > 0;
             for word in words {
                 file.apply(word, is_new, &mut moved.tables, self.page.bytes());
             }
@@ -452,6 +455,7 @@ pub mod tests {
     use std::{collections::BTreeSet, iter};
 
     use tt_model::{ModelFile, Table, TableEntry, TensorType};
+    use tt_probe::InFile;
 
     use super::*;
 
@@ -504,7 +508,10 @@ pub mod tests {
 
     fn apply(cache: &mut Cache, words: &[Word]) -> Moved {
         let taken = Taken {
-            files: vec![words.to_vec()],
+            files: vec![InFile {
+                words: words.to_vec(),
+                ..InFile::default()
+            }],
             ..Taken::default()
         };
         cache.apply(&taken, true).remove(0)

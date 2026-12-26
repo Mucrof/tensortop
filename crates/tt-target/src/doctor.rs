@@ -349,7 +349,8 @@ fn pages(programs: &Loaded<'_>, file: &File, page_bytes: u64) -> Result<(Tried, 
     pages.end_period(now_ns());
     let events = programs.events()?;
     let taken = events.reader(|_| ())?.take_period(&pages)?;
-    let words = taken.unwrap_or_default().files.into_iter().flatten();
+    let taken = taken.unwrap_or_default();
+    let words = taken.files.iter().flat_map(|file| &file.words);
     let told = numbers(words.map(|word| (word.at, word.read)));
 
     let asker = Asker {

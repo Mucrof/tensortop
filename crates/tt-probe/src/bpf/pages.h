@@ -21,6 +21,21 @@ struct tt_block {
 	struct tt_bits set[2];
 };
 
+/* Of 64 blocks those in which something was noted. All others need not be looked at when a set is taken. */
+struct tt_touched {
+	__u64 set[2];
+};
+
+/* How many pages of a file were added. One that was dropped and added again in the same period counts twice. */
+struct tt_added {
+	__u64 pages;
+	__u64 by_others; /* how many of these by another process than the target */
+};
+
+struct tt_counts {
+	struct tt_added set[2];
+};
+
 /* What the kernel's own table of a file's pages says about one block. Filled on request. */
 struct tt_table {
 	__u64 present[TT_BLOCK_WORDS]; /* the table holds the page. Its bytes may still be on their way */
@@ -34,17 +49,17 @@ struct tt_file_id {
 	__u64 dev;
 };
 
-/* Where its pages stand among the blocks. */
+/* Where its pages stand among the blocks, and its counts among those of all files. */
 struct tt_file {
 	__u64 first_block;
 	__u64 blocks;
+	__u64 number;
 };
 
 /* What find_file is asked. */
 struct tt_mapped {
 	__u64 address; /* where user space has mapped the file */
-	__u64 first_block;
-	__u64 blocks;
+	struct tt_file file;
 	__u64 table;   /* the answer: the address of the kernel's table of its pages */
 };
 
