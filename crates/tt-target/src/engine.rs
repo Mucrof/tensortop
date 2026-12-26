@@ -66,6 +66,18 @@ fn failed(what: &str) -> impl Fn(io::Error) -> Error {
     }
 }
 
+fn function(process: Process, image: &Image, name: &str) -> Option<Address> {
+    image.function(process, name).ok().flatten()
+}
+
+/// What holds an engine, with the addresses of both functions that it cannot lack. A library that was
+/// put in front of the engine can export one of them as well, but not both.
+fn engines(process: Process, images: &[Image]) -> Vec<(&Image, Address, Address)> {
+    let function = |image, name| function(process, image, name);
+    let engine = |image| Some((image, function(image, COMPUTE)?, function(image, RESET)?));
+    images.iter().filter_map(engine).collect()
+}
+
 impl Engine {
     /// `models` are files that the user names, for an engine that shows none.
     pub fn open(pid: u32, models: &[PathBuf]) -> Result<Engine, Error> {
@@ -83,16 +95,18 @@ impl Engine {
                 Error::NoEngine
             });
         }
-        let images = images(process, &maps);
-        let has = |image: &Image, name: &str| image.function(process, name).ok().flatten();
-        // A library that was put in front of the engine can export one of its functions as well, but
-        // not all of them.
-        let engines = images
-            .iter()
-            .filter_map(|i| Some((i, has(i, COMPUTE)?, has(i, RESET)?)));
-        let engines: Vec<(&Image, Address, Address)> = engines.collect();
-        let (library, compute, reset) = match engines.as_slice() {
-            [] if is_closed(process) => return Err(Error::NeedsRoot),
+        // Asked first and only once, because the kernel writes every refusal into its log.
+        if is_closed(process) {
+            return Err(Error::NeedsRoot);
+        }
+        let mut images = images(process, &maps);
+        if engines(process, &images).is_empty() {
+            for image in &mut images {
+                // One that cannot be read has no engine that we could follow.
+                let _ = image.look_into_program(process, "ggml_");
+            }
+        }
+        let (library, compute, reset) = match engines(process, &images).as_slice() {
             [] => return Err(Error::NoEngine),
             [one] => *one,
             several => return Err(Error::SeveralEngines(several.len())),
@@ -104,7 +118,10 @@ impl Engine {
             let link = format!("map_files/{:x}-{:x}", mapping.start.0, mapping.end.0);
             fs::metadata(process.file(&link)).map_err(failed("the link to its library"))?;
         }
-        let look_ups: Vec<Address> = images.iter().filter_map(|i| has(i, LOOK_UP)).collect();
+        let look_ups: Vec<Address> = images
+            .iter()
+            .filter_map(|i| function(process, i, LOOK_UP))
+            .collect();
         let place = |at| place::of_function(process, &maps, at).map_err(Error::NoPlace);
         let look_up = match look_ups.as_slice() {
             [one] => Some(place(*one)?),
