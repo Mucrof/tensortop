@@ -31,6 +31,9 @@ pub struct Slow {
     lists: BTreeMap<ListNo, (usize, WorkList)>,
     rams: Vec<(usize, InRam)>,
     begins: Vec<(usize, PassBegan)>,
+    /// The schedulers whose passes count or have counted, each with the line of the pass since which
+    /// they do.
+    mains: Vec<(usize, Stream)>,
     ends: BTreeMap<CallNo, (usize, PassEnded)>,
     periods: Vec<(usize, DiskPeriod)>,
     alive: Vec<Alive>,
@@ -118,6 +121,7 @@ impl Slow {
             Observation::PassBegan(pass) => {
                 time = pass.at;
                 self.begins.push((line, pass));
+                self.choose_main();
             }
             Observation::PassEnded(pass) => {
                 let began = self
@@ -408,51 +412,84 @@ impl Slow {
         tensors.iter().map(size).sum()
     }
 
-    /// Streams with the most bytes first, and of two with as many the one that came first.
-    fn rank(&self, stream: Stream) -> (std::cmp::Reverse<u64>, usize) {
-        let lists = self
-            .lists
-            .values()
-            .filter(|(_, list)| (list.model, list.scheduler) == stream);
-        let first = lists
-            .clone()
-            .map(|(line, _)| *line)
+    fn most_bytes(&self, stream: Stream) -> u64 {
+        let lists = self.lists.values().map(|(_, list)| list);
+        let lists = lists.filter(|list| (list.model, list.scheduler) == stream);
+        lists.map(|list| self.read_bytes(list)).max().unwrap_or(0)
+    }
+
+    /// Models of which most is read first, and of two of which as much is read the one whose
+    /// scheduler came first.
+    fn rank(&self, model: ModelNo) -> Option<(std::cmp::Reverse<u64>, usize)> {
+        let first_list = |stream: Stream| {
+            let lists = self.lists.values();
+            let of_it = lists.filter(|(_, list)| (list.model, list.scheduler) == stream);
+            of_it.map(|(line, _)| *line).min()
+        };
+        let lists = self.lists.values().map(|(_, list)| list);
+        let streams = lists.filter(|list| list.model == model);
+        let streams = streams.map(|list| (list.model, list.scheduler));
+        streams
+            .filter_map(|stream| {
+                let most = self.most_bytes(stream);
+                Some((std::cmp::Reverse(most), first_list(stream)?))
+            })
             .min()
-            .unwrap_or(usize::MAX);
-        let most = lists
-            .map(|(_, list)| self.read_bytes(list))
-            .max()
-            .unwrap_or(0);
-        (std::cmp::Reverse(most), first)
-    }
-
-    fn streams(&self) -> BTreeSet<Stream> {
-        self.lists
-            .values()
-            .map(|(_, list)| (list.model, list.scheduler))
-            .collect()
-    }
-
-    fn main(&self, model: ModelNo) -> Option<Stream> {
-        let streams = self.streams().into_iter().filter(|(of, _)| *of == model);
-        streams.min_by_key(|stream| self.rank(*stream))
     }
 
     fn list_of(&self, begin: &PassBegan) -> &WorkList {
         &self.lists[&begin.list].1
     }
 
+    fn stream_of(&self, begin: &PassBegan) -> Stream {
+        let list = self.list_of(begin);
+        (list.model, list.scheduler)
+    }
+
     /// The places of the passes of a stream among all begins.
     fn stream(&self, stream: Stream) -> Vec<usize> {
-        let of = |place: &usize| {
-            let list = self.list_of(&self.begins[*place].1);
-            (list.model, list.scheduler) == stream
-        };
+        let of = |place: &usize| self.stream_of(&self.begins[*place].1) == stream;
         (0..self.begins.len()).filter(of).collect()
     }
 
+    /// The scheduler whose passes counted before this line.
+    fn main_before(&self, model: ModelNo, line: usize) -> Option<Stream> {
+        let mains = self.mains.iter().rev();
+        let mut mains = mains.filter(|(since, (of, _))| *since < line && *of == model);
+        mains.next().map(|(_, stream)| *stream)
+    }
+
+    /// Looks back from the pass that has just begun, up to the last one of the scheduler whose
+    /// passes count so far. When too many of the new one stand there, that one does not come back.
+    fn choose_main(&mut self) {
+        let Some((line, begin)) = self.begins.last() else {
+            return;
+        };
+        let this = self.stream_of(begin);
+        let Some(main) = self.main_before(this.0, *line) else {
+            self.mains.push((*line, this));
+            return;
+        };
+        let back = self
+            .begins
+            .iter()
+            .rev()
+            .map(|(_, begin)| self.stream_of(begin));
+        let without_main = back.take_while(|stream| *stream != main);
+        let passes = without_main.filter(|stream| *stream == this).count();
+        let (own, of_main) = (self.most_bytes(this), self.most_bytes(main));
+        let harmless = match () {
+            () if own > of_main => 0,
+            () if own == of_main => 1,
+            () => 64,
+        };
+        if passes > harmless {
+            self.mains.push((*line, this));
+        }
+    }
+
     fn passes_of(&self, model: ModelNo) -> Vec<usize> {
-        self.main(model)
+        self.main_before(model, usize::MAX)
             .map_or(Vec::new(), |stream| self.stream(stream))
     }
 
@@ -479,14 +516,19 @@ impl Slow {
     fn pass(&self, places: &[usize], nth: usize) -> Pass {
         let (line, begin) = &self.begins[places[nth]];
         let list = self.list_of(begin);
-        let stream = (list.model, list.scheduler);
-        let helps = self.streams().into_iter().any(|other| {
-            self.rank(other) < self.rank(stream) && self.were_loaded_together(other.0, stream.0)
+        let helps = self.models.keys().any(|other| {
+            let ranks = self.rank(*other).zip(self.rank(list.model));
+            ranks.is_some_and(|(other, this)| other < this)
+                && self.were_loaded_together(*other, list.model)
         });
-        let since = match nth.checked_sub(1) {
-            Some(before) => self.begins[places[before]].0,
-            None => self.models[&list.model].0,
-        };
+        // Back to the last one that is no helper of this pass.
+        let counted = [
+            Some(self.stream_of(begin)),
+            self.main_before(list.model, *line),
+        ];
+        let mut before = self.begins[..places[nth]].iter().rev();
+        let before = before.find(|(_, begin)| counted.contains(&Some(self.stream_of(begin))));
+        let since = before.map_or(self.models[&list.model].0, |(line, _)| *line);
         let others = self
             .begins
             .iter()

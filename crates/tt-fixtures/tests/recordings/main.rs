@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 
 use tt_fixtures::{Answer, InMemory, MadePass, MadeRecording, Part, PassRun, Traffic, Used};
 
+mod contexts;
 mod example;
 mod first;
 mod homes;

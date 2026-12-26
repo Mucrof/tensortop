@@ -10,7 +10,10 @@ use made::{Maker, Numbers};
 use slow::Slow;
 use tt_model::Piece;
 use tt_session::recording::Reader;
-use tt_session::{After, ModelNo, Observation, Pass, PassNo, Session};
+use tt_session::{
+    After, CallNo, ListNo, ModelNo, Observation, Pass, PassBegan, PassNo, SchedulerNo, Session,
+    Time, WorkList,
+};
 
 /// Both sessions, and what the questions depend on.
 struct Both {
@@ -185,6 +188,61 @@ fn both_answer_alike_whatever_happens() {
     for seed in 0..40 {
         play(seed, 80, usize::MAX);
     }
+}
+
+/// Four contexts over one model take turns, and each time one of them has several passes in a row, up
+/// to more than a helper ever has.
+#[test]
+fn both_say_whose_passes_count() {
+    let mut changes = 0;
+    for seed in 300..305 {
+        let mut numbers = Numbers(seed);
+        let mut maker = Maker::new(seed, true);
+        let mut both = Both::new(usize::MAX, seed, String::new());
+        assert!(both.observe(&maker.start()));
+        let loaded = maker.next();
+        assert!(both.observe(&loaded));
+        maker.took(&loaded);
+        let Observation::List(first) = maker.next() else {
+            panic!("the list of a model comes after it");
+        };
+        let mut few = first.reads.clone();
+        few.truncate(1);
+        let all_reads = [&first.reads, &first.reads, &few, &few];
+        for (number, reads) in (1..).zip(all_reads) {
+            let list = WorkList {
+                list: ListNo(number),
+                scheduler: SchedulerNo(number),
+                reads: reads.clone(),
+                matched: 0,
+                ..first.clone()
+            };
+            assert!(both.observe(&Observation::List(list)));
+        }
+        let (mut list, mut left, mut counted) = (1, 0, None);
+        for call in 1..=300 {
+            if left == 0 {
+                list = numbers.small(4) + 1;
+                left = *numbers.pick(&[1, 1, 1, 2, 3, 20, 70]);
+            }
+            left -= 1;
+            both.label = format!("seed {seed}, call {call}");
+            let began = PassBegan {
+                call: CallNo(call),
+                at: Time(call * 1000),
+                list: ListNo(list),
+                tokens: 1,
+                outputs: 1,
+            };
+            assert!(both.observe(&Observation::PassBegan(began)));
+            let passes: Vec<Pass> = both.fast.passes(first.model).cloned().collect();
+            assert_eq!(passes, both.slow.passes(first.model), "{}", both.label);
+            let first_call = passes.first().map(|pass| pass.call);
+            changes += u32::from(first_call != counted);
+            counted = first_call;
+        }
+    }
+    assert!(changes > 20, "only {changes} times another one counted");
 }
 
 #[test]

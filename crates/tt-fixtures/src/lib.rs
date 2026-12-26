@@ -130,14 +130,15 @@ pub struct MadePass {
     /// The number of its model in the recording. The passes of a model that went away stand here as
     /// well.
     pub model: u32,
-    /// Counted from 1 for every model. Where two schedulers work with one model, only the passes of
-    /// the main one count.
+    /// Counted from 1 for every model. Where several schedulers work with one model, only the passes
+    /// of one of them count, the main one at the end of the recording.
     pub pass: u64,
     /// The number that its lines have. It counts the calls of all schedulers.
     pub call: u64,
     /// The last line about this pass, the first line of the recording being 1. When it shares a
     /// period with other passes, the end of these is about it too: it says what they used of what was
-    /// read. The answers about the pass hold from there on, as long as the model is loaded.
+    /// read. When the scheduler of the pass becomes the main one after that, it is the line that says
+    /// so. The answers about the pass hold from there on, as long as the model is loaded.
     pub last_line: u64,
     pub began_ns: u64,
     pub ended: Ended,

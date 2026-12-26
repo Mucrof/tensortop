@@ -26,6 +26,7 @@ pub(super) fn waiting() -> Story {
             tensor("output_norm.weight", &[64], 51200),
         ],
         scheduler: 1,
+        later: Vec::new(),
         helps: false,
     });
     tell.ram(Ram {

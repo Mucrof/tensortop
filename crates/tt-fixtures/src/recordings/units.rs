@@ -29,6 +29,7 @@ pub(super) fn units() -> Story {
             tensor("output.weight", &[128, 64], 2166784),
         ],
         scheduler: 1,
+        later: Vec::new(),
         helps: false,
     };
 

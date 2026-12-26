@@ -7,6 +7,7 @@ use crate::answers::{after_each_pass, at_the_end, made_passes};
 use crate::story::{Chosen, Disk, Event, Home, How, Model, Read, Run, Set, Tensor};
 use crate::{MadeRecording, MadeState, Part};
 
+mod contexts;
 mod example;
 mod first;
 mod homes;
@@ -37,6 +38,9 @@ fn stories() -> Vec<Story> {
         units::units(),
         models::models(),
         long::long(),
+        contexts::contexts(),
+        contexts::smaller(),
+        contexts::back(),
         example::example(),
     ]
 }

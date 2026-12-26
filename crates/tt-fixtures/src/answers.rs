@@ -101,9 +101,7 @@ impl<'a> Past<'a> {
         let mut passes = passes::of(story, model);
         passes.truncate(place + 1);
         let call = passes[place].begin.call;
-        let start = story
-            .iter()
-            .position(|event| matches!(event, Event::Begin(begin) if begin.call == call));
+        let start = passes::start(story, call);
         let lines = up_to(story, model, &passes);
         Past {
             model,
@@ -248,7 +246,8 @@ impl<'a> Past<'a> {
     fn is_told_so_far(&self, pass: &Seen, periods: &[&Disk]) -> bool {
         let Some(end) = pass.end else {
             // When another one has begun behind it, it does not run any more.
-            let passes = passes::of(self.told, self.model);
+            let scheduler = pass.list.scheduler;
+            let passes = passes::of_scheduler(self.told, self.model.number, scheduler);
             return passes
                 .last()
                 .is_some_and(|last| last.begin.call == pass.begin.call);
@@ -277,18 +276,24 @@ pub(crate) fn made_passes(story: &[Event]) -> Vec<MadePass> {
         let Some(this) = own.iter().position(|own| own.begin.call == pass.begin.call) else {
             continue;
         };
+        let start = passes::start(story, pass.begin.call).unwrap_or(0);
+        let counted = passes::counted(&story[..start], model);
         let helpers = all[..place]
             .iter()
             .rev()
-            .take_while(|other| is_helper(story, other))
+            .take_while(|other| is_helper(story, other, pass, counted))
             .count();
         let next = own.get(this + 1);
+        // Nobody can ask about it before its scheduler counts.
+        let since = model.later.last();
+        let since = since.and_then(|(call, _)| passes::start(story, *call));
+        let own_lines = all_about(story, model, &own[..=this]).len();
         made.push(MadePass {
             model: model.number,
             pass: number(this),
             call: pass.begin.call,
             // The recording has one line before the story begins.
-            last_line: number(all_about(story, model, &own[..=this]).len()),
+            last_line: number(own_lines.max(since.map_or(0, |since| since + 1))),
             began_ns: pass.begin.at,
             ended: match (pass.end, next) {
                 (Some(end), _) => Ended::Took { ns: end.ns },
@@ -311,10 +316,13 @@ pub(crate) fn made_passes(story: &[Event]) -> Vec<MadePass> {
     made
 }
 
-/// Whether a pass proposes tokens for a model instead of generating them.
-fn is_helper(story: &[Event], pass: &Seen) -> bool {
-    model(story, pass.list.model)
-        .is_some_and(|model| model.helps || model.scheduler != pass.list.scheduler)
+/// Whether a pass proposed tokens for this one instead of generating them. Of the same model, those
+/// of the scheduler that had `counted` until then did not.
+fn is_helper(story: &[Event], pass: &Seen, this: &Seen, counted: u32) -> bool {
+    match pass.list.model == this.list.model {
+        true => ![counted, this.list.scheduler].contains(&pass.list.scheduler),
+        false => model(story, pass.list.model).is_some_and(|model| model.helps),
+    }
 }
 
 /// The other passes that stand in a period with this one.

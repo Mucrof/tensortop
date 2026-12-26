@@ -37,9 +37,26 @@ pub(super) fn all(lines: &[Event]) -> Vec<Seen<'_>> {
     passes
 }
 
+/// The scheduler of a model whose passes count after these lines.
+pub(super) fn counted(lines: &[Event], model: &Model) -> u32 {
+    let has_begun = |(call, _): &&(u64, u32)| start(lines, *call).is_some();
+    let later = model.later.iter().rev().find(has_begun);
+    later.map_or(model.scheduler, |(_, scheduler)| *scheduler)
+}
+
+/// The line with which a call begins, by its place.
+pub(super) fn start(lines: &[Event], call: u64) -> Option<usize> {
+    let is_it = |event: &Event| matches!(event, Event::Begin(begin) if begin.call == call);
+    lines.iter().position(is_it)
+}
+
 /// The passes of one model, without those of a helper that reads the same file.
 pub(super) fn of<'a>(lines: &'a [Event], model: &Model) -> Vec<Seen<'a>> {
+    of_scheduler(lines, model.number, counted(lines, model))
+}
+
+pub(super) fn of_scheduler(lines: &[Event], model: u32, scheduler: u32) -> Vec<Seen<'_>> {
     let mut passes = all(lines);
-    passes.retain(|pass| pass.list.model == model.number && pass.list.scheduler == model.scheduler);
+    passes.retain(|pass| (pass.list.model, pass.list.scheduler) == (model, scheduler));
     passes
 }

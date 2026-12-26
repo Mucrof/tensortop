@@ -51,6 +51,8 @@ pub(crate) struct Model {
     pub tensors: Vec<Tensor>,
     /// The scheduler of its passes. Another one that reads the same file belongs to a helper.
     pub scheduler: u32,
+    /// From each of these calls on, it is another scheduler whose passes count.
+    pub later: Vec<(u64, u32)>,
     /// Whether it proposes tokens for another model.
     pub helps: bool,
 }

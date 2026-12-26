@@ -34,6 +34,7 @@ pub(super) fn homes() -> Story {
             tensor("blk.2.nextn.eh_proj.weight", &[64, 64], 131328),
         ],
         scheduler: 1,
+        later: Vec::new(),
         helps: false,
     };
     let sets = vec![Set {

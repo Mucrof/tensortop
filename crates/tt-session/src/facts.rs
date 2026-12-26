@@ -2,8 +2,16 @@
 
 use crate::{CallNo, Home, ModelNo, Reason, Time};
 
-/// The number of a pass, counted from 1 for every model. The passes of a helper do not count among
-/// those of the model that it helps.
+/// The number of a pass, counted from 1 for every scheduler of a model.
+///
+/// Of every model, the passes of one scheduler count, the main one. The others are taken for helpers
+/// that propose tokens, as a prediction head does. When an engine makes a new context over the same
+/// model and does not come back to the old one, the new scheduler becomes the main one, and from
+/// then on all of its passes count and none of the old one. That is so
+///
+/// - with its first pass since the last one of the main scheduler, when it reads more;
+/// - with the second, when it reads as much, because two contexts can also work in turns;
+/// - with the 65th, when it reads less, because no helper has so many passes in a row.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct PassNo(pub u64);
 
@@ -38,7 +46,8 @@ pub struct Pass {
     pub end: PassEnd,
     pub tokens: u32,
     pub outputs: u32,
-    /// Passes of helper models since the pass before this one. 0 for a pass of a helper.
+    /// So many passes of helpers have begun since the pass before this one, which is one of the same
+    /// scheduler or of the one that was the main one then. 0 for a pass of a model that helps.
     pub helpers: u32,
     /// Other passes whose reading from the disk cannot be told apart from that of this one, helper
     /// passes not included.

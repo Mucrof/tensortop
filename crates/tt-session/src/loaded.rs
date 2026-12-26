@@ -1,7 +1,7 @@
 //! One model: its work lists, its passes, and what is in RAM of it. All of it can be asked for as it
 //! was after an earlier line, back to a line before which the past is forgotten.
 
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, VecDeque};
 
 use tt_model::Model;
@@ -49,12 +49,17 @@ pub(crate) struct Stream {
     pub line: Line,
     /// The size of the tensors that its largest list names.
     pub most_bytes: u64,
-    /// It works for another scheduler, which reads more.
-    pub helps: bool,
     /// So many passes of all schedulers had begun when its last one had.
     pub begun: Option<u64>,
+    /// So many of its passes have begun since a pass of the main scheduler, which is named as in
+    /// `begun`.
+    in_a_row: (Option<u64>, u32),
     pub passes: Passes,
 }
+
+/// A scheduler that reads less than the main one works for it, as that of a prediction head does.
+/// But no helper has more passes than these before the next one of the main scheduler.
+const MOST_OF_A_HELPER: u32 = 64;
 
 #[derive(Debug)]
 pub(crate) struct Loaded {
@@ -67,8 +72,12 @@ pub(crate) struct Loaded {
     pub begun: u64,
     pub lists: Vec<List>,
     pub streams: Vec<Stream>,
-    /// The place of the scheduler that reads most of the model.
+    /// The place of the scheduler whose passes count.
     pub main: usize,
+    /// It works for another model, of which more is read.
+    pub helps: bool,
+    /// How much the scheduler reads that reads most of it, and the line of its first list.
+    rank: Option<Rank>,
     pub tensors: Vec<Known>,
     /// The list that was told or used last.
     named: Option<usize>,
@@ -108,11 +117,20 @@ pub(crate) struct Look {
     hidden: BTreeMap<usize, u64>,
 }
 
+/// What is read most comes first. Of two schedulers that read as much it is the one whose list came
+/// first.
+pub(crate) type Rank = (Reverse<u64>, Line);
+
 impl Stream {
-    /// The scheduler that comes first of all reads most. Of two that read as much it is the one
-    /// whose list came first.
-    pub(crate) fn rank(&self) -> (Reverse<u64>, Line) {
-        (Reverse(self.most_bytes), self.line)
+    pub(crate) fn new(scheduler: SchedulerNo, line: Line) -> Stream {
+        Stream {
+            scheduler,
+            line,
+            most_bytes: 0,
+            begun: None,
+            in_a_row: (None, 0),
+            passes: Passes::default(),
+        }
     }
 }
 
@@ -130,6 +148,8 @@ impl Loaded {
             lists: Vec::new(),
             streams: Vec::new(),
             main: 0,
+            helps: false,
+            rank: None,
             named: None,
             told_ram: None,
             told_units: None,
@@ -145,6 +165,76 @@ impl Loaded {
     /// The passes that the numbers count.
     pub(crate) fn passes(&self) -> Option<&Passes> {
         self.streams.get(self.main).map(|stream| &stream.passes)
+    }
+
+    pub(crate) fn rank(&self) -> Option<Rank> {
+        self.rank
+    }
+
+    /// The size of the tensors that its largest list names.
+    pub(crate) fn most_bytes(&self) -> u64 {
+        self.rank.map_or(0, |(Reverse(bytes), _)| bytes)
+    }
+
+    /// A list of this scheduler names so many bytes. Says whether no list of the model has ever named
+    /// more.
+    pub(crate) fn names(&mut self, stream: usize, bytes: u64) -> bool {
+        let Some(stream) = self.streams.get_mut(stream) else {
+            return false;
+        };
+        stream.most_bytes = stream.most_bytes.max(bytes);
+        let rank = Some((Reverse(stream.most_bytes), stream.line));
+        let is_first = self.rank.is_none() || rank < self.rank;
+        if is_first {
+            self.rank = rank;
+        }
+        is_first
+    }
+
+    /// Whether it works for another model.
+    pub(crate) fn say_helps(&mut self, helps: bool) {
+        if self.helps != helps {
+            self.helps = helps;
+            for stream in &mut self.streams {
+                stream.passes.say_helpers(helps);
+            }
+        }
+    }
+
+    /// How many passes of all schedulers had begun when the last one did that is no helper of this
+    /// scheduler: one of its own, or one of the main scheduler.
+    pub(crate) fn begun_before(&self, stream: usize) -> u64 {
+        let begun = |stream: usize| self.streams.get(stream)?.begun;
+        begun(stream).max(begun(self.main)).unwrap_or(self.begun)
+    }
+
+    /// Decides whose passes count, when one of this scheduler begins.
+    ///
+    /// An engine can make a new context over the same model and never come back to the old one, as
+    /// `llama-bench` does for every test. The new one has a scheduler of its own, whose passes would
+    /// be taken for those of a helper. So it takes the place of the main one.
+    pub(crate) fn choose_main(&mut self, stream: usize) {
+        let main = self.streams.get(self.main);
+        let (last, most_bytes) = main.map_or((None, 0), |main| (main.begun, main.most_bytes));
+        let Some(this) = self.streams.get_mut(stream) else {
+            return;
+        };
+        if stream != self.main && last.is_some() {
+            if this.in_a_row.0 != last {
+                this.in_a_row = (last, 0);
+            }
+            this.in_a_row.1 += 1;
+            let enough = match this.most_bytes.cmp(&most_bytes) {
+                Ordering::Greater => 1,
+                // Two contexts that read as much can work in turns.
+                Ordering::Equal => 2,
+                Ordering::Less => MOST_OF_A_HELPER + 1,
+            };
+            if this.in_a_row.1 < enough {
+                return;
+            }
+        }
+        self.main = stream;
     }
 
     /// Whether both were loaded at some moment.

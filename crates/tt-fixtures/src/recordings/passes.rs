@@ -32,6 +32,7 @@ pub(super) fn passes() -> Story {
             tensor("output.weight", &[64, 64], 102656),
         ],
         scheduler: 1,
+        later: Vec::new(),
         helps: false,
     };
     let sets: Vec<Set> = [2, 4]

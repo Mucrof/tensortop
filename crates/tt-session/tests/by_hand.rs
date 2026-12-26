@@ -84,3 +84,55 @@ fn what_a_long_pass_read_is_not_complete_before_its_last_period() {
     };
     assert_eq!(both, Some(wanted));
 }
+
+/// Contexts A and B read the whole model, C leaves one tensor out. Beside the passes stands whose
+/// passes count once each of them has begun.
+#[test]
+fn a_context_that_is_not_used_any_more_makes_room_for_another() {
+    let reads = r#"[1,"whole","file"],[2,"experts","file"]"#;
+    let list = |number: u32, reads: &str| {
+        format!(
+            r#"{{"list":{number},"model":1,"scheduler":{number},"reads":[{reads}],"experts":[[2,2]],"matched":1}}"#
+        )
+    };
+    let whole = format!(r#"{reads},[3,"whole","file"]"#);
+    let lists = [list(1, &whole), list(2, &whole), list(3, reads)];
+    let of = |context: &str, passes: usize| context.repeat(passes);
+    let (sixty_four, all_a) = (of("C", 64), of("A", 65));
+    for (passes, counted) in [
+        // In turns, and then the second one twice in a row.
+        ("AABABBBAA".to_owned(), "AAAAABBBA".to_owned()),
+        // What a helper does between them changes nothing.
+        ("ACBCCBCACA".to_owned(), "AAAAABBBBA".to_owned()),
+        // A helper of the first pass, and one that reads a prompt before it.
+        ("CCAC".to_owned(), "CCAA".to_owned()),
+        (format!("A{sixty_four}C"), format!("{all_a}C")),
+        (
+            format!("A{sixty_four}A{sixty_four}CCA"),
+            format!("{all_a}{all_a}CCA"),
+        ),
+    ] {
+        let mut session = after(&[START, MODEL]);
+        for list in &lists {
+            play(&mut session, list);
+        }
+        let begun = passes.char_indices().zip(counted.chars());
+        for ((place, context), counted) in begun {
+            let call = place + 1;
+            let list = u32::from(context) - u32::from('A') + 1;
+            let at = 1000 * call;
+            play(
+                &mut session,
+                &format!(r#"{{"begin":{call},"at":{at},"list":{list},"tokens":1,"outputs":1}}"#),
+            );
+            let calls = session.passes(THIS).map(|pass| pass.call.0);
+            let of_counted = (1..).zip(passes[..call].chars());
+            let wanted = of_counted.filter(|(_, context)| *context == counted);
+            assert_eq!(
+                calls.collect::<Vec<u64>>(),
+                wanted.map(|(call, _)| call).collect::<Vec<u64>>(),
+                "{counted} counts after pass {call} of {passes}"
+            );
+        }
+    }
+}

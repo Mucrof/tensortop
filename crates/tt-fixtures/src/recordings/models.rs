@@ -26,6 +26,7 @@ pub(super) fn models() -> Story {
             tensor("output.weight", &[16, 64], 12288),
         ],
         scheduler: 2,
+        later: Vec::new(),
         helps: true,
     });
     tell.list(list(1, 1, 1, &[1, 2, 3]));
@@ -227,6 +228,7 @@ fn main_model(number: u32, scheduler: u32) -> Model {
             in_second(tensor("blk.1.nextn.eh_proj.weight", &[64, 32], 36864)),
         ],
         scheduler,
+        later: Vec::new(),
         helps: false,
     }
 }

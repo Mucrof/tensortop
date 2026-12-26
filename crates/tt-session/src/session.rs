@@ -218,12 +218,7 @@ impl Session {
             return Err("too many work lists".into());
         }
         self.listed += list.ways.len();
-        let bytes = list.bytes;
         let stream = stream_of(model, line, told.scheduler);
-        let has_grown = model
-            .streams
-            .get(stream)
-            .is_some_and(|stream| stream.most_bytes < bytes);
         self.lists.insert(
             told.list,
             ListAt {
@@ -232,48 +227,34 @@ impl Session {
                 list: model.lists.len(),
             },
         );
+        let bytes = list.bytes;
         model.add_list(line, list);
-        if has_grown || model.streams[stream].line == line {
-            model.streams[stream].most_bytes = bytes;
-            self.rank_again(told.model, stream);
+        if model.names(stream, bytes) {
+            self.rank_again(told.model);
         }
         Ok(())
     }
 
-    /// Finds out who helps whom, after a scheduler has read more than before. A scheduler helps when
-    /// another one reads more, of a model that was loaded at the same time.
-    fn rank_again(&mut self, model: ModelNo, stream: usize) {
-        let Some(of) = self.models.get_mut(&model) else {
+    /// Finds out which model helps which, after more of one is read than before. A model helps when
+    /// more is read of another one that was loaded at the same time.
+    fn rank_again(&mut self, model: ModelNo) {
+        let Some(of) = self.models.get(&model) else {
             return;
         };
-        let rank = of.streams[stream].rank();
-        if rank < of.streams[of.main].rank() {
-            of.main = stream;
-        }
-        let loaded = (of.line, of.gone.map(|(line, _)| line));
+        let (rank, loaded) = (of.rank(), (of.line, of.gone.map(|(line, _)| line)));
         let mut helps = false;
         for (no, other) in &mut self.models {
-            if !other.overlaps(loaded) {
+            if *no == model || other.rank().is_none() || !other.overlaps(loaded) {
                 continue;
             }
-            for (place, other) in other.streams.iter_mut().enumerate() {
-                if (*no, place) == (model, stream) {
-                    continue;
-                }
-                if other.rank() < rank {
-                    helps = true;
-                } else if !other.helps {
-                    other.helps = true;
-                    other.passes.say_helpers(true);
-                }
+            if other.rank() < rank {
+                helps = true;
+            } else {
+                other.say_helps(true);
             }
         }
-        let of = self.models.get_mut(&model);
-        if let Some(stream) = of.and_then(|of| of.streams.get_mut(stream))
-            && stream.helps != helps
-        {
-            stream.helps = helps;
-            stream.passes.say_helpers(helps);
+        if let Some(of) = self.models.get_mut(&model) {
+            of.say_helps(helps);
         }
     }
 
@@ -296,6 +277,7 @@ impl Session {
             .models
             .get_mut(&at.model)
             .ok_or("nobody knows the model")?;
+        let begun_before = model.begun_before(at.stream);
         let stream = model.streams.get_mut(at.stream).ok_or("an unknown list")?;
         if let Some(before) = stream.passes.last() {
             if before.pass.call >= told.call || before.pass.began > told.at {
@@ -309,8 +291,7 @@ impl Session {
                     .change(before, |pass| pass.pass.end = PassEnd::BrokenOff);
             }
         }
-        let others = self.begun - stream.begun.unwrap_or(model.begun);
-        let others = u32::try_from(others).unwrap_or(u32::MAX);
+        let others = u32::try_from(self.begun - begun_before).unwrap_or(u32::MAX);
         self.begun += 1;
         stream.begun = Some(self.begun);
         self.latest.push_back(line);
@@ -330,7 +311,7 @@ impl Session {
                 end: PassEnd::Running,
                 tokens: told.tokens,
                 outputs: told.outputs,
-                helpers: if stream.helps { 0 } else { others },
+                helpers: if model.helps { 0 } else { others },
                 disk_shared_with: Vec::new(),
                 text: None,
             },
@@ -343,6 +324,7 @@ impl Session {
         });
         model.sign = Some(Sign::began(model.sign, told.at));
         model.name(line, at.list);
+        model.choose_main(at.stream);
         self.look_at_open_passes();
         Ok(told.at)
     }
@@ -507,9 +489,8 @@ impl Session {
             shown.retain(|(_, model)| model.gone.is_none());
         }
         shown.sort_by_key(|(_, model)| {
-            let main = model.streams.get(model.main);
-            let read_bytes = main.map_or(0, |stream| stream.most_bytes);
-            (Reverse((read_bytes, model.model.size_bytes())), model.line)
+            let bytes = (model.most_bytes(), model.model.size_bytes());
+            (Reverse(bytes), model.line)
         });
         shown.into_iter().map(|(no, _)| *no).collect()
     }
@@ -597,14 +578,7 @@ fn stream_of(model: &mut Loaded, line: Line, scheduler: SchedulerNo) -> usize {
         .iter()
         .position(|stream| stream.scheduler == scheduler);
     known.unwrap_or_else(|| {
-        model.streams.push(Stream {
-            scheduler,
-            line,
-            most_bytes: 0,
-            helps: false,
-            begun: None,
-            passes: Passes::default(),
-        });
+        model.streams.push(Stream::new(scheduler, line));
         model.streams.len() - 1
     })
 }

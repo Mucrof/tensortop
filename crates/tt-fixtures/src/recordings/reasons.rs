@@ -28,6 +28,7 @@ pub(super) fn reasons() -> Story {
             tensor("output.weight", &[32, 64], 77824),
         ],
         scheduler: 1,
+        later: Vec::new(),
         helps: false,
     };
     let list = List {

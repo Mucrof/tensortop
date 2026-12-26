@@ -349,7 +349,7 @@ impl<'a> SoFar<'a> {
                 )?;
             }
         }
-        // The map follows the scheduler whose list reads most.
+        // Whose lists read less helps, unless the story says that it takes the place of the main one.
         let bytes = |list: &List| -> u64 {
             let tensors: BTreeSet<usize> = list.reads.iter().map(|read| read.tensor).collect();
             let sizes = tensors
@@ -357,11 +357,15 @@ impl<'a> SoFar<'a> {
                 .map(|tensor| self.models[&list.model].tensors[*tensor].size_bytes);
             sizes.sum()
         };
-        let (helpers, main): (Vec<&List>, Vec<&List>) =
-            self.lists.values().copied().partition(|list| {
-                let model = self.models[&list.model];
-                model.helps || list.scheduler != model.scheduler
-            });
+        let never_counts_later = |list: &&List| {
+            let later = &self.models[&list.model].later;
+            !later.iter().any(|(_, main)| *main == list.scheduler)
+        };
+        let lists = self.lists.values().copied().filter(never_counts_later);
+        let (helpers, main): (Vec<&List>, Vec<&List>) = lists.partition(|list| {
+            let model = self.models[&list.model];
+            model.helps || list.scheduler != model.scheduler
+        });
         let least = main
             .iter()
             .map(|list| bytes(list))

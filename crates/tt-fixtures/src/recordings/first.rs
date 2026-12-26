@@ -30,6 +30,7 @@ pub(super) fn first() -> Story {
             tensor("output.weight", &[64, 64], 82176),
         ],
         scheduler: 1,
+        later: Vec::new(),
         helps: false,
     };
     let sets = vec![Set {

@@ -26,6 +26,7 @@ pub(super) fn long() -> Story {
             tensor("output.weight", &[32, 64], 45056),
         ],
         scheduler: 1,
+        later: Vec::new(),
         helps: false,
     };
     let expert = |expert| Part::Expert {

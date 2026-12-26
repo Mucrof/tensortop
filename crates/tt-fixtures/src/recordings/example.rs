@@ -74,6 +74,7 @@ fn main_model() -> Model {
         files: vec![("example.gguf", end)],
         tensors,
         scheduler: 1,
+        later: Vec::new(),
         helps: false,
     }
 }
@@ -91,6 +92,7 @@ fn helper() -> Model {
             tensor("output.weight", &[4, 256], 3 * PAGE),
         ],
         scheduler: 2,
+        later: Vec::new(),
         helps: true,
         ..main_model()
     }
