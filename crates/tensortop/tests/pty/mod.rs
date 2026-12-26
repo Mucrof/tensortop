@@ -84,14 +84,29 @@ impl Terminal {
     }
 
     pub fn resize(&self, columns: u16, rows: u16) {
-        let name = self.told("name");
-        let size = ["rows", &rows.to_string(), "cols", &columns.to_string()].join(" ");
-        run(&format!("stty -F {name} {size}"));
+        assert!(self.resizing(columns, rows).wait().unwrap().success());
     }
 
-    /// Sends a signal to the command.
+    /// Changes the size, and then sets the modes of the terminal to what they are. That can wait: as
+    /// long as a write of the command waits for somebody who reads.
+    fn resizing(&self, columns: u16, rows: u16) -> Child {
+        let size = ["rows", &rows.to_string(), "cols", &columns.to_string()];
+        let mut stty = Command::new("stty");
+        stty.args(["-F", &self.told("name")]).args(size);
+        stty.spawn().unwrap()
+    }
+
+    /// The number of the command's process.
+    pub fn pid(&self) -> String {
+        self.told("pid")
+    }
+
+    /// Sends a signal to the command. When it has ended already, nothing happens.
     pub fn signal(&self, signal: &str) {
-        run(&format!("kill -s {signal} {}", self.told("pid")));
+        let _ = Command::new("kill")
+            .args(["-s", signal, &self.pid()])
+            .stderr(Stdio::null())
+            .status();
     }
 
     /// From now on nobody takes what the command writes. Returns when a write of the command waits
@@ -101,14 +116,17 @@ impl Terminal {
         let start = Instant::now();
         for columns in 100.. {
             let before = self.written_bytes();
-            self.resize(columns, 40);
+            let mut resizing = self.resizing(columns, 40);
             // A picture takes much less than this second.
             let second = Instant::now() + Duration::from_secs(1);
-            while self.written_bytes() == before {
-                if Instant::now() > second {
-                    return;
-                }
+            while self.written_bytes() == before && Instant::now() < second {
                 thread::sleep(Duration::from_millis(1));
+            }
+            // Later it would put back the modes that the command has changed in the meantime.
+            let _ = resizing.kill();
+            let _ = resizing.wait();
+            if self.written_bytes() == before {
+                return;
             }
             assert!(start.elapsed() < PATIENCE, "the terminal takes everything");
         }
@@ -124,12 +142,13 @@ impl Terminal {
     }
 
     /// How much the command has written, to whatever file. A write that waits does not count yet.
-    pub fn written_bytes(&self) -> u64 {
-        let counters = fs::read_to_string(self.process().join("io")).unwrap();
+    /// None when the command has ended.
+    pub fn written_bytes(&self) -> Option<u64> {
+        let counters = fs::read_to_string(self.process().join("io")).ok()?;
         let line = counters
             .lines()
             .find_map(|line| line.strip_prefix("wchar: "));
-        line.unwrap().parse().unwrap()
+        line?.parse().ok()
     }
 
     /// Whether the command holds this file open.
@@ -146,7 +165,7 @@ impl Terminal {
     }
 
     fn process(&self) -> PathBuf {
-        Path::new("/proc").join(self.told("pid"))
+        Path::new("/proc").join(self.pid())
     }
 
     pub fn shown(&self) -> Shown {

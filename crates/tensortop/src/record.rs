@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
-use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 use signal_hook::iterator::Signals;
 use tt_session::Observation;
 use tt_session::recording::Writer;
@@ -74,7 +74,8 @@ pub fn record(out: &Path, wanted: &Wanted, most_passes: Option<u64>) -> anyhow::
     let (pid, engine) = choose(wanted)?;
     let mut recording = Recording::create(out)?;
     let stop = Arc::new(Stop::new().map_err(|why| anyhow!("{why}"))?);
-    let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
+    // From now on none of these ends the program, also not a second one.
+    let mut signals = Signals::new([SIGHUP, SIGINT, SIGQUIT, SIGTERM])?;
     let handle = signals.handle();
     let listener = thread::spawn({
         let stop = Arc::clone(&stop);

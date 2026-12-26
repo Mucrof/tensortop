@@ -8,10 +8,12 @@ mod pty;
 mod recording;
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Duration;
 use std::{env, fs, thread};
 
 use pty::{Terminal, place, wait};
-use tt_view::terminal;
+use tt_view::terminal::{self, Before, End};
 use tt_view::{Colours, FileScreen};
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_tensortop");
@@ -129,8 +131,18 @@ fn the_program_ends_with_its_terminal() {
     wait("the end of the program", || !terminal.runs());
 }
 
-/// This test starts itself once more in a terminal, with the path of a model in this variable.
+/// A test that starts itself once more in a terminal finds the path of a model in this variable.
 const INSIDE: &str = "TENSORTOP_TEST_INSIDE";
+
+/// Starts this test once more in a terminal, and waits until it shows a model there.
+fn itself(place: &Path, test: &str) -> Terminal {
+    let inside = format!("{INSIDE}={}", a_model(place).display());
+    let program = env::current_exe().unwrap();
+    let again = [program.to_str().unwrap(), "--exact", test, "--nocapture"];
+    let terminal = Terminal::start(place, &[["env", &inside].as_slice(), &again].concat());
+    wait("the screen", || terminal.shown().on_other_screen());
+    terminal
+}
 
 /// Printed on the other screen, the message would vanish with it.
 #[test]
@@ -139,12 +151,7 @@ fn a_panic_gives_the_terminal_back_before_its_message() {
         return fail_behind_the_screen(Path::new(&file));
     }
     let place = place("panic");
-    let inside = format!("{INSIDE}={}", a_model(&place).display());
-    let program = env::current_exe().unwrap();
-    let test = "a_panic_gives_the_terminal_back_before_its_message";
-    let again = [program.to_str().unwrap(), "--exact", test, "--nocapture"];
-    let terminal = Terminal::start(&place, &[["env", &inside].as_slice(), &again].concat());
-    wait("the screen", || terminal.shown().on_other_screen());
+    let terminal = itself(&place, "a_panic_gives_the_terminal_back_before_its_message");
     fs::write(place.join("fail"), "").unwrap();
     let text = left_as_it_was(terminal, "0");
     assert!(text.contains("a fault behind the screen"), "{text}");
@@ -159,6 +166,76 @@ fn fail_behind_the_screen(file: &Path) {
     });
     assert!(terminal::browse(&model, FileScreen::new(Colours::None)).is_err());
     assert!(failing.join().is_err());
+}
+
+/// Something that ends the program, and its name.
+type Way = (&'static str, fn(&mut Terminal));
+
+/// Probes that are being taken out of an engine must not be cut off, neither by a second signal nor
+/// because the terminal is gone or takes nothing.
+#[test]
+fn nothing_ends_the_program_before_what_comes_first_is_done() {
+    if let Some(file) = env::var_os(INSIDE) {
+        return do_something_before_leaving(Path::new(&file));
+    }
+    let test = "nothing_ends_the_program_before_what_comes_first_is_done";
+    let ways: [Way; 5] = [
+        ("key", |terminal| terminal.press("q")),
+        ("signal", |terminal| terminal.signal("TERM")),
+        ("two_signals", |terminal| {
+            terminal.signal("HUP");
+            terminal.signal("TERM");
+        }),
+        ("closed", Terminal::close),
+        ("unread", |terminal| {
+            terminal.stop_reading();
+            terminal.signal("TERM");
+        }),
+    ];
+    for (way, leave) in ways {
+        let place = place(&format!("first_{way}"));
+        let mut terminal = itself(&place, test);
+        leave(&mut terminal);
+        let has = |name: &str| place.join(name).exists();
+        wait("the work to begin", || has("begun"));
+        // A picture that was on its way when the program was asked to end may still arrive.
+        thread::sleep(Duration::from_millis(100));
+        let before = terminal.written_bytes();
+        assert!(!has("done"), "{way}: the work is too short for this test");
+        loop {
+            let (runs, written) = (terminal.runs(), terminal.written_bytes());
+            let shown = terminal.shown();
+            if has("done") {
+                break;
+            }
+            assert!(runs, "{way}: the program ended too early");
+            assert_eq!(written, before, "{way}: a picture came too late");
+            assert!(shown.on_other_screen(), "{way}: given back too early");
+            thread::sleep(Duration::from_millis(5));
+        }
+        wait("the end of the program", || !terminal.runs());
+        if way != "closed" {
+            terminal.read_on();
+            terminal.ended();
+        }
+    }
+}
+
+/// Shows a model, and has something to do that takes a while before it leaves.
+fn do_something_before_leaving(file: &Path) {
+    static DONE: OnceLock<()> = OnceLock::new();
+    let model = tt_model::open(file).unwrap();
+    let work = || {
+        DONE.get_or_init(|| {
+            fs::write("begun", "").unwrap();
+            thread::sleep(Duration::from_millis(1500));
+            fs::write("done", "").unwrap();
+        });
+    };
+    let _first = Before::leaving(work).unwrap();
+    if let End::Signal(signal) = terminal::browse(&model, FileScreen::new(Colours::None)).unwrap() {
+        signal.end_program();
+    }
 }
 
 /// An engine does not wait until somebody looks, so whatever listens to it must not wait either.

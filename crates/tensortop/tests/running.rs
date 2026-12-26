@@ -10,11 +10,12 @@ mod pty;
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use pty::{Terminal, place, wait};
 use tt_fixtures::{Routed, Server, routed};
@@ -206,6 +207,163 @@ fn root_the_live_map_goes_on_until_a_key_ends_it() {
     assert!(printed(&place).contains("pass 40"));
     // The engine has not noticed anything.
     assert!(server.complete(&[1, 2, 3], 5).unwrap());
+}
+
+/// The code of the engine that lies in its memory otherwise than in its files. A probe is a changed
+/// byte in it.
+fn changed_code(pid: u32) -> Vec<String> {
+    let maps = fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+    let memory = File::open(format!("/proc/{pid}/mem")).unwrap();
+    let number = |text: &str| u64::from_str_radix(text, 16).unwrap();
+    let mut changed = Vec::new();
+    let mut compared = 0;
+    for line in maps.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let [place, rights, offset, _, _, path] = parts[..] else {
+            continue;
+        };
+        if !rights.contains('x') || !path.contains("ggml") {
+            continue;
+        }
+        let (start, end) = place.split_once('-').unwrap();
+        let bytes = usize::try_from(number(end) - number(start)).unwrap();
+        let (mut there, mut here) = (vec![0; bytes], vec![0; bytes]);
+        memory.read_exact_at(&mut there, number(start)).unwrap();
+        // The last page of the memory goes on behind the end of the file.
+        let of_file = File::open(path).unwrap();
+        let bytes = of_file.read_at(&mut here, number(offset)).unwrap();
+        compared += 1;
+        for at in (0..bytes).filter(|at| there[*at] != here[*at]) {
+            changed.push(format!("{path} at {at:#x}: {:#x}", there[at]));
+        }
+    }
+    assert!(compared >= 2, "{compared} libraries of the engine compared");
+    changed
+}
+
+/// How often the kernel has given up taking a probe away, since it was started or since its log has
+/// been emptied.
+fn probes_left_behind() -> usize {
+    let log = Command::new("dmesg").output().unwrap();
+    assert!(log.status.success());
+    let log = String::from_utf8_lossy(&log.stdout).into_owned();
+    log.matches("leaking uprobe").count()
+}
+
+/// Numbers below a limit, in no order that means anything.
+struct Dice(u64);
+
+impl Dice {
+    fn new() -> Dice {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        Dice(now.unwrap().as_nanos() as u64 | 1)
+    }
+
+    /// The well-known generator of Marsaglia with the shifts 13, 7 and 17.
+    fn below(&mut self, limit: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % limit
+    }
+
+    fn wait_up_to(&mut self, milliseconds: u64) -> String {
+        let time = Duration::from_micros(self.below(milliseconds * 1000));
+        thread::sleep(time);
+        format!("{time:?}")
+    }
+}
+
+/// Waits until this process is gone, whoever its parent is now. While a process ends, its program is
+/// gone already and its probes are not.
+fn gone(pid: &str) {
+    wait("the end of the program", || {
+        !Path::new("/proc").join(pid).exists()
+    });
+}
+
+/// A probe that stays costs the engine time until it ends, and the kernel leaves one behind when the
+/// program ends while it takes its probes away. So the program is asked to end at any moment: before
+/// it has attached, while it does, while it follows the engine, and once more while it leaves.
+/// `sudo` does the last when a terminal is closed.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_no_probe_stays_however_and_whenever_the_program_ends() {
+    let place = place("leave");
+    let (_, server) = engine(&place);
+    let pid = server.pid().to_string();
+    let (before, over) = (probes_left_behind(), AtomicBool::new(false));
+    let mut dice = Dice::new();
+    let mut wrong = Vec::new();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while !over.load(Ordering::Relaxed) {
+                server.complete(&[1, 2, 3], 200).unwrap();
+            }
+        });
+        // Three times each way with each signal.
+        for round in 0..45 {
+            let place = self::place("leave_once");
+            let name = ["HUP", "TERM", "INT"][round % 3];
+            let what = match round / 3 % 5 {
+                0 => {
+                    // Without a terminal, into a file.
+                    let mut program = Command::new(PROGRAM)
+                        .current_dir(&place)
+                        .args(["record", "--out", "recording", &pid])
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .unwrap();
+                    let first = dice.wait_up_to(600);
+                    let own = program.id().to_string();
+                    let signal = |name| Command::new("kill").args(["-s", name, &own]).status();
+                    signal(name).unwrap();
+                    let second = dice.wait_up_to(100);
+                    signal("TERM").unwrap();
+                    program.wait().unwrap();
+                    format!("record, {name} after {first}, TERM {second} later")
+                }
+                way => {
+                    let mut terminal = Terminal::start(&place, &[PROGRAM, "attach", &pid]);
+                    let own = terminal.pid();
+                    let first = dice.wait_up_to(900);
+                    let what = match way {
+                        1 => {
+                            terminal.signal(name);
+                            format!("{name} after {first}")
+                        }
+                        2 => {
+                            terminal.signal(name);
+                            let second = dice.wait_up_to(100);
+                            terminal.signal("TERM");
+                            format!("{name} after {first}, TERM {second} later")
+                        }
+                        3 => {
+                            terminal.press("q");
+                            let second = dice.wait_up_to(300);
+                            terminal.signal(name);
+                            format!("q after {first}, {name} {second} later")
+                        }
+                        _ => {
+                            terminal.close();
+                            format!("its terminal closed after {first}")
+                        }
+                    };
+                    gone(&own);
+                    format!("attach, {what}")
+                }
+            };
+            let changed = changed_code(server.pid());
+            if !changed.is_empty() {
+                wrong.push(format!("round {round}, {what}: {}", changed.join(", ")));
+                break;
+            }
+        }
+        over.store(true, Ordering::Relaxed);
+    });
+    assert_eq!(wrong, [""; 0]);
+    assert_eq!(probes_left_behind(), before, "the kernel log says so");
 }
 
 /// The file cannot grow beyond a limit, as on a full disk. The map goes on, and says at once that

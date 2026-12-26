@@ -2,13 +2,13 @@
 
 use std::io::{self, IsTerminal};
 use std::path::Path;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 
 use anyhow::{Context, anyhow, bail};
 use tt_session::{Observation, Session};
 use tt_target::{Engine, Error, Found, Stop, find};
-use tt_view::terminal::{self, End};
+use tt_view::terminal::{self, Before, End};
 use tt_view::{Colours, Origin, Screen};
 
 use crate::options::Wanted;
@@ -27,10 +27,21 @@ pub fn attach(wanted: &Wanted, record: Option<&Path>, colours: Colours) -> anyho
     let session = Arc::new(Mutex::new(Session::new(KEEP_BYTES)));
     let stop = Arc::new(Stop::new().map_err(|why| anyhow!("{why}"))?);
     let screen = Screen::new(colours, Origin::Live);
+    let gone = Arc::new(OnceLock::new());
+    // Whatever ends this, the probes are taken out of the engine first, and the recording is
+    // completed. The program must not end in the middle of that.
+    let _leaving = Before::leaving({
+        let (stop, gone) = (Arc::clone(&stop), Arc::clone(&gone));
+        move || {
+            stop.now();
+            gone.wait();
+        }
+    })?;
     let (started, starts) = mpsc::channel();
     let following = thread::spawn({
         let (session, stop, notes) = (Arc::clone(&session), Arc::clone(&stop), screen.notes());
         move || {
+            let _at_the_end = Gone(gone);
             let (mut wrong, mut lost) = (None, None);
             let end = engine.follow(&stop, |observation| {
                 if lost.is_none()
@@ -79,6 +90,16 @@ pub fn attach(wanted: &Wanted, record: Option<&Path>, colours: Colours) -> anyho
     }
     recorded?;
     shown.unwrap_or(Ok(End::Quit))
+}
+
+/// Says that nothing of tensortop is left in the engine, whichever way the thread ends that followed
+/// it.
+struct Gone(Arc<OnceLock<()>>);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        let _ = self.0.set(());
+    }
 }
 
 pub fn cannot_follow(pid: u32, why: &Error) -> anyhow::Error {

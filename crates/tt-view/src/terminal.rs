@@ -21,7 +21,7 @@ use crate::{FileScreen, Key, Screen, Wish};
 
 use held::Held;
 
-pub use held::Signal;
+pub use held::{Before, Signal};
 pub use print::print;
 
 /// What ended a screen. The terminal is given back by then.
@@ -111,7 +111,10 @@ fn run<S: Sight>(mut sight: S) -> io::Result<End> {
     // How many colours there are is decided. Left alone, crossterm looks at NO_COLOR once more.
     force_color_output(true);
     let (sender, events) = mpsc::channel();
-    let held = Held::take(sender.clone())?;
+    let held = match Held::take(sender.clone())? {
+        Ok(held) => held,
+        Err(signal) => return Ok(End::Signal(signal)),
+    };
     let _keys = keys::Reader::start(sender)?;
     let mut drawn = None;
     loop {

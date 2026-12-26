@@ -1,11 +1,15 @@
 //! Taking the terminal over, and giving it back on every way out: the end of the screen, an error, a
 //! panic in any thread, and a signal.
+//!
+//! A program can have work that must not be cut off, see [`Before`]. So a signal takes this way: the
+//! screen hears of it and draws nothing more, the work is done, the terminal is given back, and the
+//! program ends. A second signal waits until the first has gone all the way.
 
 use std::io::{self, Write};
 use std::panic;
 use std::process;
 use std::sync::mpsc::Sender;
-use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,24 +29,76 @@ use super::Event;
 /// follows the bytes that give the terminal back.
 static OURS: Mutex<bool> = Mutex::new(false);
 
-/// The screen that runs and has to hear of a signal.
-static SCREEN: Mutex<Option<Sender<Event>>> = Mutex::new(None);
+/// What is told to whom, and what is done, when a signal comes.
+static WAITING: Mutex<Waiting> = Mutex::new(Waiting {
+    screen: None,
+    first: None,
+    signal: None,
+});
+
+struct Waiting {
+    /// The screen that runs and has to hear of it.
+    screen: Option<Sender<Event>>,
+    /// What has to be done before the terminal is given back and before the program ends.
+    first: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The signal that has come. No screen begins after it.
+    signal: Option<Signal>,
+}
 
 /// How long the terminal may take for one picture. After that it counts as one that takes no
 /// output, and nobody waits for it any more.
 const PATIENCE: Duration = Duration::from_secs(1);
 
+/// Work that has to be finished before the program ends. As long as this exists, the end of a screen
+/// and a signal call it before they do anything else that can wait: before the terminal is given
+/// back, and before the program ends. Signals are heard from now on, also while no screen runs.
+///
+/// A program that ends stops its other threads wherever they are. When one of them is taking a probe
+/// out of another program at that moment, the kernel gives up, and the probe stays there.
+pub struct Before(());
+
+impl Before {
+    /// `work` can be called more than once, also at the same time by the thread that hears signals and
+    /// the one that runs the screen. Each call has to return only when the work is done. The work
+    /// must not use the terminal, and it must not wait for one of these two threads.
+    pub fn leaving(work: impl Fn() + Send + Sync + 'static) -> io::Result<Before> {
+        prepare()?;
+        lock(&WAITING).first = Some(Arc::new(work));
+        Ok(Before(()))
+    }
+}
+
+impl Drop for Before {
+    fn drop(&mut self) {
+        lock(&WAITING).first = None;
+    }
+}
+
+/// Does what has to be done first. Nobody may hold a lock meanwhile, because it can take a while.
+fn do_first() {
+    let first = lock(&WAITING).first.clone();
+    if let Some(work) = first {
+        work();
+    }
+}
+
 /// The terminal while it is ours. Dropping this gives it back.
 pub(super) struct Held;
 
 impl Held {
-    pub(super) fn take(screen: Sender<Event>) -> io::Result<Held> {
+    /// Leaves the terminal alone when a signal has come already, and says which one.
+    pub(super) fn take(screen: Sender<Event>) -> io::Result<Result<Held, Signal>> {
         prepare()?;
-        *lock(&SCREEN) = Some(screen);
+        let mut waiting = lock(&WAITING);
+        if let Some(signal) = waiting.signal {
+            return Ok(Err(signal));
+        }
+        waiting.screen = Some(screen);
+        drop(waiting);
         // Made before anything is changed, so that an error on the way gives back what was taken.
         let held = Held;
         enter()?;
-        Ok(held)
+        Ok(Ok(held))
     }
 
     /// Fails when a panic in another thread has given the terminal back in the meantime.
@@ -59,7 +115,8 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        *lock(&SCREEN) = None;
+        lock(&WAITING).screen = None;
+        do_first();
         give_back();
     }
 }
@@ -122,10 +179,15 @@ fn prepare() -> io::Result<()> {
 fn wait_for_signals(mut signals: Signals) {
     for number in signals.forever() {
         let signal = Signal(number);
-        let told = lock(&SCREEN)
-            .as_ref()
-            .is_some_and(|screen| screen.send(Event::Signal(signal)).is_ok());
-        if !told || !given_back_in_time() {
+        let mut waiting = lock(&WAITING);
+        waiting.signal = Some(signal);
+        let screen = waiting.screen.as_ref();
+        let told = screen.is_some_and(|screen| screen.send(Event::Signal(signal)).is_ok());
+        drop(waiting);
+        // The screen does the same before it gives the terminal back.
+        do_first();
+        // A screen that was just ending could not be told and gives the terminal back all the same.
+        if !given_back_in_time() || !told {
             let _ = disable_raw_mode();
             signal.end_program();
         }
