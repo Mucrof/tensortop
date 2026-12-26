@@ -121,7 +121,7 @@ impl<T: FnMut(Observation)> Story<T> {
             self.model(on_disk, self.time(now_ns));
         }
         if let Some(ram) = &mut self.ram {
-            ram.ask_all(true);
+            ram.ask_all(true, now_ns);
         }
     }
 

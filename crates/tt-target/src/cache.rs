@@ -136,8 +136,8 @@ impl File {
     }
 
     /// Notes what happened to 64 pages, and gives how many of the hidden ones came and left for each
-    /// tensor.
-    fn apply(&mut self, word: &Word, moved: &mut Vec<TableTraffic>, page_bytes: u64) {
+    /// tensor. `is_new` says that all of it has happened since the question.
+    fn apply(&mut self, word: &Word, is_new: bool, moved: &mut Vec<TableTraffic>, page_bytes: u64) {
         // The array of the kernel has room for whole blocks, and so has this one.
         let Some(state) = self.words.get_mut(word.at) else {
             return;
@@ -147,8 +147,11 @@ impl File {
         state.in_ram = after;
         state.known |= word.read | word.gone;
         state.first = state.first & !word.read | word.first & word.read;
-        // Something has happened since the question. The events know better than any answer.
-        state.open &= !(word.read | word.gone);
+        // Of what has happened since the question the events know better than any answer. After an
+        // older one, another can have come that was lost, and then the answer knows better.
+        if is_new {
+            state.open &= !(word.read | word.gone);
+        }
         if (word.read | word.gone) & state.hidden == 0 {
             return;
         }
@@ -311,13 +314,14 @@ impl Cache {
         }
     }
 
-    /// Takes in a period, and says for each model what it did.
-    pub fn apply(&mut self, taken: &Taken) -> Vec<Moved> {
+    /// Takes in a period, and says for each model what it did. `is_new` says that it began after the
+    /// question whose answer is still to come.
+    pub fn apply(&mut self, taken: &Taken, is_new: bool) -> Vec<Moved> {
         let mut all = vec![Moved::default(); self.models];
         for (file, words) in self.files.iter_mut().zip(&taken.files) {
             let moved = &mut all[file.model];
             for word in words {
-                file.apply(word, &mut moved.tables, self.page.bytes());
+                file.apply(word, is_new, &mut moved.tables, self.page.bytes());
             }
             // The units of pages that have gone are those in which they were before.
             moved
@@ -503,7 +507,7 @@ pub mod tests {
             files: vec![words.to_vec()],
             ..Taken::default()
         };
-        cache.apply(&taken).remove(0)
+        cache.apply(&taken, true).remove(0)
     }
 
     /// First page, page behind the last one, unit.

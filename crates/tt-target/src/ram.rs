@@ -59,6 +59,9 @@ pub struct Ram {
     ask: Option<Sender<Question>>,
     /// A question about pages is on its way.
     asking: bool,
+    /// When it was asked, and when the last period that is here ended.
+    asked_ns: u64,
+    ended_ns: u64,
     /// Its answer. It counts when all events are here that are older.
     answer: Option<Vec<Block>>,
     /// Since when the answers and the events differ.
@@ -104,6 +107,8 @@ impl Ram {
             models: models.map(of).collect(),
             ask: Some(ask),
             asking: false,
+            asked_ns: 0,
+            ended_ns: 0,
             answer: None,
             open_ns: None,
             again: false,
@@ -128,11 +133,12 @@ impl Ram {
     }
 
     /// Asks about all pages. With `settle`, an event may just have come by unseen.
-    pub fn ask_all(&mut self, settle: bool) {
+    pub fn ask_all(&mut self, settle: bool, now_ns: u64) {
         if mem::replace(&mut self.asking, true) {
             self.again |= settle;
             return;
         }
+        self.asked_ns = now_ns;
         let question = Question::Pages {
             blocks: self.cache.ask(),
             after: Duration::ZERO,
@@ -182,6 +188,7 @@ impl Ram {
             self.models[model].due = true;
         }
         if !compared.again.is_empty() {
+            self.asked_ns = now_ns;
             self.send(Question::Pages {
                 blocks: compared.again,
                 after: PAUSE,
@@ -191,7 +198,7 @@ impl Ram {
         }
         (self.asking, self.open_ns, self.known_ns) = (false, None, Some(now_ns));
         if mem::take(&mut self.again) {
-            self.ask_all(true);
+            self.ask_all(true, now_ns);
         }
         compared.differed
     }
@@ -203,9 +210,9 @@ impl Ram {
         self.missed += lost;
         let is_old = |known| now_ns.saturating_sub(known) >= CHECK_NS;
         if lost > 0 {
-            self.ask_all(true);
+            self.ask_all(true, now_ns);
         } else if self.known_ns.is_some_and(is_old) {
-            self.ask_all(false);
+            self.ask_all(false, now_ns);
         }
         // Without swap the copies stay where they are.
         let may_look = self.looking_ns.is_none() && now_ns >= self.look_after_ns;
@@ -284,7 +291,10 @@ impl Ram {
 
     /// What a period did to each model.
     pub fn moved(&mut self, taken: &Taken) -> Vec<Moved> {
-        self.cache.apply(taken)
+        // It began when the one before it ended.
+        let is_new = self.ended_ns >= self.asked_ns;
+        self.ended_ns = taken.ended_ns;
+        self.cache.apply(taken, is_new)
     }
 
     /// The periods are not told, so what one of them changed is told with all the rest.
@@ -374,6 +384,8 @@ fn in_both(one: &[Bytes], other: &[Bytes]) -> Vec<Bytes> {
 mod tests {
     use std::sync::mpsc::{Receiver, channel};
 
+    use tt_probe::Word;
+
     use super::*;
     use crate::cache::{
         Seen,
@@ -413,7 +425,7 @@ mod tests {
     /// All pages are known, and the first eight are in RAM.
     fn known(now_ns: u64) -> (Ram, Receiver<Question>) {
         let (mut ram, questions) = ram();
-        ram.ask_all(true);
+        ram.ask_all(true, 0);
         questions.recv().unwrap();
         ram.answered(first(0xff, 0xff), now_ns);
         assert_eq!(ram.due(0), None, "events that are older can still come");
@@ -489,10 +501,39 @@ mod tests {
         [(no, how, copy)].into_iter()
     }
 
+    /// In the period that runs at the question a page comes, and its event is noted. Then it goes, and
+    /// that event is lost.
+    #[test]
+    fn an_event_from_before_the_question_does_not_outweigh_the_answer() {
+        let (mut ram, questions) = known(SECOND);
+        ram.due(0);
+        assert_eq!(ram.second(1, 0, 2 * SECOND), 1);
+        questions.recv().unwrap();
+        ram.answered(first(0xff, 0xff), 3 * SECOND);
+        let word = Word {
+            at: 0,
+            read: 1 << 9,
+            gone: 0,
+            first: 1 << 9,
+        };
+        ram.moved(&Taken {
+            files: vec![vec![word]],
+            ended_ns: 3 * SECOND,
+            ..Taken::default()
+        });
+        // The two differ, so the page is asked for again, until the answer counts.
+        assert_eq!(ram.settled(3 * SECOND), 0);
+        assert_eq!(questions.try_recv(), Ok(about_pages(PAUSE, false)));
+        ram.answered(first(0xff, 0xff), 5 * SECOND);
+        assert_eq!(ram.settled(5 * SECOND), 1);
+        ram.models[0].due = true;
+        assert_eq!(ram.due(0).unwrap().2[0].bytes, 7 * PAGE);
+    }
+
     #[test]
     fn a_page_on_its_way_is_asked_for_again() {
         let (mut ram, questions) = ram();
-        ram.ask_all(true);
+        ram.ask_all(true, 0);
         assert_eq!(questions.try_recv(), Ok(about_pages(Duration::ZERO, true)));
         // Its bytes have not arrived, and they do not for a whole second.
         for now_ns in [0, SECOND / 2] {
@@ -559,7 +600,7 @@ mod tests {
     #[test]
     fn a_kernel_that_does_not_say_it_is_not_asked_again() {
         let (mut ram, questions) = ram();
-        ram.ask_all(true);
+        ram.ask_all(true, 0);
         questions.recv().unwrap();
         let why = Reason::KernelLacks("table".to_owned());
         assert_eq!(ram.answered(Answer::Unknown(why.clone()), 0), Some(why));
@@ -575,7 +616,7 @@ mod tests {
         let told = [true, false, false].map(|own| ram.is_news(0, &nothing, own));
         assert_eq!(told, [true, true, false]);
         let moved = &ram.moved(&Taken {
-            files: vec![vec![tt_probe::Word {
+            files: vec![vec![Word {
                 at: 0,
                 read: 1,
                 gone: 0,
