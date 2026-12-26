@@ -75,8 +75,9 @@ pub struct Story<T> {
     ram: Option<Ram>,
     /// The kernel says what it reads. For files in memory it does not.
     sees_disk: bool,
-    /// The passes that were told and that a period can still belong to, each with its model.
-    passes: BTreeMap<u64, ModelNo>,
+    /// The passes that a period can still belong to, each with its model. One without a model was
+    /// not told, because nobody knows what it computes.
+    passes: BTreeMap<u64, Option<ModelNo>>,
     /// When the last period ended.
     watched: Time,
 }
@@ -184,7 +185,11 @@ impl<T: FnMut(Observation)> Story<T> {
                     at,
                 });
             }
-            Message::Period { taken, calls } => self.period(taken, &calls),
+            Message::Period {
+                taken,
+                calls,
+                others,
+            } => self.period(taken, &calls, others),
             Message::Answer(answer) => {
                 let ram = self.ram.as_mut();
                 if let Some(why) = ram.and_then(|ram| ram.answered(answer, now_ns)) {
@@ -220,7 +225,7 @@ impl<T: FnMut(Observation)> Story<T> {
         }
     }
 
-    fn period(&mut self, taken: Taken, calls: &[u64]) {
+    fn period(&mut self, taken: Taken, calls: &[u64], others: bool) {
         let Some(ram) = &mut self.ram else {
             return;
         };
@@ -233,11 +238,15 @@ impl<T: FnMut(Observation)> Story<T> {
         // one was over.
         let at = Time(taken.ended_ns.saturating_sub(self.began_ns)).max(self.watched);
         self.watched = at;
-        // A call that is no pass was not told, and neither was one whose list is not known.
-        let ran = calls
-            .iter()
-            .filter_map(|call| Some((*call, *self.passes.get(call)?)));
-        let ran: Vec<(u64, ModelNo)> = ran.take(MOST_PASSES).collect();
+        // A call that is no pass was not told, and it reads nothing.
+        let passes = || {
+            calls
+                .iter()
+                .filter_map(|call| Some((*call, *self.passes.get(call)?)))
+        };
+        let known = || passes().filter_map(|(call, model)| Some((call, model?)));
+        let ran: Vec<(u64, ModelNo)> = known().take(MOST_PASSES).collect();
+        let by_others = others || taken.added_by_others > 0 || passes().count() > ran.len();
         for (on_disk, moved) in moved.into_iter().enumerate() {
             let own = |model: &&ModelNo| ran.iter().any(|(_, of)| of == *model);
             let model = self.models.get(&on_disk);
@@ -253,7 +262,7 @@ impl<T: FnMut(Observation)> Story<T> {
                 read: moved.read,
                 gone: moved.gone,
                 tables: moved.tables,
-                uncertain: has_read && taken.added_by_others > 0,
+                uncertain: has_read && by_others,
             }));
         }
         // No later period belongs to a call before these.
@@ -308,6 +317,7 @@ impl<T: FnMut(Observation)> Story<T> {
             }
         };
         let Some(told) = told else {
+            self.passes.insert(call, None);
             self.tell(Observation::Lost {
                 source: Source::Tensors,
                 count: 1,
@@ -315,9 +325,8 @@ impl<T: FnMut(Observation)> Story<T> {
             });
             return;
         };
-        if let Some(scheduler) = self.schedulers.get(&scheduler) {
-            self.passes.insert(call, scheduler.model);
-        }
+        let model = self.schedulers.get(&scheduler).map(|known| known.model);
+        self.passes.insert(call, model);
         let outputs = list.outputs.unwrap_or(tokens).min(tokens);
         let (call_no, list_no) = (CallNo(call), told.list);
         self.tell(Observation::PassBegan(PassBegan {
@@ -991,6 +1000,7 @@ mod tests {
                     ..Taken::default()
                 },
                 calls: calls.to_vec(),
+                others: false,
             }
         };
         let (of_table, of_query) = (first_page(table), first_page(query));
@@ -1001,15 +1011,23 @@ mod tests {
             tokens: None,
             ..list.clone()
         };
+        let elsewhere = Weight {
+            name: "elsewhere".to_owned(),
+            data: Address(16),
+            ..loaded.weight(query)
+        };
         let messages = known.into_iter().chain([
             period(2000, 0, &[], &[]),
             period(3000, 0, &[], &[]),
-            news(vec![loaded.weight(table), loaded.weight(query)]),
+            news(vec![loaded.weight(table), loaded.weight(query), elsewhere]),
             began(1, 1, &list),
             began(2, 1, &no_pass),
             period(5000, 0, &[of_query], &[1, 2]),
             // The clock of the kernel was read before the last period had ended.
             period(4000, 1, &[of_table], &[1]),
+            // The weights of this pass are in no file that was found, so what is read may be its own.
+            began(3, 2, &whole(&[2])),
+            period(5500, 0, &[of_query], &[1, 3]),
             period(6000, 1, &[], &[]),
         ]);
         for message in messages {
@@ -1044,6 +1062,7 @@ mod tests {
             // The call that is no pass was not told, so nobody knows its number.
             (4000, vec![CallNo(1)], vec![of_query], vec![], false),
             (4000, vec![CallNo(1)], vec![], vec![row], true),
+            (4500, vec![CallNo(1)], vec![of_query], vec![], true),
             (5000, vec![], vec![], vec![], false),
         ];
         assert_eq!(periods, expected);

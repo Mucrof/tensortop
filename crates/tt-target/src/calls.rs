@@ -12,10 +12,13 @@
 //! reset of any scheduler, so nothing from before a gap is joined to what comes after it.
 //!
 //! What the kernel reads and drops comes period by period. A period belongs to all calls that began
-//! in it or that still ran when it began, and it is told after the beginnings of all of them.
+//! in it or that still ran when it began, and it is told after the beginnings of all of them. When
+//! some of its calls are not known, that is told with it, because what they have read belongs to
+//! none of the others.
 
 use std::{
     collections::{HashMap, hash_map::Entry},
+    ops::RangeInclusive,
     sync::Arc,
 };
 
@@ -66,10 +69,12 @@ pub enum Message {
         count: u32,
         at_ns: u64,
     },
-    /// A period of the page cache is over, and these calls ran in it.
+    /// A period of the page cache is over, and these calls ran in it. `others` says that some ran
+    /// that are not known.
     Period {
         taken: Taken,
         calls: Vec<u64>,
+        others: bool,
     },
     Answer(Answer),
     /// All periods have been told that had begun before the last answer about pages.
@@ -80,6 +85,12 @@ pub enum Message {
 struct Span {
     call: u64,
     thread: u32,
+    scheduler: Address,
+    returns_to: u64,
+    /// The stack pointer when the function was entered.
+    stack: u64,
+    /// Its list could not be read.
+    unknown: bool,
     first: u64,
     /// None while it runs.
     last: Option<u64>,
@@ -88,10 +99,9 @@ struct Span {
 /// A call that runs.
 struct Running {
     call: u64,
+    scheduler: Address,
     began_ns: u64,
     returns_to: u64,
-    /// The stack pointer when the function was entered.
-    stack: u64,
     list: Arc<List>,
     seen: Vec<Seen>,
 }
@@ -113,6 +123,9 @@ pub struct Calls<L, T> {
     spans: Vec<Span>,
     /// The latest period that is known to have begun.
     period: u64,
+    /// The periods in which calls can have run that nobody has seen. The last one is not known yet
+    /// when it has the highest number.
+    unseen_in: Option<RangeInclusive<u64>>,
 }
 
 impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
@@ -128,6 +141,7 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
             lost: 0,
             spans: Vec::new(),
             period: 0,
+            unseen_in: None,
         }
     }
 
@@ -146,20 +160,25 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
                     new.insert(false);
                     (self.tell)(Message::ReturnsTo(Address(returns_to)));
                 }
-                self.left(event);
+                let scheduler = Address(scheduler);
+                self.left(event, scheduler);
                 let before = period.saturating_sub(u64::from(switched));
-                self.is_over(event.thread, before);
-                self.period = self.period.max(period);
-                if self.spans.len() == MOST_SPANS {
-                    self.spans.retain(|span| span.last.is_none());
+                self.are_over(event.thread, scheduler, before);
+                self.runs(period);
+                if self.spans.len() >= MOST_SPANS {
+                    self.drop_spans();
                 }
+                let is_known = self.begin(event, scheduler, Address(list), returns_to, resets);
                 self.spans.push(Span {
                     call: event.call,
                     thread: event.thread,
+                    scheduler,
+                    returns_to,
+                    stack: event.stack,
+                    unknown: !is_known,
                     first: period,
                     last: None,
                 });
-                self.begin(event, Address(scheduler), Address(list), returns_to, resets);
             }
             What::Back {
                 address,
@@ -167,11 +186,12 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
                 period,
             } => self.end(event, address, status, period),
             What::Reset { scheduler } => {
-                self.current.remove(&Address(scheduler));
-                // A call that still seems to run on this thread is over, or makes its list itself.
-                // Neither way is it known what it computes.
-                self.left(event);
-                self.is_over(event.thread, self.period);
+                let scheduler = Address(scheduler);
+                self.current.remove(&scheduler);
+                // A call that still seems to run is over, or makes its list itself. Neither way is it
+                // known what it computes.
+                self.left(event, scheduler);
+                self.are_over(event.thread, scheduler, self.period);
             }
             What::Experts(experts) => self.experts(event.thread, &experts),
         }
@@ -189,45 +209,88 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
         self.lost = lost;
         self.running.clear();
         self.current.clear();
-        for span in &mut self.spans {
-            span.last.get_or_insert(self.period);
+        // A call that ran before may run on. It counts as running until the next one begins.
+        self.unseen(self.period, u64::MAX);
+    }
+
+    /// Calls that nobody has seen can have run in these periods.
+    fn unseen(&mut self, first: u64, last: u64) {
+        let before = self.unseen_in.take().unwrap_or(first..=last);
+        self.unseen_in = Some(first.min(*before.start())..=last.max(*before.end()));
+    }
+
+    /// This period runs now.
+    fn runs(&mut self, period: u64) {
+        self.period = self.period.max(period);
+        // The first record after a gap says where the gap has ended.
+        if let Some(unseen) = &mut self.unseen_in
+            && *unseen.end() == u64::MAX
+        {
+            *unseen = *unseen.start()..=self.period;
         }
     }
 
-    /// The call before this event has no end. An error that is thrown out of it jumps over the end.
+    /// The calls before this event that have no end, on the same thread or with the same scheduler,
+    /// which computes one after the other. An error that is thrown out of a call jumps over its end.
     /// But as long as no end was seen at all, the probe for it may have come too late, and then the
     /// end of a healthy call is missing.
-    fn left(&mut self, event: &Event<'_>) {
-        if let Some(run) = self.running.remove(&event.thread)
-            && self.returns.get(&run.returns_to) != Some(&true)
-        {
+    fn left(&mut self, event: &Event<'_>, scheduler: Address) {
+        let before =
+            |thread: &u32, run: &mut Running| *thread == event.thread || run.scheduler == scheduler;
+        let may_be_healthy = |run: &Running| self.returns.get(&run.returns_to) != Some(&true);
+        let left = self.running.extract_if(before);
+        let count = left.filter(|(_, run)| may_be_healthy(run)).count();
+        if count > 0 {
             (self.tell)(Message::Lost {
-                count: 1,
+                count: u32::try_from(count).unwrap_or(u32::MAX),
                 at_ns: event.at_ns,
             });
         }
     }
 
-    /// The call that runs on this thread has not run any more after this period.
-    fn is_over(&mut self, thread: u32, period: u64) {
-        let running = |span: &&mut Span| span.thread == thread && span.last.is_none();
-        if let Some(span) = self.spans.iter_mut().find(running) {
-            span.last = Some(period);
+    /// The calls on this thread, and those with this scheduler, have not run any more after this
+    /// period.
+    fn are_over(&mut self, thread: u32, scheduler: Address, period: u64) {
+        for span in &mut self.spans {
+            if span.last.is_none() && (span.thread == thread || span.scheduler == scheduler) {
+                span.last = Some(period);
+            }
+        }
+    }
+
+    /// Makes room when nobody has taken a period for a long time.
+    fn drop_spans(&mut self) {
+        let first = self.spans.iter().map(|span| span.first).min();
+        let last = self.spans.iter().filter_map(|span| span.last).max();
+        self.spans.retain(|span| span.last.is_none());
+        if let (Some(first), Some(last)) = (first, last) {
+            self.unseen(first, last);
         }
     }
 
     /// Takes a period that is over. All records of the calls that began or ended in it have to be
     /// here.
     pub fn over(&mut self, taken: Taken) {
-        let ran = |span: &&Span| {
-            span.first <= taken.period && span.last.is_none_or(|last| last >= taken.period)
-        };
-        let calls = self.spans.iter().filter(ran).map(|span| span.call);
-        let calls = calls.collect();
-        self.spans
-            .retain(|span| span.last.is_none_or(|last| last > taken.period));
-        self.period = self.period.max(taken.period + 1);
-        (self.tell)(Message::Period { taken, calls });
+        let now = taken.period;
+        let ran = |span: &&Span| span.first <= now && span.last.is_none_or(|last| last >= now);
+        let mut others = self
+            .unseen_in
+            .as_ref()
+            .is_some_and(|in_it| in_it.contains(&now));
+        let mut calls = Vec::new();
+        for span in self.spans.iter().filter(ran) {
+            others |= span.unknown;
+            calls.push(span.call);
+        }
+        let is_past = |last: u64| last <= now;
+        self.spans.retain(|span| !span.last.is_some_and(is_past));
+        self.unseen_in.take_if(|unseen| is_past(*unseen.end()));
+        self.period = self.period.max(now + 1);
+        (self.tell)(Message::Period {
+            taken,
+            calls,
+            others,
+        });
     }
 
     /// Passes on that all periods are here for which somebody waits.
@@ -235,6 +298,7 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
         (self.tell)(Message::Settled);
     }
 
+    /// Whether its list could be read.
     fn begin(
         &mut self,
         event: &Event<'_>,
@@ -242,7 +306,7 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
         at: Address,
         returns_to: u64,
         resets: u32,
-    ) {
+    ) -> bool {
         let known = self
             .current
             .get(&scheduler)
@@ -253,7 +317,7 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
                 count: 1,
                 at_ns: event.at_ns,
             });
-            return;
+            return false;
         };
         let (call, began_ns) = (event.call, event.at_ns);
         (self.tell)(Message::Began {
@@ -265,13 +329,14 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
         let seen = list.products.iter().map(|_| Seen::default()).collect();
         let running = Running {
             call,
+            scheduler,
             began_ns,
             returns_to,
-            stack: event.stack,
             list,
             seen,
         };
         self.running.insert(event.thread, running);
+        true
     }
 
     fn read(&mut self, scheduler: Address, at: Address, resets: u32) -> Option<Arc<List>> {
@@ -292,11 +357,15 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
         // through the code can reach it too. The return has taken the address from the stack, which
         // are eight bytes.
         self.returns.insert(address, true);
-        let is_end = |call: &Running| call.returns_to == address && call.stack + 8 == event.stack;
-        if !self.running.get(&event.thread).is_some_and(is_end) {
+        self.runs(period);
+        let is_it = |span: &&mut Span| {
+            let runs = span.thread == event.thread && span.last.is_none();
+            runs && span.returns_to == address && span.stack + 8 == event.stack
+        };
+        let Some(span) = self.spans.iter_mut().find(is_it) else {
             return;
-        }
-        self.is_over(event.thread, period);
+        };
+        span.last = Some(period);
         // A call that failed has not done all that its list says.
         // ENGINE(llama.cpp b13710): ggml/include/ggml.h GGML_STATUS_SUCCESS
         if let Some(run) = self.running.remove(&event.thread)
@@ -655,64 +724,148 @@ mod tests {
         assert_eq!(told[..2], ["lost 1", "2: Some(0) tokens"]);
     }
 
-    #[test]
-    fn a_period_belongs_to_the_calls_that_ran_in_it() {
-        fn on(thread: u32, mut event: Event<'static>, now: u64, new: bool) -> Event<'static> {
-            if let What::Begin {
-                period, switched, ..
-            } = &mut event.what
-            {
-                (*period, *switched) = (now, new);
-            }
-            if let What::Back { period, .. } = &mut event.what {
-                *period = now;
-            }
-            Event { thread, ..event }
+    /// The same event on this thread and of this scheduler, while period `now` runs. `new` says that
+    /// the event has begun it.
+    fn on(at: (u32, u64), mut event: Event<'static>, now: u64, new: bool) -> Event<'static> {
+        let (thread, of) = at;
+        match &mut event.what {
+            What::Begin {
+                scheduler,
+                period,
+                switched,
+                ..
+            } => (*scheduler, *period, *switched) = (of, now, new),
+            What::Reset { scheduler } => *scheduler = of,
+            What::Back { period, .. } => *period = now,
+            What::Experts(_) => {}
         }
-        let table = [
-            // The first call began in period 0 and ran until period 1. Nobody had to begin a pass for
-            // that: the reader has ended the period.
-            (vec![on(1, begin(1), 0, false)], vec![1]),
-            // The second one has begun already, and with it period 2.
-            (
-                vec![on(1, back(1), 1, false), on(1, begin(2), 2, true)],
-                vec![1],
-            ),
-            // The third one shares the period. An error jumps over its end, and the fourth begins.
-            (
-                vec![on(2, begin(3), 2, false), on(2, begin(4), 3, true)],
-                vec![2, 3],
-            ),
-            (vec![on(1, back(2), 3, false)], vec![2, 4]),
-            // An error jumps over the end of the fourth as well.
-            (vec![on(2, reset(4), 4, false)], vec![4]),
-            (vec![], vec![]),
-            // Records are lost, and the end of the fifth can be among them.
-            (vec![on(1, begin(5), 6, false)], vec![5]),
-            (
-                vec![Event {
-                    lost: 1,
-                    ..reset(5)
-                }],
-                vec![5],
-            ),
-            (vec![], vec![]),
-        ];
+        Event { thread, ..event }
+    }
+
+    /// The calls of each period, and whether others ran that are not known. After each group of events
+    /// one period is over, from 0 on.
+    fn periods(lists: Vec<Option<List>>, groups: &[Vec<Event<'static>>]) -> Vec<(Vec<u64>, bool)> {
         let told = std::cell::RefCell::new(Vec::new());
-        let lists = (0..5).map(|_| list(0)).collect();
         let mut calls = Calls::new(Answers(lists), None, |message| {
-            if let Message::Period { taken, calls } = message {
-                told.borrow_mut().push((taken.period, calls));
+            if let Message::Period { calls, others, .. } = message {
+                told.borrow_mut().push((calls, others));
             }
         });
-        for (period, (events, ran)) in (0..).zip(table) {
+        for (period, events) in (0..).zip(groups) {
             events.iter().for_each(|event| calls.take(event));
-            let taken = Taken {
+            calls.over(Taken {
                 period,
                 ..Taken::default()
-            };
-            calls.over(taken);
-            assert_eq!(told.borrow_mut().pop(), Some((period, ran)));
+            });
         }
+        drop(calls);
+        told.into_inner()
+    }
+
+    #[test]
+    fn a_period_belongs_to_the_calls_that_ran_in_it() {
+        let (one, two) = ((1, SCHEDULER), (2, SCHEDULER + 1));
+        let groups = [
+            // The first call began in period 0 and ran until period 1. Nobody had to begin a pass for
+            // that: the reader has ended the period.
+            vec![on(one, begin(1), 0, false)],
+            // The second one has begun already, and with it period 2.
+            vec![on(one, back(1), 1, false), on(one, begin(2), 2, true)],
+            // The third one shares the period. An error jumps over its end, and the fourth begins.
+            vec![on(two, begin(3), 2, false), on(two, begin(4), 3, true)],
+            vec![on(one, back(2), 3, false)],
+            // An error jumps over the end of the fourth as well.
+            vec![on(two, reset(4), 4, false)],
+            vec![],
+        ];
+        let told = periods(vec![list(0), list(0)], &groups);
+        let ran: Vec<Vec<u64>> = told
+            .into_iter()
+            .map(|(ran, others)| {
+                assert!(!others);
+                ran
+            })
+            .collect();
+        assert_eq!(
+            ran,
+            [vec![1], vec![1], vec![2, 3], vec![2, 4], vec![4], vec![]]
+        );
+    }
+
+    /// The probe for the first end came too late, and the engine goes on on another thread.
+    #[test]
+    fn a_call_is_over_when_its_scheduler_begins_the_next_one() {
+        let (one, two) = ((1, SCHEDULER), (2, SCHEDULER));
+        for next in [vec![], vec![on(two, reset(1), 0, false)]] {
+            let next = [next, vec![on(two, begin(2), 1, true)]].concat();
+            let groups = [
+                [vec![on(one, begin(1), 0, false)], next].concat(),
+                vec![on(two, back(2), 1, false), on(two, begin(3), 2, true)],
+                vec![on(two, back(3), 2, false)],
+            ];
+            let told = periods(vec![list(0), list(0)], &groups);
+            assert_eq!(told, [1, 2, 3].map(|call| (vec![call], false)));
+        }
+    }
+
+    #[test]
+    fn a_period_with_calls_that_nobody_knows_says_so() {
+        let one = (1, SCHEDULER);
+        // Between the second call and the fifth, records are lost, and with them the end of the second.
+        // It counts as running until the next one begins.
+        let after = |event: Event<'static>| Event { lost: 3, ..event };
+        let groups = [
+            vec![on(one, begin(1), 0, false), on(one, back(1), 0, false)],
+            vec![on(one, begin(2), 1, false)],
+            vec![after(on(one, reset(4), 3, false))],
+            vec![
+                after(on(one, begin(5), 3, false)),
+                after(on(one, back(5), 4, false)),
+            ],
+            vec![after(on(one, begin(6), 5, true))],
+        ];
+        let told = periods(vec![list(0), list(0), list(0)], &groups);
+        let ran = [
+            (vec![1], false),
+            (vec![2], false),
+            (vec![2], true),
+            (vec![5], true),
+            (vec![5], false),
+        ];
+        assert_eq!(told, ran);
+        // A list that could not be read.
+        let groups = [
+            vec![on(one, begin(1), 0, false), on(one, back(1), 0, false)],
+            vec![],
+        ];
+        assert_eq!(
+            periods(vec![None], &groups),
+            [(vec![1], true), (vec![], false)]
+        );
+        // Nobody has taken a period for a long time.
+        let many = (0..5000)
+            .flat_map(|call| [begin(call), back(call)])
+            .collect();
+        let told = periods(vec![list(0)], &[many, vec![]]);
+        assert!(told[0].0.len() > 500 && told[0].1);
+        assert_eq!(told[1], (vec![], false));
+    }
+
+    /// The reader ends a period every second, so a long pass goes through several.
+    #[test]
+    fn a_pass_that_runs_on_after_a_loss_keeps_what_it_reads() {
+        let elsewhere = What::Back {
+            address: BACK + 1,
+            status: 0,
+            period: 1,
+        };
+        let after = Event {
+            lost: 1,
+            ..event(1, STACK, elsewhere)
+        };
+        let groups = [vec![begin(1)], vec![after], vec![], vec![]];
+        let told = periods(vec![list(1)], &groups);
+        let others = [false, true, false, false];
+        assert_eq!(told, others.map(|others| (vec![1], others)));
     }
 }
