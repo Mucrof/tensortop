@@ -16,7 +16,7 @@ use tt_session::recording::Writer;
 use tt_target::Stop;
 use tt_view::terminal::End;
 
-use crate::attach::{cannot_follow, choose};
+use crate::engines::{cannot_follow, choose};
 use crate::options::Wanted;
 use crate::say;
 

@@ -7,6 +7,7 @@ mod about;
 mod ask;
 mod cache;
 mod calls;
+mod doctor;
 mod engine;
 mod error;
 mod files;
@@ -21,6 +22,7 @@ mod ram;
 mod story;
 mod system;
 
+pub use doctor::{Running, engines, is_root};
 pub use engine::Engine;
 pub use error::Error;
 pub use find::{Found, find};

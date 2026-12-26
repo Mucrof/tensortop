@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod attach;
+mod engines;
 mod options;
 mod record;
 mod replay;
@@ -34,7 +35,11 @@ fn main() -> ExitCode {
 fn run(options: &Options) -> anyhow::Result<End> {
     let on_terminal = io::stdout().is_terminal();
     match &options.command {
-        None => print(&Options::command().render_help().to_string()),
+        None => print(&format!(
+            "{}\n{}",
+            engines::all(),
+            Options::command().render_help()
+        )),
         Some(Command::Model { file }) => model(file, options.color.colours(on_terminal)),
         Some(Command::Attach { engine, record }) => {
             let colours = options.color.colours(on_terminal);

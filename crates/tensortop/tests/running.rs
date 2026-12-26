@@ -405,6 +405,18 @@ fn root_a_recording_that_ends_early_is_named_on_the_screen() {
     );
 }
 
+/// What the program prints about the engines, without the help that follows.
+fn listed(command: &mut Command) -> String {
+    let output = command.output().unwrap();
+    assert_eq!(str::from_utf8(&output.stderr).unwrap(), "");
+    assert!(output.status.success());
+    let printed = String::from_utf8(output.stdout).unwrap();
+    let (list, help) = printed.split_once("\nShows which tensors").unwrap();
+    assert!(help.contains("Commands:"));
+    list.to_owned()
+}
+
+/// The list can hold other engines too, which have nothing to do with the test.
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_several_engines_are_listed() {
@@ -418,11 +430,47 @@ fn root_several_engines_are_listed() {
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     let said = String::from_utf8(output.stderr).unwrap();
+    let list = listed(&mut Command::new(PROGRAM));
     for server in [one, two] {
-        let line = format!("  {}  llama-server  ", server.pid());
+        let line = format!("  {}  llama-server  3.0 MiB  routed-6.gguf\n", server.pid());
         assert!(said.contains(&line), "{line:?} in {said}");
+        assert!(list.contains(&line), "{line:?} in {list}");
     }
     let last = "Several engines run, and these are they. Name one of them by its number.\n";
     assert!(said.ends_with(last), "{said}");
     assert!(!place.join("none").exists(), "no file without an engine");
+    assert!(list.ends_with("to follow the first of them.\n"), "{list}");
+
+    // As in a container.
+    let without_rights = ["--inh-caps=-all", "--bounding-set=-all", PROGRAM];
+    let list = listed(Command::new("setpriv").args(without_rights));
+    assert!(
+        list.contains("closed to tensortop, although it runs as root"),
+        "{list}"
+    );
+}
+
+#[test]
+#[ignore = "needs the engine"]
+fn engine_of_our_own_is_listed_without_root() {
+    let is_root = fs::metadata("/proc/self").unwrap().uid() == 0;
+    assert!(!is_root, "this is what somebody sees who is not root");
+    let place = place("own");
+    let (_, server) = engine(&place);
+    let pid = server.pid().to_string();
+    let list = listed(&mut Command::new(PROGRAM));
+    let line = format!("  {pid}  llama-server  3.0 MiB  routed-6.gguf\n");
+    assert!(list.contains(&line), "{line:?} in {list}");
+    assert!(list.contains("shown to root only"), "{list}");
+
+    let output = Command::new(PROGRAM)
+        .args(["record", "--out", "none", &pid])
+        .current_dir(&place)
+        .output()
+        .unwrap();
+    let why = format!(
+        "tensortop cannot follow process {pid}: \
+         only root may look into it, so start tensortop with sudo.\n"
+    );
+    assert_eq!(str::from_utf8(&output.stderr).unwrap(), why);
 }
