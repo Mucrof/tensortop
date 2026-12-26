@@ -1,0 +1,247 @@
+/*
+ * Small programs that report when the engine computes, and which experts it uses.
+ *
+ * They sit on functions of the engine, so each of them, and whatever it calls, uses at most 48 bytes of stack. A deeper one
+ * gets one stack per processor on kernels 6.13 to 7.4, and two threads of the engine can be in it at once. A record is
+ * therefore reserved in the ring buffer and filled there. The compiler refuses a deeper function, see build.rs.
+ *
+ * Nobody filters here: every probe is attached for one process, and the kernel runs the program for its threads only.
+ */
+#include "kernel_types.h"
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_tracing.h>
+#include "event.h"
+
+/* A pass that writes one token sends two or three records of 80 bytes, header included, and one of 360 for each layer with
+ * experts. A pass over 2,048 tokens sends 16 of 8,296 bytes for each. User space sets the size. */
+struct {
+	__uint(type, BPF_MAP_TYPE_RINGBUF);
+	__uint(max_entries, 4 * 1024 * 1024);
+} events SEC(".maps");
+
+#define MOST_PIECES 128 /* 16,384 tokens in one pass */
+
+/* User space reads these through a mapping: a system call on a map makes the kernel skip tracepoint programs. */
+__u64 calls = 0; /* compute calls that have begun since the probes were set */
+__u64 lost = 0;  /* records that found no room */
+/* How many times a scheduler has been reset. The engine does that before it writes a new list over an old one. So a list that
+ * was copied is whole when this number is still the one that the record of its call has. */
+__u64 resets = 0;
+
+/* The same for the row look-ups that the first compute thread begins. */
+__u64 look_ups = 0;
+__u64 in_call = 0;       /* those since the last compute call began */
+__u64 others = 0;        /* those that choose no experts */
+__u64 look_ups_lost = 0; /* those of which a record found no room */
+
+/* Set before the programs are loaded: where the fields of a tensor record lie, and how many bytes may wait for the reader. */
+const volatile __u32 at_sources = 0, at_ne = 0, at_nb = 0, at_data = 0;
+const volatile __u64 wake_bytes = 0;
+
+/* Make the generator write the Rust types. */
+struct tt_event *event_type_for_rust = 0;
+struct tt_numbers *numbers_type_for_rust = 0;
+enum tt_room *room_type_for_rust = 0;
+
+static __always_inline struct tt_event *reserve(struct pt_regs *ctx, enum tt_kind kind)
+{
+	struct tt_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+
+	if (!e) {
+		__sync_fetch_and_add(&lost, 1);
+		return 0;
+	}
+	e->t_ns = bpf_ktime_get_ns();
+	e->call = calls;
+	e->sched = 0;
+	e->record = 0;
+	e->address = 0;
+	/* Neither endbr64 nor the push behind it has moved the stack pointer when a probe on an entry is hit. */
+	e->stack = PT_REGS_SP(ctx);
+	e->kind = kind;
+	e->thread = (__u32)bpf_get_current_pid_tgid();
+	e->status = 0;
+	e->lost = (__u32)lost;
+	e->resets = (__u32)resets;
+	e->unused = 0;
+	return e;
+}
+
+/* ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_sched_graph_compute_async(sched, graph) */
+SEC("uprobe")
+int on_compute(struct pt_regs *ctx)
+{
+	/* Counted first, so that a record that finds no room leaves a gap in the numbers. */
+	__u64 call = __sync_fetch_and_add(&calls, 1) + 1;
+	struct tt_event *e = reserve(ctx, TT_BEGIN);
+
+	in_call = 0;
+	if (!e)
+		return 0;
+	e->call = call;
+	e->sched = PT_REGS_PARM1(ctx);
+	e->record = PT_REGS_PARM2(ctx);
+	if (bpf_probe_read_user(&e->address, sizeof(e->address), (void *)PT_REGS_SP(ctx)))
+		e->address = 0;
+	/* The copy of the work list has to end before the call does: wake the reader now, whatever else is waiting. */
+	bpf_ringbuf_submit(e, BPF_RB_FORCE_WAKEUP);
+	return 0;
+}
+
+/* The other records are not urgent. They are read when the next compute call begins. */
+
+/* ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_sched_reset(sched) */
+SEC("uprobe")
+int on_reset(struct pt_regs *ctx)
+{
+	struct tt_event *e;
+
+	__sync_fetch_and_add(&resets, 1);
+	e = reserve(ctx, TT_RESET);
+	if (!e)
+		return 0;
+	e->sched = PT_REGS_PARM1(ctx);
+	bpf_ringbuf_submit(e, BPF_RB_NO_WAKEUP);
+	return 0;
+}
+
+/*
+ * An ordinary probe on the instruction that a compute call returns to. A return probe would replace the return address on the
+ * engine's stack, and an error that the engine throws through the function, and catches further up, would then end it.
+ */
+SEC("uprobe")
+int on_return(struct pt_regs *ctx)
+{
+	struct tt_event *e = reserve(ctx, TT_BACK);
+
+	if (!e)
+		return 0;
+	e->address = PT_REGS_IP(ctx);
+	e->status = (__s32)PT_REGS_RC(ctx);
+	bpf_ringbuf_submit(e, BPF_RB_NO_WAKEUP);
+	return 0;
+}
+
+/* What the pieces of one row look-up have in common. This is all the stack that a program may use. */
+struct look_up {
+	__u64 table;  /* what is looked up in */
+	__u64 ids;    /* the tensor record that holds the numbers */
+	__u64 data;   /* the numbers */
+	__u64 stride; /* bytes from the numbers of one token to those of the next */
+	__u32 n_used;
+	__u32 n_tokens;
+	__u32 number;
+	__u32 lost;
+};
+
+struct few {
+	struct tt_numbers head;
+	__s32 numbers[TT_FEW][TT_USED];
+};
+
+struct many {
+	struct tt_numbers head;
+	__s32 numbers[TT_MANY][TT_USED];
+};
+
+/* Fills one record with the numbers from token `first` on, and sends it. The room behind the last token stays as it was. */
+static __always_inline void send(struct tt_numbers *n, __s32 (*numbers)[TT_USED], __u32 most, const struct look_up *l, __u32 first)
+{
+	struct tt_event *e = &n->event;
+	__u32 bytes = l->n_used * sizeof(__s32), i = 0;
+
+	e->t_ns = bpf_ktime_get_ns();
+	e->call = calls;
+	e->sched = 0;
+	e->record = l->ids;
+	e->address = 0;
+	e->stack = 0;
+	e->kind = TT_NUMBERS;
+	e->thread = (__u32)bpf_get_current_pid_tgid();
+	e->status = 0;
+	e->lost = (__u32)lost;
+	e->resets = (__u32)resets;
+	e->unused = 0;
+	n->look_up = l->number;
+	n->n_used = l->n_used;
+	n->n_tokens = l->n_tokens;
+	n->first = first;
+	n->unused = 0;
+	if (bytes <= sizeof(numbers[0]))
+		for (; i < most && first + i < l->n_tokens; i++)
+			if (bpf_probe_read_user(numbers[i], bytes, (void *)l->data + (__u64)(first + i) * l->stride))
+				break;
+	n->tokens = i;
+	/* They are read when the next compute call begins, or when there are many. */
+	bpf_ringbuf_submit(n, bpf_ringbuf_query(&events, BPF_RB_AVAIL_DATA) > wake_bytes ? BPF_RB_FORCE_WAKEUP : BPF_RB_NO_WAKEUP);
+}
+
+static __noinline int send_few(struct look_up *l)
+{
+	struct few *few = bpf_ringbuf_reserve(&events, sizeof(*few), 0);
+
+	if (few)
+		send(&few->head, few->numbers, TT_FEW, l, 0);
+	else
+		l->lost++;
+	return 0;
+}
+
+static long send_many(__u64 piece, struct look_up *l)
+{
+	__u32 first = (__u32)piece * TT_MANY;
+	struct many *many;
+
+	if (first >= l->n_tokens)
+		return 1;
+	many = bpf_ringbuf_reserve(&events, sizeof(*many), 0);
+	if (many)
+		send(&many->head, many->numbers, TT_MANY, l, first);
+	else
+		l->lost++;
+	return 0;
+}
+
+/*
+ * ENGINE(llama.cpp b13710): ggml/src/ggml-cpu/ops.cpp ggml_compute_forward_get_rows(params, dst)
+ * The engine looks up the weights of the experts that it has chosen for each token, just before it uses them. Two layers
+ * later it writes over the numbers.
+ */
+SEC("uprobe")
+int on_rows(struct pt_regs *ctx)
+{
+	void *result = (void *)PT_REGS_PARM2(ctx);
+	struct look_up l;
+
+	/* Every compute thread comes here. The first field of `params` is the number of the thread, and the first thread is the
+	 * one that has called the compute function.
+	 * ENGINE(llama.cpp b13710): ggml/src/ggml-cpu/ggml-cpu-impl.h struct ggml_compute_params */
+	if (bpf_probe_read_user(&l.number, sizeof(l.number), (void *)PT_REGS_PARM1(ctx)) || l.number)
+		return 0;
+	__sync_fetch_and_add(&look_ups, 1);
+	l.number = (__u32)__sync_fetch_and_add(&in_call, 1) + 1;
+	l.lost = 0;
+	/* Experts are chosen from a table whose rows hold one value each. Every other look-up ends here, the one of the words
+	 * of the text among them, so these are never read.
+	 * ENGINE(llama.cpp b13710): src/llama-graph.cpp build_moe_ffn, "[1, n_expert, n_tokens]" */
+	if (bpf_probe_read_user(&l.table, sizeof(l.table) + sizeof(l.ids), result + at_sources) ||
+	    bpf_probe_read_user(&l.data, sizeof(l.data), (void *)l.table + at_ne) || l.data != 1) {
+		__sync_fetch_and_add(&others, 1);
+		return 0;
+	}
+	/* The numbers of experts and tokens are far below 2^32, so the lower halves are enough. */
+	if (bpf_probe_read_user(&l.n_used, sizeof(l.n_used), (void *)l.ids + at_ne) ||
+	    bpf_probe_read_user(&l.n_tokens, sizeof(l.n_tokens), (void *)l.ids + at_ne + 8) ||
+	    bpf_probe_read_user(&l.stride, sizeof(l.stride), (void *)l.ids + at_nb + 8) ||
+	    bpf_probe_read_user(&l.data, sizeof(l.data), (void *)l.ids + at_data))
+		l.n_tokens = l.stride = 0; /* said in the record, and noticed there */
+	if (l.n_tokens <= TT_FEW)
+		send_few(&l);
+	else
+		bpf_loop(MOST_PIECES, send_many, &l, 0);
+	if (l.lost)
+		__sync_fetch_and_add(&look_ups_lost, 1);
+	return 0;
+}
+
+char LICENSE[] SEC("license") = "Dual BSD/GPL";

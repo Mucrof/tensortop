@@ -12,6 +12,8 @@ publish = false
 tt-model = { path = "crates/tt-model" }
 tt-fixtures = { path = "crates/tt-fixtures" }
 
+libbpf-cargo = "0.28"
+libbpf-rs = "0.28"
 serde_json = "1"
 zstd = "0.14"
 

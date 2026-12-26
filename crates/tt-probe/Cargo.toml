@@ -1,0 +1,16 @@
+[package]
+name = "tt-probe"
+description = "The programs in the kernel that see when an engine computes, and their loader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+libbpf-rs.workspace = true
+
+[build-dependencies]
+libbpf-cargo.workspace = true

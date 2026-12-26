@@ -4,15 +4,19 @@
 #   ./check          the form of the code, the lints, the borders between the crates, and all tests
 #                    that need nothing else
 #   ./check --full   also the tests that need the engine, and the oldest compiler that has to do
+#   ./check --root   all of that, and the tests that put programs into the kernel and follow a
+#                    running engine. They run with sudo. When a program for the kernel has changed,
+#                    run them in a virtual machine first.
 #
 # The tests with the engine look for its programs in the directory TENSORTOP_ENGINE_DIR.
 # Everything that the commands print is kept in target/check.
 set -u -o pipefail
 
 case "$*" in
-    "") full= ;;
-    --full) full=yes ;;
-    *) echo "ERROR  ./check takes no option but --full."; exit 2 ;;
+    "") full= root= ;;
+    --full) full=yes root= ;;
+    --root) full=yes root=yes ;;
+    *) echo "ERROR  ./check takes no option but --full or --root."; exit 2 ;;
 esac
 # The tests run in other directories.
 [ -z "${TENSORTOP_ENGINE_DIR:-}" ] || export TENSORTOP_ENGINE_DIR=$(realpath "$TENSORTOP_ENGINE_DIR")
@@ -117,6 +121,17 @@ engine_tests() {
     has_engine && tests -- --ignored engine_
 }
 
+# The same with root_. Only the test programs themselves run as root, and the tests of one program run one
+# after the other: programs on a function of the test see the calls of every test in it.
+root_tests() {
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo --preserve-env=TENSORTOP_ENGINE_DIR"
+    local status=0
+    has_engine && tests -- --ignored --test-threads=1 root_ || status=1
+    # What they have written belongs to root, and "cargo clean" could not remove it.
+    sudo chown -R "$(id -u):$(id -g)" "$target/tmp"
+    return $status
+}
+
 oldest_compiler() {
     local version toolchain
     version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
@@ -140,6 +155,7 @@ builds() {
     check lints lints || failed=1
     check tests tests || failed=1
     [ -z "$full" ] || check "engine tests" engine_tests || failed=1
+    [ -z "$root" ] || check "root tests" root_tests || failed=1
     return $failed
 }
 

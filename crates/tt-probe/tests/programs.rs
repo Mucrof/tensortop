@@ -1,0 +1,266 @@
+//! The programs, with this process in the place of the engine: it calls functions of its own that
+//! have the engine's arguments, with records that the test has made up. So every answer is known.
+//!
+//! They need root: `./check --root`. When the programs have changed, run them in a virtual machine
+//! first.
+
+#![allow(clippy::unwrap_used, reason = "a test may stop where it stands")]
+
+mod common;
+
+use std::{cell::RefCell, hint::black_box};
+
+use common::attach;
+use tt_probe::{Counts, Event, Experts, Fields, Program, What, with};
+
+/// Not the engine's places, so that a place that is built in would be noticed.
+const FIELDS: Fields = Fields {
+    sources: 40,
+    sizes: 8,
+    strides: 72,
+    data: 104,
+};
+const ROOM_BYTES: u32 = 1 << 20;
+
+/// A tensor record of 128 bytes in the layout above.
+#[repr(C)]
+struct Tensor([u64; 16]);
+
+impl Tensor {
+    fn new(sizes: [u64; 2], stride: u64, data: u64) -> Tensor {
+        let mut words = [0; 16];
+        (words[1], words[2]) = (sizes[0], sizes[1]);
+        (words[10], words[13]) = (stride, data);
+        Tensor(words)
+    }
+
+    fn with_sources(mut self, sources: [&Tensor; 2]) -> Tensor {
+        (self.0[5], self.0[6]) = (sources[0].address(), sources[1].address());
+        self
+    }
+
+    fn address(&self) -> u64 {
+        std::ptr::from_ref(self) as u64
+    }
+}
+
+/// What the row look-up is given: the first field is the number of the compute thread.
+#[repr(C)]
+struct Parameters {
+    thread: i32,
+    threads: i32,
+}
+
+#[inline(never)]
+extern "C" fn look_up_rows(parameters: &Parameters, result: &Tensor) -> u64 {
+    black_box(result.address() + u64::from(parameters.threads.unsigned_abs()))
+}
+
+#[inline(never)]
+extern "C" fn reset(scheduler: u64) -> u64 {
+    black_box(scheduler + 1)
+}
+
+/// What a pass looks up, thread by thread.
+struct LookUps<'a>(&'a [(Parameters, &'a Tensor)]);
+
+#[inline(never)]
+extern "C" fn compute(scheduler: u64, list: u64, look_ups: &LookUps<'_>) -> i32 {
+    for (parameters, result) in look_ups.0 {
+        look_up_rows(parameters, result);
+    }
+    black_box(scheduler + list);
+    -3
+}
+
+/// Every pass calls the compute function from the same place, as an engine does.
+#[inline(never)]
+fn pass(look_ups: &[(Parameters, &Tensor)]) {
+    black_box(compute(5, 6, &LookUps(look_ups)));
+}
+
+/// One event in words, with the experts of every token.
+fn told(event: &Event<'_>) -> String {
+    match event.what {
+        What::Experts(e) => {
+            let numbers: Vec<Vec<i32>> = e.numbers().map(Iterator::collect).collect();
+            let shape = (e.used, e.tokens, e.first);
+            format!(
+                "call {} look-up {} {shape:?} {numbers:?}",
+                event.call, e.look_up
+            )
+        }
+        What::Back { status, .. } => format!("call {} back {status}", event.call),
+        What::Begin {
+            scheduler,
+            list,
+            resets,
+            ..
+        } => {
+            format!(
+                "call {} {scheduler} {list} after {resets} resets",
+                event.call
+            )
+        }
+        What::Reset { scheduler } => format!("reset {scheduler}"),
+    }
+}
+
+/// The numbers of `tokens` tokens with two experts each, four numbers apart, as an engine that has
+/// sorted four experts for each token holds them.
+fn chosen(tokens: i32) -> Vec<i32> {
+    (0..tokens)
+        .flat_map(|t| [t % 4, (t + 1) % 4, 80, 90])
+        .collect()
+}
+
+const FIRST: Parameters = Parameters {
+    thread: 0,
+    threads: 2,
+};
+const SECOND: Parameters = Parameters {
+    thread: 1,
+    threads: 2,
+};
+
+#[test]
+#[ignore = "needs root"]
+fn root_the_programs_report_every_pass_and_its_experts() {
+    let (few, many) = (chosen(1), chosen(300));
+    let gates = Tensor::new([1, 4], 4, 0);
+    let words = Tensor::new([64, 1000], 256, 0);
+    let one = Tensor::new([2, 1], 16, few.as_ptr() as u64);
+    let prompt = Tensor::new([2, 300], 16, many.as_ptr() as u64);
+    let result =
+        |from: &Tensor, numbers: &Tensor| Tensor::new([1, 1], 4, 0).with_sources([from, numbers]);
+    let (word, one, prompt) = (
+        result(&words, &one),
+        result(&gates, &one),
+        result(&gates, &prompt),
+    );
+
+    let (seen, back) = (RefCell::new(Vec::new()), RefCell::new(0));
+    let counts = with(FIELDS, ROOM_BYTES, |programs| {
+        let events = programs.events().unwrap();
+        let reader = events.reader(|event| {
+            if let What::Begin { returns_to, .. } = event.what {
+                *back.borrow_mut() = returns_to;
+            }
+            seen.borrow_mut().push(told(&event));
+        });
+        let reader = reader.unwrap();
+        let mut attached = vec![
+            attach(
+                programs,
+                Program::RowLookUp,
+                look_up_rows as *const () as u64,
+            ),
+            attach(programs, Program::Reset, reset as *const () as u64),
+            attach(programs, Program::Compute, compute as *const () as u64),
+        ];
+        pass(&[
+            (FIRST, &word),
+            (SECOND, &one),
+            (FIRST, &one),
+            (SECOND, &prompt),
+        ]);
+        reader.read().unwrap();
+        // Now it is known where a compute call returns to.
+        attached.push(attach(programs, Program::Return, *back.borrow()));
+        let resets = programs.resets().unwrap();
+        assert!(resets.still(0));
+        black_box(reset(5));
+        assert!(resets.still(1) && !resets.still(0));
+        pass(&[(FIRST, &prompt)]);
+        drop(attached);
+        pass(&[(FIRST, &one)]);
+        reader.read().unwrap();
+        programs.counts()
+    });
+
+    let seen = seen.into_inner();
+    let one = "call 1 look-up 2 (2, 1, 0) [[0, 1]]";
+    let begin = [
+        "call 1 5 6 after 0 resets",
+        one,
+        "reset 5",
+        "call 2 5 6 after 1 resets",
+    ];
+    assert_eq!(seen[..4], begin);
+    // 300 tokens come in three records, and together they hold what the engine had.
+    let pieces: Vec<&str> = seen[4..7]
+        .iter()
+        .map(|s| s.split(") ").next().unwrap())
+        .collect();
+    assert_eq!(
+        pieces,
+        [0, 128, 256].map(|first| format!("call 2 look-up 1 (2, 300, {first}"))
+    );
+    let arrived: Vec<&str> = seen[4..7]
+        .iter()
+        .map(|s| s.split(") ").nth(1).unwrap())
+        .collect();
+    let arrived = arrived.join("").replace("]][[", "], [");
+    let known: Vec<[i32; 2]> = many.chunks(4).map(|t| [t[0], t[1]]).collect();
+    assert_eq!(arrived, format!("{known:?}"));
+    assert_eq!(seen[7..], ["call 2 back -3"]);
+    let known = Counts {
+        compute_calls: 2,
+        look_ups: 3,
+        other_look_ups: 1,
+        ..Counts::default()
+    };
+    assert_eq!(counts.unwrap(), known);
+}
+
+#[test]
+#[ignore = "needs root"]
+fn root_what_finds_no_room_is_counted() {
+    let numbers = chosen(1);
+    let gates = Tensor::new([1, 4], 4, 0);
+    let one = Tensor::new([2, 1], 16, numbers.as_ptr() as u64);
+    let one = Tensor::new([1, 1], 4, 0).with_sources([&gates, &one]);
+    let arrived = RefCell::new((0, 0, 0));
+    // The smallest buffer there is: one page.
+    let counts = with(FIELDS, 4096, |programs| {
+        let events = programs.events().unwrap();
+        let reader = events.reader(|event| {
+            let mut arrived = arrived.borrow_mut();
+            match event.what {
+                What::Experts(_) => arrived.0 += 1,
+                _ => arrived.1 += 1,
+            }
+            arrived.2 = event.lost;
+        });
+        let reader = reader.unwrap();
+        let rows = attach(
+            programs,
+            Program::RowLookUp,
+            look_up_rows as *const () as u64,
+        );
+        let calls = attach(programs, Program::Compute, compute as *const () as u64);
+        for _ in 0..100 {
+            pass(&[(FIRST, &one)]);
+        }
+        reader.read().unwrap();
+        // There is room again, and the next record says what was lost before it.
+        pass(&[]);
+        reader.read().unwrap();
+        drop((rows, calls));
+        programs.counts()
+    });
+    let (counts, (experts, begun, lost)) = (counts.unwrap(), arrived.into_inner());
+    assert!(counts.lost > 0 && counts.lost_look_ups > 0, "{counts:?}");
+    assert_eq!((counts.compute_calls, counts.look_ups), (101, 100));
+    assert_eq!(counts.lost_look_ups, 100 - experts);
+    assert_eq!((counts.lost, u64::from(lost)), (101 - begun, 101 - begun));
+}
+
+#[test]
+fn without_root_the_reason_is_named() {
+    // As root this loads the programs, and that is right too.
+    if let Err(why) = with(FIELDS, ROOM_BYTES, |_| ()) {
+        assert_eq!(why, tt_probe::Error::NotAllowed);
+    }
+    assert_eq!(Experts::MOST_USED, 16);
+}
