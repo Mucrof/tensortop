@@ -10,7 +10,10 @@ fn no_label_stands_twice() {
     let models = tt_fixtures::models(&dir).unwrap();
     let models = models.into_iter().map(|made| made.label);
     let broken = tt_fixtures::broken().into_iter().map(|file| file.label);
-    let labels: Vec<String> = models.chain(broken).collect();
+    let recordings = tt_fixtures::recordings()
+        .into_iter()
+        .map(|recording| recording.label);
+    let labels: Vec<String> = models.chain(broken).chain(recordings).collect();
     let different: BTreeSet<&String> = labels.iter().collect();
     assert_eq!(different.len(), labels.len());
 }

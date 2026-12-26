@@ -1,0 +1,98 @@
+//! Passes that share a period, have several, or have none.
+
+use tt_fixtures::{Ended, Part, Traffic, Used, Why};
+
+use crate::{after, exactly, expert, in_ram, moved, pass, tensor};
+
+/// Pass 3 looked up two rows of 256 bytes. In its first period two pages of the table left RAM, in
+/// each of the other two one came back.
+#[test]
+fn a_row_counts_once_in_a_long_pass() {
+    let table = after("passes", 1, 3, &tensor("token_embd.weight"));
+    assert_eq!(table.used, exactly(2 * 256));
+    assert_eq!(table.traffic, moved(2 * 4096, 2 * 256, 2 * 4096));
+    assert_eq!(
+        pass("passes", 1, 3).ended,
+        Ended::Took { ns: 2_000_900_000 }
+    );
+}
+
+/// Page 24 was read while passes 4 and 5 ran. It belongs to expert 3 of the last layer, which only
+/// pass 5 used.
+#[test]
+fn passes_that_share_a_period_share_its_numbers() {
+    assert_eq!(pass("passes", 1, 4).disk_shared_with, [5]);
+    assert_eq!(pass("passes", 1, 5).disk_shared_with, [4]);
+    let last = expert(&["blk.1.ffn_down_exps.weight"], 3);
+    let (four, five) = (after("passes", 1, 4, &last), after("passes", 1, 5, &last));
+    assert_eq!((four.used, five.used), (Used::No, exactly(6144)));
+    assert_eq!(four.traffic, moved(4096, 4096, 0));
+    assert_eq!(five.traffic, moved(4096, 4096, 0));
+    // The window has both passes, and the period once.
+    assert_eq!(five.window.traffic, moved(4096, 4096, 0));
+}
+
+/// Pass 6 has read page 9, and nobody knows whether it used it.
+#[test]
+fn an_error_leaves_open_what_was_used() {
+    assert_eq!(pass("passes", 1, 6).ended, Ended::BrokenOff);
+    let stack = after("passes", 1, 6, &tensor("blk.0.ffn_down_exps.weight"));
+    assert_eq!(stack.used, Used::Unknown(Why::NotEnded));
+    assert_eq!(stack.traffic, moved(4096, 0, 0));
+}
+
+/// Page 7 was in RAM before pass 7 and afterwards, but in between it came from the disk.
+#[test]
+fn a_page_can_be_read_again() {
+    let attention = after("passes", 1, 7, &tensor("blk.0.attn_output.weight"));
+    assert_eq!(attention.homes[0], in_ram(4 * 4096, 0));
+    assert_eq!(attention.traffic, moved(4096, 4096, 0));
+    // Page 28 is read, used, and dropped again. Pages 26 and 27 stay.
+    let output = after("passes", 1, 7, &tensor("output.weight"));
+    assert_eq!(output.traffic, moved(3 * 4096, 3 * 4096, 4096));
+}
+
+/// Pages 10 and 11 left RAM after pass 7. Another program read page 10 before pass 8 began.
+#[test]
+fn time_between_passes_belongs_to_none() {
+    let seven = pass("passes", 1, 7);
+    let between = Traffic {
+        read_bytes: 4096,
+        used_bytes: 0,
+        dropped_bytes: 2 * 4096,
+        uncertain: true,
+    };
+    assert_eq!(seven.read_afterwards, Some(between));
+    let stack = after("passes", 1, 7, &tensor("blk.0.ffn_down_exps.weight"));
+    assert_eq!(stack.traffic, moved(0, 0, 0));
+    assert_eq!(pass("passes", 1, 3).read_afterwards, None);
+}
+
+#[test]
+fn without_a_period_nobody_knows_what_was_read() {
+    let eight = after("passes", 1, 8, &Part::Everything);
+    assert_eq!((eight.traffic, eight.window.traffic), (None, None));
+}
+
+/// While pass 9 ran, another program read the file too. Page 9 came, and pages 0 and 13 left. Page 0
+/// belongs to no tensor.
+#[test]
+fn only_what_moved_can_be_uncertain() {
+    let nine = |part: &Part| after("passes", 1, 9, part).traffic;
+    let uncertain = Traffic {
+        read_bytes: 4096,
+        used_bytes: 4096,
+        dropped_bytes: 4096,
+        uncertain: true,
+    };
+    assert_eq!(nine(&Part::Everything), Some(uncertain));
+    assert_eq!(nine(&tensor("blk.0.ffn_down_exps.weight")), Some(uncertain));
+    assert_eq!(nine(&tensor("output.weight")), moved(0, 0, 0));
+}
+
+#[test]
+fn the_last_pass_still_runs() {
+    assert_eq!(pass("passes", 1, 10).ended, Ended::Running);
+    let used = after("passes", 1, 10, &Part::Everything).used;
+    assert_eq!(used, Used::Unknown(Why::NotEnded));
+}

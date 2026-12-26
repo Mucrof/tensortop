@@ -1,0 +1,404 @@
+//! What happens in a made-up recording, and the line for each thing that happens.
+
+use crate::{MadeState, Why};
+
+/// One line of a recording.
+#[derive(Clone, Debug)]
+pub(crate) enum Event {
+    Model(Model),
+    ModelGone {
+        model: u32,
+        at: u64,
+    },
+    List(List),
+    Begin(Begin),
+    End(End),
+    Ram(Ram),
+    Disk(Disk),
+    Alive {
+        at: u64,
+        cpu_ns: u64,
+        read_bytes: u64,
+        swap_bytes: u64,
+    },
+    Lost {
+        source: &'static str,
+        count: u64,
+        at: u64,
+    },
+    Source {
+        source: &'static str,
+        state: MadeState,
+        at: u64,
+    },
+    TargetGone {
+        at: u64,
+    },
+    /// A kind of line that nobody knows.
+    Strange(&'static str),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Model {
+    pub number: u32,
+    pub at: u64,
+    pub name: &'static str,
+    pub architecture: &'static str,
+    pub experts_used: Vec<u32>,
+    pub value_experts_used: Vec<u32>,
+    /// Names and sizes.
+    pub files: Vec<(&'static str, u64)>,
+    pub tensors: Vec<Tensor>,
+    /// The scheduler of its passes. Another one that reads the same file belongs to a helper.
+    pub scheduler: u32,
+    /// Whether it proposes tokens for another model.
+    pub helps: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Tensor {
+    pub name: String,
+    pub type_number: u32,
+    pub shape: Vec<u64>,
+    pub file: u32,
+    /// Counted from the start of the file.
+    pub offset_bytes: u64,
+    pub size_bytes: u64,
+    /// How many experts lie in it, when it is a stack.
+    pub experts: Option<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum How {
+    Whole,
+    Rows,
+    Experts,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Home {
+    File,
+    Converted,
+    Copied,
+    Gpu,
+    Unknown,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct List {
+    pub number: u32,
+    pub model: u32,
+    pub scheduler: u32,
+    pub reads: Vec<Read>,
+    pub sets: Vec<Set>,
+    pub cache_bytes: Option<u64>,
+}
+
+/// One way in which a pass reads a tensor, which is named by its place in the model.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Read {
+    pub tensor: usize,
+    pub how: How,
+    pub home: Home,
+}
+
+/// Experts that are chosen together: the same numbers hold for all of these tensors.
+#[derive(Clone, Debug)]
+pub(crate) struct Set {
+    pub tensors: Vec<usize>,
+    /// How many of them one token uses. 0 when nobody knows it.
+    pub used_per_token: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Begin {
+    pub call: u64,
+    pub at: u64,
+    pub list: u32,
+    pub tokens: u32,
+    pub outputs: u32,
+}
+
+/// The end of a pass.
+#[derive(Clone, Debug)]
+pub(crate) struct End {
+    pub call: u64,
+    pub ns: u64,
+    /// One entry for each set of the list.
+    pub experts: Vec<Chosen>,
+    /// Tables, and how many of their rows were looked up.
+    pub rows: Vec<(usize, u64)>,
+    pub text: Option<&'static str>,
+}
+
+/// The experts of one set that a pass used.
+#[derive(Clone, Debug)]
+pub(crate) struct Chosen {
+    pub seen: Vec<u32>,
+    /// Why there may be more. None when these are all.
+    pub missing: Option<Why>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Ram {
+    pub model: u32,
+    pub at: u64,
+    pub pages: Vec<Run>,
+    /// Tensors, and the part of their copy that is in RAM, from its first byte to the one behind
+    /// its last.
+    pub copies: Vec<(usize, u64, u64)>,
+    /// Tensors whose pages are not listed, and how many bytes of these pages are in RAM.
+    pub tables: Vec<(usize, u64)>,
+}
+
+/// What came from the disk and what left RAM during one period.
+#[derive(Clone, Debug)]
+pub(crate) struct Disk {
+    pub calls: Vec<u64>,
+    /// The end of the period.
+    pub at: u64,
+    pub model: u32,
+    pub read: Vec<Run>,
+    pub gone: Vec<Run>,
+    /// Tensors whose pages are not listed, and how many bytes of these pages came and left.
+    pub tables: Vec<(usize, u64, u64)>,
+    pub uncertain: bool,
+}
+
+/// Neighbouring pages that the kernel keeps in units of one size.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Run {
+    pub file: u32,
+    pub first: u64,
+    pub pages: u64,
+    /// The size of a unit is 2 to the power of this many pages.
+    pub unit: u32,
+}
+
+impl Tensor {
+    pub(crate) fn row_bytes(&self) -> u64 {
+        self.size_bytes / self.shape[1..].iter().product::<u64>()
+    }
+
+    /// The size of one expert in a stack.
+    pub(crate) fn slice_bytes(&self) -> u64 {
+        self.size_bytes / u64::from(self.experts.unwrap_or(1))
+    }
+}
+
+impl Event {
+    /// The line as it stands in a recording, without a line break.
+    pub(crate) fn line(&self) -> String {
+        match self {
+            Event::Model(model) => model.line(),
+            Event::ModelGone { model, at } => format!(r#"{{"model_gone":{model},"at":{at}}}"#),
+            Event::List(list) => list.line(),
+            Event::Begin(begin) => format!(
+                r#"{{"begin":{},"at":{},"list":{},"tokens":{},"outputs":{}}}"#,
+                begin.call, begin.at, begin.list, begin.tokens, begin.outputs,
+            ),
+            Event::End(end) => end.line(),
+            Event::Ram(ram) => ram.line(),
+            Event::Disk(disk) => disk.line(),
+            Event::Alive {
+                at,
+                cpu_ns,
+                read_bytes,
+                swap_bytes,
+            } => format!(
+                r#"{{"alive":{at},"cpu":{cpu_ns},"read":{read_bytes},"swap":{swap_bytes}}}"#
+            ),
+            Event::Lost { source, count, at } => {
+                format!(r#"{{"lost":"{source}","count":{count},"at":{at}}}"#)
+            }
+            Event::Source { source, state, at } => {
+                format!(
+                    r#"{{"source":"{source}","state":{},"at":{at}}}"#,
+                    state_text(state)
+                )
+            }
+            Event::TargetGone { at } => format!(r#"{{"ended":{at}}}"#),
+            Event::Strange(line) => (*line).to_owned(),
+        }
+    }
+}
+
+impl Model {
+    fn line(&self) -> String {
+        let tensors = list(&self.tensors, |tensor| {
+            format!(
+                "[{},{},{},{},{},{}]",
+                quoted(&tensor.name),
+                tensor.type_number,
+                list(&tensor.shape, u64::to_string),
+                tensor.file,
+                tensor.offset_bytes,
+                tensor.size_bytes,
+            )
+        });
+        format!(
+            r#"{{"model":{},"at":{},"name":{},"architecture":{},"experts_used":{},"value_experts_used":{},"files":{},"tensors":{tensors}}}"#,
+            self.number,
+            self.at,
+            quoted(self.name),
+            quoted(self.architecture),
+            list(&self.experts_used, u32::to_string),
+            list(&self.value_experts_used, u32::to_string),
+            list(&self.files, |(name, size)| format!(
+                "[{},{size}]",
+                quoted(name)
+            )),
+        )
+    }
+}
+
+impl List {
+    fn line(&self) -> String {
+        let reads = list(&self.reads, |read| {
+            let how = match read.how {
+                How::Whole => "whole",
+                How::Rows => "rows",
+                How::Experts => "experts",
+            };
+            let home = match read.home {
+                Home::File => "file",
+                Home::Converted => "converted",
+                Home::Copied => "copied",
+                Home::Gpu => "gpu",
+                Home::Unknown => "unknown",
+            };
+            format!(r#"[{},"{how}","{home}"]"#, read.tensor)
+        });
+        // One tensor stands for its set. Any of them can, so it is not the first.
+        let sets = list(&self.sets, |set| {
+            let tensor = set.tensors.last().copied().unwrap_or_default();
+            format!("[{tensor},{}]", set.used_per_token)
+        });
+        let mut matched: Vec<usize> = self.reads.iter().map(|read| read.tensor).collect();
+        matched.sort_unstable();
+        matched.dedup();
+        let cache = self
+            .cache_bytes
+            .map(|bytes| format!(r#","cache":{bytes}"#))
+            .unwrap_or_default();
+        format!(
+            r#"{{"list":{},"model":{},"scheduler":{},"reads":{reads},"experts":{sets},"matched":{}{cache}}}"#,
+            self.number,
+            self.model,
+            self.scheduler,
+            matched.len(),
+        )
+    }
+}
+
+impl End {
+    fn line(&self) -> String {
+        let experts = list(&self.experts, |chosen| {
+            let numbers = list(&chosen.seen, u32::to_string);
+            match &chosen.missing {
+                None => numbers,
+                Some(why) => format!(r#"{{"seen":{numbers},{}}}"#, reason(why)),
+            }
+        });
+        let text = self
+            .text
+            .map(|text| format!(r#","text":{}"#, quoted(text)))
+            .unwrap_or_default();
+        format!(
+            r#"{{"pass":{},"ns":{},"experts":{experts},"rows":{}{text}}}"#,
+            self.call,
+            self.ns,
+            list(&self.rows, |(tensor, rows)| format!("[{tensor},{rows}]")),
+        )
+    }
+}
+
+impl Ram {
+    fn line(&self) -> String {
+        format!(
+            r#"{{"ram":{},"at":{},"pages":{},"copies":{},"tables":{}}}"#,
+            self.model,
+            self.at,
+            list(&self.pages, Run::text),
+            list(&self.copies, |(tensor, start, end)| format!(
+                "[{tensor},{start},{end}]"
+            )),
+            list(&self.tables, |(tensor, bytes)| format!(
+                "[{tensor},{bytes}]"
+            )),
+        )
+    }
+}
+
+impl Disk {
+    fn line(&self) -> String {
+        format!(
+            r#"{{"disk":{},"at":{},"model":{},"read":{},"gone":{},"tables":{}{}}}"#,
+            list(&self.calls, u64::to_string),
+            self.at,
+            self.model,
+            list(&self.read, Run::text),
+            list(&self.gone, Run::text),
+            list(&self.tables, |(tensor, read, gone)| format!(
+                "[{tensor},{read},{gone}]"
+            )),
+            if self.uncertain {
+                r#","uncertain":true"#
+            } else {
+                ""
+            },
+        )
+    }
+}
+
+impl Run {
+    fn text(&self) -> String {
+        format!(
+            "[{},{},{},{}]",
+            self.file, self.first, self.pages, self.unit
+        )
+    }
+}
+
+pub(crate) fn state_text(state: &MadeState) -> String {
+    match state {
+        MadeState::Working => r#""working""#.to_owned(),
+        MadeState::Off => r#""off""#.to_owned(),
+        MadeState::Missing(why) => format!("{{{}}}", reason(why)),
+    }
+}
+
+/// The keys that say why something is not known.
+fn reason(why: &Why) -> String {
+    let what = |why: &str, what: &str| format!(r#""why":"{why}","what":{}"#, quoted(what));
+    match why {
+        Why::NeedsRoot => r#""why":"needs_root""#.to_owned(),
+        Why::KernelLacks(interface) => what("kernel_lacks", interface),
+        Why::EngineLacks(function) => what("engine_lacks", function),
+        Why::UnknownLayout(check) => what("unknown_layout", check),
+        Why::OnGpu => r#""why":"on_gpu""#.to_owned(),
+        Why::LongPass { followed } => format!(r#""why":"long_pass","followed":{followed}"#),
+        Why::Lost { records } => format!(r#""why":"lost","records":{records}"#),
+        Why::NotEnded => r#""why":"not_ended""#.to_owned(),
+        Why::RowsAreText => r#""why":"rows_are_text""#.to_owned(),
+        Why::NotAsked => r#""why":"not_asked""#.to_owned(),
+    }
+}
+
+fn list<T>(items: &[T], text: impl Fn(&T) -> String) -> String {
+    format!("[{}]", items.iter().map(text).collect::<Vec<_>>().join(","))
+}
+
+/// A text as JSON writes it.
+fn quoted(text: &str) -> String {
+    let mut quoted = String::from('"');
+    for character in text.chars() {
+        match character {
+            '"' | '\\' => quoted.extend(['\\', character]),
+            '\0'..='\x1f' => quoted.push_str(&format!("\\u{:04x}", u32::from(character))),
+            _ => quoted.push(character),
+        }
+    }
+    quoted.push('"');
+    quoted
+}

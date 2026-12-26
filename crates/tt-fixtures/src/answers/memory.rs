@@ -1,0 +1,222 @@
+//! What is in RAM, and in units of which size.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::asked::{Asked, Page};
+use crate::InMemory;
+use crate::story::{Disk, Event, Home, How, List, Ram, Run};
+
+/// What is in RAM of one model.
+pub(super) struct Memory {
+    pages: BTreeSet<Page>,
+    /// For a tensor whose pages are not listed, how many bytes of these pages are in RAM.
+    unlisted: BTreeMap<usize, u64>,
+    /// Tensors, and bytes of their copies.
+    copies: Vec<(usize, u64, u64)>,
+    /// The tensors that had a copy in a work list when somebody last looked.
+    looked_for: BTreeSet<usize>,
+}
+
+impl Memory {
+    pub(super) fn after(lines: &[Event], model: u32) -> Option<Memory> {
+        let mut memory = None;
+        for (number, event) in lines.iter().enumerate() {
+            match event {
+                Event::Ram(ram) if ram.model == model => {
+                    memory = Some(Memory::told_by(ram, &lines[..number]));
+                }
+                Event::Disk(disk) if disk.model == model => {
+                    if let Some(memory) = &mut memory {
+                        memory.change(disk);
+                    }
+                }
+                _ => {}
+            }
+        }
+        memory
+    }
+
+    fn told_by(ram: &Ram, before: &[Event]) -> Memory {
+        let reads = lists(before, ram.model).flat_map(|list| &list.reads);
+        Memory {
+            pages: ram.pages.iter().flat_map(pages_in).collect(),
+            unlisted: ram.tables.iter().copied().collect(),
+            copies: ram.copies.clone(),
+            looked_for: reads
+                .filter(|read| matches!(read.home, Home::Converted | Home::Copied))
+                .map(|read| read.tensor)
+                .collect(),
+        }
+    }
+
+    fn change(&mut self, disk: &Disk) {
+        self.pages.extend(disk.read.iter().flat_map(pages_in));
+        for page in disk.gone.iter().flat_map(pages_in) {
+            self.pages.remove(&page);
+        }
+        for (tensor, read_bytes, gone_bytes) in &disk.tables {
+            let bytes = self.unlisted.entry(*tensor).or_default();
+            *bytes = *bytes + read_bytes - gone_bytes;
+        }
+    }
+
+    pub(super) fn in_file(&self, asked: &Asked, listed: bool) -> InMemory {
+        let start = asked.tensor.offset_bytes;
+        let end = start + asked.tensor.size_bytes;
+        let is_hidden =
+            |page: u64| !listed && start <= page * super::PAGE && (page + 1) * super::PAGE <= end;
+        let mut found = InMemory::default();
+        let mut hidden_bytes = 0;
+        for (page, bytes) in asked.pieces.iter().flat_map(|piece| asked.pages(piece)) {
+            if is_hidden(page.1) {
+                hidden_bytes += bytes;
+            } else if self.pages.contains(&page) {
+                found.in_ram_bytes += bytes;
+            } else {
+                found.not_in_ram_bytes += bytes;
+            }
+        }
+        // Of the hidden pages only the sum is known, and only for all of them.
+        let pages =
+            (start / super::PAGE..end.div_ceil(super::PAGE)).filter(|page| is_hidden(*page));
+        let all_bytes: u64 = pages.map(|_| super::PAGE).sum();
+        let in_ram_bytes = self.unlisted.get(&asked.number).copied().unwrap_or(0);
+        if hidden_bytes == all_bytes {
+            found.in_ram_bytes += in_ram_bytes;
+            found.not_in_ram_bytes += all_bytes - in_ram_bytes;
+        } else if in_ram_bytes == 0 {
+            found.not_in_ram_bytes += hidden_bytes;
+        } else if in_ram_bytes == all_bytes {
+            found.in_ram_bytes += hidden_bytes;
+        } else {
+            found.unknown_bytes += hidden_bytes;
+        }
+        found
+    }
+
+    pub(super) fn in_copy(&self, asked: &Asked) -> InMemory {
+        let ranges = || {
+            self.copies
+                .iter()
+                .filter(|(tensor, _, _)| *tensor == asked.number)
+        };
+        if ranges().next().is_none() && !self.looked_for.contains(&asked.number) {
+            return unknown(asked);
+        }
+        let mut in_ram_bytes = 0;
+        for piece in &asked.pieces {
+            for (_, start, end) in ranges() {
+                let first = piece.bytes.start.max(*start);
+                let last = piece.bytes.end.min(*end);
+                in_ram_bytes += last.saturating_sub(first);
+            }
+        }
+        InMemory {
+            in_ram_bytes,
+            not_in_ram_bytes: asked.bytes() - in_ram_bytes,
+            unknown_bytes: 0,
+        }
+    }
+}
+
+pub(super) fn unknown(asked: &Asked) -> InMemory {
+    InMemory {
+        unknown_bytes: asked.bytes(),
+        ..InMemory::default()
+    }
+}
+
+pub(super) fn all_in_ram(asked: &Asked) -> InMemory {
+    InMemory {
+        in_ram_bytes: asked.bytes(),
+        ..InMemory::default()
+    }
+}
+
+/// Where the engine reads a tensor, each place once. For each way of reading it, the latest list that
+/// names it says where. A pass without an output does not read the output matrix, so its list says
+/// nothing about it. At the file, as long as no list names the tensor.
+pub(super) fn homes_of(lines: &[Event], model: u32, tensor: usize) -> Vec<Home> {
+    let mut homes = Vec::new();
+    for how in [How::Whole, How::Rows, How::Experts] {
+        let named = |list: &List| -> Vec<Home> {
+            let reads = list.reads.iter();
+            reads
+                .filter(|read| (read.tensor, read.how) == (tensor, how))
+                .map(|read| read.home)
+                .collect()
+        };
+        let latest = lists(lines, model)
+            .map(named)
+            .filter(|homes| !homes.is_empty())
+            .last();
+        for home in latest.unwrap_or_default() {
+            if !homes.contains(&home) {
+                homes.push(home);
+            }
+        }
+    }
+    if homes.is_empty() {
+        homes.push(Home::File);
+    }
+    homes
+}
+
+/// Whether the lines list the pages that lie wholly in this tensor. They only count those of a
+/// table and of a tensor that no list names.
+pub(super) fn is_listed(lines: &[Event], model: u32, tensor: usize) -> bool {
+    let reads: Vec<How> = lists(lines, model)
+        .flat_map(|list| &list.reads)
+        .filter(|read| read.tensor == tensor)
+        .map(|read| read.how)
+        .collect();
+    !reads.is_empty() && !reads.contains(&How::Rows)
+}
+
+fn lists(lines: &[Event], model: u32) -> impl Iterator<Item = &List> {
+    lines.iter().filter_map(move |event| match event {
+        Event::List(list) if list.model == model => Some(list),
+        _ => None,
+    })
+}
+
+pub(super) fn pages_in(run: &Run) -> impl Iterator<Item = Page> + use<> {
+    let file = run.file;
+    (run.first..run.first + run.pages).map(move |page| (file, page))
+}
+
+/// The unit in which every page was last seen, as the power of two of its number of pages.
+pub(super) struct Units(BTreeMap<Page, u32>);
+
+impl Units {
+    pub(super) fn after(lines: &[Event], model: u32) -> Units {
+        let mut units = BTreeMap::new();
+        let mut see = |runs: &[Run]| {
+            for run in runs {
+                units.extend(pages_in(run).map(|page| (page, run.unit)));
+            }
+        };
+        for event in lines {
+            match event {
+                Event::Ram(ram) if ram.model == model => see(&ram.pages),
+                Event::Disk(disk) if disk.model == model => {
+                    see(&disk.read);
+                    see(&disk.gone);
+                }
+                _ => {}
+            }
+        }
+        Units(units)
+    }
+
+    pub(super) fn are_told(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    /// The unit that holds this page, as its first page and its number of pages.
+    pub(super) fn around(&self, page: Page) -> (Page, u64) {
+        let unit = self.0.get(&page).copied().unwrap_or(0);
+        let pages = 1 << unit;
+        ((page.0, page.1 / pages * pages), pages)
+    }
+}

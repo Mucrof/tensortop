@@ -1,19 +1,23 @@
-//! Model files whose contents are known beforehand.
+//! Model files and recordings whose contents are known beforehand.
 //!
 //! The tests of the other crates compare what they find with the tables here. This crate uses none
-//! of them, so that a mistake in the reader cannot hide in the files that test it.
+//! of them, so that a mistake in the reader or in the session cannot hide in the files that test it.
 
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
 
+mod answers;
 mod broken;
 mod gguf;
 mod models;
 mod numbers;
+mod recordings;
+mod story;
 
 pub use broken::{broken, sound};
 pub use models::{model, models};
+pub use recordings::recordings;
 
 /// The row of the map that a tensor belongs to.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -92,4 +96,190 @@ pub struct Broken {
     pub bytes: Vec<u8>,
     /// What is wrong with it: the end of a sentence that begins with "The file is broken: ".
     pub wrong: String,
+}
+
+/// A recording that no engine made, and what has to be known from it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct MadeRecording {
+    /// What is special about it, in a word that can stand in the name of a file.
+    pub label: String,
+    /// One line for each observation, not compressed.
+    pub text: String,
+    /// The passes of all models, in the order in which they began.
+    pub passes: Vec<MadePass>,
+    /// What has to be known about parts of a model as it was after these passes. A long recording has
+    /// answers about some of them only.
+    pub answers: Vec<Answer>,
+    /// The same after the last line, for the latest pass of every model that is loaded then.
+    pub now: Vec<Answer>,
+    /// The models that are loaded at the end, a helper behind the model that it helps.
+    pub models: Vec<u32>,
+    /// The state of every source at the end. A source has the word that the recording has for it.
+    pub sources: Vec<(String, MadeState)>,
+    /// How many observations of a source are missing.
+    pub lost: Vec<(String, u64)>,
+}
+
+/// What has to be known about a pass itself, once the whole recording was played.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct MadePass {
+    /// The number of its model in the recording. The passes of a model that went away stand here as
+    /// well.
+    pub model: u32,
+    /// Counted from 1 for every model. Where two schedulers work with one model, only the passes of
+    /// the main one count.
+    pub pass: u64,
+    /// The number that its lines have. It counts the calls of all schedulers.
+    pub call: u64,
+    /// The last line about this pass, the first line of the recording being 1. When it shares a
+    /// period with other passes, the end of these is about it too: it says what they used of what was
+    /// read. The answers about the pass hold from there on, as long as the model is loaded.
+    pub last_line: u64,
+    pub began_ns: u64,
+    pub ended: Ended,
+    pub tokens: u32,
+    pub outputs: u32,
+    /// Whether every token asks for an output. Otherwise the pass reads a prompt.
+    pub generates: bool,
+    /// Passes of helpers since the pass before this one.
+    pub helpers: u32,
+    /// The other passes of this model that share a period with it.
+    pub disk_shared_with: Vec<u64>,
+    /// What was read of the whole model between this pass and the next one, also while a helper ran.
+    /// None where no line is about this time.
+    pub read_afterwards: Option<Traffic>,
+    /// The size of the engine's memory of the text.
+    pub cache_bytes: Option<u64>,
+    pub text: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Ended {
+    Running,
+    Took {
+        ns: u64,
+    },
+    /// The next pass began, and this one never ended.
+    BrokenOff,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum MadeState {
+    Working,
+    Off,
+    Missing(Why),
+}
+
+/// Why something is not known.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum Why {
+    NeedsRoot,
+    KernelLacks(String),
+    EngineLacks(String),
+    UnknownLayout(String),
+    OnGpu,
+    LongPass { followed: u32 },
+    Lost { records: u64 },
+    NotEnded,
+    RowsAreText,
+    NotAsked,
+}
+
+/// What has to be known about one part of a model as it was after one pass.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Answer {
+    pub model: u32,
+    /// Counted from 1, as in [`MadePass`]. 0 when there was no pass yet.
+    pub pass: u64,
+    pub part: Part,
+    pub size_bytes: u64,
+    /// At the file, converted, copied, in a buffer of the GPU, and at an unknown place.
+    pub homes: [InMemory; 5],
+    /// Bytes of the file that are in RAM although the engine reads a copy instead.
+    pub beside_copy_bytes: u64,
+    pub used: Used,
+    /// What the pass read from the disk. None when that is not known.
+    pub traffic: Option<Traffic>,
+    /// The latest pass, up to this one, that is known to have used it.
+    pub last_use: Option<u64>,
+    /// The last 64 generating passes up to this one.
+    pub window: PassRun,
+    /// The passes that read the same prompt, up to this one. None of them when this pass generates.
+    pub prompt: PassRun,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum Part {
+    Everything,
+    /// The tensor of this name.
+    Tensor(String),
+    /// One expert with its slice of each of these tensors.
+    Expert {
+        tensors: Vec<String>,
+        expert: u32,
+    },
+    /// Some rows of a table.
+    Rows {
+        tensor: String,
+        first: u64,
+        rows: u64,
+    },
+    /// Some bytes of a tensor, counted from its start.
+    Bytes {
+        tensor: String,
+        start: u64,
+        end: u64,
+    },
+    /// All of these taken together. A byte that belongs to two of them counts once.
+    Several(Vec<Part>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct InMemory {
+    pub in_ram_bytes: u64,
+    pub not_in_ram_bytes: u64,
+    pub unknown_bytes: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum Used {
+    No,
+    Yes {
+        bytes: u64,
+        /// More may have been used.
+        at_least: bool,
+    },
+    Unknown(Why),
+}
+
+/// Bytes of the model file that came from the disk or left RAM.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Traffic {
+    pub read_bytes: u64,
+    /// How many of these are known to have been used from the file, by a pass that ran while they
+    /// were read. A row that a pass looked up counts once, also when it had several periods.
+    pub used_bytes: u64,
+    pub dropped_bytes: u64,
+    /// Another program may have caused some of it. Never so when nothing came or went.
+    pub uncertain: bool,
+}
+
+/// Some passes of one model, taken together.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct PassRun {
+    pub passes: u32,
+    /// In how many of them it was used, and in how many further ones nobody knows.
+    pub used_in: u32,
+    pub unknown_in: u32,
+    /// The bytes used in at least one of them.
+    pub used_bytes: u64,
+    /// More may have been used.
+    pub at_least: bool,
+    /// What the used bytes take in RAM: the kernel's units in which those of the file lie, and the
+    /// used bytes themselves where they lie elsewhere or where nobody knows the units. None when no
+    /// line told the size of a unit.
+    pub held_bytes: Option<u64>,
+    /// What these passes read from the disk. A period that two of them share counts once. None when
+    /// that is not known of one of them.
+    pub traffic: Option<Traffic>,
 }

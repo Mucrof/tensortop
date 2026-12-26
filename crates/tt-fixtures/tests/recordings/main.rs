@@ -1,0 +1,133 @@
+//! The answers beside the recordings, against numbers that were worked out by hand.
+
+use std::sync::LazyLock;
+
+use tt_fixtures::{Answer, InMemory, MadePass, MadeRecording, Part, PassRun, Traffic, Used};
+
+mod example;
+mod first;
+mod homes;
+mod long;
+mod models;
+mod passes;
+mod reasons;
+mod units;
+mod waiting;
+
+static RECORDINGS: LazyLock<Vec<MadeRecording>> = LazyLock::new(tt_fixtures::recordings);
+
+fn recording(label: &str) -> &'static MadeRecording {
+    let mut found = RECORDINGS
+        .iter()
+        .filter(|recording| recording.label == label);
+    let recording = found.next();
+    assert!(found.next().is_none(), "two recordings are called {label}");
+    recording.unwrap_or_else(|| panic!("no recording is called {label}"))
+}
+
+fn only(answers: &[Answer], model: u32, pass: u64, part: &Part) -> Answer {
+    let mut found = answers
+        .iter()
+        .filter(|answer| (answer.model, answer.pass, &answer.part) == (model, pass, part));
+    let answer = found.next().cloned();
+    let which = format!("{part:?} of model {model} after pass {pass}");
+    assert!(found.next().is_none(), "two answers about {which}");
+    answer.unwrap_or_else(|| panic!("no answer about {which}"))
+}
+
+fn after(label: &str, model: u32, pass: u64, part: &Part) -> Answer {
+    only(&recording(label).answers, model, pass, part)
+}
+
+fn at_the_end(label: &str, model: u32, pass: u64, part: &Part) -> Answer {
+    only(&recording(label).now, model, pass, part)
+}
+
+fn pass(label: &str, model: u32, pass: u64) -> &'static MadePass {
+    let passes = &recording(label).passes;
+    let mut found = passes
+        .iter()
+        .filter(|made| (made.model, made.pass) == (model, pass));
+    let made = found.next();
+    assert!(found.next().is_none(), "pass {pass} of model {model} twice");
+    made.unwrap_or_else(|| panic!("no pass {pass} of model {model}"))
+}
+
+fn tensor(name: &str) -> Part {
+    Part::Tensor(name.to_owned())
+}
+
+fn expert(tensors: &[&str], expert: u32) -> Part {
+    Part::Expert {
+        tensors: tensors.iter().map(|name| (*name).to_owned()).collect(),
+        expert,
+    }
+}
+
+fn rows(tensor: &str, first: u64, rows: u64) -> Part {
+    Part::Rows {
+        tensor: tensor.to_owned(),
+        first,
+        rows,
+    }
+}
+
+fn in_ram(in_ram_bytes: u64, not_in_ram_bytes: u64) -> InMemory {
+    InMemory {
+        in_ram_bytes,
+        not_in_ram_bytes,
+        unknown_bytes: 0,
+    }
+}
+
+fn unknown(unknown_bytes: u64) -> InMemory {
+    InMemory {
+        unknown_bytes,
+        ..NOWHERE
+    }
+}
+
+const NOWHERE: InMemory = InMemory {
+    in_ram_bytes: 0,
+    not_in_ram_bytes: 0,
+    unknown_bytes: 0,
+};
+
+/// Bytes read from the disk, how many of them were used, and bytes dropped.
+fn moved(read_bytes: u64, used_bytes: u64, dropped_bytes: u64) -> Option<Traffic> {
+    Some(Traffic {
+        read_bytes,
+        used_bytes,
+        dropped_bytes,
+        uncertain: false,
+    })
+}
+
+fn exactly(bytes: u64) -> Used {
+    Used::Yes {
+        bytes,
+        at_least: false,
+    }
+}
+
+fn at_least(bytes: u64) -> Used {
+    Used::Yes {
+        bytes,
+        at_least: true,
+    }
+}
+
+const NO_PASSES: PassRun = PassRun {
+    passes: 0,
+    used_in: 0,
+    unknown_in: 0,
+    used_bytes: 0,
+    at_least: false,
+    held_bytes: Some(0),
+    traffic: Some(Traffic {
+        read_bytes: 0,
+        used_bytes: 0,
+        dropped_bytes: 0,
+        uncertain: false,
+    }),
+};

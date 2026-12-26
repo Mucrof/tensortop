@@ -1,6 +1,6 @@
 [package]
 name = "tt-fixtures"
-description = "Model files whose contents are known beforehand, for the tests of the other crates"
+description = "Model files and recordings whose contents are known beforehand, for the tests of the other crates"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
