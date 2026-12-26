@@ -259,9 +259,23 @@ fn root_units_are_those_of_the_kernel() {
         let reader = events.reader(|_| {}).unwrap();
         // As if somebody else read the file.
         let pages = programs.follow_pages(1, &[file.mapped]).unwrap();
-        (0..3000).for_each(|page| file.read(page, 1));
-        pages.end_period(1);
-        let all = take(&reader, &pages).unwrap();
+        let read = |_| {
+            (0..3000).for_each(|page| file.read(page, 1));
+            pages.end_period(1);
+            let all = take(&reader, &pages).unwrap();
+            if all.files[0].iter().all(|word| word.gone == 0) {
+                return Some(all);
+            }
+            // Another program needs the memory just now, and the kernel takes pages back that it has
+            // read ahead.
+            file.drop(0, 3000);
+            pages.end_period(1);
+            take(&reader, &pages).unwrap();
+            None
+        };
+        let all = (0..20)
+            .find_map(read)
+            .expect("a moment without a shortage of memory");
         assert_eq!((all.added_pages, all.added_by_others), (3000, 3000));
         let table = pages.table(0, 0).unwrap();
         let known = |word: &Word| (table.present[word.at], 0, table.first[word.at]);
