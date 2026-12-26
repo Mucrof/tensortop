@@ -257,6 +257,44 @@ fn root_what_finds_no_room_is_counted() {
 }
 
 #[test]
+#[ignore = "needs root"]
+fn root_the_numbers_leave_room_for_the_calls() {
+    const PASSES: u64 = 40;
+    const LAYERS: u64 = 8;
+    let numbers = chosen(1);
+    let gates = Tensor::new([1, 4], 4, 0);
+    let ids = Tensor::new([2, 1], 16, numbers.as_ptr() as u64);
+    let layer = Tensor::new([1, 1], 4, 0).with_sources([&gates, &ids]);
+    let arrived = RefCell::new((0, 0));
+    // The numbers of all these passes do not fit, and nobody reads until the last one is over.
+    let counts = with(FIELDS, 1 << 16, |programs| {
+        let events = programs.events().unwrap();
+        let reader = events.reader(|event| {
+            let mut arrived = arrived.borrow_mut();
+            match event.what {
+                What::Experts(_) => arrived.0 += 1,
+                _ => arrived.1 += 1,
+            }
+        });
+        let reader = reader.unwrap();
+        let rows = look_up_rows as *const () as u64;
+        let rows = attach(programs, Program::RowLookUp, rows);
+        let calls = attach(programs, Program::Compute, compute as *const () as u64);
+        let layers: Vec<_> = (0..LAYERS).map(|_| (FIRST, &layer)).collect();
+        for _ in 0..PASSES {
+            pass(&layers);
+        }
+        reader.read().unwrap();
+        drop((rows, calls));
+        programs.counts()
+    });
+    let (counts, (experts, begun)) = (counts.unwrap(), arrived.into_inner());
+    assert_eq!((begun, counts.lost), (PASSES, 0));
+    assert!(counts.lost_look_ups > 0, "{counts:?}");
+    assert_eq!(experts + counts.lost_look_ups, PASSES * LAYERS);
+}
+
+#[test]
 fn without_root_the_reason_is_named() {
     // As root this loads the programs, and that is right too.
     if let Err(why) = with(FIELDS, ROOM_BYTES, |_| ()) {

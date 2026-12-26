@@ -35,9 +35,10 @@ __u64 in_call = 0;       /* those since the last compute call began */
 __u64 others = 0;        /* those that choose no experts */
 __u64 look_ups_lost = 0; /* those of which a record found no room */
 
-/* Set before the programs are loaded: where the fields of a tensor record lie, and how many bytes may wait for the reader. */
+/* Set before the programs are loaded: where the fields of a tensor record lie, how many bytes may wait before the reader is
+ * woken, and how many before no numbers are sent any more. */
 const volatile __u32 at_sources = 0, at_ne = 0, at_nb = 0, at_data = 0;
-const volatile __u64 wake_bytes = 0;
+const volatile __u64 wake_bytes = 0, numbers_bytes = 0;
 
 /* Make the generator write the Rust types. */
 struct tt_event *event_type_for_rust = 0;
@@ -197,6 +198,18 @@ struct many {
 	__s32 numbers[TT_MANY][TT_USED];
 };
 
+/*
+ * Room for one record with numbers. They are the only large records, and a long prompt can fill the buffer with them while the
+ * reader is held up. The end of the buffer is left to the calls, because a call that nobody has seen is worse than one whose
+ * experts are not known.
+ */
+static __always_inline void *reserve_numbers(__u64 bytes)
+{
+	if (bpf_ringbuf_query(&events, BPF_RB_AVAIL_DATA) + bytes > numbers_bytes)
+		return 0;
+	return bpf_ringbuf_reserve(&events, bytes, 0);
+}
+
 /* Fills one record with the numbers from token `first` on, and sends it. The room behind the last token stays as it was. */
 static __always_inline void send(struct tt_numbers *n, __s32 (*numbers)[TT_USED], __u32 most, const struct look_up *l, __u32 first)
 {
@@ -232,7 +245,7 @@ static __always_inline void send(struct tt_numbers *n, __s32 (*numbers)[TT_USED]
 
 static __noinline int send_few(struct look_up *l)
 {
-	struct few *few = bpf_ringbuf_reserve(&events, sizeof(*few), 0);
+	struct few *few = reserve_numbers(sizeof(*few));
 
 	if (few)
 		send(&few->head, few->numbers, TT_FEW, l, 0);
@@ -248,7 +261,7 @@ static long send_many(__u64 piece, struct look_up *l)
 
 	if (first >= l->n_tokens)
 		return 1;
-	many = bpf_ringbuf_reserve(&events, sizeof(*many), 0);
+	many = reserve_numbers(sizeof(*many));
 	if (many)
 		send(&many->head, many->numbers, TT_MANY, l, first);
 	else

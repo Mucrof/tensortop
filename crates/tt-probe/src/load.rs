@@ -141,6 +141,7 @@ pub fn with<R>(
         (known.at_nb, known.at_data) = (fields.strides, fields.data);
         // The rest is room for what arrives until the reader is awake.
         known.wake_bytes = u64::from(room_bytes / 4);
+        known.numbers_bytes = u64::from(room_bytes - room_bytes / 16);
     }
     let programs = open.load().map_err(refused("the programs"))?;
     Ok(work(&Loaded { programs }))
