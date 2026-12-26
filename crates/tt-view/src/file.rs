@@ -7,34 +7,44 @@ use ratatui::buffer::Buffer;
 use ratatui::text::Line;
 use tt_model::{Layer, Model, Piece, Reading, TensorNo, TensorType};
 
-use crate::below::{Below, Hint, always, other_layers};
+use crate::below::{Below, Hint, always, layers};
 use crate::layout::{Cell, Layout};
-use crate::live::has_room;
+use crate::live::{Look, Page, has_room};
 use crate::map::{Map, table_name};
 use crate::paper::{FAINT, PLAIN, Paper, Part, STRONG, cut, wrap};
 use crate::state::name;
 use crate::words::{self, bytes, list};
+use crate::{help, layer};
 
 /// The column of the texts above the map, behind their names.
 const TEXT: u16 = 13;
 /// From the largest cells to the smallest. Every step stands for half of the one before it.
 const BARS: [char; 8] = ['█', '▇', '▆', '▅', '▄', '▃', '▂', '▁'];
 
-/// `top` is the place of the first layer that is wanted, and gets that of the first one drawn.
-pub(crate) fn picture(model: &Model, top: &mut usize, width: u16, height: u16) -> Buffer {
+/// Draws what the user has opened. There are no passes and no sources without an engine.
+pub(crate) fn picture(model: &Model, look: &mut Look, width: u16, height: u16) -> Buffer {
     let mut paper = Paper::new(width, height);
-    if !has_room(&mut paper) {
-        return paper.into_buffer();
+    if has_room(&mut paper) {
+        match look.page {
+            Page::Map | Page::Passes | Page::Sources => map_page(&mut paper, model, look),
+            Page::Layer => layer::of_a_file(&mut paper, model, look),
+            Page::Help => help::of_a_file(&mut paper, model),
+        }
     }
+    paper.into_buffer()
+}
+
+fn map_page(paper: &mut Paper, model: &Model, look: &mut Look) {
+    let (width, height) = (paper.width(), paper.height());
     let sheet = Sheet::new(model, width);
     // Below the words above the map stand its letters, and at the bottom the keys.
     let room = height.saturating_sub(sheet.map_row() + 2);
     let rows = Layout::rows(model, width, room, 0, false);
-    let layout = Layout::new(model, width, rows, *top, false);
-    *top = layout.seen.start;
-    let row = sheet.draw(&mut paper, &layout);
-    sheet.below(&layout).draw(&mut paper, row, width);
-    paper.into_buffer()
+    let layout = look.lay_out(model, width, rows);
+    let row = sheet.draw(paper, &layout, look.chosen);
+    let mut hints = layers(&layout, look);
+    hints.extend(always());
+    sheet.below(&layout, hints).draw(paper, row, width);
 }
 
 /// The same with all layers, however many there are, and without the keys: for an output that is no
@@ -43,17 +53,14 @@ pub(crate) fn printed(model: &Model, width: u16) -> Buffer {
     let sheet = Sheet::new(model, width);
     let rows = u16::try_from(Layout::rows_needed(model, width, false)).unwrap_or(u16::MAX);
     let layout = Layout::new(model, width, rows, 0, false);
-    let below = Below {
-        hints: Vec::new(),
-        ..sheet.below(&layout)
-    };
+    let below = sheet.below(&layout, Vec::new());
     let height = u16::try_from(below.rows(width)).unwrap_or(u16::MAX);
     let height = height
         .saturating_add(sheet.map_row() + 1)
         .saturating_add(rows);
     // One row stays empty below the map, and one where the keys would be.
     let mut paper = Paper::new(width, height.saturating_add(2));
-    let row = sheet.draw(&mut paper, &layout);
+    let row = sheet.draw(&mut paper, &layout, None);
     below.draw(&mut paper, row, width);
     paper.into_buffer()
 }
@@ -106,7 +113,7 @@ impl<'a> Sheet<'a> {
     }
 
     /// Returns the first row below the map.
-    fn draw(&self, paper: &mut Paper, layout: &Layout) -> u16 {
+    fn draw(&self, paper: &mut Paper, layout: &Layout, chosen: Option<usize>) -> u16 {
         title(paper, self.model, self.width);
         let mut row = 1;
         for (about, lines) in &self.texts {
@@ -120,6 +127,7 @@ impl<'a> Sheet<'a> {
             model: self.model,
             layout,
             row,
+            chosen,
         };
         map.frame(paper);
         map.signs(paper, |line, cell| {
@@ -162,9 +170,7 @@ impl<'a> Sheet<'a> {
         BARS.get(step).copied().unwrap_or('▁')
     }
 
-    fn below(&self, layout: &Layout) -> Below {
-        let mut hints: Vec<Hint> = other_layers(layout).into_iter().collect();
-        hints.extend(always());
+    fn below(&self, layout: &Layout, hints: Vec<Hint>) -> Below {
         Below {
             legend: vec![Line::from(self.legend())],
             sentences: self.sentences(layout),

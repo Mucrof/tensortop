@@ -5,13 +5,16 @@ use ratatui::style::{Color, Style};
 use tt_model::{Model, TensorNo};
 
 use crate::layout::{About, Block, Cell, Layout, Line};
-use crate::paper::{FAINT, PLAIN, Paper, columns, cut};
+use crate::paper::{FAINT, PLAIN, Paper, STRONG, columns, cut};
 use crate::words::plain;
 
 /// Every so many cells of experts have a number above them.
 const NUMBER_EVERY: u16 = 16;
 /// The name of a table and the gap behind it.
 pub(crate) const TABLE_NAME: u16 = 13;
+
+/// Stands at the left edge of the row that the user has chosen, on the map and in every list.
+pub(crate) const CHOSEN: &str = ">";
 
 const SMALL: &str = "n";
 /// Query, key, value and output, when a model has only these.
@@ -26,6 +29,8 @@ pub(crate) struct Map<'a> {
     pub layout: &'a Layout,
     /// The row of the letters above the columns. The first line of the layout is below it.
     pub row: u16,
+    /// The place that the user has chosen.
+    pub chosen: Option<usize>,
 }
 
 impl Map<'_> {
@@ -61,14 +66,20 @@ impl Map<'_> {
         }
         let mut above = None;
         for line in &self.layout.lines {
-            // When two layers share a row, the number is that of the upper one.
-            if above != Some(line.row) {
+            let chosen = self.chosen == Some(line.place);
+            // When two layers share a row, the number is that of the upper one, unless the lower
+            // one is chosen. That number is never the shorter one, so it covers the other.
+            if above != Some(line.row) || chosen {
                 let name = match line.about {
                     About::Layer(number) => number.to_string(),
                     About::End => "end".to_owned(),
                     About::Table => String::new(),
                 };
-                paper.text_before(at.number_end, self.row_of(line), &name, PLAIN);
+                let style = if chosen { STRONG } else { PLAIN };
+                paper.text_before(at.number_end, self.row_of(line), &name, style);
+            }
+            if chosen {
+                paper.text(0, self.row_of(line), CHOSEN, STRONG);
             }
             above = Some(line.row);
             if let Some(table) = line.table {

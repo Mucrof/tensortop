@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used)]
 
 use ratatui::buffer::Buffer;
-use tt_fixtures::{MadeRecording, Part, Used, recordings};
+use tt_fixtures::{InMemory, MadeRecording, Part, Used, recordings};
 use tt_session::recording::Reader;
 use tt_session::{Observation, PassNo, Session};
 use tt_view::{Colours, Key, Origin, Screen, Wish};
@@ -59,13 +59,17 @@ const LOOKS: usize = 200;
 fn every_moment_of_a_recording_can_be_drawn() {
     for made in recordings() {
         let mut session = empty();
-        let mut screens = [' ', 'w', 'h', 'p', 's'].map(|key| {
+        let letters = ['w', 'h', 'p', 's'].map(|letter| vec![Key::Character(letter)]);
+        let mut keys = vec![vec![], vec![Key::Down, Key::Down, Key::Enter, Key::Down]];
+        keys.extend(letters);
+        let screens = keys.iter().map(|keys| {
             let mut screen = live();
-            if key != ' ' {
-                screen.press(Key::Character(key), &session);
+            for key in keys {
+                screen.press(*key, &session);
             }
             screen
         });
+        let mut screens: Vec<Screen> = screens.collect();
         let observations = observations(&made);
         let every = observations.len().div_ceil(LOOKS);
         for (no, observation) in observations.into_iter().enumerate() {
@@ -74,7 +78,8 @@ fn every_moment_of_a_recording_can_be_drawn() {
                 continue;
             }
             // One after the other, so that all of them see something of every recording.
-            let screen = &mut screens[no / every % 5];
+            let next = no / every % screens.len();
+            let screen = &mut screens[next];
             let rows = drawn(screen, &session);
             let what = format!("{}, observation {no}", made.label);
             assert!(rows[0].starts_with(" tensortop"), "{what}: {}", rows[0]);
@@ -222,6 +227,134 @@ fn a_page_opens_and_closes_with_its_key() {
         }
     }
     assert_eq!(screen.press(Key::Character('q'), &session), Wish::Quit);
+}
+
+/// Presses the keys that lead from the map to the layer of a tensor.
+fn open_layer(screen: &mut Screen, session: &Session, name: &str) {
+    let model = session.now(session.models()[0]).unwrap().model();
+    let layer = model.tensor(model.find(name).unwrap()).unwrap().layer;
+    let mut layers = model.layers().iter();
+    let place = layers.position(|other| Some(other.number) == layer);
+    // The first key chooses the first layer.
+    for _ in 0..=place.unwrap_or(model.layers().len()) {
+        screen.press(Key::Down, session);
+    }
+    screen.press(Key::Enter, session);
+}
+
+/// Text that stands for this amount, as exact as two digits can be. Without an amount it has to say
+/// that nobody knows it.
+fn stands_for(text: &str, bytes: Option<u64>) -> bool {
+    let Some(bytes) = bytes else {
+        return text == "?";
+    };
+    let (number, unit) = text.split_once(' ').unwrap_or((text, "B"));
+    let unit = 1_u64
+        << (10
+            * ["B", "KiB", "MiB"]
+                .iter()
+                .position(|name| *name == unit)
+                .unwrap());
+    let shown = number.parse::<f64>().unwrap() * unit as f64;
+    (shown - bytes as f64).abs() <= bytes as f64 / 20.0
+}
+
+/// The columns of the list have the same places in every picture of this size.
+#[test]
+fn the_page_of_a_layer_says_of_every_tensor_what_is_known_from_the_recording() {
+    let mut compared = 0;
+    for made in recordings() {
+        let session = played(&made);
+        for answer in &made.answers {
+            let Part::Tensor(name) = &answer.part else {
+                continue;
+            };
+            if Some(&answer.model) != made.models.first() || answer.pass == 0 {
+                continue;
+            }
+            let mut screen = live();
+            screen.stay_at(PassNo(answer.pass));
+            open_layer(&mut screen, &session, name);
+            let rows = rows(&screen.picture(&session, 120, 60));
+            let what = format!("{}, pass {}, {name}: {rows:#?}", made.label, answer.pass);
+            let short = name.strip_suffix(".weight").unwrap_or(name);
+            let short = short.splitn(3, '.').nth(2).unwrap_or(short);
+            let row = rows
+                .iter()
+                .find(|row| row[1..].starts_with(&format!("{short} ")));
+            let row = row.unwrap_or_else(|| panic!("no row: {what}"));
+            let column = |from, to| -> String {
+                let text: String = row.chars().skip(from).take(to - from).collect();
+                text.trim().to_owned()
+            };
+
+            assert!(
+                stands_for(&column(28, 37), Some(answer.size_bytes)),
+                "{what}"
+            );
+            let sum = |of: fn(&InMemory) -> u64| answer.homes.iter().map(of).sum::<u64>();
+            let (in_ram, unknown) = (sum(|at| at.in_ram_bytes), sum(|at| at.unknown_bytes));
+            let text = column(37, 47);
+            assert_eq!(text.starts_with("≥ "), unknown > 0 && in_ram > 0, "{what}");
+            let known = (unknown == 0 || in_ram > 0).then_some(in_ram);
+            assert!(stands_for(text.trim_start_matches("≥ "), known), "{what}");
+            let window = answer.window;
+            let passes = match (window.used_in, window.unknown_in) {
+                (0, 1..) => "?".to_owned(),
+                (used, 0) => format!("{used} of {}", window.passes),
+                (used, _) => format!("≥ {used} of {}", window.passes),
+            };
+            assert_eq!(column(47, 58), passes, "{what}");
+            let read = answer.traffic.map(|disk| disk.read_bytes);
+            assert!(stands_for(&column(58, 69), read), "{what}");
+            let at =
+                |home: &InMemory| home.in_ram_bytes + home.not_in_ram_bytes + home.unknown_bytes;
+            let names = ["file", "converted", "copied", "GPU", "not known"];
+            for (name, home) in names.iter().zip(&answer.homes) {
+                assert_eq!(
+                    column(70, 120).contains(name),
+                    at(home) > 0,
+                    "{name}: {what}"
+                );
+            }
+            compared += 1;
+        }
+    }
+    assert!(compared > 50, "only {compared} tensors were compared");
+}
+
+/// Another page is a look aside.
+#[test]
+fn escape_leads_out_again_and_a_page_that_covers_a_layer_leads_back_to_it() {
+    let session = played(&recording("first"));
+    let mut screen = live();
+    let map = drawn(&mut screen, &session);
+    screen.press(Key::Enter, &session);
+    let layer = drawn(&mut screen, &session);
+    assert!(
+        layer.iter().any(|row| row.starts_with(" layer 0 ")),
+        "{layer:#?}"
+    );
+    for key in [
+        Key::Character('?'),
+        Key::Character('s'),
+        Key::Character('p'),
+    ] {
+        for back in [key, Key::Escape, Key::Enter] {
+            screen.press(key, &session);
+            assert_ne!(drawn(&mut screen, &session), layer);
+            screen.press(back, &session);
+            assert_eq!(drawn(&mut screen, &session), layer);
+        }
+    }
+    screen.press(Key::Escape, &session);
+    let chosen = drawn(&mut screen, &session);
+    assert!(
+        chosen.iter().any(|row| row.starts_with(">  0 ")),
+        "{chosen:#?}"
+    );
+    screen.press(Key::Escape, &session);
+    assert_eq!(drawn(&mut screen, &session), map);
 }
 
 /// In the list the latest pass stands at the top, so the way down leads back.

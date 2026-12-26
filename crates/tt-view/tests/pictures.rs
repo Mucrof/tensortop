@@ -122,6 +122,8 @@ fn the_views_look_as_they_did() {
     let mut file = FileScreen::new(of16);
     let of_file = file.picture(&models::olmoe(), 80, 24);
     let of_dense_file = file.picture(&models::dense(), 80, 24);
+    file.press(Key::Enter, &models::olmoe());
+    let of_layer = file.picture(&models::olmoe(), 80, 24);
     file.press(Key::Character('?'), &models::olmoe());
 
     let drawn: Vec<(&str, Buffer, Rows)> = vec![
@@ -140,6 +142,18 @@ fn the_views_look_as_they_did() {
         ),
         ("no-experts", map(&scenes::dense(), of16, as_it_is), 4..=8),
         ("other-layers", map(&deepseek, of16, as_it_is), 4..=9),
+        (
+            "chosen-layer",
+            map(&copies, of16, |look| look.chosen = Some(1)),
+            4..=7,
+        ),
+        (
+            "layer",
+            map(&low, of16, |look| {
+                (look.page, look.chosen, look.tensor) = (Page::Layer, Some(2), 9);
+            }),
+            3..=23,
+        ),
         ("halves", halves.clone(), 5..=8),
         ("halves-words", halves, 19..=22),
         ("prompt", map(&scenes::prompt(), of16, as_it_is), 1..=3),
@@ -178,6 +192,7 @@ fn the_views_look_as_they_did() {
         ),
         ("file", of_file, 0..=6),
         ("file-no-experts", of_dense_file, 4..=6),
+        ("file-layer", of_layer, 0..=6),
         ("file-help", file.picture(&models::olmoe(), 80, 24), 0..=15),
     ];
     let renew = std::env::var_os("RENEW_PICTURES").is_some();

@@ -44,7 +44,14 @@ fn rows(buffer: &Buffer) -> Vec<String> {
 /// All that a user can look at.
 fn looks() -> Vec<(Look, Colours)> {
     let mut looks = Vec::new();
-    for page in [Page::Map, Page::Passes, Page::Sources, Page::Help] {
+    let pages = [
+        Page::Map,
+        Page::Layer,
+        Page::Passes,
+        Page::Sources,
+        Page::Help,
+    ];
+    for page in pages {
         let mut look = Look::default();
         look.page = page;
         looks.push((look, Colours::None));
@@ -91,15 +98,20 @@ fn a_window_of_any_size_has_a_picture_or_says_that_it_is_too_small() {
             for (mut look, colours) in looks() {
                 // Someone has moved the map as far down as it goes, and then made the window larger.
                 look.top = 1000;
+                look.chosen = Some(1000);
+                look.tensor = 1000;
                 let drawn = picture(&scene.moment(), &mut look, colours, width, height);
                 assert_eq!((drawn.area.width, drawn.area.height), (width, height));
                 check(&what, &rows(&drawn), (width, height));
             }
-            check(
-                &what,
-                &rows(&file.picture(&scene.model, width, height)),
-                (width, height),
-            );
+            for key in [Key::Enter, Key::Escape] {
+                check(
+                    &what,
+                    &rows(&file.picture(&scene.model, width, height)),
+                    (width, height),
+                );
+                file.press(key, &scene.model);
+            }
         }
         file.press(Key::Character('?'), &scene.model);
         for (width, height) in sizes.iter().copied() {
@@ -112,39 +124,63 @@ fn a_window_of_any_size_has_a_picture_or_says_that_it_is_too_small() {
     }
 }
 
-/// The numbers of the layers at the left edge of the map.
+/// The numbers of the layers at the left edge of the map. The chosen one has a mark before it.
 fn layers(rows: &[String]) -> Vec<u32> {
-    let numbers = rows
-        .iter()
-        .filter_map(|row| row.get(..4)?.trim().parse().ok());
+    let numbers = rows.iter().filter_map(|row| {
+        let number = row.get(..4)?;
+        number
+            .strip_prefix('>')
+            .unwrap_or(number)
+            .trim()
+            .parse()
+            .ok()
+    });
     numbers.collect()
 }
 
+/// What stands behind the mark of the chosen row.
+fn chosen(rows: &[String]) -> Option<String> {
+    let chosen = rows.iter().find_map(|row| row.strip_prefix('>'))?;
+    chosen.split_whitespace().next().map(str::to_owned)
+}
+
+/// Forty layers have no room in a small window.
 #[test]
-fn a_model_with_forty_layers_can_be_looked_through_with_the_arrow_keys() {
+fn the_map_moves_along_when_the_chosen_layer_would_leave_the_window() {
     let (_, model) = generated("forty")
         .into_iter()
         .find(|(made, _)| made.label == "many-layers")
         .unwrap();
     let mut screen = FileScreen::new(Colours::None);
-    let mut seen = layers(&rows(&screen.picture(&model, 80, 24)));
-    let first = seen.clone();
-    assert_eq!(first[0], 0);
-    for _ in 0..50 {
-        screen.press(Key::Down, &model);
-        let now = layers(&rows(&screen.picture(&model, 80, 24)));
-        assert_eq!(now.len(), first.len());
-        seen.extend(now);
+    let mut drawn = |key: Option<Key>| {
+        if let Some(key) = key {
+            screen.press(key, &model);
+        }
+        rows(&screen.picture(&model, 80, 24))
+    };
+    let at_first = drawn(None);
+    assert_eq!(chosen(&at_first), None);
+    let in_window = u32::try_from(layers(&at_first).len()).unwrap();
+    assert!((5..30).contains(&in_window), "{at_first:#?}");
+    for layer in 0..40_u32 {
+        let rows = drawn(Some(Key::Down));
+        assert_eq!(chosen(&rows), Some(layer.to_string()));
+        let first = (layer + 1).saturating_sub(in_window);
+        assert_eq!(
+            layers(&rows),
+            (first..first + in_window).collect::<Vec<_>>()
+        );
     }
-    let last = layers(&rows(&screen.picture(&model, 80, 24)));
-    assert_eq!(last.last(), Some(&39));
-    seen.sort_unstable();
-    seen.dedup();
-    assert_eq!(seen, (0..40).collect::<Vec<u32>>());
-    // It was pressed more often than there are layers, and the first press back moves all the same.
-    screen.press(Key::Up, &model);
-    let back = layers(&rows(&screen.picture(&model, 80, 24)));
-    assert_eq!(back[0], last[0] - 1);
+    // Behind the last layer stands what belongs to none, and nothing behind that.
+    for _ in 0..3 {
+        assert_eq!(chosen(&drawn(Some(Key::Down))), Some("end".to_owned()));
+    }
+    for layer in (0..40).rev() {
+        let rows = drawn(Some(Key::Up));
+        assert_eq!(chosen(&rows), Some(layer.to_string()));
+        assert_eq!(layers(&rows)[0], layer.min(40 - in_window));
+    }
+    assert_eq!(chosen(&drawn(Some(Key::Escape))), None);
 }
 
 #[test]

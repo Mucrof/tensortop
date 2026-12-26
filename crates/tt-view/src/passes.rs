@@ -7,8 +7,9 @@ use tt_session::{Amount, Pass, PassEnd, PassKind, Use};
 
 use crate::below::{Hint, always, end_of_page};
 use crate::head::title;
+use crate::map::CHOSEN;
 use crate::moment::{Around, Loaded, Moment};
-use crate::paper::{FAINT, PLAIN, Paper, STRONG};
+use crate::paper::{FAINT, PLAIN, Paper, STRONG, first_row};
 use crate::words::{bytes, count, duration, like, percent, percent_of, several};
 
 /// The columns behind which the numbers end, so that they can be compared, and where the one text
@@ -94,13 +95,11 @@ fn list(paper: &mut Paper, loaded: &Loaded, end: u16) {
 
     let rows = HEADING + 1..end;
     let room = rows.len();
-    // The chosen pass stays in the middle, except near the ends of the list.
-    let above = chosen.saturating_sub(room / 2);
-    let above = above.min(listed.len().saturating_sub(room));
+    let above = first_row(chosen, listed.len(), room);
     for (row, (place, listed)) in rows.zip(listed.iter().enumerate().skip(above)) {
         match listed {
             Listed::Pass(pass) if place == chosen => {
-                paper.text(0, row, ">", STRONG);
+                paper.text(0, row, CHOSEN, STRONG);
                 line(paper, row, loaded, pass, STRONG);
             }
             Listed::Pass(pass) => line(paper, row, loaded, pass, PLAIN),

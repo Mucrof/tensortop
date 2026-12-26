@@ -18,7 +18,7 @@ use made_up::{Scene, models, scenes};
 use ratatui::buffer::Buffer;
 use tt_session::Session;
 use tt_session::recording::Reader;
-use tt_view::{Colours, FileScreen, Look, Origin, Page, Screen, picture, terminal};
+use tt_view::{Colours, FileScreen, Key, Look, Origin, Page, Screen, picture, terminal};
 
 struct Drawing {
     name: &'static str,
@@ -31,7 +31,8 @@ struct Drawing {
 enum Of {
     /// A model at work, and what the user has chosen to see of it.
     Running(fn() -> Scene, fn(&mut Look)),
-    File(fn() -> tt_model::Model),
+    /// A model file, and the keys that somebody has pressed.
+    File(fn() -> tt_model::Model, &'static [Key]),
     /// The recording that lies beside the tests of the session, after its last line.
     Recording,
 }
@@ -61,6 +62,22 @@ fn window(look: &mut Look) {
 
 fn halves(look: &mut Look) {
     look.halves = true;
+}
+
+/// Someone has pressed the arrow until the mark stood here.
+fn chosen(look: &mut Look) {
+    look.chosen = Some(7);
+}
+
+fn layer(look: &mut Look) {
+    chosen(look);
+    look.page = Page::Layer;
+    look.tensor = 9;
+}
+
+fn end(look: &mut Look) {
+    layer(look);
+    look.chosen = Some(usize::MAX);
 }
 
 fn passes(look: &mut Look) {
@@ -142,6 +159,31 @@ const DRAWINGS: &[Drawing] = &[
         "nobody-saw-what-was-used",
         "The same, and the second one has no end. So nobody knows how much of it was used.",
         Of::Running(scenes::shared_without_an_end, map),
+    ),
+    small(
+        "a-chosen-layer",
+        "The arrows choose a layer, and the map moves along.",
+        Of::Running(scenes::low_memory, chosen),
+    ),
+    small(
+        "layer",
+        "The key enter: the tensors of the chosen layer, and how often each of its experts was used.",
+        Of::Running(scenes::low_memory, layer),
+    ),
+    small(
+        "layer-with-copies",
+        "The same layer when the engine reads most of it from copies.",
+        Of::Running(scenes::copies, layer),
+    ),
+    small(
+        "layer-of-many-tensors",
+        "A layer of gpt-oss-120b, whose list is longer than the window.",
+        Of::Running(scenes::experts_on_the_cpu, layer),
+    ),
+    small(
+        "outside-the-layers",
+        "What belongs to no layer has such a page as well.",
+        Of::Running(scenes::low_memory, end),
     ),
     small(
         "list-of-passes",
@@ -236,17 +278,25 @@ const DRAWINGS: &[Drawing] = &[
     small(
         "file-with-experts",
         "OLMoE as a file, without an engine: what one token reads, and what is copied at load.",
-        Of::File(models::olmoe),
+        Of::File(models::olmoe, &[]),
+    ),
+    small(
+        "layer-of-a-file",
+        "The tensors of its second layer, and where each begins in the file.",
+        Of::File(
+            models::olmoe,
+            &[Key::Down, Key::Down, Key::Enter, Key::Down],
+        ),
     ),
     small(
         "file-without-experts",
         "Llama 3.1 8B as a file.",
-        Of::File(models::dense),
+        Of::File(models::dense, &[]),
     ),
     small(
         "file-of-a-large-model",
         "DeepSeek-V3 as a file. The map moves through its layers.",
-        Of::File(models::deepseek),
+        Of::File(models::deepseek, &[]),
     ),
     Drawing {
         name: "256-colours",
@@ -287,7 +337,13 @@ impl Drawing {
                 choose(&mut look);
                 picture(&scene().moment(), &mut look, self.colours, width, height)
             }
-            Of::File(model) => FileScreen::new(self.colours).picture(&model(), width, height),
+            Of::File(model, keys) => {
+                let (model, mut screen) = (model(), FileScreen::new(self.colours));
+                for key in keys {
+                    screen.press(*key, &model);
+                }
+                screen.picture(&model, width, height)
+            }
             Of::Recording => {
                 let mut screen = Screen::new(self.colours, Origin::Recording);
                 screen.picture(&recorded(), width, height)

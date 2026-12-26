@@ -202,6 +202,13 @@ pub(crate) fn in_window(columns: usize) -> u16 {
     u16::try_from(columns).unwrap_or(u16::MAX)
 }
 
+/// The first row of a list that is longer than the room for it. The chosen row stays in the middle,
+/// except near the ends of the list.
+pub(crate) fn first_row(chosen: usize, rows: usize, room: usize) -> usize {
+    let above = chosen.saturating_sub(room / 2);
+    above.min(rows.saturating_sub(room))
+}
+
 /// The beginning of a text that is too long for its place, with a sign that something is missing.
 pub(crate) fn cut(text: &str, width: u16) -> String {
     if columns(text) <= width {

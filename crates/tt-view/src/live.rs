@@ -4,19 +4,20 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use ratatui::buffer::Buffer;
+use tt_model::{Model, TensorNo};
+use tt_session::Facts;
 
-use crate::Colours;
-use crate::below::{Below, Hint, always, other_layers, wrap_all};
+use crate::below::{Below, Hint, always, layers, wrap_all};
 use crate::beside::Beside;
 use crate::head::{Head, title};
-use crate::layout::Layout;
+use crate::layout::{Layout, places, tensors_at};
 use crate::map::Map;
-use crate::moment::{Moment, everything};
+use crate::moment::{Loaded, Moment, everything};
 use crate::paper::{PLAIN, Paper, in_window, wrap};
 use crate::seen::Seen;
 use crate::signs::Sign;
 use crate::state::{Found, sentences};
-use crate::{help, legend, passes, sources};
+use crate::{Colours, Key, help, layer, legend, passes, sources};
 
 /// What the screen remembers from one picture to the next.
 #[derive(Clone, Default, Debug)]
@@ -29,28 +30,102 @@ pub struct Look {
     /// The place of the first layer that is wanted. A picture sets it to that of the first one that
     /// it has drawn.
     pub top: usize,
+    /// The place of the layer that the user has chosen. What belongs to no layer stands behind the
+    /// last one. None until a key chooses one.
+    pub chosen: Option<usize>,
+    /// The place of the chosen tensor in the list of its layer.
+    pub tensor: usize,
+    /// The page about the model that was open before another one covered it.
+    before: Page,
     /// The signs that the map has shown so far. The legend names them all, so that it does not
     /// change with every pass.
     pub(crate) shown: BTreeSet<Sign>,
 }
 
 impl Look {
-    /// How far the map moves with one key.
-    pub(crate) fn layers_in_a_row(&self) -> usize {
-        if self.halves { 2 } else { 1 }
+    /// Opens a page, or leaves it when it is open.
+    pub(crate) fn turn_to(&mut self, page: Page) {
+        if self.page == page {
+            self.page = self.before;
+            return;
+        }
+        if matches!(self.page, Page::Map | Page::Layer) {
+            self.before = self.page;
+        }
+        self.page = page;
+    }
+
+    /// What the keys do that go through the model: to its other layers and tensors, into one of
+    /// them and out again. How many there are is known to the next picture. It takes back what went
+    /// too far.
+    pub(crate) fn go(&mut self, key: Key) {
+        let moved = |place: usize| match key {
+            Key::Up => place.saturating_sub(1),
+            _ => place.saturating_add(1),
+        };
+        match (self.page, key) {
+            // The first key marks the layer at the top of the map, and the next one leaves it.
+            (Page::Map, Key::Up | Key::Down) => {
+                self.chosen = Some(self.chosen.map_or(self.top, moved));
+            }
+            (Page::Map, Key::Enter) => {
+                self.chosen = self.chosen.or(Some(self.top));
+                self.page = Page::Layer;
+            }
+            (Page::Map, Key::Escape) => self.chosen = None,
+            (Page::Layer, Key::Up | Key::Down) => self.tensor = moved(self.tensor),
+            (Page::Layer, Key::Escape) => self.page = Page::Map,
+            (Page::Passes | Page::Sources | Page::Help, Key::Enter | Key::Escape) => {
+                self.page = self.before;
+            }
+            _ => {}
+        }
+    }
+
+    /// The map of a model with the chosen layer on it. It moves no further than it has to.
+    pub(crate) fn lay_out(&mut self, model: &Model, width: u16, rows: u16) -> Layout {
+        self.chosen = self.chosen.map(|chosen| chosen.min(last(places(model))));
+        let from = |top| Layout::new(model, width, rows, top, self.halves);
+        let mut layout = from(self.top);
+        // What belongs to no layer is on every map.
+        let layer = self.chosen.filter(|chosen| *chosen < layout.layers);
+        if let Some(chosen) = layer.filter(|chosen| !layout.seen.contains(chosen)) {
+            let at_the_bottom = (chosen + 1).saturating_sub(layout.seen.len());
+            let above = chosen < layout.seen.start;
+            layout = from(if above { chosen } else { at_the_bottom });
+        }
+        self.top = layout.seen.start;
+        layout
+    }
+
+    /// The place of the layer that is open, and its tensors.
+    pub(crate) fn open_layer(&mut self, model: &Model) -> (usize, Vec<TensorNo>) {
+        let place = self.chosen.unwrap_or(self.top).min(last(places(model)));
+        let tensors = tensors_at(model, place);
+        self.tensor = self.tensor.min(last(tensors.len()));
+        (place, tensors)
     }
 
     /// Another model has other layers, and other signs on its map.
     pub(crate) fn forget_the_map(&mut self) {
         self.top = 0;
+        self.chosen = None;
+        self.tensor = 0;
         self.shown.clear();
     }
+}
+
+/// The last place of so many.
+fn last(places: usize) -> usize {
+    places.saturating_sub(1)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum Page {
     #[default]
     Map,
+    /// The tensors of the layer that was chosen on the map.
+    Layer,
     Passes,
     Sources,
     Help,
@@ -69,11 +144,13 @@ pub fn picture(
 ) -> Buffer {
     let mut paper = Paper::new(width, height);
     if has_room(&mut paper) {
-        match look.page {
-            Page::Map => map_page(&mut paper, moment, look, colours),
-            Page::Passes => passes::page(&mut paper, moment),
-            Page::Sources => sources::page(&mut paper, moment),
-            Page::Help => help::page(&mut paper, moment, colours),
+        match (look.page, &moment.model) {
+            (Page::Passes, _) => passes::page(&mut paper, moment),
+            (Page::Sources, _) => sources::page(&mut paper, moment),
+            (Page::Help, _) => help::page(&mut paper, moment, colours),
+            (Page::Map | Page::Layer, None) => no_model(&mut paper, moment, look, colours),
+            (Page::Map, Some(loaded)) => map_page(&mut paper, moment, loaded, look, colours),
+            (Page::Layer, Some(loaded)) => layer::page(&mut paper, moment, loaded, look, colours),
         }
     }
     paper.into_buffer()
@@ -95,31 +172,65 @@ pub(crate) fn has_room(paper: &mut Paper) -> bool {
     false
 }
 
-fn map_page(paper: &mut Paper, moment: &Moment, look: &mut Look, colours: Colours) {
+fn no_model(paper: &mut Paper, moment: &Moment, look: &Look, colours: Colours) {
     let window = paper.width();
-    let Some(loaded) = &moment.model else {
-        title(paper, moment, window);
-        let below = Below {
-            legend: Vec::new(),
-            sentences: sentences(moment, None),
-            hints: hints(moment, look, None, colours),
-        };
-        return below.draw(paper, 1, window);
+    title(paper, moment, window);
+    let below = Below {
+        legend: Vec::new(),
+        sentences: sentences(moment, None),
+        hints: hints(moment, look, Vec::new(), colours),
     };
-    let whole = (loaded.facts)(&everything(loaded.model));
-    let mut head = Head {
+    below.draw(paper, 1, window);
+}
+
+/// The lines below the title.
+fn head<'a>(
+    moment: &'a Moment,
+    loaded: &'a Loaded,
+    whole: &'a Facts,
+    colours: Colours,
+    width: u16,
+) -> Head<'a> {
+    Head {
         loaded,
         machine: moment.start.and_then(|start| start.machine.as_ref()),
-        whole: &whole,
+        whole,
         colours,
-        width: window,
-    };
+        width,
+    }
+}
+
+/// The title and the lines below it, on a page about a part of a model. They stand there as they do
+/// above its map. Returns the first free row.
+pub(crate) fn above_a_part(
+    paper: &mut Paper,
+    moment: &Moment,
+    loaded: &Loaded,
+    colours: Colours,
+    width: u16,
+) -> u16 {
+    let whole = (loaded.facts)(&everything(loaded.model));
+    let head = head(moment, loaded, &whole, colours, width);
+    title(paper, moment, width);
+    head.draw(paper, 1);
+    1 + head.rows()
+}
+
+fn map_page(
+    paper: &mut Paper,
+    moment: &Moment,
+    loaded: &Loaded,
+    look: &mut Look,
+    colours: Colours,
+) {
+    let window = paper.width();
+    let whole = (loaded.facts)(&everything(loaded.model));
+    let mut head = head(moment, loaded, &whole, colours, window);
     // Above the map stand the title and the letters, and the keys stand at the bottom.
     let room = paper.height().saturating_sub(head.rows() + 3);
     let words = in_window(wrap_all(&moment.notes, window).len());
     let rows = Layout::rows(loaded.model, window, room, words, look.halves);
-    let layout = Layout::new(loaded.model, window, rows, look.top, look.halves);
-    look.top = layout.seen.start;
+    let layout = look.lay_out(loaded.model, window, rows);
     let seen = Seen::of(loaded, &layout, look.window);
     head.width = layout.columns.width_of_words(window);
 
@@ -129,6 +240,7 @@ fn map_page(paper: &mut Paper, moment: &Moment, look: &mut Look, colours: Colour
         model: loaded.model,
         layout: &layout,
         row: 1 + head.rows(),
+        chosen: look.chosen,
     };
     map.frame(paper);
     if look.halves {
@@ -171,36 +283,43 @@ fn map_page(paper: &mut Paper, moment: &Moment, look: &mut Look, colours: Colour
             head.width.saturating_sub(1),
         ),
         sentences,
-        hints: hints(moment, look, Some(&layout), colours),
+        hints: hints(moment, look, layers(&layout, look), colours),
     };
     below.draw(paper, map.end(), head.width);
 }
 
-/// The keys that do something now.
-fn hints(moment: &Moment, look: &Look, layout: Option<&Layout>, colours: Colours) -> Vec<Hint> {
+/// The keys that do something now. Those that go through the model come first.
+pub(crate) fn hints(
+    moment: &Moment,
+    look: &Look,
+    mut hints: Vec<Hint>,
+    colours: Colours,
+) -> Vec<Hint> {
     let hint = |key, short: &'static str, rank| Hint {
         key,
         short: Cow::Borrowed(short),
         rank,
     };
-    let mut hints: Vec<Hint> = layout.and_then(other_layers).into_iter().collect();
+    let on_map = look.page == Page::Map;
     let model = moment.model.as_ref();
     let has_passes = model.is_some_and(|loaded| loaded.pass.is_some());
     if has_passes {
         let pause = if moment.paused { "go on" } else { "pause" };
         hints.push(hint("space", pause, 1));
         hints.push(hint("←→", "pass", 1));
+    }
+    if has_passes && on_map {
         let other = if look.window { "this pass" } else { "window" };
         hints.push(hint("w", other, 2));
     }
-    if model.is_some_and(|loaded| loaded.place.1 > 1) {
+    if on_map && model.is_some_and(|loaded| loaded.place.1 > 1) {
         hints.push(hint("m", "other model", 1));
     }
     hints.push(hint("s", "sources", 3));
     if has_passes {
         hints.push(hint("p", "passes", 4));
     }
-    if model.is_some() && matches!(colours, Colours::Full | Colours::Of256) {
+    if on_map && model.is_some() && matches!(colours, Colours::Full | Colours::Of256) {
         let other = if look.halves {
             "full height"
         } else {

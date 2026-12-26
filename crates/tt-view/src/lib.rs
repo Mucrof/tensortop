@@ -18,6 +18,7 @@ mod file;
 mod generated;
 mod head;
 mod help;
+mod layer;
 mod layout;
 mod legend;
 mod live;

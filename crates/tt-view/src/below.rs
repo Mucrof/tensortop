@@ -6,6 +6,7 @@ use std::cmp::Reverse;
 use ratatui::text::{Line, Span};
 
 use crate::layout::{About, Layout};
+use crate::live::Look;
 use crate::paper::{FAINT, PLAIN, Paper, Part, STRONG, in_window, wrap};
 
 /// A key that does something now, and what it does.
@@ -26,18 +27,54 @@ pub(crate) fn always() -> [Hint; 2] {
     [hint("?", "help"), hint("q", "quit")]
 }
 
-/// Says which layers are drawn, unless all of them are.
-pub(crate) fn other_layers(layout: &Layout) -> Option<Hint> {
+/// The keys that go through the layers on a map. Says which layers are drawn, unless all of them
+/// are.
+pub(crate) fn layers(layout: &Layout, look: &Look) -> Vec<Hint> {
     let numbers = layout.lines.iter().filter_map(|line| match line.about {
         About::Layer(number) => Some(number),
         About::End | About::Table => None,
     });
-    let (first, last) = (numbers.clone().min()?, numbers.max()?);
-    (layout.seen.len() < layout.layers).then(|| Hint {
+    let short = match numbers.clone().min().zip(numbers.max()) {
+        Some((first, last)) if layout.seen.len() < layout.layers => {
+            Cow::Owned(format!("layer {first}-{last} of {}", layout.layers))
+        }
+        _ => Cow::Borrowed("layer"),
+    };
+    let mut hints = vec![Hint {
         key: "↑↓",
-        short: Cow::Owned(format!("layer {first}-{last} of {}", layout.layers)),
+        short,
         rank: 2,
-    })
+    }];
+    if look.chosen.is_some() {
+        hints.push(open());
+    }
+    hints
+}
+
+/// The keys that go through the tensors of a layer.
+pub(crate) fn tensors(look: &Look, tensors: usize) -> Vec<Hint> {
+    let place = tensors.min(look.tensor + 1);
+    vec![
+        Hint {
+            key: "↑↓",
+            short: Cow::Owned(format!("tensor {place} of {tensors}")),
+            rank: 1,
+        },
+        Hint {
+            key: "esc",
+            short: Cow::Borrowed("back"),
+            rank: 0,
+        },
+    ]
+}
+
+/// Goes into what is chosen.
+fn open() -> Hint {
+    Hint {
+        key: "enter",
+        short: Cow::Borrowed("open"),
+        rank: 1,
+    }
 }
 
 pub(crate) struct Below {

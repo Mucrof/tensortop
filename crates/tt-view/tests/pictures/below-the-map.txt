@@ -1,12 +1,12 @@
   15 █ ████  ▒·█  · ··· █·  █  ▒▒    █·   ▒  ·   █  █ ▒█     ▒█  ▒  ▒·  · ▒▒
  end █ █    token table  1 row looked up, 33 % in RAM
  █ used  ● from disk  ○ unused  ▒ lately  · in RAM  - partly  blank: not in RAM
- space pause   ←→ pass   w window   s sources   p passes   ? help   q quit
+ ↑↓ layer  space pause  ←→ pass  w window  s sources  p passes  ? help  q quit
 --------------------------------------------------------------------------------
   .. a aaaa  aaa  a aaa aa  a  aa    aa   a  a   a  a aa     aa  a  aa  a aa
  ... a a    bbbbb bbbbb  . ... ...... ... .. . .. ...
  . bbbb  . bbbb bbbb  . bbbbbb  . bbbbbb  . bb bbb  . bbbbbb  bbbbbb bbb bb bbb
- ccccc bbbbb   cc bbbb   c bbbbbb   c bbbbbbb   c bbbbbb   c bbbb   c bbbb
+ cc bbbbb  ccccc bbbbb  cc bbbb  c bbbbbb  c bbbbbbb  c bbbbbb  c bbbb  c bbbb
 --------------------------------------------------------------------------------
 a: LightBlue
 b: faint

@@ -31,6 +31,8 @@ pub(crate) struct Line {
     /// and the first of them is the upper one.
     pub row: u16,
     pub about: About,
+    /// Its place among the layers. What belongs to none stands behind the last one.
+    pub place: usize,
     pub cells: Vec<Cell>,
     /// The table whose rows stand at the end of the line. Its name stands before them.
     pub table: Option<TensorNo>,
@@ -152,12 +154,10 @@ impl Layout {
         let seen = first..layers.len().min(first.saturating_add(room));
         let mut lines: Vec<Line> = layers[seen.clone()]
             .iter()
-            .enumerate()
-            .map(|(place, layer)| Line {
-                row: u16::try_from(place / per_row).unwrap_or(u16::MAX),
-                about: About::Layer(layer.number),
-                cells: layer_cells(model, &columns, layer),
-                table: None,
+            .zip(first..)
+            .map(|(layer, place)| Line {
+                row: u16::try_from((place - first) / per_row).unwrap_or(u16::MAX),
+                ..layer_line(model, &columns, layer, place)
             })
             .collect();
         let below = lines.last().map_or(0, |line| line.row.saturating_add(1));
@@ -166,6 +166,20 @@ impl Layout {
             columns,
             lines,
             seen,
+            layers: layers.len(),
+        }
+    }
+
+    /// The line of the layer at this place and no other, in the columns that it has on the map.
+    pub(crate) fn of_layer(model: &Model, width: u16, place: usize) -> Layout {
+        let columns = Columns::new(model, width);
+        let layers = model.layers();
+        let layer = layers.get(place);
+        let lines = layer.map(|layer| layer_line(model, &columns, layer, place));
+        Layout {
+            columns,
+            lines: lines.into_iter().collect(),
+            seen: place..place + usize::from(layer.is_some()),
             layers: layers.len(),
         }
     }
@@ -344,6 +358,31 @@ fn attention_of(model: &Model, layer: &Layer) -> Vec<(AttentionPart, TensorNo)> 
     matrices.collect()
 }
 
+/// How many places the map of a model has: one for each layer, and behind the last one another for
+/// what belongs to none.
+pub(crate) fn places(model: &Model) -> usize {
+    let layers = model.layers().len();
+    layers + usize::from(!tensors_at(model, layers).is_empty())
+}
+
+pub(crate) fn tensors_at(model: &Model, place: usize) -> Vec<TensorNo> {
+    let outside = || model.tensors().filter(|(_, tensor)| tensor.layer.is_none());
+    match model.layers().get(place) {
+        Some(layer) => layer.tensors.clone(),
+        None => outside().map(|(no, _)| no).collect(),
+    }
+}
+
+fn layer_line(model: &Model, columns: &Columns, layer: &Layer, place: usize) -> Line {
+    Line {
+        row: 0,
+        about: About::Layer(layer.number),
+        place,
+        cells: layer_cells(model, columns, layer),
+        table: None,
+    }
+}
+
 fn layer_cells(model: &Model, columns: &Columns, layer: &Layer) -> Vec<Cell> {
     let mut cells = Cells::default();
     let mut feed_forward = 0..MATRICES_MOST;
@@ -403,6 +442,7 @@ fn end_lines(model: &Model, columns: &Columns, width: u16) -> Vec<Line> {
     let line = |about, cells, table| Line {
         row: 0,
         about,
+        place: model.layers().len(),
         cells,
         table,
     };

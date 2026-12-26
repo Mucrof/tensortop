@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 
-use ratatui::buffer::Buffer;
 use ratatui::style::Style;
 use tt_model::Model;
 
@@ -10,7 +9,6 @@ use crate::Colours;
 use crate::below::{Hint, always, keys};
 use crate::file;
 use crate::head::title;
-use crate::live::has_room;
 use crate::moment::Moment;
 use crate::palette::{Light, PAINTS, Place, of_sign};
 use crate::paper::{FAINT, PLAIN, Paper, STRONG, columns};
@@ -31,6 +29,12 @@ const COLUMNS: [(&str, &str); 6] = [
     ("s", "experts that every token uses"),
     ("ffn", "in a layer without experts"),
     ("0-63", "experts, by their numbers"),
+];
+
+/// The keys that go through a model.
+const THROUGH: [(&str, &str); 2] = [
+    ("↑ ↓", "choose a layer"),
+    ("enter", "look into it, esc goes back"),
 ];
 
 /// Below a map of a running engine.
@@ -69,8 +73,8 @@ pub(crate) fn page(paper: &mut Paper, moment: &Moment, colours: Colours) {
         list(paper, RIGHT, 1, "Colours", &paints)
     };
     let window = format!("the last {WINDOW} passes together");
-    let mut does = vec![
-        ("↑ ↓", "other layers"),
+    let mut does = THROUGH.to_vec();
+    does.extend([
         ("← →", "one pass back or forward"),
         ("space", "pause, and go on"),
         ("End", "the latest pass"),
@@ -78,7 +82,7 @@ pub(crate) fn page(paper: &mut Paper, moment: &Moment, colours: Colours) {
         ("p", "the list of passes"),
         ("s", "where all this comes from"),
         ("m", "the other model, if any"),
-    ];
+    ]);
     if matches!(colours, Colours::Full | Colours::Of256) {
         does.push(("h", "two layers in a row"));
     }
@@ -99,12 +103,8 @@ pub(crate) fn page(paper: &mut Paper, moment: &Moment, colours: Colours) {
 }
 
 /// For the map of a model file.
-pub(crate) fn of_a_file(model: &Model, width: u16, height: u16) -> Buffer {
-    let mut paper = Paper::new(width, height);
-    if !has_room(&mut paper) {
-        return paper.into_buffer();
-    }
-    file::title(&mut paper, model, WIDTH);
+pub(crate) fn of_a_file(paper: &mut Paper, model: &Model) {
+    file::title(paper, model, WIDTH);
     let plain = |lines: &[(&str, &str)]| -> Vec<(String, Style, String)> {
         let lines = lines.iter();
         lines
@@ -126,18 +126,10 @@ pub(crate) fn of_a_file(model: &Model, width: u16, height: u16) -> Buffer {
         FAINT,
         "dim: a token reads a part, or none".to_owned(),
     ));
-    let left = list(&mut paper, 1, 1, "In a cell", &cells);
-    list(
-        &mut paper,
-        1,
-        left + 1,
-        "Above the columns",
-        &plain(&COLUMNS),
-    );
-    let does = plain(&[("↑ ↓", "other layers")]);
-    list(&mut paper, RIGHT, 1, "Keys", &does);
-    leave(&mut paper);
-    paper.into_buffer()
+    let left = list(paper, 1, 1, "In a cell", &cells);
+    list(paper, 1, left + 1, "Above the columns", &plain(&COLUMNS));
+    list(paper, RIGHT, 1, "Keys", &plain(&THROUGH));
+    leave(paper);
 }
 
 fn leave(paper: &mut Paper) {

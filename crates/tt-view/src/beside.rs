@@ -51,7 +51,10 @@ impl Beside<'_> {
             } else {
                 continue;
             };
-            paper.text(0, self.map.row_of(line), sign, PLAIN);
+            // The mark of the chosen row stands in the same column.
+            if self.map.chosen != Some(line.place) {
+                paper.text(0, self.map.row_of(line), sign, PLAIN);
+            }
             if !written.contains(&letter) {
                 written.push(letter);
             }
@@ -121,23 +124,45 @@ impl Beside<'_> {
 }
 
 /// `113 MiB converted, 29 MiB file`
-fn homes(homes: &Homes, colours: Colours) -> Line<'static> {
-    let mut homes = homes.all();
-    homes.sort_by_key(|(_, at)| Reverse(at.bytes()));
+pub(crate) fn homes(homes: &Homes, colours: Colours) -> Line<'static> {
     let mut line = Line::default();
-    for (home, at) in homes.iter().filter(|(_, at)| at.bytes() > 0) {
-        let (name, place) = match home {
-            Home::File => ("file", Place::File),
-            Home::Converted => ("converted", Place::Copy),
-            Home::Copied => ("copied", Place::Copy),
-            Home::Gpu => ("GPU", Place::Gpu),
-            Home::Unknown => ("unknown place", Place::Unknown),
-        };
+    for (home, at) in largest_first(homes) {
         let gap = if line.spans.is_empty() { "" } else { ", " };
         line.push_span(format!("{gap}{} ", bytes(at.bytes())));
-        line.push_span(Span::styled(name, of_word(place, colours, PLAIN)));
+        line.push_span(home_name(home, colours));
     }
     line
+}
+
+/// `converted, file`
+pub(crate) fn names_of(homes: &Homes, colours: Colours) -> Line<'static> {
+    let mut line = Line::default();
+    for (home, _) in largest_first(homes) {
+        if !line.spans.is_empty() {
+            line.push_span(", ");
+        }
+        line.push_span(home_name(home, colours));
+    }
+    line
+}
+
+/// The homes that hold anything.
+fn largest_first(homes: &Homes) -> Vec<(Home, AtHome)> {
+    let mut homes = homes.all().to_vec();
+    homes.retain(|(_, at)| at.bytes() > 0);
+    homes.sort_by_key(|(_, at)| Reverse(at.bytes()));
+    homes
+}
+
+fn home_name(home: Home, colours: Colours) -> Span<'static> {
+    let (name, place) = match home {
+        Home::File => ("file", Place::File),
+        Home::Converted => ("converted", Place::Copy),
+        Home::Copied => ("copied", Place::Copy),
+        Home::Gpu => ("GPU", Place::Gpu),
+        Home::Unknown => ("not known", Place::Unknown),
+    };
+    Span::styled(name, of_word(place, colours, PLAIN))
 }
 
 /// How many rows of a table the engine looked up. It does not tell which, so some of them can be the
@@ -158,16 +183,22 @@ fn looked_up(tensor: &Tensor, used: &Use) -> String {
     }
 }
 
-/// The share of these bytes that is in RAM, or None when nobody knows anything about it. What the
-/// GPU has in its memory counts as well.
 fn share_in_ram(homes: &Homes) -> Option<String> {
+    let whole = homes.all().iter().map(|(_, at)| at.bytes()).sum();
+    Some(match in_ram(homes)? {
+        Amount::Exactly(bytes) => percent(bytes, whole),
+        Amount::AtLeast(bytes) => format!("≥ {}", percent(bytes, whole)),
+    })
+}
+
+/// How many of these bytes are in RAM, or None when nobody knows anything about it. What the GPU has
+/// in its memory counts as well.
+pub(crate) fn in_ram(homes: &Homes) -> Option<Amount> {
     let sum =
         |bytes: fn(&AtHome) -> u64| -> u64 { homes.all().iter().map(|(_, at)| bytes(at)).sum() };
-    let (in_ram, unknown) = (sum(|at| at.in_ram_bytes), sum(|at| at.unknown_bytes));
-    let share = percent(in_ram, sum(AtHome::bytes));
-    match (unknown, in_ram) {
-        (0, _) => Some(share),
+    match (sum(|at| at.unknown_bytes), sum(|at| at.in_ram_bytes)) {
+        (0, in_ram) => Some(Amount::Exactly(in_ram)),
         (_, 0) => None,
-        _ => Some(format!("≥ {share}")),
+        (_, in_ram) => Some(Amount::AtLeast(in_ram)),
     }
 }

@@ -8,7 +8,7 @@ use crate::file;
 use crate::live::{Look, Page, picture};
 use crate::moment::{Around, Choice, Moment};
 use crate::notes::Notes;
-use crate::{help, passes};
+use crate::passes;
 
 /// How many colours the terminal has.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -84,10 +84,9 @@ impl Screen {
     pub fn press(&mut self, key: Key, session: &Session) -> Wish {
         match key {
             Key::Character('q') => return Wish::Quit,
-            Key::Character('?') => self.turn_to(Page::Help),
-            Key::Character('s') => self.turn_to(Page::Sources),
-            Key::Character('p') => self.turn_to(Page::Passes),
-            Key::Escape | Key::Enter => self.look.page = Page::Map,
+            Key::Character('?') => self.look.turn_to(Page::Help),
+            Key::Character('s') => self.look.turn_to(Page::Sources),
+            Key::Character('p') => self.look.turn_to(Page::Passes),
             Key::Character(' ') => {
                 self.choice.pass = match self.choice.pass {
                     Some(_) => None,
@@ -100,9 +99,8 @@ impl Screen {
             // The latest pass stands at the top of the list.
             Key::Up if self.look.page == Page::Passes => self.step(session, Step::Forward),
             Key::Down if self.look.page == Page::Passes => self.step(session, Step::Back),
+            Key::Up | Key::Down | Key::Enter | Key::Escape => self.look.go(key),
             _ if self.look.page != Page::Map => {}
-            Key::Up => self.look.top = self.look.top.saturating_sub(self.look.layers_in_a_row()),
-            Key::Down => self.look.top = self.look.top.saturating_add(self.look.layers_in_a_row()),
             Key::Character('w') => self.look.window = !self.look.window,
             Key::Character('m') => self.next_model(session),
             Key::Character('h') if self.has_halves() => self.look.halves = !self.look.halves,
@@ -116,7 +114,7 @@ impl Screen {
     pub fn picture(&mut self, session: &Session, width: u16, height: u16) -> Buffer {
         let around = match self.look.page {
             Page::Passes => passes::around(height),
-            Page::Map | Page::Sources | Page::Help => Around::for_bars(width),
+            Page::Map | Page::Layer | Page::Sources | Page::Help => Around::for_bars(width),
         };
         let moment = Moment::of(
             session,
@@ -126,15 +124,6 @@ impl Screen {
             self.notes.noted(),
         );
         picture(&moment, &mut self.look, self.colours, width, height)
-    }
-
-    /// Opens a page, or leaves it when it is open.
-    fn turn_to(&mut self, page: Page) {
-        self.look.page = if self.look.page == page {
-            Page::Map
-        } else {
-            page
-        };
     }
 
     fn shown<'a>(&self, session: &'a Session) -> Option<&'a Pass> {
@@ -185,39 +174,28 @@ enum Step {
 /// The screen that shows a model file without an engine.
 #[derive(Debug)]
 pub struct FileScreen {
-    /// The place of the first layer that is shown.
-    top: usize,
-    help: bool,
+    look: Look,
 }
 
 impl FileScreen {
     /// This map needs no colours: bright and dim say what there is to say.
     pub fn new(_: Colours) -> FileScreen {
         FileScreen {
-            top: 0,
-            help: false,
+            look: Look::default(),
         }
     }
 
     pub fn press(&mut self, key: Key, _model: &Model) -> Wish {
         match key {
             Key::Character('q') => return Wish::Quit,
-            Key::Character('?') => self.help = !self.help,
-            Key::Escape | Key::Enter => self.help = false,
-            _ if self.help => {}
-            Key::Up => self.top = self.top.saturating_sub(1),
-            Key::Down => self.top = self.top.saturating_add(1),
-            _ => {}
+            Key::Character('?') => self.look.turn_to(Page::Help),
+            _ => self.look.go(key),
         }
         Wish::GoOn
     }
 
     pub fn picture(&mut self, model: &Model, width: u16, height: u16) -> Buffer {
-        if self.help {
-            help::of_a_file(model, width, height)
-        } else {
-            file::picture(model, &mut self.top, width, height)
-        }
+        file::picture(model, &mut self.look, width, height)
     }
 
     /// All of the map with the words around it, and no keys: for an output that is no terminal.
