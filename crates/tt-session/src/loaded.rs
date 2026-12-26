@@ -1,0 +1,491 @@
+//! One model: its work lists, its passes, and what is in RAM of it. All of it can be asked for as it
+//! was after an earlier line, back to a line before which the past is forgotten.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, VecDeque};
+
+use tt_model::Model;
+
+use crate::list::{EXPERTS, List, ROWS, WHOLE, at};
+use crate::numbers::place;
+use crate::passes::Passes;
+use crate::past::{Line, Past};
+use crate::periods::{Moved, PassOf, Period, Periods};
+use crate::places::Places;
+use crate::ram::{Pages, Ram, in_order};
+use crate::{DiskPeriod, Home, InRam, PageRun, PassNo, SchedulerNo, Time};
+
+/// The bytes of a copy that are in RAM. None when nobody has looked for it.
+type InCopy = Option<Box<[(u64, u64)]>>;
+
+/// What is known about one tensor.
+#[derive(Default, Debug)]
+pub(crate) struct Known {
+    /// How the engine reads it, and from where. For each way, the latest list that names it counts.
+    pub ways: Past<u16>,
+    /// How many bytes are in RAM of its pages that are not listed.
+    pub hidden: Past<u64>,
+    pub copy: Past<InCopy>,
+    /// The line of the first list that reads it by row.
+    pub by_row: Option<Line>,
+    /// A list has named a copy of it.
+    has_copy: bool,
+}
+
+/// Something that a newer value has replaced. It is there only for questions about the past.
+#[derive(Clone, Copy, Debug)]
+enum Old {
+    Block(u32),
+    Ways(usize),
+    Hidden(usize),
+    Copy(usize),
+}
+
+/// The passes of one scheduler over the model.
+#[derive(Debug)]
+pub(crate) struct Stream {
+    pub scheduler: SchedulerNo,
+    /// The line of its first list.
+    pub line: Line,
+    /// The size of the tensors that its largest list names.
+    pub most_bytes: u64,
+    /// It works for another scheduler, which reads more.
+    pub helps: bool,
+    /// So many passes of all schedulers had begun when its last one had.
+    pub begun: Option<u64>,
+    pub passes: Passes,
+}
+
+#[derive(Debug)]
+pub(crate) struct Loaded {
+    pub model: Model,
+    pub places: Places,
+    pub line: Line,
+    pub at: Time,
+    pub gone: Option<(Line, Time)>,
+    /// So many passes of other models had begun when it was loaded.
+    pub begun: u64,
+    pub lists: Vec<List>,
+    pub streams: Vec<Stream>,
+    /// The place of the scheduler that reads most of the model.
+    pub main: usize,
+    pub tensors: Vec<Known>,
+    /// The list that was told or used last.
+    named: Option<usize>,
+    pub ram: Ram,
+    /// The first line that told everything that is in RAM.
+    pub told_ram: Option<Line>,
+    /// The first line that told the unit of any page.
+    pub told_units: Option<Line>,
+    pub periods: Periods,
+    /// When the last period ended.
+    watched: Time,
+    /// Each with the line that replaced it, oldest first.
+    old: VecDeque<(Line, Old)>,
+    old_bytes: usize,
+    /// Nothing is known any more about how it was before this line.
+    pub forgotten: Line,
+    /// The last time at which a pass began or ended, and since when no pause was longer than some
+    /// seconds.
+    pub sign: Option<Sign>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Sign {
+    pub last: u64,
+    pub since: u64,
+}
+
+/// Bytes read and dropped twice over would not fit into a sum. No disk is so fast.
+const MOST_BYTES: u64 = 1 << 50;
+/// Every pass of a period is told all the others.
+const MOST_PASSES: usize = 1_000;
+
+/// An answer of a query that fits this model.
+pub(crate) struct Look {
+    pages: Vec<Pages>,
+    copies: BTreeMap<usize, Vec<(u64, u64)>>,
+    hidden: BTreeMap<usize, u64>,
+}
+
+impl Stream {
+    /// The scheduler that comes first of all reads most. Of two that read as much it is the one
+    /// whose list came first.
+    pub(crate) fn rank(&self) -> (Reverse<u64>, Line) {
+        (Reverse(self.most_bytes), self.line)
+    }
+}
+
+impl Loaded {
+    pub(crate) fn new(model: Model, places: Places, line: Line, at: Time, begun: u64) -> Loaded {
+        Loaded {
+            ram: Ram::new(places.pages()),
+            tensors: places.tensors.iter().map(|_| Known::default()).collect(),
+            model,
+            places,
+            line,
+            at,
+            gone: None,
+            begun,
+            lists: Vec::new(),
+            streams: Vec::new(),
+            main: 0,
+            named: None,
+            told_ram: None,
+            told_units: None,
+            periods: Periods::default(),
+            watched: Time(0),
+            old: VecDeque::new(),
+            old_bytes: 0,
+            forgotten: 0,
+            sign: None,
+        }
+    }
+
+    /// The passes that the numbers count.
+    pub(crate) fn passes(&self) -> Option<&Passes> {
+        self.streams.get(self.main).map(|stream| &stream.passes)
+    }
+
+    /// Whether both were loaded at some moment.
+    pub(crate) fn overlaps(&self, other: (Line, Option<Line>)) -> bool {
+        let gone = self.gone.map_or(Line::MAX, |(line, _)| line);
+        self.line < other.1.unwrap_or(Line::MAX) && other.0 < gone
+    }
+
+    // Work lists.
+
+    pub(crate) fn add_list(&mut self, line: Line, list: List) {
+        for (known, ways) in self.tensors.iter_mut().zip(&list.ways) {
+            if ways & ROWS != 0 {
+                known.by_row.get_or_insert(line);
+            }
+            known.has_copy |= ways & (at(Home::Converted) | at(Home::Copied)) != 0;
+        }
+        self.lists.push(list);
+        self.name(line, self.lists.len() - 1);
+    }
+
+    /// From this line on the engine reads what the list names from where it says.
+    pub(crate) fn name(&mut self, line: Line, list: usize) {
+        let Some(named) = self.lists.get(list) else {
+            return;
+        };
+        // Most passes use the list of the one before.
+        if self.named.replace(list) == Some(list) {
+            return;
+        }
+        for (no, (known, ways)) in self.tensors.iter_mut().zip(&named.ways).enumerate() {
+            let before = known.ways.now().copied().unwrap_or(0);
+            let ways_of = |way: u16| {
+                if ways & way == 0 {
+                    before & way
+                } else {
+                    ways & way
+                }
+            };
+            let after = ways_of(WHOLE) | ways_of(ROWS) | ways_of(EXPERTS);
+            if after != before && known.ways.set(line, after) {
+                self.old.push_back((line, Old::Ways(no)));
+            }
+        }
+    }
+
+    // What is in RAM.
+
+    /// The pages of these runs, counted through all files.
+    fn pages(&self, runs: &[PageRun]) -> Result<Vec<Pages>, &'static str> {
+        let one = |run: &PageRun| {
+            let file = self.places.files.get(place(run.file.0));
+            let (first, end) = file.ok_or("no such file")?;
+            let pages = u64::from(end - first);
+            let nothing = run.pages.start == run.pages.end;
+            if run.pages.start > run.pages.end || (!nothing && run.pages.start >= pages) {
+                return Err("pages behind the end of the file");
+            }
+            if run.unit > 30 {
+                return Err("a unit that no kernel has");
+            }
+            // The file ends the last run.
+            let within = |page: u64| first + u32::try_from(page.min(pages)).unwrap_or(0);
+            Ok(Pages {
+                first: within(run.pages.start),
+                end: within(run.pages.end),
+                unit: run.unit,
+            })
+        };
+        let pages: Result<Vec<Pages>, &str> = runs.iter().map(one).collect();
+        pages.map(in_order)
+    }
+
+    /// Fails when the answer names something that the model does not have.
+    pub(crate) fn check_look(&self, told: &InRam) -> Result<Look, &'static str> {
+        let pages = self.pages(&told.pages)?;
+        let mut copies: BTreeMap<usize, Vec<(u64, u64)>> = BTreeMap::new();
+        for copy in &told.copies {
+            let tensor = self.places.tensors.get(place(copy.tensor.0));
+            let size_bytes = tensor.ok_or("no such tensor")?.size_bytes;
+            if copy.start > copy.end || copy.end > size_bytes {
+                return Err("a copy larger than its tensor");
+            }
+            let ranges = copies.entry(place(copy.tensor.0)).or_default();
+            ranges.push((copy.start, copy.end));
+        }
+        for ranges in copies.values_mut() {
+            ranges.sort_unstable();
+            ranges.dedup_by(|next, last| {
+                let joins = next.0 <= last.1;
+                if joins {
+                    last.1 = last.1.max(next.1);
+                }
+                joins
+            });
+        }
+        let mut hidden: BTreeMap<usize, u64> = BTreeMap::new();
+        for table in &told.tables {
+            let tensor = self.places.tensors.get(place(table.tensor.0));
+            let (start, end) = tensor.ok_or("no such tensor")?.own_pages;
+            let sum = hidden.entry(place(table.tensor.0)).or_default();
+            *sum = sum.saturating_add(table.bytes);
+            if *sum > end - start {
+                return Err("more of a table than there is");
+            }
+        }
+        Ok(Look {
+            pages,
+            copies,
+            hidden,
+        })
+    }
+
+    pub(crate) fn look(&mut self, line: Line, mut look: Look) {
+        self.told_ram.get_or_insert(line);
+        if !look.pages.is_empty() {
+            self.told_units.get_or_insert(line);
+        }
+        let old = &mut self.old;
+        let over = |block| old.push_back((line, Old::Block(block)));
+        self.ram.look(line, &look.pages, over);
+        for (no, known) in self.tensors.iter_mut().enumerate() {
+            let hidden = look.hidden.remove(&no).unwrap_or(0);
+            if known.hidden.now().copied().unwrap_or(0) != hidden && known.hidden.set(line, hidden)
+            {
+                self.old.push_back((line, Old::Hidden(no)));
+            }
+            // Where no copy was named, nobody has looked for one.
+            let copy: InCopy = match look.copies.remove(&no) {
+                Some(ranges) => Some(ranges.into()),
+                None => known.has_copy.then(Box::default),
+            };
+            if known.copy.now().unwrap_or(&None) != &copy {
+                self.old_bytes += copy_bytes(&copy);
+                if known.copy.set(line, copy) {
+                    self.old.push_back((line, Old::Copy(no)));
+                }
+            }
+        }
+    }
+
+    /// Fails when the period names something that the model does not have.
+    pub(crate) fn check_period(
+        &self,
+        line: Line,
+        told: &DiskPeriod,
+        mut passes: Vec<PassOf>,
+    ) -> Result<(Period, Vec<Pages>, Vec<Pages>), &'static str> {
+        let read = self.pages(&told.read)?;
+        let gone = self.pages(&told.gone)?;
+        let mut tables: BTreeMap<usize, Moved> = BTreeMap::new();
+        for table in &told.tables {
+            let tensor = place(table.tensor.0);
+            if tensor >= self.places.tensors.len() {
+                return Err("no such tensor");
+            }
+            let moved = tables.entry(tensor).or_insert(Moved {
+                tensor,
+                read_bytes: 0,
+                gone_bytes: 0,
+            });
+            let sum = |one: u64, other: u64| one.saturating_add(other).min(MOST_BYTES);
+            moved.read_bytes = sum(moved.read_bytes, table.read_bytes);
+            moved.gone_bytes = sum(moved.gone_bytes, table.gone_bytes);
+        }
+        tables.retain(|_, moved| moved.read_bytes > 0 || moved.gone_bytes > 0);
+        if told.at < self.watched {
+            return Err("a period that goes back");
+        }
+        let began = |of: &PassOf| {
+            let stream = self.streams.get(of.stream);
+            stream
+                .and_then(|stream| stream.passes.get(of.no))
+                .map(|record| record.line)
+        };
+        passes.sort_unstable_by_key(began);
+        passes.dedup();
+        if passes.len() > MOST_PASSES {
+            return Err("too many passes in one period");
+        }
+        let ends = |runs: &[Pages]| {
+            // Neighbours can differ in the size of their units only.
+            let mut ends: Vec<(u32, u32)> = runs.iter().map(|run| (run.first, run.end)).collect();
+            ends.dedup_by(|next, last| {
+                let joins = next.0 == last.1;
+                if joins {
+                    last.1 = next.1;
+                }
+                joins
+            });
+            ends.into_boxed_slice()
+        };
+        let period = Period {
+            line,
+            at: told.at,
+            uncertain: told.uncertain,
+            read: ends(&read),
+            gone: ends(&gone),
+            tables: tables.into_values().collect(),
+            passes: passes.into(),
+        };
+        Ok((period, read, gone))
+    }
+
+    pub(crate) fn add_period(&mut self, period: Period, read: &[Pages], gone: &[Pages]) {
+        let line = period.line;
+        self.watched = period.at;
+        if !read.is_empty() || !gone.is_empty() {
+            self.told_units.get_or_insert(line);
+        }
+        let old = &mut self.old;
+        let mut over = |block| old.push_back((line, Old::Block(block)));
+        self.ram.change(line, read, true, &mut over);
+        self.ram.change(line, gone, false, &mut over);
+        for moved in &period.tables {
+            let known = self.tensors.get_mut(moved.tensor);
+            let of = self.places.tensors.get(moved.tensor);
+            let (Some(known), Some(of)) = (known, of) else {
+                continue;
+            };
+            let before = known.hidden.now().copied().unwrap_or(0);
+            let after = (before + moved.read_bytes).saturating_sub(moved.gone_bytes);
+            let after = after.min(of.own_pages.1 - of.own_pages.0);
+            if after != before && known.hidden.set(line, after) {
+                self.old.push_back((line, Old::Hidden(moved.tensor)));
+            }
+        }
+        if self.says_nothing_new(&period) {
+            return;
+        }
+        let passes = period.passes.clone();
+        let no = self.periods.push(period);
+        for of in &passes {
+            let others = passes
+                .iter()
+                .filter(|other| other.stream == of.stream && other.no != of.no);
+            let others: Vec<PassNo> = others.map(|other| PassNo(other.no + 1)).collect();
+            let Some(stream) = self.streams.get_mut(of.stream) else {
+                continue;
+            };
+            stream.passes.change(of.no, |record| {
+                let first = record.periods.map_or(no, |(first, _)| first);
+                record.periods = Some((first, no));
+                record.last_period = Some(line);
+                let shared = &mut record.pass.disk_shared_with;
+                if !others.is_empty() {
+                    shared.extend(others);
+                    shared.sort_unstable();
+                    shared.dedup();
+                }
+            });
+        }
+    }
+
+    /// While the engine idles, every second brings a period in which nothing happens. The first one
+    /// after a pass says that nobody read anything since then, and the others say it again.
+    fn says_nothing_new(&self, period: &Period) -> bool {
+        let Some(last) = self.periods.last().filter(|last| last.passes.is_empty()) else {
+            return false;
+        };
+        let began_since = self.streams.iter().any(|stream| {
+            let latest = stream.passes.last();
+            latest.is_some_and(|pass| pass.line > last.line || pass.pass.began >= last.at)
+        });
+        period.passes.is_empty() && period.is_quiet() && !began_since
+    }
+
+    // The past.
+
+    /// The memory for everything that can be forgotten.
+    pub(crate) fn bytes(&self) -> usize {
+        let passes: usize = self
+            .streams
+            .iter()
+            .map(|stream| stream.passes.bytes())
+            .sum();
+        let old = self.old_bytes + self.old.len() * size_of::<(Line, Old)>();
+        passes + self.ram.bytes() + self.periods.bytes() + old
+    }
+
+    /// Frees what is needed only for questions about passes that are forgotten.
+    pub(crate) fn free(&mut self) {
+        let first = |stream: &Stream| Some(stream.passes.first()?.line);
+        let of_main = self.streams.get(self.main).and_then(first);
+        let of_any = || self.streams.iter().filter_map(first).min();
+        self.forget_before(of_main.or_else(of_any).unwrap_or(0));
+    }
+
+    /// Forgets the oldest thing that happened, though a pass that is kept needs it. False when
+    /// there is none.
+    pub(crate) fn forget_more(&mut self) -> bool {
+        let oldest = self.old.front().map(|(line, _)| *line);
+        let oldest = oldest.into_iter().chain(self.periods.first_line()).min();
+        match oldest {
+            Some(line) => self.forget_before(line + 1),
+            None => return false,
+        }
+        true
+    }
+
+    fn forget_before(&mut self, line: Line) {
+        self.forgotten = self.forgotten.max(line);
+        self.periods.forget(self.forgotten);
+        while let Some((line, old)) = self.old.front().copied() {
+            if line > self.forgotten {
+                break;
+            }
+            self.old.pop_front();
+            match old {
+                Old::Block(block) => self.ram.forget_part(block),
+                Old::Ways(no) => _ = self.tensors[no].ways.forget_oldest(),
+                Old::Hidden(no) => _ = self.tensors[no].hidden.forget_oldest(),
+                Old::Copy(no) => {
+                    let copy = self.tensors[no].copy.forget_oldest();
+                    self.old_bytes -= copy.as_ref().map_or(0, copy_bytes);
+                }
+            }
+        }
+        for stream in &mut self.streams {
+            stream.passes.free(self.forgotten);
+        }
+    }
+
+    /// The same as `bytes`, counted again.
+    #[cfg(test)]
+    pub(crate) fn counted(&self) -> usize {
+        let passes: usize = self
+            .streams
+            .iter()
+            .map(|stream| stream.passes.counted())
+            .sum();
+        let copies: usize = self
+            .tensors
+            .iter()
+            .map(|known| known.copy.sum(copy_bytes))
+            .sum();
+        let old = copies + self.old.len() * size_of::<(Line, Old)>();
+        passes + self.ram.counted() + self.periods.counted() + old
+    }
+}
+
+fn copy_bytes(copy: &InCopy) -> usize {
+    size_of::<(Line, InCopy)>() + copy.as_ref().map_or(0, |ranges| size_of_val(&**ranges))
+}

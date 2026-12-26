@@ -123,7 +123,9 @@
 //!
 //! Every period of a pass has a line, also one in which nothing happened: without a line, nobody
 //! knows what the pass read. A long pass has several. The start of a pass ends the period before
-//! it, so the line of that period usually stands behind the `begin` line of the next pass.
+//! it, so the line of that period usually stands behind the `begin` line of the next pass. The
+//! periods of one model follow each other, so their `at` never goes back. One period names at most
+//! 1,000 passes.
 //!
 //! Which rows of a table were read is the text itself. So pages that lie wholly in a table never
 //! stand in one of these lines, and neither do those of a tensor of which nobody knows how it is

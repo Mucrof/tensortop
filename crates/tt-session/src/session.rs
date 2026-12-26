@@ -1,0 +1,843 @@
+//! Takes in observations, keeps the past, and answers.
+//!
+//! What an observation changes is worked out when it comes, and what was there before stays beside
+//! it with the number of its line. So a question about an earlier pass takes as long as one about
+//! the last, and nothing has to be gone through again.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, VecDeque};
+
+use tt_model::{Model, PageSize, Piece};
+
+use crate::engine::{Pulse, SOME_SECONDS, state};
+use crate::list::List;
+use crate::loaded::{Loaded, Sign, Stream};
+use crate::numbers::place;
+use crate::passes::{End, Passes, Record, Unsure};
+use crate::past::Line;
+use crate::periods::PassOf;
+use crate::places::{Asked, Places, all_ones};
+use crate::{
+    CallNo, DiskPeriod, Engine, EngineState, Facts, FromDisk, InRam, ListNo, Matched, ModelNo,
+    Observation, Pass, PassBegan, PassEnd, PassEnded, PassKind, PassNo, SchedulerNo, Source,
+    SourceState, Start, Time, Use, Uses, WorkList, WorkingSet,
+};
+
+/// An observation that does not fit what came before, such as the end of a pass that never began: a
+/// sentence that goes on after the name of the source.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Contradiction(String);
+
+impl std::fmt::Display for Contradiction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Contradiction {}
+
+impl From<&str> for Contradiction {
+    fn from(why: &str) -> Contradiction {
+        Contradiction(why.to_owned())
+    }
+}
+
+const SOURCES: [Source; 5] = [
+    Source::Tensors,
+    Source::Experts,
+    Source::Ram,
+    Source::Disk,
+    Source::Touched,
+];
+
+/// So many of the last passes always stay. Their end, and what they read from the disk, can be told
+/// when the next ones have begun already.
+const LEAST_KEPT: usize = 16;
+/// So many passes are forgotten at once at most, so that no observation takes long. The next one
+/// goes on with it.
+const MOST_AT_ONCE: usize = 64;
+/// All lists together name so many tensors at most. Lists are never forgotten, because a pass can
+/// come back to any of them.
+const MOST_LISTED: usize = 1 << 25;
+
+/// What is known about one target, now and after earlier passes.
+#[derive(Debug)]
+pub struct Session {
+    keep_bytes: usize,
+    start: Option<Start>,
+    page: Option<PageSize>,
+    /// How many observations were taken in.
+    line: Line,
+    /// The latest time that any of them brought.
+    now: Time,
+    models: BTreeMap<ModelNo, Loaded>,
+    lists: BTreeMap<ListNo, ListAt>,
+    listed: usize,
+    /// How many passes of all schedulers have begun.
+    begun: u64,
+    /// The lines of the latest ones, oldest first.
+    latest: VecDeque<Line>,
+    pulse: Pulse,
+    target_gone: Option<Time>,
+    sources: BTreeMap<Source, SourceState>,
+    losses: BTreeMap<Source, u64>,
+}
+
+/// Where a work list stands: its model, and there its scheduler and its own place.
+#[derive(Clone, Copy, Debug)]
+struct ListAt {
+    model: ModelNo,
+    stream: usize,
+    list: usize,
+}
+
+impl Session {
+    /// `keep_bytes` bounds the memory for the past. When it is full, the oldest passes are
+    /// forgotten. The last few always stay.
+    pub fn new(keep_bytes: usize) -> Session {
+        Session {
+            keep_bytes,
+            start: None,
+            page: None,
+            line: 0,
+            now: Time(0),
+            models: BTreeMap::new(),
+            lists: BTreeMap::new(),
+            listed: 0,
+            begun: 0,
+            latest: VecDeque::with_capacity(LEAST_KEPT + 1),
+            pulse: Pulse::default(),
+            target_gone: None,
+            sources: BTreeMap::new(),
+            losses: BTreeMap::new(),
+        }
+    }
+
+    /// Takes in one observation. After an error the session is as it was before.
+    pub fn observe(&mut self, observation: Observation) -> Result<(), Contradiction> {
+        if matches!(observation, Observation::Start(_)) != self.start.is_none() {
+            return Err("the start has to come first, and only once".into());
+        }
+        let line = self.line + 1;
+        // Everything that can fail does so before anything changes.
+        let time = match observation {
+            Observation::Start(start) => {
+                let off = SOURCES.iter().map(|source| (*source, SourceState::Off));
+                self.sources = off.chain(start.sources.iter().cloned()).collect();
+                self.page = Some(start.page);
+                self.start = Some(start);
+                Time(0)
+            }
+            Observation::ModelLoaded { model, at, table } => {
+                self.load(line, model, at, table)?;
+                at
+            }
+            Observation::ModelGone { model, at } => {
+                let known = self
+                    .models
+                    .get_mut(&model)
+                    .filter(|model| model.gone.is_none());
+                let known = known.ok_or("a model went away that was not there")?;
+                known.gone = Some((line, at));
+                self.look_at_open_passes();
+                at
+            }
+            Observation::List(list) => {
+                self.list(line, &list)?;
+                Time(0)
+            }
+            Observation::InRam(ram) => self.in_ram(line, &ram)?,
+            Observation::PassBegan(pass) => self.pass_began(line, &pass)?,
+            Observation::PassEnded(pass) => self.pass_ended(line, pass)?,
+            Observation::Disk(period) => self.period(line, &period)?,
+            Observation::Alive(alive) => {
+                self.pulse.beat(alive);
+                self.look_at_open_passes();
+                alive.at
+            }
+            Observation::Lost { source, count, at } => {
+                let all = self.losses.entry(source).or_default();
+                *all = all.saturating_add(count);
+                at
+            }
+            Observation::SourceChanged { source, state, at } => {
+                self.sources.insert(source, state);
+                at
+            }
+            Observation::TargetGone { at } => {
+                if self.target_gone.is_some() {
+                    return Err("the target ended twice".into());
+                }
+                self.target_gone = Some(at);
+                self.pulse.is_gone = true;
+                self.look_at_open_passes();
+                at
+            }
+        };
+        self.line = line;
+        self.now = self.now.max(time);
+        self.forget();
+        Ok(())
+    }
+
+    fn load(
+        &mut self,
+        line: Line,
+        model: ModelNo,
+        at: Time,
+        table: tt_model::Table,
+    ) -> Result<(), Contradiction> {
+        if self.models.contains_key(&model) {
+            return Err("two models have the same number".into());
+        }
+        let made = Model::new(table).map_err(|error| Contradiction(error.to_string()))?;
+        let page = self.page.ok_or("nobody knows the size of a page")?;
+        let places = Places::new(&made, page).ok_or("the model is too large")?;
+        let loaded = Loaded::new(made, places, line, at, self.begun);
+        self.models.insert(model, loaded);
+        Ok(())
+    }
+
+    fn list(&mut self, line: Line, told: &WorkList) -> Result<(), Contradiction> {
+        let model = self
+            .models
+            .get_mut(&told.model)
+            .ok_or("nobody knows the model")?;
+        let list = List::new(told, &model.model, &model.places)?;
+        if let Some(known) = self.lists.get(&told.list) {
+            let stream = model.streams.get(known.stream);
+            let is_same = known.model == told.model
+                && stream.is_some_and(|stream| stream.scheduler == told.scheduler)
+                && model.lists.get(known.list) == Some(&list);
+            return match is_same {
+                true => Ok(()),
+                false => Err("two lists have one number".into()),
+            };
+        }
+        if self.listed + list.ways.len() > MOST_LISTED {
+            return Err("too many work lists".into());
+        }
+        self.listed += list.ways.len();
+        let bytes = list.bytes;
+        let stream = stream_of(model, line, told.scheduler);
+        let has_grown = model
+            .streams
+            .get(stream)
+            .is_some_and(|stream| stream.most_bytes < bytes);
+        self.lists.insert(
+            told.list,
+            ListAt {
+                model: told.model,
+                stream,
+                list: model.lists.len(),
+            },
+        );
+        model.add_list(line, list);
+        if has_grown || model.streams[stream].line == line {
+            model.streams[stream].most_bytes = bytes;
+            self.rank_again(told.model, stream);
+        }
+        Ok(())
+    }
+
+    /// Finds out who helps whom, after a scheduler has read more than before. A scheduler helps when
+    /// another one reads more, of a model that was loaded at the same time.
+    fn rank_again(&mut self, model: ModelNo, stream: usize) {
+        let Some(of) = self.models.get_mut(&model) else {
+            return;
+        };
+        let rank = of.streams[stream].rank();
+        if rank < of.streams[of.main].rank() {
+            of.main = stream;
+        }
+        let loaded = (of.line, of.gone.map(|(line, _)| line));
+        let mut helps = false;
+        for (no, other) in &mut self.models {
+            if !other.overlaps(loaded) {
+                continue;
+            }
+            for (place, other) in other.streams.iter_mut().enumerate() {
+                if (*no, place) == (model, stream) {
+                    continue;
+                }
+                if other.rank() < rank {
+                    helps = true;
+                } else if !other.helps {
+                    other.helps = true;
+                    other.passes.say_helpers(true);
+                }
+            }
+        }
+        let of = self.models.get_mut(&model);
+        if let Some(stream) = of.and_then(|of| of.streams.get_mut(stream))
+            && stream.helps != helps
+        {
+            stream.helps = helps;
+            stream.passes.say_helpers(helps);
+        }
+    }
+
+    fn in_ram(&mut self, line: Line, told: &InRam) -> Result<Time, Contradiction> {
+        let model = self
+            .models
+            .get_mut(&told.model)
+            .ok_or("nobody knows the model")?;
+        let look = model.check_look(told)?;
+        model.look(line, look);
+        Ok(told.at)
+    }
+
+    fn pass_began(&mut self, line: Line, told: &PassBegan) -> Result<Time, Contradiction> {
+        let at = *self.lists.get(&told.list).ok_or("an unknown list")?;
+        if self.find(told.call).is_some() {
+            return Err("a call began twice".into());
+        }
+        let model = self
+            .models
+            .get_mut(&at.model)
+            .ok_or("nobody knows the model")?;
+        let stream = model.streams.get_mut(at.stream).ok_or("an unknown list")?;
+        if let Some(before) = stream.passes.last() {
+            if before.pass.call >= told.call || before.pass.began > told.at {
+                return Err("a call that goes back".into());
+            }
+            let is_open = before.end.is_none();
+            let before = stream.passes.kept().end - 1;
+            if is_open {
+                stream
+                    .passes
+                    .change(before, |pass| pass.pass.end = PassEnd::BrokenOff);
+            }
+        }
+        let others = self.begun - stream.begun.unwrap_or(model.begun);
+        let others = u32::try_from(others).unwrap_or(u32::MAX);
+        self.begun += 1;
+        stream.begun = Some(self.begun);
+        self.latest.push_back(line);
+        if self.latest.len() > LEAST_KEPT {
+            self.latest.pop_front();
+        }
+        stream.passes.push(Record {
+            pass: Pass {
+                no: PassNo(stream.passes.kept().end + 1),
+                call: told.call,
+                model: at.model,
+                kind: match told.outputs >= told.tokens {
+                    true => PassKind::Generating,
+                    false => PassKind::Prompt,
+                },
+                began: told.at,
+                end: PassEnd::Running,
+                tokens: told.tokens,
+                outputs: told.outputs,
+                helpers: if stream.helps { 0 } else { others },
+                disk_shared_with: Vec::new(),
+                text: None,
+            },
+            line,
+            list: at.list,
+            others,
+            end: None,
+            periods: None,
+            last_period: None,
+        });
+        model.sign = Some(Sign::began(model.sign, told.at));
+        model.name(line, at.list);
+        self.look_at_open_passes();
+        Ok(told.at)
+    }
+
+    fn pass_ended(&mut self, line: Line, told: PassEnded) -> Result<Time, Contradiction> {
+        let Some((model, of)) = self.find(told.call) else {
+            return match self.may_have_forgotten(told.call) {
+                // Nobody can ask about that pass any more.
+                true => Ok(Time(0)),
+                false => Err("a pass ended that never began".into()),
+            };
+        };
+        let model = self
+            .models
+            .get_mut(&model)
+            .ok_or("nobody knows the model")?;
+        let pass = model
+            .streams
+            .get(of.stream)
+            .and_then(|stream| stream.passes.get(of.no));
+        let pass = pass.ok_or("a pass ended that never began")?;
+        let list = model.lists.get(pass.list).ok_or("an unknown list")?;
+        if pass.end.is_some() {
+            return Err("a pass ended twice".into());
+        }
+        let end = end_of(line, &told, pass, list, &model.places)?;
+        let ended = pass.pass.began.0.saturating_add(told.took_ns);
+        if let Some(sign) = &mut model.sign {
+            sign.last = sign.last.max(ended);
+        }
+        if let Some(stream) = model.streams.get_mut(of.stream) {
+            stream.passes.has_ended(of.no, end, told.took_ns, told.text);
+        }
+        Ok(Time(ended))
+    }
+
+    fn period(&mut self, line: Line, told: &DiskPeriod) -> Result<Time, Contradiction> {
+        if !self.models.contains_key(&told.model) {
+            return Err("nobody knows the model".into());
+        }
+        let mut passes = Vec::new();
+        for call in &told.calls {
+            match self.find(*call) {
+                // The files of another model are not watched here.
+                Some((model, of)) => passes.extend((model == told.model).then_some(of)),
+                None if self.may_have_forgotten(*call) => {}
+                None => return Err("a period of a pass that never began".into()),
+            }
+        }
+        let model = self
+            .models
+            .get_mut(&told.model)
+            .ok_or("nobody knows the model")?;
+        let (period, read, gone) = model.check_period(line, told, passes)?;
+        model.add_period(period, &read, &gone);
+        Ok(told.at)
+    }
+
+    /// The model of a compute call, and which of its passes it is.
+    fn find(&self, call: CallNo) -> Option<(ModelNo, PassOf)> {
+        self.models.iter().find_map(|(model, of)| {
+            let mut streams = (0..).zip(&of.streams);
+            let of = streams.find_map(|(stream, of)| {
+                let no = of.passes.find(call)?;
+                Some(PassOf { stream, no })
+            });
+            Some((*model, of?))
+        })
+    }
+
+    fn may_have_forgotten(&self, call: CallNo) -> bool {
+        let mut streams = self.models.values().flat_map(|model| &model.streams);
+        streams.any(|stream| stream.passes.may_have_forgotten(call))
+    }
+
+    /// Says of the last pass of every scheduler whether it still runs, as far as anybody knows.
+    fn look_at_open_passes(&mut self) {
+        for model in self.models.values_mut() {
+            for stream in 0..model.streams.len() {
+                let last = model.streams[stream].passes.last();
+                let Some(last) = last.filter(|pass| pass.end.is_none()) else {
+                    continue;
+                };
+                let end = match self.pulse.is_over(last, model) {
+                    true => PassEnd::BrokenOff,
+                    false => PassEnd::Running,
+                };
+                let passes = &mut model.streams[stream].passes;
+                passes.change(passes.kept().end - 1, |pass| pass.pass.end = end);
+            }
+        }
+    }
+
+    // The past.
+
+    /// The memory that the past takes, as `keep_bytes` bounds it.
+    pub fn kept_bytes(&self) -> usize {
+        self.models.values().map(Loaded::bytes).sum()
+    }
+
+    fn forget(&mut self) {
+        for _ in 0..MOST_AT_ONCE {
+            if self.kept_bytes() <= self.keep_bytes {
+                return;
+            }
+            let streams = self.models.iter().flat_map(|(model, of)| {
+                let streams = (0..).zip(&of.streams);
+                streams.map(move |(no, stream)| (*model, no, stream))
+            });
+            // The last pass of every scheduler stays as well.
+            let more = streams.filter(|(.., stream)| {
+                let kept = stream.passes.kept();
+                kept.end - kept.start > 1
+            });
+            let oldest = more
+                .filter_map(|(model, no, stream)| Some((stream.passes.first()?.line, model, no)))
+                .min()
+                .filter(|(line, ..)| self.latest.front().is_some_and(|first| line < first));
+            let did = match oldest {
+                Some((_, model, stream)) => self.models.get_mut(&model).is_some_and(|model| {
+                    let stream: Option<&mut Stream> = model.streams.get_mut(stream);
+                    stream
+                        .into_iter()
+                        .for_each(|stream| stream.passes.forget_oldest());
+                    model.free();
+                    true
+                }),
+                // A model that is not used can still be read and dropped for hours. After that, not
+                // everything is known any more about its last passes.
+                None => {
+                    let models = self.models.values_mut();
+                    models
+                        .max_by_key(|model| model.bytes())
+                        .is_some_and(Loaded::forget_more)
+                }
+            };
+            if !did {
+                return;
+            }
+        }
+    }
+
+    // The answers.
+
+    pub fn start(&self) -> Option<&Start> {
+        self.start.as_ref()
+    }
+
+    /// The models that are loaded, the one that most of the work reads first. After the end of the
+    /// target, those that were loaded last.
+    pub fn models(&self) -> Vec<ModelNo> {
+        let mut shown: Vec<(&ModelNo, &Loaded)> = self.models.iter().collect();
+        if self.target_gone.is_some() && shown.iter().all(|(_, model)| model.gone.is_some()) {
+            let gone = |model: &Loaded| model.gone.map_or(0, |(_, at)| at.0);
+            let last = shown
+                .iter()
+                .map(|(_, model)| gone(model))
+                .max()
+                .unwrap_or(0);
+            shown.retain(|(_, model)| gone(model) >= last.saturating_sub(SOME_SECONDS));
+        } else {
+            shown.retain(|(_, model)| model.gone.is_none());
+        }
+        shown.sort_by_key(|(_, model)| {
+            let main = model.streams.get(model.main);
+            let read_bytes = main.map_or(0, |stream| stream.most_bytes);
+            (Reverse((read_bytes, model.model.size_bytes())), model.line)
+        });
+        shown.into_iter().map(|(no, _)| *no).collect()
+    }
+
+    pub fn model(&self, no: ModelNo) -> Option<&Model> {
+        self.models.get(&no).map(|model| &model.model)
+    }
+
+    pub fn engine(&self) -> Engine {
+        let (state, since) = match self.target_gone {
+            Some(at) => (EngineState::Ended, at.0),
+            None => state(self.models.values(), &self.pulse, self.now),
+        };
+        Engine {
+            state,
+            since: Time(since),
+            now: self.now,
+        }
+    }
+
+    /// The state of every source. One that nobody has named is off.
+    pub fn sources(&self) -> &BTreeMap<Source, SourceState> {
+        &self.sources
+    }
+
+    /// How many observations of each source are missing.
+    pub fn losses(&self) -> &BTreeMap<Source, u64> {
+        &self.losses
+    }
+
+    /// The passes of a model that are kept, oldest first.
+    pub fn passes(&self, model: ModelNo) -> impl DoubleEndedIterator<Item = &Pass> {
+        let passes = self.models.get(&model).and_then(Loaded::passes);
+        passes
+            .into_iter()
+            .flat_map(Passes::iter)
+            .map(|pass| &pass.pass)
+    }
+
+    /// The model as it was after a pass, which means after the last period in which the pass ran.
+    /// What came and went before the next pass began is no part of it. None when the pass is not
+    /// kept.
+    pub fn after(&self, model: ModelNo, pass: PassNo) -> Option<After<'_>> {
+        let of = self.models.get(&model)?;
+        let passes = of.passes()?;
+        let no = pass
+            .0
+            .checked_sub(1)
+            .filter(|no| passes.kept().contains(no))?;
+        let pass = passes.get(no)?;
+        let end = pass.end.as_ref().map(|end| end.line);
+        let next = passes.get(no + 1).map(|next| next.line);
+        let ram = match (end, next) {
+            (None, None) => self.line,
+            (end, next) => {
+                let before_the_next = next.map(|next| next - 1);
+                pass.last_period.or(end).or(before_the_next).unwrap_or(0)
+            }
+        };
+        Some(After {
+            of,
+            pass: Some(no),
+            ram: (ram >= of.forgotten).then_some(ram),
+            homes: pass.line.max(of.forgotten),
+        })
+    }
+
+    /// The model as it is after everything that was observed. Its pass is the latest one, which can
+    /// still run.
+    pub fn now(&self, model: ModelNo) -> Option<After<'_>> {
+        let of = self.models.get(&model)?;
+        Some(After {
+            of,
+            pass: of.passes().and_then(|passes| passes.kept().next_back()),
+            ram: Some(self.line),
+            homes: self.line,
+        })
+    }
+}
+
+/// The place of a scheduler in its model. A new one gets the next place.
+fn stream_of(model: &mut Loaded, line: Line, scheduler: SchedulerNo) -> usize {
+    let known = model
+        .streams
+        .iter()
+        .position(|stream| stream.scheduler == scheduler);
+    known.unwrap_or_else(|| {
+        model.streams.push(Stream {
+            scheduler,
+            line,
+            most_bytes: 0,
+            helps: false,
+            begun: None,
+            passes: Passes::default(),
+        });
+        model.streams.len() - 1
+    })
+}
+
+/// What the end of a pass tells. Fails when it does not fit its list.
+fn end_of(
+    line: Line,
+    told: &PassEnded,
+    pass: &Record,
+    list: &List,
+    places: &Places,
+) -> Result<End, &'static str> {
+    if told.experts.len() != list.products.len() {
+        return Err("experts for other products");
+    }
+    let mut seen = vec![0u64; places.words];
+    let mut unsure: Vec<Unsure> = Vec::new();
+    for ((set, per_token), chosen) in list.products.iter().zip(&told.experts) {
+        let of = places.sets.get(*set).ok_or("experts for other products")?;
+        let bits = seen.get_mut(of.words.0..of.words.1);
+        let bits = bits.ok_or("experts for other products")?;
+        let grows = chosen.seen.windows(2).all(|two| two[0] < two[1]);
+        if !grows || chosen.seen.last().is_some_and(|last| *last >= of.experts) {
+            return Err("experts that are not there");
+        }
+        for expert in &chosen.seen {
+            if let Some(word) = bits.get_mut(place(expert / 64)) {
+                *word |= 1 << (expert % 64);
+            }
+        }
+        let Some(reason) = &chosen.missing else {
+            continue;
+        };
+        // One token uses a fixed number of them.
+        let is_all = *per_token > 0 && all_ones(bits) >= u64::from(*per_token);
+        if pass.pass.tokens == 1 && is_all {
+            continue;
+        }
+        match unsure.last_mut() {
+            Some(last) if last.sets.1 + 1 == *set && last.reason == *reason => last.sets.1 = *set,
+            _ => unsure.push(Unsure {
+                sets: (*set, *set),
+                reason: reason.clone(),
+            }),
+        }
+    }
+    let mut rows = vec![None; list.tables.len()];
+    for of in &told.rows {
+        let table = list.tables.binary_search(&place(of.tensor.0));
+        let table = table.ok().and_then(|table| rows.get_mut(table));
+        let table = table.filter(|rows| rows.is_none());
+        *table.ok_or("rows of other tables")? = Some(of.rows);
+    }
+    let rows: Option<Vec<u64>> = rows.into_iter().collect();
+    Ok(End {
+        line,
+        seen: seen.into(),
+        unsure: unsure.into(),
+        rows: rows.ok_or("rows of other tables")?.into(),
+    })
+}
+
+/// A model as it was after one pass. The pass is part of the question, so looking back changes
+/// nothing that is measured.
+#[derive(Clone, Copy, Debug)]
+pub struct After<'a> {
+    of: &'a Loaded,
+    /// The place of the pass, one less than its number.
+    pass: Option<u64>,
+    /// The last line that counts for what is in RAM. None when that is forgotten.
+    ram: Option<Line>,
+    /// The last line that counts for where the engine reads a tensor.
+    homes: Line,
+}
+
+impl<'a> After<'a> {
+    pub fn model(&self) -> &'a Model {
+        &self.of.model
+    }
+
+    /// None when no pass was seen yet.
+    pub fn pass(&self) -> Option<&'a Pass> {
+        self.record().map(|record| &record.pass)
+    }
+
+    fn record(&self) -> Option<&'a Record> {
+        self.of.passes()?.get(self.pass?)
+    }
+
+    fn list(&self) -> Option<&'a List> {
+        self.of.lists.get(self.record()?.list)
+    }
+
+    fn asked(&self, pieces: &[Piece]) -> Asked {
+        Asked::new(&self.of.model, &self.of.places, pieces)
+    }
+
+    /// The size of the engine's memory of the text, as the work list of this pass has it.
+    pub fn cache_bytes(&self) -> Option<u64> {
+        self.list()?.cache_bytes
+    }
+
+    /// How far the work list of this pass agrees with the model file. None when there was no pass.
+    pub fn matched(&self) -> Option<Matched> {
+        self.list().map(|list| list.matched)
+    }
+
+    /// The same as `used` of [`After::facts`], without looking at what is in RAM.
+    pub fn used(&self, pieces: &[Piece]) -> Use {
+        let used = |pass| self.of.used(pass, &self.asked(pieces));
+        self.record().map_or(Use::No, used)
+    }
+
+    /// The same as `disk` of [`After::facts`], without looking at what is in RAM.
+    pub fn disk(&self, pieces: &[Piece]) -> Option<FromDisk> {
+        self.of.disk(&[self.pass?], &self.asked(pieces))
+    }
+
+    /// About these pieces, taken together. A byte that belongs to two of them counts once.
+    pub fn facts(&self, pieces: &[Piece]) -> Facts {
+        let asked = self.asked(pieces);
+        let (homes, beside_copy_bytes) = self.of.homes(&asked, self.ram, self.homes);
+        let used = |pass| self.of.used(pass, &asked);
+        Facts {
+            size_bytes: asked
+                .tensors(&self.of.places)
+                .map(|tensor| tensor.bytes)
+                .sum(),
+            homes,
+            beside_copy_bytes,
+            used: self.record().map_or(Use::No, used),
+            disk: self.pass.and_then(|pass| self.of.disk(&[pass], &asked)),
+            last_use: self.pass.and_then(|pass| self.of.last_use(pass, &asked)),
+        }
+    }
+
+    /// What was read between this pass and the next one, or before the first pass when there is none
+    /// yet. None when that is not known.
+    pub fn read_afterwards(&self, pieces: &[Piece]) -> Option<FromDisk> {
+        self.of.read_afterwards(self.pass, &self.asked(pieces))
+    }
+
+    /// The last so many generating passes up to this one.
+    pub fn window(&self, passes: u32) -> Run<'a> {
+        let up_to_this = self.up_to_this();
+        let generating = up_to_this.filter(|(_, pass)| pass.kind == PassKind::Generating);
+        let last = generating.map(|(no, _)| no).take(place(passes));
+        self.run(last.collect())
+    }
+
+    /// The passes that read the same prompt, up to this one. Empty when this pass generates.
+    pub fn prompt(&self) -> Run<'a> {
+        let mut passes = Vec::new();
+        for (no, pass) in self.up_to_this() {
+            // The last pass of a prompt asks for a score, so one before that belongs to another.
+            let is_another = !passes.is_empty() && pass.outputs > 0;
+            if pass.kind == PassKind::Generating || is_another {
+                break;
+            }
+            passes.push(no);
+        }
+        self.run(passes)
+    }
+
+    /// The kept passes up to this one, latest first.
+    fn up_to_this(&self) -> impl Iterator<Item = (u64, &'a Pass)> + use<'a> {
+        let passes = self.of.passes();
+        let first = passes.map_or(0, |passes| passes.kept().start);
+        let numbers = first..self.pass.map_or(first, |pass| pass + 1);
+        let pass = move |no| Some((no, &passes?.get(no)?.pass));
+        numbers.rev().filter_map(pass)
+    }
+
+    fn run(&self, mut passes: Vec<u64>) -> Run<'a> {
+        passes.reverse();
+        Run {
+            after: *self,
+            passes,
+        }
+    }
+}
+
+/// Some passes of one model.
+#[derive(Clone, Debug)]
+pub struct Run<'a> {
+    after: After<'a>,
+    /// Their places, oldest first.
+    passes: Vec<u64>,
+}
+
+impl Run<'_> {
+    /// How many passes it has. That can be fewer than were asked for.
+    pub fn passes(&self) -> u32 {
+        self.passes.len().try_into().unwrap_or(u32::MAX)
+    }
+
+    pub fn uses(&self, pieces: &[Piece]) -> Uses {
+        self.after.of.uses(&self.passes, &self.after.asked(pieces))
+    }
+
+    pub fn working_set(&self, pieces: &[Piece]) -> WorkingSet {
+        let asked = self.after.asked(pieces);
+        self.after
+            .of
+            .working_set(&self.passes, &asked, self.after.ram)
+    }
+
+    /// What all passes of the run read from the disk. A period that several of them share counts
+    /// once. None when it is not known of one of them.
+    pub fn disk(&self, pieces: &[Piece]) -> Option<FromDisk> {
+        self.after.of.disk(&self.passes, &self.after.asked(pieces))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recording::Reader;
+
+    /// What a session forgets depends on this sum. If it went wrong, the memory would grow without
+    /// a limit, or everything would be forgotten.
+    #[test]
+    fn the_memory_of_the_past_is_counted_right() {
+        for recording in tt_fixtures::recordings() {
+            for keep_bytes in [usize::MAX, 30_000, 0] {
+                let mut session = Session::new(keep_bytes);
+                for (line, told) in (1..).zip(Reader::new(recording.text.as_bytes()).unwrap()) {
+                    session.observe(told.unwrap()).unwrap();
+                    let counted: usize = session.models.values().map(Loaded::counted).sum();
+                    let label = &recording.label;
+                    assert_eq!(session.kept_bytes(), counted, "{label}, line {line}");
+                }
+            }
+        }
+    }
+}

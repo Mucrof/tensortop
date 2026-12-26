@@ -1,0 +1,117 @@
+//! Where the bytes that the engine reads are, and how many of them are in RAM.
+
+use crate::list::{WHOLE, at};
+use crate::loaded::Loaded;
+use crate::past::Line;
+use crate::places::{Asked, OfTensor};
+use crate::{AtHome, Home, Homes};
+
+impl Loaded {
+    /// The bytes at every home, and those of the file that are in RAM beside a copy. Which homes
+    /// count and what is in RAM can be asked for after different lines. Without a line nothing is
+    /// known about RAM.
+    pub(crate) fn homes(&self, asked: &Asked, ram: Option<Line>, line: Line) -> (Homes, u64) {
+        let ram = ram.filter(|line| self.told_ram.is_some_and(|told| told <= *line));
+        let (mut homes, mut beside_copy_bytes) = (Homes::default(), 0);
+        for tensor in asked.tensors(&self.places) {
+            let known = self.tensors.get(tensor.no);
+            let ways = known.and_then(|known| known.ways.at(line)).copied();
+            let ways = match ways {
+                None | Some(0) => at(Home::File) & WHOLE,
+                Some(ways) => ways,
+            };
+            let is_at = |home: Home| ways & at(home) != 0;
+            let split = |in_ram_bytes: u64, unknown_bytes: u64| AtHome {
+                in_ram_bytes,
+                not_in_ram_bytes: tensor.bytes - in_ram_bytes - unknown_bytes,
+                unknown_bytes,
+            };
+            let (in_ram, unknown) = self.in_file(&tensor, ram);
+            if is_at(Home::File) {
+                add(&mut homes.file, split(in_ram, unknown));
+            } else if !is_at(Home::Unknown) {
+                beside_copy_bytes += in_ram;
+            }
+            if is_at(Home::Converted) || is_at(Home::Copied) {
+                let copy = match self.in_copy(&tensor, ram) {
+                    Some(in_ram) => split(in_ram, 0),
+                    None => split(0, tensor.bytes),
+                };
+                if is_at(Home::Converted) {
+                    add(&mut homes.converted, copy);
+                }
+                if is_at(Home::Copied) {
+                    add(&mut homes.copied, copy);
+                }
+            }
+            if is_at(Home::Gpu) {
+                add(&mut homes.gpu, split(tensor.bytes, 0));
+            }
+            if is_at(Home::Unknown) {
+                add(&mut homes.unknown, split(0, tensor.bytes));
+            }
+        }
+        (homes, beside_copy_bytes)
+    }
+
+    /// The bytes of the file that are in RAM, and those of which nobody knows it.
+    fn in_file(&self, tensor: &OfTensor, line: Option<Line>) -> (u64, u64) {
+        let Some(line) = line else {
+            return (0, tensor.bytes);
+        };
+        let listed = |parts: &mut dyn Iterator<Item = (u64, u64)>| -> u64 {
+            parts
+                .map(|part| self.listed_in_ram(tensor, line, part))
+                .sum()
+        };
+        let all = listed(&mut tensor.parts.iter().map(|part| (part.start, part.end)));
+        let known = self.tensors.get(tensor.no);
+        let hidden = known
+            .and_then(|known| known.hidden.at(line))
+            .copied()
+            .unwrap_or(0);
+        if hidden == 0 {
+            return (all, 0);
+        }
+        // Of the pages that are not listed only the sum is known, and only for all of them.
+        let own = tensor.place.own_pages;
+        let asked: u64 = tensor.within(own).map(|(start, end)| end - start).sum();
+        if asked == own.1 - own.0 {
+            return ((all + hidden).min(tensor.bytes), 0);
+        }
+        let at_the_border = all - listed(&mut tensor.within(own));
+        if hidden == own.1 - own.0 {
+            (at_the_border + asked, 0)
+        } else {
+            (at_the_border, asked)
+        }
+    }
+
+    /// How many of these bytes of a tensor lie in listed pages that are in RAM.
+    fn listed_in_ram(&self, tensor: &OfTensor, line: Line, (start, end): (u64, u64)) -> u64 {
+        let page_bytes = self.places.page_bytes;
+        let (first, last) = self.places.touched(tensor.place, start, end);
+        let (start, end) = (tensor.place.start + start, tensor.place.start + end);
+        let mut bytes = 0;
+        self.ram.each(line, first, last, |run, in_ram| {
+            if in_ram {
+                let from = (u64::from(run.first) * page_bytes).max(start);
+                bytes += (u64::from(run.end) * page_bytes).min(end) - from;
+            }
+        });
+        bytes
+    }
+
+    /// None when nobody has looked at the copy.
+    fn in_copy(&self, tensor: &OfTensor, line: Option<Line>) -> Option<u64> {
+        let copy = self.tensors.get(tensor.no)?.copy.at(line?)?.as_ref()?;
+        let ranges = copy.iter().flat_map(|range| tensor.within(*range));
+        Some(ranges.map(|(start, end)| end - start).sum())
+    }
+}
+
+fn add(sum: &mut AtHome, one: AtHome) {
+    sum.in_ram_bytes += one.in_ram_bytes;
+    sum.not_in_ram_bytes += one.not_in_ram_bytes;
+    sum.unknown_bytes += one.unknown_bytes;
+}

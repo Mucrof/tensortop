@@ -1,0 +1,232 @@
+//! The session against a slow one that has no shortcuts: both answer the same after every
+//! observation, also when the memory is full and passes are forgotten.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod made;
+mod slow;
+
+use made::{Maker, Numbers};
+use slow::Slow;
+use tt_model::Piece;
+use tt_session::recording::Reader;
+use tt_session::{After, ModelNo, Observation, Pass, PassNo, Session};
+
+/// Both sessions, and what the questions depend on.
+struct Both {
+    fast: Session,
+    slow: Slow,
+    numbers: Numbers,
+    label: String,
+}
+
+impl Both {
+    fn new(keep_bytes: usize, seed: u64, label: String) -> Both {
+        Both {
+            fast: Session::new(keep_bytes),
+            slow: Slow::default(),
+            numbers: Numbers(seed),
+            label,
+        }
+    }
+
+    /// Whether both accept it.
+    fn observe(&mut self, observation: &Observation) -> bool {
+        let slow = self.slow.observe(observation.clone());
+        let fast = self.fast.observe(observation.clone());
+        assert_eq!(
+            fast.is_ok(),
+            slow.is_ok(),
+            "{}: {fast:?}, {slow:?}: {observation:?}",
+            self.label
+        );
+        for model in self.slow.model_numbers().collect::<Vec<_>>() {
+            let oldest = self.fast.passes(model).next().map(|pass| pass.no);
+            self.slow.keep_from(model, oldest.unwrap_or(PassNo(1)));
+        }
+        fast.is_ok()
+    }
+
+    /// Compares everything that is not about a pass.
+    fn compare_all(&self) {
+        let label = &self.label;
+        assert_eq!(self.fast.start(), self.slow.start(), "{label}");
+        assert_eq!(self.fast.engine(), self.slow.engine(), "{label}");
+        assert_eq!(self.fast.models(), self.slow.models(), "{label}");
+        for model in self.slow.model_numbers() {
+            let passes: Vec<Pass> = self.fast.passes(model).cloned().collect();
+            assert_eq!(passes, self.slow.passes(model), "{label}");
+            let backwards: Vec<PassNo> =
+                self.fast.passes(model).rev().map(|pass| pass.no).collect();
+            assert!(
+                backwards
+                    .iter()
+                    .rev()
+                    .eq(passes.iter().map(|pass| &pass.no))
+            );
+        }
+    }
+
+    /// Compares the answers about some pieces after a pass, or after everything.
+    fn compare(&self, model: ModelNo, pass: Option<PassNo>, pieces: &[Piece]) {
+        let label = format!("{}, {model:?}, {pass:?}, {pieces:?}", self.label);
+        let (fast, slow) = match pass {
+            Some(pass) => (self.fast.after(model, pass), self.slow.after(model, pass)),
+            None => (self.fast.now(model), self.slow.now(model)),
+        };
+        let (fast, slow): (After, _) = (fast.expect(&label), slow.expect(&label));
+        let all = &self.slow;
+        assert_eq!(
+            fast.pass().map(|pass| pass.no),
+            all.pass_no(slow),
+            "{label}"
+        );
+        let list = all.list(slow);
+        assert_eq!(
+            fast.cache_bytes(),
+            list.and_then(|list| list.cache_bytes),
+            "{label}"
+        );
+        assert_eq!(fast.matched(), all.matched(slow), "{label}");
+        let facts = fast.facts(pieces);
+        assert_eq!(facts, all.facts(slow, pieces), "{label}");
+        assert_eq!(fast.used(pieces), facts.used, "{label}");
+        assert_eq!(fast.disk(pieces), facts.disk, "{label}");
+        let afterwards = fast.read_afterwards(pieces);
+        assert_eq!(afterwards, all.read_afterwards(slow, pieces), "{label}");
+        let runs = [
+            (fast.window(4), all.window(slow, 4)),
+            (fast.window(64), all.window(slow, 64)),
+            (fast.prompt(), all.prompt(slow)),
+        ];
+        for (fast, places) in runs {
+            assert_eq!(usize::try_from(fast.passes()), Ok(places.len()), "{label}");
+            assert_eq!(
+                fast.uses(pieces),
+                all.uses(slow, &places, pieces),
+                "{label}"
+            );
+            assert_eq!(
+                fast.disk(pieces),
+                all.run_disk(slow, &places, pieces),
+                "{label}"
+            );
+            let set = all.working_set(slow, &places, pieces);
+            assert_eq!(fast.working_set(pieces), set, "{label}");
+        }
+    }
+
+    /// Asks a question about some pieces of a model, after some pass of it.
+    fn ask(&mut self) {
+        let models: Vec<ModelNo> = self.slow.model_numbers().collect();
+        if models.is_empty() {
+            return;
+        }
+        let model = *self.numbers.pick(&models);
+        let of = self.fast.model(model).unwrap().clone();
+        let pieces = match self.numbers.once_in(4) {
+            true => of.tensors().map(|(no, _)| Piece::Tensor(no)).collect(),
+            false => Maker::question(&mut self.numbers, &of),
+        };
+        let passes: Vec<PassNo> = self.fast.passes(model).map(|pass| pass.no).collect();
+        let pass = match self.numbers.below(3) {
+            _ if passes.is_empty() => None,
+            0 => None,
+            1 => Some(*self.numbers.pick(&passes)),
+            _ => passes.first().copied(),
+        };
+        self.compare(model, pass, &pieces);
+    }
+}
+
+#[test]
+fn both_answer_alike_after_every_line_of_every_recording() {
+    for recording in tt_fixtures::recordings() {
+        for keep_bytes in [usize::MAX, 30_000] {
+            let label = format!("{} in {keep_bytes} bytes", recording.label);
+            let mut both = Both::new(keep_bytes, 1, label);
+            for line in Reader::new(recording.text.as_bytes()).unwrap() {
+                assert!(both.observe(&line.unwrap()));
+                both.compare_all();
+                both.ask();
+                both.ask();
+            }
+        }
+    }
+}
+
+/// Plays made-up observations into both, and asks after each. Gives the most passes of a model that
+/// were forgotten.
+fn play(seed: u64, lines: usize, keep_bytes: usize) -> u64 {
+    let mut maker = Maker::new(seed, keep_bytes < usize::MAX);
+    let mut both = Both::new(keep_bytes, seed, String::new());
+    assert!(both.observe(&maker.start()));
+    for line in 0..lines {
+        both.label = format!("seed {seed}, line {line}");
+        let observation = maker.next();
+        if both.observe(&observation) {
+            maker.took(&observation);
+        }
+        if line % 3 == 0 {
+            both.compare_all();
+        }
+        both.ask();
+    }
+    for _ in 0..20 {
+        both.ask();
+    }
+    let models = both.slow.model_numbers();
+    let first = models.filter_map(|model| both.fast.passes(model).next());
+    first.map(|pass| pass.no.0 - 1).max().unwrap_or(0)
+}
+
+#[test]
+fn both_answer_alike_whatever_happens() {
+    for seed in 0..60 {
+        play(seed, 90, usize::MAX);
+    }
+}
+
+#[test]
+fn both_answer_alike_when_passes_are_forgotten() {
+    let forgotten: u64 = (100..108).map(|seed| play(seed, 400, 40_000)).sum();
+    assert!(forgotten > 100, "only {forgotten} passes were forgotten");
+}
+
+/// Without room for the past nobody knows what came from the disk, and everything else about the
+/// present is known. No observation is refused because what it is about was forgotten.
+#[test]
+fn the_present_is_known_without_any_room_for_the_past() {
+    for seed in 200..210 {
+        let mut maker = Maker::new(seed, true);
+        let (mut fast, mut slow) = (Session::new(0), Slow::default());
+        let mut numbers = Numbers(seed);
+        let start = maker.start();
+        assert!(slow.observe(start.clone()).is_ok() && fast.observe(start).is_ok());
+        for line in 0..150 {
+            let observation = maker.next();
+            if slow.observe(observation.clone()).is_err() {
+                continue;
+            }
+            maker.took(&observation);
+            assert_eq!(
+                fast.observe(observation),
+                Ok(()),
+                "seed {seed}, line {line}"
+            );
+            for model in fast.models() {
+                assert!(
+                    fast.passes(model).count() <= 16,
+                    "there is no room for more"
+                );
+                let oldest = fast.passes(model).next().map(|pass| pass.no);
+                slow.keep_from(model, oldest.unwrap_or(PassNo(1)));
+                let pieces = Maker::question(&mut numbers, fast.model(model).unwrap());
+                let facts = fast.now(model).unwrap().facts(&pieces);
+                let mut wanted = slow.facts(slow.now(model).unwrap(), &pieces);
+                wanted.disk = facts.disk.and(wanted.disk);
+                assert_eq!(facts, wanted, "seed {seed}, line {line}");
+            }
+        }
+    }
+}

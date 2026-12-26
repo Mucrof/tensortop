@@ -1,0 +1,241 @@
+//! The session against answers that somebody else worked out, without a session.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use tt_fixtures::{
+    Answer, Ended, InMemory, MadePass, MadeRecording, MadeState, Part, PassRun, Traffic, Used, Why,
+};
+use tt_model::{Model, Piece};
+use tt_session::recording::Reader;
+use tt_session::{
+    After, Amount, FromDisk, ModelNo, Observation, PassEnd, PassKind, PassNo, Reason, Run, Session,
+    SourceState, Use,
+};
+
+fn observations(recording: &MadeRecording) -> Vec<Observation> {
+    let lines = Reader::new(recording.text.as_bytes()).unwrap();
+    lines
+        .map(|line| line.unwrap_or_else(|why| panic!("{}: {why}", recording.label)))
+        .collect()
+}
+
+fn pieces(model: &Model, part: &Part) -> Vec<Piece> {
+    let find = |name: &str| {
+        model
+            .find(name)
+            .unwrap_or_else(|| panic!("there is no {name}"))
+    };
+    match part {
+        Part::Everything => model
+            .tensors()
+            .map(|(tensor, _)| Piece::Tensor(tensor))
+            .collect(),
+        Part::Tensor(name) => vec![Piece::Tensor(find(name))],
+        Part::Expert { tensors, expert } => {
+            let slice = |name: &String| Piece::Slice {
+                tensor: find(name),
+                expert: *expert,
+            };
+            tensors.iter().map(slice).collect()
+        }
+        Part::Rows {
+            tensor,
+            first,
+            rows,
+        } => {
+            vec![Piece::Rows {
+                tensor: find(tensor),
+                first: *first,
+                count: *rows,
+            }]
+        }
+        Part::Bytes { tensor, start, end } => {
+            vec![Piece::Bytes {
+                tensor: find(tensor),
+                start: *start,
+                end: *end,
+            }]
+        }
+        Part::Several(parts) => parts.iter().flat_map(|part| pieces(model, part)).collect(),
+    }
+}
+
+fn why(reason: &Reason) -> Why {
+    match reason.clone() {
+        Reason::NeedsRoot => Why::NeedsRoot,
+        Reason::KernelLacks(what) => Why::KernelLacks(what),
+        Reason::EngineLacks(what) => Why::EngineLacks(what),
+        Reason::UnknownLayout(what) => Why::UnknownLayout(what),
+        Reason::ComputedOnGpu => Why::OnGpu,
+        Reason::LongPass { followed } => Why::LongPass { followed },
+        Reason::Lost { records } => Why::Lost { records },
+        Reason::NotEnded => Why::NotEnded,
+        Reason::RowsAreText => Why::RowsAreText,
+        Reason::NotAsked => Why::NotAsked,
+    }
+}
+
+fn traffic(disk: FromDisk) -> Traffic {
+    Traffic {
+        read_bytes: disk.read_bytes,
+        used_bytes: disk.used_bytes,
+        dropped_bytes: disk.dropped_bytes,
+        uncertain: disk.uncertain,
+    }
+}
+
+fn pass_run(run: &Run<'_>, pieces: &[Piece]) -> PassRun {
+    let (uses, set) = (run.uses(pieces), run.working_set(pieces));
+    PassRun {
+        passes: run.passes(),
+        used_in: uses.used,
+        unknown_in: uses.unknown,
+        used_bytes: set.used.bytes(),
+        at_least: matches!(set.used, Amount::AtLeast(_)),
+        held_bytes: set.held_bytes,
+        traffic: run.disk(pieces).map(traffic),
+    }
+}
+
+/// What the session says about the part that `wanted` is about.
+fn answer(after: &After<'_>, wanted: &Answer) -> Answer {
+    let pieces = pieces(after.model(), &wanted.part);
+    let facts = after.facts(&pieces);
+    assert_eq!(after.used(&pieces), facts.used, "{:?}", wanted.part);
+    assert_eq!(after.disk(&pieces), facts.disk, "{:?}", wanted.part);
+    Answer {
+        model: wanted.model,
+        pass: after.pass().map_or(0, |pass| pass.no.0),
+        part: wanted.part.clone(),
+        size_bytes: facts.size_bytes,
+        homes: facts.homes.all().map(|(_, home)| InMemory {
+            in_ram_bytes: home.in_ram_bytes,
+            not_in_ram_bytes: home.not_in_ram_bytes,
+            unknown_bytes: home.unknown_bytes,
+        }),
+        beside_copy_bytes: facts.beside_copy_bytes,
+        used: match &facts.used {
+            Use::No => Used::No,
+            Use::Yes(Amount::Exactly(bytes)) => Used::Yes {
+                bytes: *bytes,
+                at_least: false,
+            },
+            Use::Yes(Amount::AtLeast(bytes)) => Used::Yes {
+                bytes: *bytes,
+                at_least: true,
+            },
+            Use::Unknown(reason) => Used::Unknown(why(reason)),
+        },
+        traffic: facts.disk.map(traffic),
+        last_use: facts.last_use.map(|pass| pass.0),
+        window: pass_run(&after.window(64), &pieces),
+        prompt: pass_run(&after.prompt(), &pieces),
+    }
+}
+
+/// What the session says about the pass that `wanted` is about.
+fn pass(session: &Session, wanted: &MadePass) -> MadePass {
+    let (model, no) = (ModelNo(wanted.model), PassNo(wanted.pass));
+    let pass = session
+        .passes(model)
+        .find(|pass| pass.no == no)
+        .expect("the pass is kept");
+    let after = session.after(model, no).expect("the pass is kept");
+    let everything = pieces(after.model(), &Part::Everything);
+    MadePass {
+        model: pass.model.0,
+        pass: pass.no.0,
+        call: pass.call.0,
+        last_line: wanted.last_line,
+        began_ns: pass.began.0,
+        ended: match pass.end {
+            PassEnd::Running => Ended::Running,
+            PassEnd::Took { ns } => Ended::Took { ns },
+            PassEnd::BrokenOff => Ended::BrokenOff,
+        },
+        tokens: pass.tokens,
+        outputs: pass.outputs,
+        generates: pass.kind == PassKind::Generating,
+        helpers: pass.helpers,
+        disk_shared_with: pass.disk_shared_with.iter().map(|pass| pass.0).collect(),
+        read_afterwards: after.read_afterwards(&everything).map(traffic),
+        cache_bytes: after.cache_bytes(),
+        text: pass.text.clone(),
+    }
+}
+
+/// The answers about a pass hold from its last line on, so they are asked for again after every
+/// line that follows.
+#[test]
+fn every_answer_is_right_at_every_line() {
+    for recording in tt_fixtures::recordings() {
+        let mut session = Session::new(usize::MAX);
+        let (mut asked, mut lines) = (0, 0);
+        for observation in observations(&recording) {
+            session.observe(observation).unwrap();
+            lines += 1;
+            let loaded = session.models();
+            for wanted in &recording.answers {
+                let model = ModelNo(wanted.model);
+                let about =
+                    |pass: &&MadePass| (pass.model, pass.pass) == (wanted.model, wanted.pass);
+                let made = recording
+                    .passes
+                    .iter()
+                    .find(about)
+                    .expect("the answer has a pass");
+                if made.last_line <= lines && loaded.contains(&model) {
+                    let after = session
+                        .after(model, PassNo(wanted.pass))
+                        .expect("a kept pass");
+                    let label = &recording.label;
+                    assert_eq!(
+                        &answer(&after, wanted),
+                        wanted,
+                        "{label}, after line {lines}"
+                    );
+                    asked += 1;
+                }
+            }
+        }
+        assert!(
+            asked >= recording.answers.len(),
+            "{}: only {asked} asked",
+            recording.label
+        );
+    }
+}
+
+#[test]
+fn what_is_known_at_the_end_is_right() {
+    for recording in tt_fixtures::recordings() {
+        let label = &recording.label;
+        let mut session = Session::new(usize::MAX);
+        for observation in observations(&recording) {
+            session.observe(observation).unwrap();
+        }
+        let models: Vec<u32> = session.models().iter().map(|model| model.0).collect();
+        assert_eq!(models, recording.models, "{label}");
+        for wanted in &recording.now {
+            let now = session
+                .now(ModelNo(wanted.model))
+                .expect("the model is loaded");
+            assert_eq!(&answer(&now, wanted), wanted, "{label}, now");
+        }
+        for wanted in &recording.passes {
+            assert_eq!(&pass(&session, wanted), wanted, "{label}");
+        }
+        let states = session.sources().iter().map(|(source, state)| {
+            let state = match state {
+                SourceState::Working => MadeState::Working,
+                SourceState::Off => MadeState::Off,
+                SourceState::Missing(reason) => MadeState::Missing(why(reason)),
+            };
+            (format!("{source:?}").to_lowercase(), state)
+        });
+        assert_eq!(states.collect::<Vec<_>>(), recording.sources, "{label}");
+        let losses = session.losses().iter().filter(|(_, count)| **count > 0);
+        let losses = losses.map(|(source, count)| (format!("{source:?}").to_lowercase(), *count));
+        assert_eq!(losses.collect::<Vec<_>>(), recording.lost, "{label}");
+    }
+}
