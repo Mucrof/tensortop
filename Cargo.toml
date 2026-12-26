@@ -12,8 +12,12 @@ publish = false
 tt-model = { path = "crates/tt-model" }
 tt-probe = { path = "crates/tt-probe" }
 tt-session = { path = "crates/tt-session" }
+tt-target = { path = "crates/tt-target" }
 tt-fixtures = { path = "crates/tt-fixtures" }
+tt-view = { path = "crates/tt-view" }
 
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
 libbpf-cargo = "0.28"
 libbpf-rs = "0.28"
 libc = "0.2"

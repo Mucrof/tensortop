@@ -1649,6 +1649,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensortop"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "signal-hook",
+ "tt-fixtures",
+ "tt-model",
+ "tt-session",
+ "tt-target",
+ "tt-view",
+]
+
+[[package]]
 name = "termina"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

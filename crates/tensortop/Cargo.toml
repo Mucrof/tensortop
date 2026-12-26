@@ -1,0 +1,22 @@
+[package]
+name = "tensortop"
+description = "Shows which tensors a running inference engine uses, and where their bytes are"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tt-model.workspace = true
+tt-session.workspace = true
+tt-target.workspace = true
+tt-view.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+signal-hook.workspace = true
+
+[dev-dependencies]
+tt-fixtures.workspace = true
