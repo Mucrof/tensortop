@@ -12,9 +12,12 @@ const WAIT_NS: u64 = 1_000_000_000;
 
 pub(super) struct Teller {
     pub story: Vec<Event>,
-    /// Nanoseconds since the recording began.
+    /// Nanoseconds since the recording began. While a pass runs that takes no longer than others, this
+    /// is its start.
     pub at: u64,
     pub calls: u64,
+    /// When the last pass ended that has an end.
+    ended: u64,
 }
 
 impl Teller {
@@ -23,11 +26,17 @@ impl Teller {
             story: Vec::new(),
             at: 0,
             calls: 0,
+            ended: 0,
         }
     }
 
+    /// The time of a line. What is told behind the end of a pass did not happen before it.
+    fn now(&self) -> u64 {
+        self.at.max(self.ended)
+    }
+
     pub(super) fn model(&mut self, model: Model) {
-        let at = self.at;
+        let at = self.now();
         self.story.push(Event::Model(Model { at, ..model }));
     }
 
@@ -36,19 +45,19 @@ impl Teller {
     }
 
     pub(super) fn ram(&mut self, ram: Ram) {
-        let at = self.at;
+        let at = self.now();
         self.story.push(Event::Ram(Ram { at, ..ram }));
     }
 
     pub(super) fn gone(&mut self, model: u32) {
-        let at = self.at;
+        let at = self.now();
         self.story.push(Event::ModelGone { model, at });
     }
 
     /// The counters of the target since its start.
     pub(super) fn alive(&mut self, cpu_ns: u64, read_bytes: u64, swap_bytes: u64) {
         self.story.push(Event::Alive {
-            at: self.at,
+            at: self.now(),
             cpu_ns,
             read_bytes,
             swap_bytes,
@@ -75,9 +84,10 @@ impl Teller {
             Event::Begin(begin) if begin.call == call => Some(begin.at),
             _ => None,
         });
+        self.ended = self.at + PASS_NS;
         self.story.push(Event::End(End {
             call,
-            ns: self.at - began.unwrap_or(self.at) + PASS_NS,
+            ns: self.ended - began.unwrap_or(self.at),
             experts,
             rows,
             text: None,
@@ -105,23 +115,23 @@ impl Teller {
 
     /// The state of a source changes.
     pub(super) fn source(&mut self, source: &'static str, state: MadeState) {
-        let at = self.at;
+        let at = self.now();
         self.story.push(Event::Source { source, state, at });
     }
 
     /// Observations of this source are missing.
     pub(super) fn lose(&mut self, source: &'static str, count: u64) {
-        let at = self.at;
+        let at = self.now();
         self.story.push(Event::Lost { source, count, at });
     }
 
     pub(super) fn ended(&mut self) {
-        self.story.push(Event::TargetGone { at: self.at });
+        self.story.push(Event::TargetGone { at: self.now() });
     }
 
     /// A period that ends now.
     pub(super) fn disk(&mut self, disk: Disk) {
-        let at = self.at;
+        let at = self.now();
         self.story.push(Event::Disk(Disk { at, ..disk }));
     }
 

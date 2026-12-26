@@ -268,6 +268,8 @@ pub struct Traffic {
     pub dropped_bytes: u64,
     /// Another program may have caused some of it. Never so when nothing came or went.
     pub uncertain: bool,
+    /// A pass that is asked about still runs, or no line tells of the time in which it ended.
+    pub so_far: bool,
 }
 
 /// Some passes of one model, taken together.

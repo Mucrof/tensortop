@@ -102,6 +102,7 @@ fn moved(read_bytes: u64, used_bytes: u64, dropped_bytes: u64) -> Option<Traffic
         at_least: false,
         dropped_bytes,
         uncertain: false,
+        so_far: false,
     })
 }
 
@@ -141,6 +142,7 @@ const NO_PASSES: PassRun = PassRun {
         at_least: false,
         dropped_bytes: 0,
         uncertain: false,
+        so_far: false,
     }),
 };
 

@@ -62,6 +62,7 @@ fn time_between_passes_belongs_to_none() {
         at_least: false,
         dropped_bytes: 2 * 4096,
         uncertain: true,
+        so_far: false,
     };
     assert_eq!(seven.read_afterwards, Some(between));
     let stack = after("passes", 1, 7, &tensor("blk.0.ffn_down_exps.weight"));
@@ -86,6 +87,7 @@ fn only_what_moved_can_be_uncertain() {
         at_least: false,
         dropped_bytes: 4096,
         uncertain: true,
+        so_far: false,
     };
     assert_eq!(nine(&Part::Everything), Some(uncertain));
     assert_eq!(nine(&tensor("blk.0.ffn_down_exps.weight")), Some(uncertain));
@@ -95,6 +97,12 @@ fn only_what_moved_can_be_uncertain() {
 #[test]
 fn the_last_pass_still_runs() {
     assert_eq!(pass("passes", 1, 10).ended, Ended::Running);
-    let used = after("passes", 1, 10, &Part::Everything).used;
-    assert_eq!(used, Used::Unknown(Why::NotEnded));
+    let ten = after("passes", 1, 10, &Part::Everything);
+    assert_eq!(ten.used, Used::Unknown(Why::NotEnded));
+    // It has read page 13, and page 21 has left RAM.
+    let so_far = Traffic {
+        so_far: true,
+        ..moved_at_least(4096, 0, 4096).unwrap()
+    };
+    assert_eq!(ten.traffic, Some(so_far));
 }

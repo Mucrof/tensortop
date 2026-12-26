@@ -504,6 +504,10 @@ impl Scene {
                     }
                     _ => Amount::Exactly(sum.used_from_disk_bytes),
                 },
+                so_far: self
+                    .done
+                    .last()
+                    .is_some_and(|done| done.pass.end == PassEnd::Running),
                 ..sum.disk
             }),
             last_use: sum.last_use.map(PassNo),

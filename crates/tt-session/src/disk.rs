@@ -10,7 +10,7 @@ use crate::periods::{PassOf, Period};
 use crate::places::{Asked, OfTensor, all_ones, seen_bytes, seen_parts};
 use crate::ram::Listed;
 use crate::used::{row_bytes, rows_of};
-use crate::{Amount, FromDisk, Home, Time};
+use crate::{Amount, FromDisk, Home, PassEnd, Time};
 
 /// The bytes of the rows that a pass looked up and that no byte from the disk was counted for yet.
 /// A long pass can read in several periods, but it looked up each of its rows once.
@@ -37,14 +37,34 @@ impl Loaded {
             let own = self.periods.between(first, last)?;
             Some(own.filter(move |(_, period)| period.passes.contains(&pass)))
         };
-        if let [pass] = run {
-            return self.moved(own(*pass)?.map(|(_, period)| period), asked);
-        }
-        let mut periods: BTreeMap<u64, &Period> = BTreeMap::new();
-        for pass in run {
-            periods.extend(own(*pass)?);
-        }
-        self.moved(periods.into_values(), asked)
+        let moved = if let [pass] = run {
+            self.moved(own(*pass)?.map(|(_, period)| period), asked)
+        } else {
+            let mut periods: BTreeMap<u64, &Period> = BTreeMap::new();
+            for pass in run {
+                periods.extend(own(*pass)?);
+            }
+            self.moved(periods.into_values(), asked)
+        };
+        let mut passes = run.iter().filter_map(|no| self.passes()?.get(*no));
+        Some(FromDisk {
+            so_far: passes.any(|pass| self.is_told_so_far(pass)),
+            ..moved?
+        })
+    }
+
+    /// Whether another period of a pass can come: it runs, or no period of it reaches up to its
+    /// end.
+    fn is_told_so_far(&self, pass: &Record) -> bool {
+        let ended = match pass.pass.end {
+            PassEnd::Running => return true,
+            // The last period of such a pass can end a little before the next one begins, and
+            // nobody knows when the pass itself has ended.
+            PassEnd::BrokenOff => return false,
+            PassEnd::Took { ns } => pass.pass.began.0.saturating_add(ns),
+        };
+        let last = pass.periods.and_then(|(_, last)| self.periods.get(last));
+        last.is_none_or(|last| last.at.0 < ended)
     }
 
     /// What was read between a pass and the next one, or before the first one.

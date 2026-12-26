@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, anyhow};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 use signal_hook::iterator::Signals;
-use tt_session::Observation;
 use tt_session::recording::Writer;
+use tt_session::{CallNo, Observation};
 use tt_target::Stop;
 use tt_view::terminal::End;
 
@@ -86,7 +86,8 @@ pub fn record(out: &Path, wanted: &Wanted, most_passes: Option<u64>) -> anyhow::
         }
     });
 
-    let (mut passes, mut failed) = (0, None);
+    let mut passes = Passes::until(most_passes);
+    let mut failed = None;
     let end = engine.follow(&stop, |observation| {
         if let Observation::Start(_) = observation {
             say::say(&format!(
@@ -94,27 +95,16 @@ pub fn record(out: &Path, wanted: &Wanted, most_passes: Option<u64>) -> anyhow::
                  the file is as private as the conversation."
             ));
         }
-        // The engine has gone on while the last pass was on its way here. What is told now of the
-        // passes before it still counts.
-        let enough = most_passes.is_some_and(|most| passes >= most);
-        let of_the_whole = matches!(
-            observation,
-            Observation::Lost { .. }
-                | Observation::SourceChanged { .. }
-                | Observation::TargetGone { .. }
-        );
-        if enough && !of_the_whole {
+        if !passes.want(&observation) {
             return;
         }
         if failed.is_none() && let Err(why) = recording.take(&observation) {
             failed = Some(why);
             stop.now();
         }
-        if let Observation::PassEnded(_) = observation {
-            passes += 1;
-            if Some(passes) == most_passes {
-                stop.now();
-            }
+        passes.took(&observation);
+        if passes.are_enough() {
+            stop.now();
         }
     });
     handle.close();
@@ -125,6 +115,125 @@ pub fn record(out: &Path, wanted: &Wanted, most_passes: Option<u64>) -> anyhow::
         return Err(why).with_context(|| format!("{} cannot be written", say::name(out)));
     }
     finished?;
-    say::say(&format!("{} holds {passes} passes.", say::name(out)));
+    let ended = passes.ended;
+    say::say(&format!("{} holds {ended} passes.", say::name(out)));
     Ok(End::Quit)
+}
+
+/// Decides what belongs into a recording that ends after so many passes.
+struct Passes {
+    /// None when it goes on until somebody stops it.
+    most: Option<u64>,
+    ended: u64,
+    /// The last one whose start is in the recording.
+    begun: Option<CallNo>,
+    /// The one that has ended last. What it read at its end is told after the end itself, and then
+    /// this is None.
+    last: Option<CallNo>,
+}
+
+impl Passes {
+    fn until(most: Option<u64>) -> Passes {
+        Passes {
+            most,
+            ended: 0,
+            begun: None,
+            last: None,
+        }
+    }
+
+    fn are_enough(&self) -> bool {
+        self.most.is_some_and(|most| self.ended >= most)
+    }
+
+    /// The engine has gone on while the end of the last pass was on its way here.
+    fn want(&self, observation: &Observation) -> bool {
+        if !self.are_enough() {
+            return true;
+        }
+        match observation {
+            Observation::Lost { .. }
+            | Observation::SourceChanged { .. }
+            | Observation::TargetGone { .. } => true,
+            // Nobody could read a line that names a pass without a start.
+            Observation::Disk(period) => {
+                self.last.is_some_and(|last| period.calls.contains(&last))
+                    && period.calls.iter().all(|call| Some(*call) <= self.begun)
+            }
+            // They say which pages that line lists, and which ones it only counts.
+            Observation::List(_) | Observation::InRam(_) => self.last.is_some(),
+            _ => false,
+        }
+    }
+
+    fn took(&mut self, observation: &Observation) {
+        match observation {
+            Observation::PassBegan(pass) => self.begun = self.begun.max(Some(pass.call)),
+            Observation::PassEnded(pass) => {
+                self.ended += 1;
+                self.last = Some(pass.call);
+            }
+            Observation::Disk(_) if self.are_enough() => self.last = None,
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tt_session::recording::from_line;
+
+    use super::*;
+
+    #[test]
+    fn what_the_last_pass_read_at_its_end_is_in_the_recording() {
+        let mut passes = Passes::until(Some(2));
+        let list = r#"{"list":7,"model":1,"scheduler":1,"reads":[],"experts":[],"matched":0}"#;
+        let ram = r#"{"ram":1,"at":9,"pages":[],"copies":[],"tables":[]}"#;
+        let begin = |call| format!(r#"{{"begin":{call},"at":9,"list":7,"tokens":1,"outputs":1}}"#);
+        let end = |call| format!(r#"{{"pass":{call},"ns":9,"experts":[],"rows":[]}}"#);
+        let read = |calls| {
+            format!(r#"{{"disk":{calls},"at":9,"model":1,"read":[],"gone":[],"tables":[]}}"#)
+        };
+        for (line, wanted) in [
+            (list.to_owned(), true),
+            (begin(1), true),
+            (end(1), true),
+            (begin(2), true),
+            (read("[1]"), true),
+            // A long pass is told in several parts.
+            (read("[2]"), true),
+            (end(2), true),
+            // The third one does not belong here, and neither does a period that it shares.
+            (list.to_owned(), true),
+            (begin(3), false),
+            (ram.to_owned(), true),
+            (read("[2,3]"), false),
+            (read("[2]"), true),
+            (ram.to_owned(), false),
+            (read("[3]"), false),
+            (read("[]"), false),
+            (end(3), false),
+            (r#"{"lost":"disk","count":3,"at":9}"#.to_owned(), true),
+            (r#"{"ended":9}"#.to_owned(), true),
+        ] {
+            let told = from_line(&line).unwrap().unwrap();
+            assert_eq!(passes.want(&told), wanted, "{line}");
+            if wanted {
+                passes.took(&told);
+            }
+        }
+        assert_eq!(passes.ended, 2);
+    }
+
+    #[test]
+    fn without_a_limit_everything_is_recorded() {
+        let mut passes = Passes::until(None);
+        let end = from_line(r#"{"pass":1,"ns":9,"experts":[],"rows":[]}"#);
+        let end = end.unwrap().unwrap();
+        for _ in 0..3 {
+            assert!(passes.want(&end) && !passes.are_enough());
+            passes.took(&end);
+        }
+    }
 }

@@ -81,6 +81,11 @@ impl Periods {
         self.forgotten + count(self.all.len()) - 1
     }
 
+    pub(crate) fn get(&self, no: u64) -> Option<&Period> {
+        let place = usize::try_from(no.checked_sub(self.forgotten)?).ok()?;
+        self.all.get(place).map(|period| &**period)
+    }
+
     /// The periods from one number to another. None when some of them are forgotten.
     pub(crate) fn between(
         &self,

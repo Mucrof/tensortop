@@ -1113,7 +1113,9 @@ impl Slow {
             used,
             disk: moment.pass.and_then(|pass| {
                 let periods: Vec<&DiskPeriod> = self.periods_of(pass).iter().map(|p| p.1).collect();
-                self.disk_in(moment.model, &periods, &asked)
+                let disk = self.disk_in(moment.model, &periods, &asked)?;
+                let so_far = self.is_told_so_far(pass);
+                Some(FromDisk { so_far, ..disk })
             }),
             last_use,
         }
@@ -1208,7 +1210,22 @@ impl Slow {
             periods.extend(of);
         }
         let periods: Vec<&DiskPeriod> = periods.into_values().collect();
-        self.disk_in(moment.model, &periods, &self.asked(model, pieces))
+        let disk = self.disk_in(moment.model, &periods, &self.asked(model, pieces))?;
+        let so_far = run.iter().any(|place| self.is_told_so_far(*place));
+        Some(FromDisk { so_far, ..disk })
+    }
+
+    /// Whether another period of a pass can come: it runs, or no period reaches up to its end.
+    fn is_told_so_far(&self, place: usize) -> bool {
+        let begin = &self.begins[place].1;
+        let Some((_, end)) = self.ends.get(&begin.call) else {
+            let list = self.list_of(begin);
+            let is_last = self.stream((list.model, list.scheduler)).last() == Some(&place);
+            return is_last && !self.is_quiet(begin);
+        };
+        let ended = begin.at.0.saturating_add(end.took_ns);
+        let periods = self.periods_of(place);
+        periods.iter().all(|(_, period)| period.at.0 < ended)
     }
 
     pub fn working_set(&self, moment: Moment, run: &[usize], pieces: &[Piece]) -> WorkingSet {

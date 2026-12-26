@@ -327,15 +327,17 @@ fn work(pass: &Pass) -> Vec<String> {
 /// `100 MiB, 90 MiB of it used`, `210 MiB in passes 121 and 122, all of it used`, in full and in
 /// short.
 fn from_disk(pass: &Pass, disk: Option<FromDisk>) -> [String; 2] {
-    let running = pass.end == PassEnd::Running;
     let Some(disk) = disk else {
-        let yet = if running { " yet" } else { "" };
+        let yet = match pass.end {
+            PassEnd::Running => " yet",
+            PassEnd::Took { .. } | PassEnd::BrokenOff => "",
+        };
         return [(); 2].map(|()| format!("not known{yet}"));
     };
     let read = disk.read_bytes;
-    let so_far = if running { " so far" } else { "" };
+    let so_far = if disk.so_far { " so far" } else { "" };
     let text = format!("{}{so_far}{}", bytes(read), shared(pass));
-    if read == 0 || running {
+    if read == 0 || disk.so_far {
         return [text.clone(), text];
     }
     let of_it = |least: &str, used| format!("{least}{} of it used", bytes(used));
@@ -461,8 +463,15 @@ mod tests {
                 "9 MiB, used: not known"
             ]
         );
+        let so_far = FromDisk {
+            read_bytes: 9 * MIB,
+            so_far: true,
+            ..FromDisk::default()
+        };
+        // It has ended, and what it read last is not told yet.
+        assert_eq!(from_disk(&ended, Some(so_far)), same("9 MiB so far"));
         let running = pass(PassEnd::Running);
-        assert_eq!(said(&running, 9, Amount::AtLeast(0)), same("9 MiB so far"));
+        assert_eq!(from_disk(&running, Some(so_far)), same("9 MiB so far"));
         assert_eq!(from_disk(&running, None), same("not known yet"));
         assert_eq!(from_disk(&ended, None), same("not known"));
     }

@@ -131,7 +131,8 @@ fn latest(session: &Session, model: ModelNo) -> Option<&Pass> {
     };
     let told = |pass: &Pass| {
         let after = session.after(model, pass.no);
-        after.is_some_and(|after| after.disk(&everything(after.model())).is_some())
+        let disk = after.and_then(|after| after.disk(&everything(after.model())));
+        disk.is_some_and(|disk| !disk.so_far)
     };
     match passes.next() {
         Some(before) if !told(ended) && told(before) => Some(before),
@@ -246,4 +247,66 @@ fn passes(session: &Session, model: ModelNo, shown: PassNo, around: Around) -> V
 /// All tensors of a model.
 pub fn everything(model: &Model) -> Vec<Piece> {
     model.tensors().map(|(no, _)| Piece::Tensor(no)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use tt_session::recording::from_line;
+
+    use super::*;
+
+    /// The second pass takes two seconds. What it read in the first of them is told while it runs,
+    /// and the rest only when the third one has begun.
+    #[test]
+    fn the_latest_pass_is_shown_as_soon_as_all_that_it_read_is_told() {
+        let mut session = Session::new(usize::MAX);
+        for (line, shown) in [
+            (
+                r#"{"tensortop":1,"version":"0.1.0","page":4096,"sources":{"tensors":"working","ram":"working","disk":"working"}}"#,
+                None,
+            ),
+            (
+                r#"{"model":1,"at":0,"name":"Tiny","architecture":"llama","experts_used":[],"value_experts_used":[],"files":[["tiny.gguf",73728]],"tensors":[["output_norm.weight",0,[1024],0,0,4096]]}"#,
+                None,
+            ),
+            (
+                r#"{"list":7,"model":1,"scheduler":1,"reads":[[0,"whole","file"]],"experts":[],"matched":1}"#,
+                None,
+            ),
+            (
+                r#"{"begin":1,"at":1000,"list":7,"tokens":1,"outputs":1}"#,
+                Some(1),
+            ),
+            (r#"{"pass":1,"ns":1000,"experts":[],"rows":[]}"#, Some(1)),
+            (
+                r#"{"begin":2,"at":3000,"list":7,"tokens":1,"outputs":1}"#,
+                Some(1),
+            ),
+            (
+                r#"{"disk":[1],"at":2900,"model":1,"read":[],"gone":[],"tables":[]}"#,
+                Some(1),
+            ),
+            (
+                r#"{"disk":[2],"at":1000003000,"model":1,"read":[],"gone":[[0,0,1,0]],"tables":[]}"#,
+                Some(1),
+            ),
+            (
+                r#"{"pass":2,"ns":2000000000,"experts":[],"rows":[]}"#,
+                Some(1),
+            ),
+            (
+                r#"{"begin":3,"at":2000005000,"list":7,"tokens":1,"outputs":1}"#,
+                Some(1),
+            ),
+            (
+                r#"{"disk":[2],"at":2000004900,"model":1,"read":[[0,0,1,0]],"gone":[],"tables":[]}"#,
+                Some(2),
+            ),
+        ] {
+            let told = from_line(line).unwrap().unwrap();
+            session.observe(told).unwrap();
+            let latest = latest(&session, ModelNo(1)).map(|pass| pass.no.0);
+            assert_eq!(latest, shown, "after {line}");
+        }
+    }
 }

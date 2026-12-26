@@ -138,6 +138,11 @@ pub struct FromDisk {
     pub dropped_bytes: u64,
     /// Another program may have caused some of it.
     pub uncertain: bool,
+    /// The numbers can still grow: a pass runs, or its last period is not told yet. A pass that
+    /// takes long reads in several periods, and the last one is told after the end of the pass. Of
+    /// a pass whose end nobody saw this is not known, and of the time between two passes it is never
+    /// said.
+    pub so_far: bool,
 }
 
 /// Everything about some pieces of the model, taken together, as it was after one pass.
@@ -152,8 +157,8 @@ pub struct Facts {
     pub beside_copy_bytes: u64,
     /// Whether this pass used any of the pieces. No when there was no pass yet.
     pub used: Use,
-    /// What this pass read from the disk, in all of its periods together. None when that is not
-    /// known, as when no period of the pass was reported.
+    /// What this pass read from the disk, in all of its periods together that were reported. None
+    /// when there was none, because then nobody knows it.
     pub disk: Option<FromDisk>,
     /// The latest pass, up to this one, that is known to have used any of the pieces. Passes that
     /// are not kept any more do not count.

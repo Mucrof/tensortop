@@ -233,11 +233,30 @@ impl<'a> Past<'a> {
         if !calls.iter().all(has_period) {
             return None;
         }
+        let so_far = passes
+            .iter()
+            .any(|pass| self.is_told_so_far(pass, &periods));
         let theirs: Vec<&Disk> = periods
             .into_iter()
             .filter(|period| calls.iter().any(|call| period.calls.contains(call)))
             .collect();
-        disk::traffic(self.told, question, &theirs)
+        let traffic = disk::traffic(self.told, question, &theirs)?;
+        Some(crate::Traffic { so_far, ..traffic })
+    }
+
+    /// Whether a pass can have read more than its periods say.
+    fn is_told_so_far(&self, pass: &Seen, periods: &[&Disk]) -> bool {
+        let Some(end) = pass.end else {
+            // When another one has begun behind it, it does not run any more.
+            let passes = passes::of(self.told, self.model);
+            return passes
+                .last()
+                .is_some_and(|last| last.begin.call == pass.begin.call);
+        };
+        let of_this = periods
+            .iter()
+            .filter(|period| period.calls.contains(&pass.begin.call));
+        of_this.map(|period| period.at).max() < Some(pass.begin.at + end.ns)
     }
 }
 

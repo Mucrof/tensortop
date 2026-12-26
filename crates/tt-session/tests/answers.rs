@@ -82,6 +82,7 @@ fn traffic(disk: FromDisk) -> Traffic {
         at_least: matches!(disk.used, Amount::AtLeast(_)),
         dropped_bytes: disk.dropped_bytes,
         uncertain: disk.uncertain,
+        so_far: disk.so_far,
     }
 }
 
