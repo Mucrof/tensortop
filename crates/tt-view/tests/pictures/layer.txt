@@ -18,7 +18,7 @@
 
  passes that used it:  ▁ 1  ▂ 2  ▃ 4  ▄ 8  ▅ 16  ▆ 32  █ all 64  blank: none
  █ in RAM, from the file  █ not in RAM
- ↑↓ tensor 10 of 12  esc back  space pause  ←→ pass  s sources  ? help  q quit
+ ↑↓ tensor 10 of 12  enter open  esc back  space pause  ←→ pass  ? help  q quit
 --------------------------------------------------------------------------------
  aaaa aa aaaaaa   aaaa .... ... .. .  aaaa .... ... .. .      aaa aaaaa ... ...
  bbbbb b             aaaa        aaaa    aa aaa     aaaaaa  aaaa aaaa  aaaa aaaa
@@ -40,7 +40,7 @@ bbbbbbbbbbbbbb       ....      .. ...    .. ...   .. .. ..    ... ...  cccc
 
  aaaaaa aaaa aaaa aaa  . a  . a  . a  . a  . aa  . aa  . aaa aa  aaaaaa aaaa
  c aa aaaa aaaa aaa aaaa  d aaa aa aaa
- bb aaaaaa aa aa aa  bbb aaaa  bbbbb aaaaa  bb aaaa  b aaaaaaa  b aaaa  b aaaa
+ bb aaaaaa aa aa aa  bbbbb aaaa  bbb aaaa  bbbbb aaaaa  bb aaaa  b aaaa  b aaaa
 --------------------------------------------------------------------------------
 a: faint
 b: bold

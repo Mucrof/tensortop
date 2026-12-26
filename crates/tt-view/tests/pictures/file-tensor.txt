@@ -1,0 +1,24 @@
+ tensortop   OLMoE-1B-7B Q4_K_M   3.92 GiB               computed, not measured
+
+ blk.0.attn_q.weight                                                    layer 0
+ stored as   Q4_K, 2048 x 2048 numbers, 2.3 MiB
+ in the file from byte 60,055,552 on
+ before it   blk.0.attn_norm.weight
+ behind it   blk.0.attn_k.weight
+
+
+
+--------------------------------------------------------------------------------
+ aaaaaaaaa   bbbbbbbbbbb bbbbbb   .... ...               ......... ... ........
+
+ bbbbbbbbbbbbbbbbbbb                                                    aaaaa a
+ aaaaaa aa   ..... .... . .... ........ ... ...
+ aa aaa aaaa .... .... .......... ..
+ aaaaaa aa   ......................
+ aaaaaa aa   ...................
+
+
+
+--------------------------------------------------------------------------------
+a: faint
+b: bold

@@ -114,7 +114,7 @@ impl Screen {
     pub fn picture(&mut self, session: &Session, width: u16, height: u16) -> Buffer {
         let around = match self.look.page {
             Page::Passes => passes::around(height),
-            Page::Map | Page::Layer | Page::Sources | Page::Help => Around::for_bars(width),
+            _ => Around::for_bars(width),
         };
         let moment = Moment::of(
             session,

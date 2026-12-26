@@ -543,8 +543,36 @@ impl Scene {
                     _ => self.add_whole(sum, no, bytes),
                 }
             }
-            Piece::Slice { .. } | Piece::Bytes { .. } => unreachable!("no cell is made of these"),
+            Piece::Bytes {
+                tensor: no,
+                start,
+                end,
+            } => {
+                let tensor = self.model.tensor(no).unwrap();
+                match tensor.reading {
+                    Reading::ByExpert { .. } => self.add_bytes(sum, no, (start, end)),
+                    Reading::ByRow { .. } => sum.homes.file.unknown_bytes += end - start,
+                    _ => self.add_whole(sum, no, end - start),
+                }
+            }
+            Piece::Slice { .. } => unreachable!("nothing asks for these"),
         }
+    }
+
+    /// Bytes of one expert. Its first parts are those that are in RAM.
+    fn add_bytes(&self, sum: &mut Sum, no: TensorNo, (start, end): (u64, u64)) {
+        if self.home(no) != Home::File {
+            return sum.elsewhere(self.home(no), end - start);
+        }
+        let bytes = self.slice_bytes(no);
+        let (number, first) = (start / bytes, start / bytes * bytes);
+        assert!(end <= first + bytes, "these are bytes of two experts");
+        let set = self.model.tensor(no).unwrap().expert_set.unwrap();
+        let experts = &self.experts[usize::try_from(set.0).unwrap()];
+        let expert = &experts[usize::try_from(number).unwrap()];
+        let in_ram = (first + bytes / PARTS * expert.parts_in_ram).clamp(start, end) - start;
+        sum.homes.file.in_ram_bytes += in_ram;
+        sum.homes.file.not_in_ram_bytes += end - start - in_ram;
     }
 
     fn add_stack(&self, sum: &mut Sum, no: TensorNo, tensor: &Tensor, experts: u32) {

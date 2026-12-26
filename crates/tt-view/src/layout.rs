@@ -466,8 +466,7 @@ fn end_lines(model: &Model, columns: &Columns, width: u16) -> Vec<Line> {
 fn row_cells(tensor: TensorNo, rows: u64, columns: &Columns, width: u16) -> Vec<Cell> {
     let room = width.saturating_sub(columns.rows).clamp(1, ROWS_MOST);
     let cells = rows.min(u64::from(room)).max(1);
-    // The same as `rows * cell / cells`, but a hostile number of rows does not overflow.
-    let first = |cell: u64| rows / cells * cell + rows % cells * cell / cells;
+    let first = |cell: u64| border(rows, cells, cell);
     (0..cells)
         .zip(columns.rows..)
         .map(|(cell, column)| Cell {
@@ -480,6 +479,12 @@ fn row_cells(tensor: TensorNo, rows: u64, columns: &Columns, width: u16) -> Vec<
             }],
         })
         .collect()
+}
+
+/// Where a part of a whole begins that is shared out to so many parts, each as large as another or
+/// larger by one. The same as `whole * part / parts`, but a hostile number does not overflow.
+pub(crate) fn border(whole: u64, parts: u64, part: u64) -> u64 {
+    whole / parts * part + whole % parts * part / parts
 }
 
 /// Cells in the making, in the order of their first piece.

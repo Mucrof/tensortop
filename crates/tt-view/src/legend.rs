@@ -36,10 +36,28 @@ pub(crate) fn lines(
     };
     let second = match colours {
         Colours::None => places_by_letter(letters),
-        Colours::Full | Colours::Of256 | Colours::Of16 => places(seen, look, colours, width),
+        Colours::Full | Colours::Of256 | Colours::Of16 => {
+            places(&seen.places(), look.window, colours, width)
+        }
     };
     let lines = [first, second].into_iter();
     lines.filter(|line| line.width() > 0).collect()
+}
+
+/// The lines for the pages of one tensor. Its place stands in words above them, so without colours
+/// there is nothing more to say about it.
+pub(crate) fn of_pages(
+    shown: &BTreeSet<Sign>,
+    in_places: &BTreeSet<Place>,
+    colours: Colours,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let mut lines = vec![signs(shown, width)];
+    if colours != Colours::None {
+        lines.push(places(in_places, false, colours, width));
+    }
+    lines.retain(|line| line.width() > 0);
+    lines
 }
 
 /// What the legend leaves out first when it is too long: what a reader can guess, then what is
@@ -157,13 +175,12 @@ fn brightness(seen: &Seen, window: bool, colours: Colours) -> Line<'static> {
 }
 
 /// `█ in RAM, from the file  █ from the disk in this pass  █ not in RAM`
-fn places(seen: &Seen, look: &Look, colours: Colours, width: u16) -> Line<'static> {
-    let places = seen.places();
+fn places(places: &BTreeSet<Place>, window: bool, colours: Colours, width: u16) -> Line<'static> {
     let entries = PAINTS.iter().filter(|paint| places.contains(&paint.place));
     let entries = entries.map(|paint| Entry {
         mark: match paint.place {
             // On the map of a pass, only small signs have this colour, and never the bright one.
-            Place::NotInRam if !look.window => block(paint.place, Light::Normal, colours),
+            Place::NotInRam if !window => block(paint.place, Light::Normal, colours),
             _ => block(paint.place, Light::Bright, colours),
         },
         words: paint.words,

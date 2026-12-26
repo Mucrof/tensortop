@@ -75,6 +75,11 @@ fn layer(look: &mut Look) {
     look.tensor = 9;
 }
 
+fn tensor(look: &mut Look) {
+    layer(look);
+    look.page = Page::Tensor;
+}
+
 fn end(look: &mut Look) {
     layer(look);
     look.chosen = Some(usize::MAX);
@@ -179,6 +184,21 @@ const DRAWINGS: &[Drawing] = &[
         "layer-of-many-tensors",
         "A layer of gpt-oss-120b, whose list is longer than the window.",
         Of::Running(scenes::experts_on_the_cpu, layer),
+    ),
+    small(
+        "tensor",
+        "The key enter once more: which pages of the chosen tensor are in RAM, expert by expert.",
+        Of::Running(scenes::low_memory, tensor),
+    ),
+    small(
+        "tensor-with-128-experts",
+        "Too many experts for so small a window: every cell stands for one of them.",
+        Of::Running(scenes::experts_on_the_cpu, tensor),
+    ),
+    small(
+        "tensor-without-experts",
+        "A copy that the engine has made of a matrix.",
+        Of::Running(scenes::dense, tensor),
     ),
     small(
         "outside-the-layers",
@@ -287,6 +307,11 @@ const DRAWINGS: &[Drawing] = &[
             models::olmoe,
             &[Key::Down, Key::Down, Key::Enter, Key::Down],
         ),
+    ),
+    small(
+        "tensor-of-a-file",
+        "One of these tensors, and what stands before and behind it.",
+        Of::File(models::olmoe, &[Key::Enter, Key::Down, Key::Enter]),
     ),
     small(
         "file-without-experts",

@@ -14,7 +14,7 @@ use crate::map::{Map, table_name};
 use crate::paper::{FAINT, PLAIN, Paper, Part, STRONG, cut, wrap};
 use crate::state::name;
 use crate::words::{self, bytes, list};
-use crate::{help, layer};
+use crate::{help, layer, tensor};
 
 /// The column of the texts above the map, behind their names.
 const TEXT: u16 = 13;
@@ -28,6 +28,7 @@ pub(crate) fn picture(model: &Model, look: &mut Look, width: u16, height: u16) -
         match look.page {
             Page::Map | Page::Passes | Page::Sources => map_page(&mut paper, model, look),
             Page::Layer => layer::of_a_file(&mut paper, model, look),
+            Page::Tensor => tensor::of_a_file(&mut paper, model, look),
             Page::Help => help::of_a_file(&mut paper, model),
         }
     }

@@ -47,6 +47,7 @@ fn looks() -> Vec<(Look, Colours)> {
     let pages = [
         Page::Map,
         Page::Layer,
+        Page::Tensor,
         Page::Passes,
         Page::Sources,
         Page::Help,
@@ -104,7 +105,7 @@ fn a_window_of_any_size_has_a_picture_or_says_that_it_is_too_small() {
                 assert_eq!((drawn.area.width, drawn.area.height), (width, height));
                 check(&what, &rows(&drawn), (width, height));
             }
-            for key in [Key::Enter, Key::Escape] {
+            for key in [Key::Enter, Key::Enter, Key::Escape, Key::Escape] {
                 check(
                     &what,
                     &rows(&file.picture(&scene.model, width, height)),

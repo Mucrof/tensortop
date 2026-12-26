@@ -6,6 +6,7 @@
 
 use ratatui::buffer::Buffer;
 use tt_fixtures::{InMemory, MadeRecording, Part, Used, recordings};
+use tt_model::Reading;
 use tt_session::recording::Reader;
 use tt_session::{Observation, PassNo, Session};
 use tt_view::{Colours, Key, Origin, Screen, Wish};
@@ -60,7 +61,9 @@ fn every_moment_of_a_recording_can_be_drawn() {
     for made in recordings() {
         let mut session = empty();
         let letters = ['w', 'h', 'p', 's'].map(|letter| vec![Key::Character(letter)]);
-        let mut keys = vec![vec![], vec![Key::Down, Key::Down, Key::Enter, Key::Down]];
+        let into_a_layer = vec![Key::Down, Key::Down, Key::Enter, Key::Down];
+        let into_a_tensor = [Key::Enter, Key::Down, Key::Down, Key::Down, Key::Enter];
+        let mut keys = vec![vec![], into_a_layer, into_a_tensor.to_vec()];
         keys.extend(letters);
         let screens = keys.iter().map(|keys| {
             let mut screen = live();
@@ -321,6 +324,98 @@ fn the_page_of_a_layer_says_of_every_tensor_what_is_known_from_the_recording() {
         }
     }
     assert!(compared > 50, "only {compared} tensors were compared");
+}
+
+const ROWS_NOT_TOLD: &str = "Which of its rows are in RAM is not told";
+
+/// In a wide window every page of these small tensors has a cell, and the cells of an expert stand
+/// between two lines. So the bytes in RAM can be added up from the picture.
+#[test]
+fn the_strip_of_a_tensor_shows_what_is_known_from_the_recording() {
+    let (mut compared, mut partly_in_ram) = (0, 0);
+    for made in recordings() {
+        let session = played(&made);
+        let page = session.start().unwrap().page.bytes();
+        for answer in &made.answers {
+            let Part::Tensor(name) = &answer.part else {
+                continue;
+            };
+            if Some(&answer.model) != made.models.first() || answer.pass == 0 {
+                continue;
+            }
+            let mut screen = live();
+            screen.stay_at(PassNo(answer.pass));
+            open_layer(&mut screen, &session, name);
+            let model = session.now(session.models()[0]).unwrap().model();
+            let no = model.find(name).unwrap();
+            let tensor = model.tensor(no).unwrap();
+            let of_layer = model
+                .tensors()
+                .filter(|(_, other)| other.layer == tensor.layer);
+            let before = of_layer.take_while(|(other, _)| *other != no);
+            for _ in 0..before.count() {
+                screen.press(Key::Down, &session);
+            }
+            screen.press(Key::Enter, &session);
+            let rows = rows(&screen.picture(&session, 400, 80));
+            let what = format!("{}, pass {}, {name}: {rows:#?}", made.label, answer.pass);
+            assert!(
+                rows.iter().any(|row| row.starts_with(&format!(" {name} "))),
+                "{what}"
+            );
+            let strip: Vec<&String> = rows.iter().filter(|row| row.ends_with('|')).collect();
+            if matches!(tensor.reading, Reading::ByRow { .. }) {
+                assert!(strip.is_empty(), "{what}");
+                assert!(rows.iter().any(|row| row.contains(ROWS_NOT_TOLD)), "{what}");
+                continue;
+            }
+            if !rows.iter().any(|row| row.contains(" for one page of ")) {
+                continue;
+            }
+            // Without the numbers before the first line and the empty text behind the last one.
+            let experts = strip.iter().flat_map(|row| {
+                let experts = row.trim_end_matches('|').split('|');
+                experts.skip(1).collect::<Vec<_>>()
+            });
+            let experts: Vec<&str> = experts.collect();
+            let expert_bytes = answer.size_bytes / u64::try_from(experts.len()).unwrap();
+            let mut seen = [0; 4];
+            let mut start = tensor.range.start;
+            for expert in experts {
+                let end = start + expert_bytes;
+                let pages = start / page..end.div_ceil(page);
+                assert_eq!(expert.chars().count(), pages.clone().count(), "{what}");
+                for (page_no, sign) in pages.zip(expert.chars()) {
+                    let bytes = end.min((page_no + 1) * page) - start.max(page_no * page);
+                    let place = ['·', ' ', '-', '_'].iter().position(|known| *known == sign);
+                    seen[place.unwrap()] += bytes;
+                }
+                start = end;
+            }
+            let sum = |of: fn(&InMemory) -> u64| answer.homes.iter().map(of).sum::<u64>();
+            let [in_ram, not_in_ram, partly, unknown] = seen;
+            assert!(in_ram <= sum(|at| at.in_ram_bytes), "{what}");
+            assert!(not_in_ram <= sum(|at| at.not_in_ram_bytes), "{what}");
+            // A picture that shows less than the sum above it has to say why.
+            let says = |words: &str| rows.iter().any(|row| row.contains(words));
+            let table = matches!(tensor.reading, Reading::ByRowAndWhole { .. });
+            let hidden = unknown > 0 && sum(|at| at.unknown_bytes) == 0;
+            assert_eq!(says(ROWS_NOT_TOLD), hidden && table, "{what}");
+            assert_eq!(says("Only the sum is known"), hidden && !table, "{what}");
+            assert!(!hidden || table || answer.last_use.is_none(), "{what}");
+            if partly == 0 && unknown == 0 {
+                assert_eq!(in_ram, sum(|at| at.in_ram_bytes), "{what}");
+                assert_eq!(not_in_ram, sum(|at| at.not_in_ram_bytes), "{what}");
+                partly_in_ram += u32::from(in_ram > 0 && not_in_ram > 0);
+            }
+            compared += 1;
+        }
+    }
+    let enough = compared > 50 && partly_in_ram > 5;
+    assert!(
+        enough,
+        "{compared} compared, {partly_in_ram} of them partly in RAM"
+    );
 }
 
 /// Another page is a look aside.

@@ -6,7 +6,7 @@ use std::cmp::Reverse;
 use ratatui::text::{Line, Span};
 
 use crate::layout::{About, Layout};
-use crate::live::Look;
+use crate::live::{Look, Page};
 use crate::paper::{FAINT, PLAIN, Paper, Part, STRONG, in_window, wrap};
 
 /// A key that does something now, and what it does.
@@ -54,18 +54,20 @@ pub(crate) fn layers(layout: &Layout, look: &Look) -> Vec<Hint> {
 /// The keys that go through the tensors of a layer.
 pub(crate) fn tensors(look: &Look, tensors: usize) -> Vec<Hint> {
     let place = tensors.min(look.tensor + 1);
-    vec![
-        Hint {
-            key: "↑↓",
-            short: Cow::Owned(format!("tensor {place} of {tensors}")),
-            rank: 1,
-        },
-        Hint {
-            key: "esc",
-            short: Cow::Borrowed("back"),
-            rank: 0,
-        },
-    ]
+    let mut hints = vec![Hint {
+        key: "↑↓",
+        short: Cow::Owned(format!("tensor {place} of {tensors}")),
+        rank: 1,
+    }];
+    if look.page == Page::Layer {
+        hints.push(open());
+    }
+    hints.push(Hint {
+        key: "esc",
+        short: Cow::Borrowed("back"),
+        rank: 0,
+    });
+    hints
 }
 
 /// Goes into what is chosen.

@@ -1,0 +1,48 @@
+ last 64 passes   used 2.51 GiB 64 %  held 2.60 GiB 66 %      K/V cache 123 MiB
+ blk.2.ffn_gate_exps.weight                                             layer 2
+ stored as   Q4_K, 2048 x 1024 x 64 numbers, 72 MiB
+ in the file from byte 614,383,616 on
+ read from   72 MiB file
+ in RAM      40 MiB 55 %
+ used        9.0 MiB 13 % in this pass, and by 64 of the last 64 passes
+ from disk   1.3 MiB in this pass
+
+  0 |·····|·····|     |     |·····|·····|·····|·····|·····|     |     |·····|
+ 12 |     |     |     |·····|-    |·····|·····|     |     |     |·····|     |
+ 24 |·····|·····|     |     |     |     |·····|·····|·····|     |     |·····|
+ 36 |-    |     |·····|     |     |·····|·····|·····|·····|·····|     |     |
+ 48 |·····|     |·····|·····|·····|     |·····|·····|·····|·····|·····|·····|
+ 60 |·-   |     |·····|     |
+
+ · in RAM  - partly  blank: not in RAM
+ █ in RAM, from the file  █ not in RAM
+ A line stands between two experts, a cell for 57 or 58 pages of 4 KiB.
+
+ ↑↓ tensor 10 of 12  esc back  space pause  ←→ pass  s sources  ? help  q quit
+--------------------------------------------------------------------------------
+ aaaa aa aaaaaa   aaaa .... ... .. .  aaaa .... ... .. .      aaa aaaaa ... ...
+ bbbbbbbbbbbbbbbbbbbbbbbbbb                                             aaaaa a
+ aaaaaa aa   ..... .... . .... . .. ........ .. ...
+ aa aaa aaaa .... .... ........... ..
+ aaaa aaaa   .. ... cccc
+ aa aaa      .. ... .. .
+ aaaa        ... ... .. . .. .... ..... ... .. .. .. ... .... .. ......
+ aaaa aaaa   ... ... .. .... ....
+
+  a acccccaccccca     a     acccccacccccacccccacccccaccccca     a     accccca
+ aa a     a     a     acccccac    acccccaccccca     a     a     accccca     a
+ aa acccccaccccca     a     a     a     acccccacccccaccccca     a     accccca
+ aa ac    a     accccca     a     acccccacccccacccccacccccaccccca     a     a
+ aa accccca     acccccacccccaccccca     acccccacccccacccccacccccacccccaccccca
+ aa acd   a     accccca     a
+
+ . aa aaa  . aaaaaa  aaaaaa aaa aa aaa
+ c aa aaaa aaaa aaa aaaa  d aaa aa aaa
+ . .... ...... ....... ... ........ . .... ... .. .. .. ..... .. . ....
+
+ bb aaaaaa aa aa aa  bbb aaaa  bbbbb aaaaa  bb aaaa  b aaaaaaa  b aaaa  b aaaa
+--------------------------------------------------------------------------------
+a: faint
+b: bold
+c: LightBlue
+d: DarkGray

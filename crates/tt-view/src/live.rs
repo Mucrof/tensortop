@@ -17,7 +17,7 @@ use crate::paper::{PLAIN, Paper, in_window, wrap};
 use crate::seen::Seen;
 use crate::signs::Sign;
 use crate::state::{Found, sentences};
-use crate::{Colours, Key, help, layer, legend, passes, sources};
+use crate::{Colours, Key, help, layer, legend, passes, sources, tensor};
 
 /// What the screen remembers from one picture to the next.
 #[derive(Clone, Default, Debug)]
@@ -49,7 +49,7 @@ impl Look {
             self.page = self.before;
             return;
         }
-        if matches!(self.page, Page::Map | Page::Layer) {
+        if matches!(self.page, Page::Map | Page::Layer | Page::Tensor) {
             self.before = self.page;
         }
         self.page = page;
@@ -73,8 +73,10 @@ impl Look {
                 self.page = Page::Layer;
             }
             (Page::Map, Key::Escape) => self.chosen = None,
-            (Page::Layer, Key::Up | Key::Down) => self.tensor = moved(self.tensor),
+            (Page::Layer | Page::Tensor, Key::Up | Key::Down) => self.tensor = moved(self.tensor),
+            (Page::Layer, Key::Enter) => self.page = Page::Tensor,
             (Page::Layer, Key::Escape) => self.page = Page::Map,
+            (Page::Tensor, Key::Escape) => self.page = Page::Layer,
             (Page::Passes | Page::Sources | Page::Help, Key::Enter | Key::Escape) => {
                 self.page = self.before;
             }
@@ -126,6 +128,8 @@ pub enum Page {
     Map,
     /// The tensors of the layer that was chosen on the map.
     Layer,
+    /// The pages of the tensor that was chosen in that list.
+    Tensor,
     Passes,
     Sources,
     Help,
@@ -148,9 +152,10 @@ pub fn picture(
             (Page::Passes, _) => passes::page(&mut paper, moment),
             (Page::Sources, _) => sources::page(&mut paper, moment),
             (Page::Help, _) => help::page(&mut paper, moment, colours),
-            (Page::Map | Page::Layer, None) => no_model(&mut paper, moment, look, colours),
+            (_, None) => no_model(&mut paper, moment, look, colours),
             (Page::Map, Some(loaded)) => map_page(&mut paper, moment, loaded, look, colours),
             (Page::Layer, Some(loaded)) => layer::page(&mut paper, moment, loaded, look, colours),
+            (Page::Tensor, Some(loaded)) => tensor::page(&mut paper, moment, loaded, look, colours),
         }
     }
     paper.into_buffer()

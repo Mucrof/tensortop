@@ -212,7 +212,7 @@ fn from_disk(facts: &Facts) -> bool {
 }
 
 /// The sign for the share of all bytes that is in RAM.
-fn of_place(pieces: &[Facts]) -> Sign {
+pub(crate) fn of_place(pieces: &[Facts]) -> Sign {
     let sum = |bytes: fn(&AtHome) -> u64| {
         let homes = pieces.iter().flat_map(|facts| facts.homes.all());
         homes.map(|(_, at)| bytes(&at)).sum::<u64>()

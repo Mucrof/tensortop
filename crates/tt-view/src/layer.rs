@@ -219,7 +219,7 @@ impl List<'_> {
         let more = self.width.saturating_sub(SMALLEST.0);
         let more = longest.saturating_sub(NAME).min(more);
 
-        paper.text(1, rows.start, &self.heading(), STRONG);
+        paper.text(1, rows.start, &heading(self.model, self.place), STRONG);
         for (edge, name) in after_name {
             edge.put(paper, more, rows.start, &Line::styled(*name, FAINT));
         }
@@ -247,18 +247,24 @@ impl List<'_> {
 
     /// The name without what the heading of the list says already.
     fn name(&self, no: TensorNo) -> String {
-        let name = self.model.tensor(no).map_or("", |tensor| &tensor.name);
-        let short = name.strip_suffix(".weight").unwrap_or(name);
-        plain(&match self.model.layers().get(self.place) {
-            Some(layer) => short.replacen(&format!("blk.{}.", layer.number), "", 1),
-            None => short.to_owned(),
-        })
-    }
-
-    fn heading(&self) -> String {
+        let name = self.model.tensor(no).map(short).unwrap_or_default();
         match self.model.layers().get(self.place) {
-            Some(layer) => format!("layer {}", layer.number),
-            None => "outside the layers".to_owned(),
+            Some(layer) => name.replacen(&format!("blk.{}.", layer.number), "", 1),
+            None => name,
         }
+    }
+}
+
+/// The name without the end that nearly all of them have.
+pub(crate) fn short(tensor: &Tensor) -> String {
+    let name = tensor.name.as_str();
+    plain(name.strip_suffix(".weight").unwrap_or(name))
+}
+
+/// What the pages about a layer and about its tensors are called.
+pub(crate) fn heading(model: &Model, place: usize) -> String {
+    match model.layers().get(place) {
+        Some(layer) => format!("layer {}", layer.number),
+        None => "outside the layers".to_owned(),
     }
 }

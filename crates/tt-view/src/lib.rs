@@ -33,6 +33,8 @@ mod seen;
 mod signs;
 mod sources;
 mod state;
+mod strip;
+mod tensor;
 pub mod terminal;
 mod words;
 
