@@ -8,6 +8,7 @@ mod recording;
 
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -52,10 +53,23 @@ fn the_help_names_only_commands_that_exist() {
         .take_while(|line| !line.is_empty())
         .filter_map(|line| line.split_whitespace().next())
         .collect();
-    assert_eq!(commands, ["model", "attach", "record", "replay"]);
+    assert_eq!(commands, ["model", "attach", "record", "replay", "doctor"]);
     for command in commands {
         succeeds(&tensortop(&place, &[command, "--help"]).output().unwrap());
     }
+}
+
+#[test]
+fn the_doctor_says_what_it_could_not_try() {
+    let place = place("doctor");
+    let output = tensortop(&place, &["doctor"]).output().unwrap();
+    let said = succeeds(&output);
+    // Whoever has made the directory runs the program.
+    let is_root = fs::metadata(&place).unwrap().uid() == 0;
+    let not_tried = said.matches("  not tried\n").count();
+    assert_eq!(not_tried, if is_root { 0 } else { 4 }, "{said}");
+    let how = "run \"sudo tensortop doctor\"";
+    assert_eq!(said.contains(how), !is_root, "{said}");
 }
 
 /// Everything that can go wrong before a picture stands: status, and the one line on the error output.

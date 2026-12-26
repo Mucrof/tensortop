@@ -39,7 +39,7 @@ pub struct Places {
 /// mapped, but on many systems not what stands there. The kernel looks at this right first, so any
 /// address will do.
 /// KERNEL(7.0, 7.4): mm/process_vm_access.c process_vm_rw_core
-fn is_closed(process: Process) -> bool {
+pub fn is_closed(process: Process) -> bool {
     let read = process.read::<1>(Address::NONE);
     read.is_err_and(|why| why.kind() == io::ErrorKind::PermissionDenied)
 }

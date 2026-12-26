@@ -474,3 +474,49 @@ fn engine_of_our_own_is_listed_without_root() {
     );
     assert_eq!(str::from_utf8(&output.stderr).unwrap(), why);
 }
+
+/// What `tensortop doctor` says about the sources, line by line.
+fn diagnosis(command: &mut Command) -> Vec<String> {
+    let output = command.output().unwrap();
+    assert_eq!(str::from_utf8(&output.stderr).unwrap(), "");
+    assert!(output.status.success());
+    let printed = String::from_utf8(output.stdout).unwrap();
+    let sources = printed.split("\n\n").nth(1).unwrap();
+    sources.lines().map(str::to_owned).collect()
+}
+
+#[test]
+#[ignore = "needs root"]
+fn root_the_doctor_names_what_is_missing() {
+    let last = "  touched       missing: tensortop cannot look at this yet.";
+    let lines = diagnosis(Command::new(PROGRAM).arg("doctor"));
+    let works = [
+        "  used tensors  works",
+        "  used experts  works",
+        "  in RAM        works",
+        "  from disk     works",
+        last,
+    ];
+    assert_eq!(lines, works);
+
+    // The events of the page cache are listed in two places. Only this one process sees both empty.
+    let hide = "for place in /sys/kernel/tracing /sys/kernel/debug; do \
+                [ ! -d $place ] || mount -t tmpfs none $place || exit; done; exec \"$0\" doctor";
+    let hidden = ["--mount", "sh", "-c", hide, PROGRAM];
+    let lines = diagnosis(Command::new("unshare").args(hidden));
+    assert_eq!(
+        lines[..2],
+        works[..2],
+        "one source fails without the others"
+    );
+    let ram = "  in RAM        missing: the kernel refused a probe on the page cache: ";
+    assert!(lines[2].starts_with(ram), "{lines:?}");
+    let end = ["  from disk     missing for the same reason.", last];
+    assert_eq!(lines[lines.len() - 2..], end);
+
+    // As in a container.
+    let without_rights = ["--inh-caps=-all", "--bounding-set=-all", PROGRAM, "doctor"];
+    let lines = diagnosis(Command::new("setpriv").args(without_rights));
+    let first = "  used tensors  missing: root has fewer rights here than that takes.";
+    assert_eq!(lines[0], first);
+}

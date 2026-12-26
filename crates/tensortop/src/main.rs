@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod attach;
+mod doctor;
 mod engines;
 mod options;
 mod record;
@@ -37,9 +38,10 @@ fn run(options: &Options) -> anyhow::Result<End> {
     match &options.command {
         None => print(&format!(
             "{}\n{}",
-            engines::all(),
+            engines::all(false),
             Options::command().render_help()
         )),
+        Some(Command::Doctor) => print(&doctor::doctor()),
         Some(Command::Model { file }) => model(file, options.color.colours(on_terminal)),
         Some(Command::Attach { engine, record }) => {
             let colours = options.color.colours(on_terminal);

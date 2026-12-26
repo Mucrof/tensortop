@@ -11,6 +11,7 @@
 
 mod below;
 mod beside;
+pub mod doctor;
 pub mod engines;
 mod file;
 #[cfg(test)]

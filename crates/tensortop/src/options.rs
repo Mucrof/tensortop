@@ -76,6 +76,10 @@ pub enum Command {
         #[arg(long)]
         print: bool,
     },
+    /// Try what this machine lets tensortop see, and say what is missing.
+    ///
+    /// Needs root for a full answer. No engine has to run.
+    Doctor,
 }
 
 /// The engine that is wanted.

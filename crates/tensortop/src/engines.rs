@@ -7,8 +7,9 @@ use tt_view::engines as view;
 use crate::options::Wanted;
 use crate::say;
 
-/// All of them, and what can be done with them.
-pub fn all() -> String {
+/// All of them, and what can be done with them. On a machine that lacks something for it, no engine
+/// can be followed.
+pub fn all(machine_lacks_something: bool) -> String {
     let found = find(None, &[]);
     let is_closed = |found: &Found| matches!(found.engine, Err(Error::NeedsRoot));
     let seen = match (is_root(), found.iter().any(is_closed)) {
@@ -16,7 +17,13 @@ pub fn all() -> String {
         (true, false) => view::Seen::All,
         (true, true) => view::Seen::Some,
     };
-    view::page(&shown(&engines(&found)), seen)
+    let mut shown = shown(&engines(&found));
+    if machine_lacks_something {
+        for engine in shown.iter_mut().filter(|engine| engine.why_not.is_none()) {
+            engine.why_not = Some("this machine lacks what it takes, see above".to_owned());
+        }
+    }
+    view::page(&shown, seen)
 }
 
 fn shown(engines: &[Running]) -> Vec<view::Running> {

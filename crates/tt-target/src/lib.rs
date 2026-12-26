@@ -22,7 +22,7 @@ mod ram;
 mod story;
 mod system;
 
-pub use doctor::{Running, engines, is_root};
+pub use doctor::{Running, Trials, engines, is_root, trials};
 pub use engine::Engine;
 pub use error::Error;
 pub use find::{Found, find};

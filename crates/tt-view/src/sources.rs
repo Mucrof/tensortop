@@ -16,7 +16,7 @@ use crate::words::{bytes, count, like, list, plain};
 const STATE: u16 = 16;
 const MORE: u16 = 21;
 
-const SOURCES: [(Source, &str); 5] = [
+pub(crate) const SOURCES: [(Source, &str); 5] = [
     (Source::Tensors, "used tensors"),
     (Source::Experts, "used experts"),
     (Source::Ram, "in RAM"),
