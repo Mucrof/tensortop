@@ -67,9 +67,13 @@ fn read_start(json: &mut Json) -> Result<Start> {
             "date" => date = Some(json.string()?.into_owned()),
             "made_up" => made_up = json.boolean()?,
             "page" => {
-                let before = *json;
-                let size = PageSize::new(json.number()?);
-                page = Some(size.ok_or_else(|| before.wrong("the size of a page has to stand"))?);
+                let bytes = json.number()?;
+                let size = PageSize::new(bytes).ok_or_else(|| {
+                    LineError(format!(
+                        "the recording says that a page has {bytes} bytes, and no computer has such pages"
+                    ))
+                });
+                page = Some(size?);
             }
             "machine" => machine = Some(read_machine(json)?),
             "target" => target = Some(read_target(json)?),

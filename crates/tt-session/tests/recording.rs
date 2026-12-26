@@ -218,6 +218,25 @@ fn a_line_is_read_as_the_form_says() {
     }
 }
 
+#[test]
+fn a_recording_with_impossible_pages_is_refused() {
+    let head = |page: u64| {
+        from_line(&format!(
+            r#"{{"tensortop":1,"version":"0.1.0","page":{page},"sources":{{}}}}"#
+        ))
+    };
+    for page in [512, 4096, 1 << 30] {
+        assert!(head(page).is_ok(), "{page}");
+    }
+    for page in [0, 4097, 1 << 31, 1 << 63] {
+        let why = head(page).unwrap_err().to_string();
+        let wanted = format!(
+            "the recording says that a page has {page} bytes, and no computer has such pages"
+        );
+        assert_eq!(why, wanted);
+    }
+}
+
 /// The lines that the description of the form shows, in their order.
 fn examples() -> Vec<String> {
     let description = include_str!("../src/recording.rs");

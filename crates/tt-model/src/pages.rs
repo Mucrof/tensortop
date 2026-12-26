@@ -21,9 +21,11 @@ impl PageRange {
 }
 
 impl PageSize {
-    /// None when it is no power of two of at least 512 bytes.
+    /// None when it is no power of two from 512 bytes to 1 GiB. Larger pages do not exist, and bytes
+    /// counted by them would not fit into a number.
     pub fn new(bytes: u64) -> Option<PageSize> {
-        (bytes.is_power_of_two() && bytes >= 512).then_some(PageSize(bytes))
+        let is_size = bytes.is_power_of_two() && (512..=1 << 30).contains(&bytes);
+        is_size.then_some(PageSize(bytes))
     }
 
     pub fn bytes(self) -> u64 {
@@ -74,10 +76,10 @@ mod tests {
 
     #[test]
     fn a_size_that_no_page_has_is_refused() {
-        for wrong in [0, 1, 256, 4095, 4097, 12288] {
+        for wrong in [0, 1, 256, 4095, 4097, 12288, 2 << 30, 1 << 63] {
             assert_eq!(PageSize::new(wrong), None, "{wrong}");
         }
-        for right in [4096, 16384, 65536, 2 << 20] {
+        for right in [512, 4096, 16384, 65536, 2 << 20, 1 << 30] {
             assert_eq!(PageSize::new(right).map(PageSize::bytes), Some(right));
         }
     }
