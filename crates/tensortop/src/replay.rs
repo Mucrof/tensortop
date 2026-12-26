@@ -52,8 +52,19 @@ pub fn replay(
         say_whether(player.lines.cut_off());
         return Ok(End::Quit);
     }
-    let fed = Arc::clone(&session);
-    let playing = thread::spawn(move || player.play(&fed));
+    let (fed, notes) = (Arc::clone(&session), screen.notes());
+    let playing = thread::spawn(move || {
+        let played = player.play(&fed);
+        // Without a word the last picture would look like the end of what the engine did.
+        match &played {
+            Ok(true) => notes.say_last("The recording breaks off here. Its end is missing."),
+            Ok(false) => {}
+            Err(why) => {
+                notes.say_last(&format!("The recording cannot be played further: {why:#}."))
+            }
+        }
+        played
+    });
     let end = terminal::follow(&session, screen).context("The screen has ended")?;
     // Nobody waits for the rest of a recording.
     if playing.is_finished()

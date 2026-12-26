@@ -26,17 +26,22 @@ pub fn attach(wanted: &Wanted, record: Option<&Path>, colours: Colours) -> anyho
     let mut recording = record.map(Recording::create).transpose()?;
     let session = Arc::new(Mutex::new(Session::new(KEEP_BYTES)));
     let stop = Arc::new(Stop::new().map_err(|why| anyhow!("{why}"))?);
+    let screen = Screen::new(colours, Origin::Live);
     let (started, starts) = mpsc::channel();
     let following = thread::spawn({
-        let (session, stop) = (Arc::clone(&session), Arc::clone(&stop));
+        let (session, stop, notes) = (Arc::clone(&session), Arc::clone(&stop), screen.notes());
         move || {
             let (mut wrong, mut lost) = (None, None);
             let end = engine.follow(&stop, |observation| {
-                // The picture goes on, and what went wrong is told in the end.
                 if lost.is_none()
                     && let Some(recording) = &mut recording
+                    && let Err(why) = recording.take(&observation)
                 {
-                    lost = recording.take(&observation).err();
+                    let reason = say::reason(&why);
+                    notes.say(&format!(
+                        "The recording broke off: {reason}. The map goes on without it."
+                    ));
+                    lost = Some(why);
                 }
                 let is_start = matches!(observation, Observation::Start(_));
                 let taken = locked(&session).observe(observation);
@@ -46,8 +51,11 @@ pub fn attach(wanted: &Wanted, record: Option<&Path>, colours: Colours) -> anyho
                     let _ = started.send(());
                 }
             });
+            if let Err(why) = &end {
+                notes.say_last(&format!("tensortop no longer follows the engine: {why}."));
+            }
             let recorded = match (lost, recording) {
-                (Some(why), _) => Err(anyhow!("The recording broke off: {why}")),
+                (Some(why), _) => Err(anyhow!("The recording broke off: {}", say::reason(&why))),
                 (None, Some(recording)) => recording.finish(),
                 (None, None) => Ok(()),
             };
@@ -55,10 +63,10 @@ pub fn attach(wanted: &Wanted, record: Option<&Path>, colours: Colours) -> anyho
         }
     });
     // Without a start there is nothing to show, and the reason comes with the end of the thread.
-    let shown = starts.recv().is_ok().then(|| {
-        terminal::follow(&session, Screen::new(colours, Origin::Live))
-            .context("The screen has ended")
-    });
+    let shown = starts
+        .recv()
+        .is_ok()
+        .then(|| terminal::follow(&session, screen).context("The screen has ended"));
     stop.now();
     let (end, wrong, recorded) = following
         .join()

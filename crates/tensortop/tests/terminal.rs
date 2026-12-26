@@ -45,8 +45,13 @@ fn browse(test: &str) -> Terminal {
 
 /// The program plays a recording with so many passes at this pace.
 fn play(test: &str, passes: u64, pace_ms: u64, arguments: &[&str]) -> Terminal {
+    play_text(test, &recording::text(passes, pace_ms), arguments)
+}
+
+/// The program plays this recording.
+fn play_text(test: &str, text: &str, arguments: &[&str]) -> Terminal {
     let place = place(test);
-    recording::write(&place, &recording::text(passes, pace_ms));
+    recording::write(&place, text);
     Terminal::start(
         &place,
         &[&[PROGRAM, "replay", "recording"], arguments].concat(),
@@ -183,6 +188,40 @@ fn a_recording_begins_at_the_pass_that_was_asked_for() {
     assert!(text.contains("pass 3 "), "{text}");
     terminal.press("q");
     left_as_it_was(terminal, "0");
+}
+
+/// Whoever looks at the last picture learns at once why nothing comes after it, and not only when
+/// they quit.
+#[test]
+fn a_recording_that_ends_too_early_says_so_on_the_screen() {
+    let whole = recording::text(3, 20);
+    // What the last pass read from the disk is missing, so the one before it is the last whole one.
+    let half_a_line = &whole[..whole.len() - 20];
+    let without_fields = format!("{whole}{{\"begin\":4}}\n");
+    let cannot = "tensortop could not play recording to its end: line ";
+    let table = [
+        (
+            half_a_line,
+            "The recording breaks off here.",
+            "pass 2 ",
+            "0",
+        ),
+        (
+            &without_fields,
+            "The recording cannot be played further: line ",
+            "pass 3 ",
+            "1",
+        ),
+    ];
+    for (text, says, pass, status) in table {
+        let mut terminal = play_text("ends_too_early", text, &[]);
+        terminal.wait_for(says);
+        let shown = terminal.shown().text();
+        assert!(shown.contains(pass), "{shown}");
+        terminal.press("q");
+        let left = left_as_it_was(terminal, status);
+        assert_eq!(left.contains(cannot), status == "1", "{left}");
+    }
 }
 
 /// Terminals do not agree on what the End key sends.

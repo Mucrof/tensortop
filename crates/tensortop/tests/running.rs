@@ -208,6 +208,38 @@ fn root_the_live_map_goes_on_until_a_key_ends_it() {
     assert!(server.complete(&[1, 2, 3], 5).unwrap());
 }
 
+/// The file cannot grow beyond a limit, as on a full disk. The map goes on, and says at once that
+/// the recording does not.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_a_recording_that_ends_early_is_named_on_the_screen() {
+    let place = place("attach_limit");
+    let (_, server) = engine(&place);
+    let pid = server.pid().to_string();
+    // The shell counts in blocks of 512 bytes. Without the first command the kernel would end the
+    // program.
+    let limited = r#"trap "" XFSZ; ulimit -f 4; exec "$@""#;
+    let command = ["sh", "-c", limited, "sh", PROGRAM, "attach", &pid];
+    let mut terminal =
+        Terminal::start(&place, &[&command[..], &["--record", "recording"]].concat());
+    wait("the screen", || terminal.shown().on_other_screen());
+    assert!(server.complete(&[1, 2, 3], 200).unwrap());
+    terminal.wait_for("The recording broke off: File too large. The map goes on without it.");
+    terminal.wait_for("pass 200");
+    terminal.press("q");
+    let ended = terminal.ended();
+    assert_eq!(ended.status, "1");
+    let left = terminal.left().text();
+    assert!(
+        left.contains("The recording broke off: File too large."),
+        "{left}"
+    );
+    assert_eq!(
+        fs::metadata(place.join("recording")).unwrap().len(),
+        4 * 512
+    );
+}
+
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_several_engines_are_listed() {

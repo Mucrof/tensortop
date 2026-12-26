@@ -34,14 +34,15 @@ pub fn why(error: &io::Error) -> String {
         ErrorKind::NotFound => "there is no such file".into(),
         ErrorKind::PermissionDenied => "you are not allowed to read it".into(),
         ErrorKind::IsADirectory => "it is a directory".into(),
-        // The standard library adds a number that helps nobody.
-        _ => {
-            let text = error.to_string();
-            let end = text.find(" (os error").unwrap_or(text.len());
-            let what = text.get(..end).unwrap_or(&text);
-            format!("it cannot be read: {what}")
-        }
+        _ => format!("it cannot be read: {}", reason(error)),
     }
+}
+
+/// What the system says about an error. The standard library adds a number that helps nobody.
+pub fn reason(error: &io::Error) -> String {
+    let text = error.to_string();
+    let end = text.find(" (os error").unwrap_or(text.len());
+    text.get(..end).unwrap_or(&text).to_owned()
 }
 
 #[cfg(test)]
