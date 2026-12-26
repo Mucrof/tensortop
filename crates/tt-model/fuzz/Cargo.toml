@@ -1,0 +1,22 @@
+[package]
+name = "tt-model-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tt-model.path = ".."
+
+[[bin]]
+name = "open"
+path = "fuzz_targets/open.rs"
+test = false
+doc = false
+bench = false
+
+# It needs a nightly compiler, so it is not built together with the program.
+[workspace]

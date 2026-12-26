@@ -1,0 +1,14 @@
+[package]
+name = "tt-model"
+description = "What a model file holds: tensors, layers, experts, and where their bytes are"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+tt-fixtures.workspace = true
+
+[lints]
+workspace = true
+

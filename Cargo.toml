@@ -8,6 +8,9 @@ edition = "2024"
 rust-version = "1.89"
 publish = false
 
+[workspace.dependencies]
+tt-fixtures = { path = "crates/tt-fixtures" }
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 

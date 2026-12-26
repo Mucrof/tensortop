@@ -1,0 +1,5 @@
+# What a run leaves behind.
+/artifacts/
+/corpus/
+/coverage/
+/target/
