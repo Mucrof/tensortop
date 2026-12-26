@@ -65,13 +65,16 @@ fn listen(_: PrintLevel, text: String) {
 
 pub(crate) fn refused(what: &'static str) -> impl Fn(libbpf_rs::Error) -> Error {
     move |why| {
-        if why.kind() == libbpf_rs::ErrorKind::PermissionDenied {
-            return Error::NotAllowed;
-        }
         let log = SAID
             .lock()
             .map(|mut said| std::mem::take(&mut *said))
             .unwrap_or_default();
+        // The kernel gives the same answer to somebody without the right and for a program that breaks
+        // its rules. But only in the second case it has looked at the program, and says so.
+        let was_read = log.contains("PROG LOAD LOG");
+        if why.kind() == libbpf_rs::ErrorKind::PermissionDenied && !was_read {
+            return Error::NotAllowed;
+        }
         Error::Refused {
             what,
             why: why.to_string(),
