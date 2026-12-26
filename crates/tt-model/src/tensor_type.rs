@@ -127,6 +127,15 @@ mod tests {
         assert_eq!(f32.size_bytes(&[2, 3, 4, 1]), Some(96));
     }
 
+    /// Without the fourth one, the tensors that read a picture would seem smaller than they are.
+    #[test]
+    fn every_dimension_counts() {
+        assert_eq!(
+            TensorType(1).size_bytes(&[14, 14, 3, 1152]),
+            Some(1_354_752)
+        );
+    }
+
     #[test]
     fn a_size_that_no_number_can_hold_is_no_size() {
         assert_eq!(TensorType(0).size_bytes(&[1 << 62, 1]), None);

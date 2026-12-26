@@ -164,6 +164,36 @@ fn the_file_says_for_all_layers_or_for_each_how_many_experts_a_token_uses() {
     }
 }
 
+/// It is stored like a plain matrix, and its offsets like a plain row. Without a rule for the row,
+/// the offsets would belong to no expert.
+#[test]
+fn a_stack_of_one_expert_is_a_set_too() {
+    let up: Line = ("blk.0.ffn_up_exps.weight", F32, &[64, 32]);
+    let offsets: Line = ("blk.0.ffn_up_exps.bias", F32, &[32]);
+    let model = model("olmoe", &[up, offsets]);
+    let sets = model.expert_sets().iter();
+    let sets: Vec<_> = sets.map(|set| (set.experts, set.tensors.len())).collect();
+    assert_eq!(sets, [(1, 2)]);
+}
+
+/// Several experts share a group, so two that were chosen can lie in the same one. Counted like
+/// experts, the groups would make a sum look complete that nobody can know.
+#[test]
+fn nobody_knows_beforehand_how_many_groups_of_experts_a_token_uses() {
+    let stack: &[u64] = &[64, 32, 8];
+    let experts: Line = ("blk.0.ffn_up_exps.weight", F32, stack);
+    let groups: Line = ("blk.0.ffn_up_chexps.weight", F32, stack);
+    let mut table = made("grovemoe", &[experts, groups]);
+    table.experts_used = vec![2];
+    let model = Model::new(table).unwrap();
+    let sets = model.expert_sets().iter();
+    let used: Vec<Option<u32>> = sets.map(|set| set.used_per_token).collect();
+    assert_eq!(used, [Some(2), None]);
+    let token = model.one_token();
+    assert_eq!(token.expert_bytes, (2 + 1) * 64 * 32 * 4);
+    assert!(token.incomplete);
+}
+
 /// Nobody can say of these which bytes belong to which expert.
 #[test]
 fn a_stack_that_has_no_slices_is_no_set_of_experts() {

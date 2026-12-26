@@ -16,11 +16,13 @@ const F32: u32 = 0;
 const UNKNOWN: u32 = 1000;
 
 const U8: u32 = 0;
+const I8: u32 = 1;
 const I32: u32 = 5;
 const FRACTION: u32 = 6;
 const TEXT: u32 = 8;
 const LIST: u32 = 9;
 const U64: u32 = 10;
+const I64: u32 = 11;
 
 /// One tensor of 256 bytes.
 const ONE: [Listed; 1] = [("output_norm.weight", &[64], F32, 0)];
@@ -161,7 +163,10 @@ fn a_setting_that_cannot_be_right_is_named() {
     let path = common::directory("settings").join("model.gguf");
     let used = |kind, value: &[u8]| setting("tiny.expert_used_count", kind, value);
     let table = [
+        // The sign is the highest bit of each width. Looked for elsewhere, this one would be 255.
+        (used(I8, &(-1i8).to_le_bytes()), "is negative"),
         (used(I32, &(-1i32).to_le_bytes()), "is negative"),
+        (used(I64, &(-1i64).to_le_bytes()), "is negative"),
         (used(U64, &(1u64 << 32).to_le_bytes()), "is absurd"),
         (used(FRACTION, &1.5f32.to_le_bytes()), "is no whole number"),
         (used(TEXT, &0u64.to_le_bytes()), "is no whole number"),
@@ -205,6 +210,27 @@ fn a_file_cannot_keep_the_reader_busy_with_settings() {
     assert_eq!(
         refused(&path),
         "it states 1000000 settings, which is more than any model needs"
+    );
+}
+
+/// Without these bounds, a file made for it could fill the memory or keep its reader busy for hours.
+#[test]
+fn a_file_cannot_keep_the_reader_busy_with_tensors_or_a_long_text() {
+    let path = common::directory("many-tensors").join("model.gguf");
+    // Behind the header stand only zeros, which are tensors without a name.
+    let mut header = header(&[], &[]);
+    header[8..16].copy_from_slice(&65_537u64.to_le_bytes());
+    write_sparse(&path, &header, 1 << 30);
+    assert_eq!(
+        refused(&path),
+        "it lists 65537 tensors, which is more than any engine can load"
+    );
+
+    let long = setting("tiny.text", TEXT, &(300u64 << 20).to_le_bytes());
+    write(&path, &[long], &ONE, 1 << 30);
+    assert_eq!(
+        refused(&path),
+        "its header is longer than that of any model"
     );
 }
 
