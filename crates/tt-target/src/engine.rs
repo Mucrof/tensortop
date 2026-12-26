@@ -158,10 +158,10 @@ impl Engine {
     fn files(process: Process, maps: &Mappings, models: &[PathBuf]) -> Result<Files, Error> {
         let mut files = Files::new(process, models).map_err(Error::BadModel)?;
         files.look(maps);
-        if files.found.is_empty() {
-            Err(Error::NoModel)
-        } else {
-            Ok(files)
+        match files.why_not() {
+            Some(why) => Err(Error::BadModel(why)),
+            None if files.found.is_empty() => Err(Error::NoModel),
+            None => Ok(files),
         }
     }
 

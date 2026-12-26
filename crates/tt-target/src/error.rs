@@ -17,7 +17,7 @@ pub enum Error {
     UnknownLayout(String),
     /// It has neither a model file open nor one on its command line.
     NoModel,
-    /// A model file that the user named cannot be read.
+    /// A model file that the user named, or the only one that it has, cannot be read.
     BadModel(String),
     /// A probe has no safe place.
     NoPlace(String),
