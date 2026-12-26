@@ -3,7 +3,7 @@
 //! The sign says whether something was used. The colour says where its bytes are. The map can be
 //! read without colours, so for what was not used lately the sign says where the bytes are as well.
 
-use tt_session::{AtHome, Facts, Homes, PassNo, Use, Uses};
+use tt_session::{Amount, AtHome, Facts, Homes, PassNo, Use, Uses};
 
 use crate::palette::{Light, Place};
 
@@ -187,13 +187,27 @@ fn of_piece(facts: &Facts, pass: Option<PassNo>) -> Option<Sign> {
     }
 }
 
-/// Whether enough of a piece came from the disk in this pass to say so.
+/// Whether enough of a piece came from the disk in this pass to say so. The kernel reads more of the
+/// file than somebody asked for, also of a tensor that the engine reads from a copy. So of what was
+/// used only that counts which was read and used.
 fn from_disk(facts: &Facts) -> bool {
-    let read = facts.disk.map_or(0, |disk| disk.read_bytes);
+    let Some(disk) = facts.disk else {
+        return false;
+    };
     let in_file = facts.homes.file.bytes();
+    let some = |bytes| bytes > 0 && at_least(bytes, facts.size_bytes, SOME);
     match facts.used {
-        Use::No => in_file > 0 && above(read, in_file, READ_AHEAD),
-        Use::Yes(_) | Use::Unknown(_) => read > 0 && at_least(read, facts.size_bytes, SOME),
+        Use::Yes(_) => some(disk.used.bytes()),
+        Use::Unknown(_) => in_file > 0 && some(disk.read_bytes),
+        // Of several passes that share these numbers another one can have used it. When nobody knows
+        // whether one did, it is not called read for nothing.
+        Use::No => match disk.used {
+            Amount::Exactly(used) => {
+                let unused = disk.read_bytes.saturating_sub(used);
+                in_file > 0 && above(unused, in_file, READ_AHEAD)
+            }
+            Amount::AtLeast(_) => false,
+        },
     }
 }
 
@@ -309,7 +323,7 @@ pub(crate) const WINDOW: u32 = 64;
 
 #[cfg(test)]
 mod tests {
-    use tt_session::{Amount, FromDisk, Reason};
+    use tt_session::{FromDisk, Reason};
 
     use super::*;
 
@@ -381,9 +395,12 @@ mod tests {
             }
         }
 
+        /// Whoever has used it has used these bytes, too.
         fn read(self, read_bytes: u64) -> Facts {
+            let used = matches!(self.used, Use::Yes(_));
             let disk = FromDisk {
                 read_bytes,
+                used: Amount::Exactly(if used { read_bytes } else { 0 }),
                 ..FromDisk::default()
             };
             Facts {
@@ -515,6 +532,43 @@ mod tests {
     fn read_ahead_counts_the_bytes_in_the_file_and_not_those_of_a_copy() {
         assert_eq!(drawn(&[at(copied(30)).read(20)]).0, '○');
         assert_eq!(drawn(&[at(copied(30)).read(15)]).0, '·');
+    }
+
+    /// The kernel reads the pages of the file for a neighbour, and the engine reads the copy.
+    #[test]
+    fn what_arrives_of_the_file_says_nothing_about_a_copy() {
+        let arrives = Some(FromDisk {
+            read_bytes: 100,
+            ..FromDisk::default()
+        });
+        for (what, facts, sign) in [
+            ("used", at(copied(0)).used(), '█'),
+            ("not used", at(copied(0)), '·'),
+            ("nobody knows", at(copied(0)).use_unknown(), '?'),
+        ] {
+            let facts = Facts {
+                disk: arrives,
+                ..facts
+            };
+            assert_eq!(drawn(&[facts]), (sign, Place::Copy), "{what}");
+        }
+    }
+
+    /// Two passes share what they read from the disk, and only one of them used this.
+    #[test]
+    fn what_another_pass_has_used_was_not_read_for_nothing() {
+        let shared = |used| Facts {
+            disk: Some(FromDisk {
+                read_bytes: 100,
+                used,
+                ..FromDisk::default()
+            }),
+            ..idle().last_used(9)
+        };
+        let used = |amount| drawn(&[shared(amount)]);
+        assert_eq!(used(Amount::Exactly(100)), ('▒', Place::File));
+        assert_eq!(used(Amount::AtLeast(0)), ('▒', Place::File));
+        assert_eq!(used(Amount::Exactly(0)), ('○', Place::Disk));
     }
 
     #[test]

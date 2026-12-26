@@ -146,6 +146,25 @@ fn the_head_says_about_a_pass_what_is_known_from_the_recording() {
     assert!(compared > 10, "only {compared} passes were compared");
 }
 
+/// The kernel reads on beyond what somebody asked for. So pages of the file arrive of a tensor that
+/// the engine reads from a copy, and of the next one, which it reads on the GPU.
+#[test]
+fn a_tensor_with_a_copy_did_not_come_from_the_disk_when_its_pages_of_the_file_did() {
+    let made = recording("homes");
+    let copied = Part::Tensor("blk.1.attn_output.weight".to_owned());
+    let mut answers = made.answers.iter().filter(|answer| answer.part == copied);
+    let answer = answers.find(|answer| answer.traffic.is_some_and(|disk| disk.read_bytes > 0));
+    let answer = answer.unwrap();
+    assert_eq!(answer.traffic.map(|disk| disk.used_bytes), Some(0));
+    assert!(matches!(answer.used, Used::Yes { .. }));
+
+    let mut screen = live();
+    screen.stay_at(PassNo(answer.pass));
+    let rows = drawn(&mut screen, &played(&made));
+    let layer = rows.iter().find(|row| row.starts_with("   1 "));
+    assert_eq!(layer.unwrap(), "   1      █ █", "{rows:#?}");
+}
+
 /// The first line without its left side, and the number of the pass.
 fn state(screen: &mut Screen, session: &Session) -> (String, u64) {
     let rows = drawn(screen, session);
