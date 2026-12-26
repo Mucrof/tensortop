@@ -1,0 +1,249 @@
+//! What is said about RAM and the disk, next to what the kernel itself says.
+
+#![allow(unsafe_code, reason = "the standard library has no way to drop a page")]
+
+use std::{
+    fs::{self, File},
+    os::fd::AsRawFd,
+    path::Path,
+};
+
+use tt_fixtures::Server;
+use tt_model::{Piece, SetNo};
+use tt_session::{Amount, AtHome, FromDisk, Observation, Session, Source, SourceState, Use};
+
+use crate::{Seen, engine, follow, made};
+
+const PAGE: u64 = 4096;
+
+fn size(bytes: u64) -> usize {
+    usize::try_from(bytes).unwrap()
+}
+
+/// Which pages of the file are in RAM.
+fn in_ram(file: &Path) -> Vec<bool> {
+    let file = File::open(file).unwrap();
+    let bytes = size(file.metadata().unwrap().len());
+    let mut pages = vec![0_u8; bytes.div_ceil(size(PAGE))];
+    let (none, rights) = (std::ptr::null_mut(), libc::PROT_NONE);
+    // SAFETY: the kernel chooses the place, and nobody reads or writes there.
+    let place = unsafe { libc::mmap(none, bytes, rights, libc::MAP_SHARED, file.as_raw_fd(), 0) };
+    assert_ne!(place, libc::MAP_FAILED);
+    // SAFETY: the kernel writes one byte for each page, and there is room for them.
+    let failed = unsafe { libc::mincore(place, bytes, pages.as_mut_ptr()) };
+    // SAFETY: this is the mapping from above, and nobody has a pointer into it any more.
+    let failed = failed + unsafe { libc::munmap(place, bytes) };
+    assert_eq!(failed, 0);
+    pages.iter().map(|page| page & 1 == 1).collect()
+}
+
+/// Throws all pages of this file out of RAM, as the kernel does when it needs the memory.
+fn throw_out(pid: u32, file: &Path) {
+    let maps = fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+    let mut mapped = 0;
+    // SAFETY: the kernel checks all numbers.
+    let process = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    assert!(process >= 0);
+    for line in maps.lines().filter(|l| l.ends_with(file.to_str().unwrap())) {
+        let (start, end) = line
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .split_once('-')
+            .unwrap();
+        let number = |text| usize::from_str_radix(text, 16).unwrap();
+        let (start, end) = (number(start), number(end));
+        let piece = libc::iovec {
+            iov_base: std::ptr::without_provenance_mut(start),
+            iov_len: end - start,
+        };
+        let (call, advice) = (libc::SYS_process_madvise, libc::MADV_PAGEOUT);
+        // SAFETY: the piece lies in the memory of the other process, which does not write there. Its
+        // pages come back from the file when it reads them.
+        let done = unsafe { libc::syscall(call, process, &raw const piece, 1, advice, 0) };
+        assert_eq!(done, i64::try_from(end - start).unwrap());
+        mapped += end - start;
+    }
+    // SAFETY: the descriptor is ours, and nobody uses it any more.
+    unsafe { libc::close(i32::try_from(process).unwrap()) };
+    let file_itself = File::open(file).unwrap();
+    // Those that the engine has in RAM without having touched them.
+    // SAFETY: the file is open, and the rest are numbers.
+    unsafe { libc::posix_fadvise(file_itself.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    assert!(mapped > 0 && !in_ram(file).contains(&true));
+}
+
+/// What the engine itself caused to be read from any disk since it started.
+fn read_bytes(pid: u32) -> u64 {
+    let counters = fs::read_to_string(format!("/proc/{pid}/io")).unwrap();
+    let line = counters
+        .lines()
+        .find_map(|line| line.strip_prefix("read_bytes: "));
+    line.unwrap().parse().unwrap()
+}
+
+/// All that the observations of the work say about the disk, counted in bytes of pages.
+fn told_as_read(seen: &Seen) -> u64 {
+    let of_one = |o: &Observation| match o {
+        Observation::Disk(period) => {
+            let pages: u64 = period
+                .read
+                .iter()
+                .map(|run| run.pages.end - run.pages.start)
+                .sum();
+            let tables: u64 = period.tables.iter().map(|table| table.read_bytes).sum();
+            pages * PAGE + tables
+        }
+        _ => 0,
+    };
+    seen.work().iter().map(of_one).sum()
+}
+
+fn session(seen: &Seen) -> Session {
+    let mut session = Session::new(64 << 20);
+    for observation in &seen.all {
+        session.observe(observation.clone()).unwrap();
+    }
+    session
+}
+
+/// The session and the kernel agree about every tensor of the only model.
+fn assert_same_as_kernel(session: &Session, file: &Path) {
+    let pages = in_ram(file);
+    let no = session.models()[0];
+    let (now, model) = (session.now(no).unwrap(), session.model(no).unwrap());
+    for (tensor, about) in model.tensors() {
+        let range = &about.range;
+        let pages_of = range.start..range.end;
+        let of_page = |page: u64| {
+            let (start, end) = (page * PAGE, (page + 1) * PAGE);
+            let bytes = end.min(pages_of.end) - start.max(pages_of.start);
+            if pages[size(page)] { bytes } else { 0 }
+        };
+        let there: u64 = (range.start / PAGE..range.end.div_ceil(PAGE))
+            .map(of_page)
+            .sum();
+        let facts = now.facts(&[Piece::Tensor(tensor)]);
+        assert_eq!(
+            facts.homes.file.in_ram_bytes + facts.beside_copy_bytes,
+            there,
+            "{}",
+            about.name
+        );
+        assert_eq!(facts.homes.file.unknown_bytes, 0, "{}", about.name);
+    }
+}
+
+/// Every page is thrown out, and then the engine computes one token whose experts are known.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_what_a_pass_reads_from_the_disk_is_known() {
+    const TOKEN: u32 = 5;
+    let made = made("disk");
+    let file = File::open(&made.file).unwrap();
+    // The kernel cannot throw out what it still has to write.
+    file.sync_all().unwrap();
+    // The engine leaves all tensors in the file.
+    let server = Server::start(&made.file, &["--no-repack"], &[]).unwrap();
+    let mut read = 0;
+    let mut seen = follow(&server, vec![engine(&server)], || {
+        throw_out(server.pid(), &made.file);
+        read = read_bytes(server.pid());
+        assert!(server.complete(&[TOKEN], 1).unwrap());
+        read = read_bytes(server.pid()) - read;
+    });
+    let seen = seen.remove(0);
+    let lost = seen
+        .all
+        .iter()
+        .find(|o| matches!(o, Observation::Lost { .. }));
+    assert_eq!(lost, None);
+    assert!(read > 0);
+    assert_eq!(told_as_read(&seen), read);
+
+    let session = session(&seen);
+    assert_same_as_kernel(&session, &made.file);
+    let no = session.models()[0];
+    let pass = session.passes(no).next_back().unwrap().no;
+    let after = session.after(no, pass).unwrap();
+    let mut used_bytes = 0;
+    for of_layer in 0..made.layers {
+        // One set for each layer.
+        let set = SetNo(of_layer);
+        for expert in made.experts(TOKEN, of_layer) {
+            let facts = after.facts(&[Piece::Expert { set, expert }]);
+            let bytes = facts.size_bytes;
+            let from_disk = FromDisk {
+                read_bytes: bytes,
+                used_bytes: bytes,
+                dropped_bytes: 0,
+                uncertain: false,
+            };
+            assert_eq!(facts.used, Use::Yes(Amount::Exactly(bytes)));
+            assert_eq!(facts.disk, Some(from_disk), "layer {of_layer}, {expert}");
+            used_bytes += bytes;
+        }
+    }
+    assert!(used_bytes > 0);
+}
+
+/// The engine has made its own copy of most tensors, and the pages of the file are not needed any
+/// more.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_a_copy_is_in_ram_while_the_file_is_not() {
+    let made = made("copy");
+    File::open(&made.file).unwrap().sync_all().unwrap();
+    let server = Server::start(&made.file, &[], &[]).unwrap();
+    let mut read = 0;
+    let mut seen = follow(&server, vec![engine(&server)], || {
+        throw_out(server.pid(), &made.file);
+        read = read_bytes(server.pid());
+        assert!(server.complete(&[1, 2, 3], 20).unwrap());
+        read = read_bytes(server.pid()) - read;
+    });
+    let seen = seen.remove(0);
+    assert_eq!(told_as_read(&seen), read);
+    let session = session(&seen);
+    assert_same_as_kernel(&session, &made.file);
+    let no = session.models()[0];
+    let model = session.model(no).unwrap();
+    let sets = (0..).map(SetNo).zip(model.expert_sets());
+    let experts = sets.flat_map(|(set, about)| {
+        (0..about.experts).map(move |expert| Piece::Expert { set, expert })
+    });
+    let experts: Vec<Piece> = experts.collect();
+    let facts = session.now(no).unwrap().facts(&experts);
+    let copied = AtHome {
+        in_ram_bytes: facts.size_bytes,
+        ..AtHome::default()
+    };
+    assert_eq!(facts.homes.converted, copied);
+}
+
+/// The kernel does not say when it reads a file that lies in memory. What is in RAM is known all the
+/// same.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_a_file_in_memory_is_never_read_from_a_disk() {
+    let on_disk = made("memory");
+    let dir = Path::new("/dev/shm").join(format!("tensortop-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("model.gguf");
+    fs::copy(&on_disk.file, &file).unwrap();
+    let server = Server::start(&file, &["--no-repack"], &[]).unwrap();
+    let mut seen = follow(&server, vec![engine(&server)], || {
+        assert!(server.complete(&[1, 2, 3], 20).unwrap());
+    });
+    let seen = seen.remove(0);
+    let session = session(&seen);
+    assert!(!in_ram(&file).contains(&false));
+    assert_same_as_kernel(&session, &file);
+    let state = |source| session.sources().get(&source).cloned();
+    assert_eq!(state(Source::Ram), Some(SourceState::Working));
+    assert!(matches!(state(Source::Disk), Some(SourceState::Missing(_))));
+    let strange = |o: &&Observation| matches!(o, Observation::Disk(_) | Observation::Lost { .. });
+    assert_eq!(seen.all.iter().find(strange), None);
+    drop(server);
+    fs::remove_dir_all(&dir).unwrap();
+}

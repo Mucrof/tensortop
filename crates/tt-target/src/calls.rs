@@ -10,16 +10,20 @@
 //!
 //! Every record says how many were lost before it. A lost one can be the end of any call or the
 //! reset of any scheduler, so nothing from before a gap is joined to what comes after it.
+//!
+//! What the kernel reads and drops comes period by period. A period belongs to all calls that began
+//! in it or that still ran when it began, and it is told after the beginnings of all of them.
 
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
 
-use tt_probe::{Event, Experts, What};
+use tt_probe::{Event, Experts, Taken, What};
 use tt_session::{ChosenExperts, Reason};
 
 use crate::{
+    ask::Answer,
     list::{List, News, Product},
     memory::Address,
 };
@@ -28,6 +32,9 @@ use crate::{
 const MOST_TOKENS: u32 = 16_384;
 /// A record holds the experts of so many tokens.
 const TOKENS_IN_RECORD: u32 = 128;
+/// For so many calls it is remembered in which periods they ran. That is far more than one period
+/// has, unless nobody takes the periods.
+const MOST_SPANS: usize = 4096;
 
 /// The engine, as far as it is asked while it computes.
 pub trait Lists {
@@ -59,6 +66,23 @@ pub enum Message {
         count: u32,
         at_ns: u64,
     },
+    /// A period of the page cache is over, and these calls ran in it.
+    Period {
+        taken: Taken,
+        calls: Vec<u64>,
+    },
+    Answer(Answer),
+    /// All periods have been told that had begun before the last answer about pages.
+    Settled,
+}
+
+/// The periods of the page cache in which a call ran.
+struct Span {
+    call: u64,
+    thread: u32,
+    first: u64,
+    /// None while it runs.
+    last: Option<u64>,
 }
 
 /// A call that runs.
@@ -84,6 +108,10 @@ pub struct Calls<L, T> {
     returns: HashSet<u64>,
     /// How many records were lost before the last one that came.
     pub lost: u32,
+    /// The calls that a period to come can still belong to.
+    spans: Vec<Span>,
+    /// The latest period that is known to have begun.
+    period: u64,
 }
 
 impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
@@ -97,6 +125,8 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
             unseen,
             returns: HashSet::new(),
             lost: 0,
+            spans: Vec::new(),
+            period: 0,
         }
     }
 
@@ -108,23 +138,39 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
                 list,
                 returns_to,
                 resets,
-                ..
+                period,
+                switched,
             } => {
                 if self.returns.insert(returns_to) {
                     (self.tell)(Message::ReturnsTo(Address(returns_to)));
                 }
                 // An error that was thrown out of the call before has jumped over its end.
                 self.running.remove(&event.thread);
+                let before = period.saturating_sub(u64::from(switched));
+                self.is_over(event.thread, before);
+                self.period = self.period.max(period);
+                if self.spans.len() == MOST_SPANS {
+                    self.spans.retain(|span| span.last.is_none());
+                }
+                self.spans.push(Span {
+                    call: event.call,
+                    thread: event.thread,
+                    first: period,
+                    last: None,
+                });
                 self.begin(event, Address(scheduler), Address(list), returns_to, resets);
             }
             What::Back {
-                address, status, ..
-            } => self.end(event, address, status),
+                address,
+                status,
+                period,
+            } => self.end(event, address, status, period),
             What::Reset { scheduler } => {
                 self.current.remove(&Address(scheduler));
                 // A call that still seems to run on this thread is over, or makes its list itself.
                 // Neither way is it known what it computes.
                 self.running.remove(&event.thread);
+                self.is_over(event.thread, self.period);
             }
             What::Experts(experts) => self.experts(event.thread, &experts),
         }
@@ -142,6 +188,36 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
         self.lost = lost;
         self.running.clear();
         self.current.clear();
+        for span in &mut self.spans {
+            span.last.get_or_insert(self.period);
+        }
+    }
+
+    /// The call that runs on this thread has not run any more after this period.
+    fn is_over(&mut self, thread: u32, period: u64) {
+        let running = |span: &&mut Span| span.thread == thread && span.last.is_none();
+        if let Some(span) = self.spans.iter_mut().find(running) {
+            span.last = Some(period);
+        }
+    }
+
+    /// Takes a period that is over. All records of the calls that began or ended in it have to be
+    /// here.
+    pub fn over(&mut self, taken: Taken) {
+        let ran = |span: &&Span| {
+            span.first <= taken.period && span.last.is_none_or(|last| last >= taken.period)
+        };
+        let calls = self.spans.iter().filter(ran).map(|span| span.call);
+        let calls = calls.collect();
+        self.spans
+            .retain(|span| span.last.is_none_or(|last| last > taken.period));
+        self.period = self.period.max(taken.period + 1);
+        (self.tell)(Message::Period { taken, calls });
+    }
+
+    /// Passes on that all periods are here for which somebody waits.
+    pub fn settled(&mut self) {
+        (self.tell)(Message::Settled);
     }
 
     fn begin(
@@ -196,7 +272,7 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
         Some(list)
     }
 
-    fn end(&mut self, event: &Event<'_>, address: u64, status: i32) {
+    fn end(&mut self, event: &Event<'_>, address: u64, status: i32, period: u64) {
         // An ordinary instruction stands at the address that a call returns to, and other paths
         // through the code can reach it too. The return has taken the address from the stack, which
         // are eight bytes.
@@ -204,6 +280,7 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
         if !self.running.get(&event.thread).is_some_and(is_end) {
             return;
         }
+        self.is_over(event.thread, period);
         // A call that failed has not done all that its list says.
         // ENGINE(llama.cpp b13710): ggml/include/ggml.h GGML_STATUS_SUCCESS
         if let Some(run) = self.running.remove(&event.thread)
@@ -424,6 +501,7 @@ mod tests {
                 told.push(format!("{call} took {took_ns}: {experts:?}"));
             }
             Message::Lost { count, .. } => told.push(format!("lost {count}")),
+            other => panic!("{other:?}"),
         });
         for event in events {
             calls.take(event);
@@ -540,5 +618,66 @@ mod tests {
     fn a_call_whose_list_was_not_whole_is_lost_and_the_next_one_tries_again() {
         let told = told(vec![None, list(0)], &[begin(1), back(1), begin(2), back(2)]);
         assert_eq!(told[..2], ["lost 1", "2: Some(0) tokens"]);
+    }
+
+    #[test]
+    fn a_period_belongs_to_the_calls_that_ran_in_it() {
+        fn on(thread: u32, mut event: Event<'static>, now: u64, new: bool) -> Event<'static> {
+            if let What::Begin {
+                period, switched, ..
+            } = &mut event.what
+            {
+                (*period, *switched) = (now, new);
+            }
+            if let What::Back { period, .. } = &mut event.what {
+                *period = now;
+            }
+            Event { thread, ..event }
+        }
+        let table = [
+            // The first call began in period 0 and ran until period 1. Nobody had to begin a pass for
+            // that: the reader has ended the period.
+            (vec![on(1, begin(1), 0, false)], vec![1]),
+            // The second one has begun already, and with it period 2.
+            (
+                vec![on(1, back(1), 1, false), on(1, begin(2), 2, true)],
+                vec![1],
+            ),
+            // The third one shares the period. An error jumps over its end, and the fourth begins.
+            (
+                vec![on(2, begin(3), 2, false), on(2, begin(4), 3, true)],
+                vec![2, 3],
+            ),
+            (vec![on(1, back(2), 3, false)], vec![2, 4]),
+            // An error jumps over the end of the fourth as well.
+            (vec![on(2, reset(4), 4, false)], vec![4]),
+            (vec![], vec![]),
+            // Records are lost, and the end of the fifth can be among them.
+            (vec![on(1, begin(5), 6, false)], vec![5]),
+            (
+                vec![Event {
+                    lost: 1,
+                    ..reset(5)
+                }],
+                vec![5],
+            ),
+            (vec![], vec![]),
+        ];
+        let told = std::cell::RefCell::new(Vec::new());
+        let lists = (0..5).map(|_| list(0)).collect();
+        let mut calls = Calls::new(Answers(lists), None, |message| {
+            if let Message::Period { taken, calls } = message {
+                told.borrow_mut().push((taken.period, calls));
+            }
+        });
+        for (period, (events, ran)) in (0..).zip(table) {
+            events.iter().for_each(|event| calls.take(event));
+            let taken = Taken {
+                period,
+                ..Taken::default()
+            };
+            calls.over(taken);
+            assert_eq!(told.borrow_mut().pop(), Some((period, ran)));
+        }
     }
 }

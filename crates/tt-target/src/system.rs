@@ -85,11 +85,46 @@ pub fn end_of(pid: i32) -> io::Result<File> {
     owned(i32::try_from(fd).unwrap_or(-1))
 }
 
+/// Which pages of our own memory are in RAM with their bytes: the lowest bit of one byte for each
+/// page from `at` on. For a file this holds only when we may write to it. Otherwise the kernel says
+/// that all of them are.
+/// KERNEL(7.0, 7.4): mm/mincore.c can_do_mincore
+pub fn in_ram(at: Address, pages: &mut [u8], page_bytes: u64) -> io::Result<()> {
+    let number = |n: u64| usize::try_from(n).map_err(|_| io::ErrorKind::InvalidInput);
+    let bytes = pages.len().saturating_mul(number(page_bytes)?);
+    let start = std::ptr::without_provenance_mut(number(at.0)?);
+    // SAFETY: the kernel checks the addresses, and writes one byte for each page. `pages` has as many.
+    checked(unsafe { libc::mincore(start, bytes, pages.as_mut_ptr()) }).map(drop)
+}
+
+/// Waits until everything has ended that ran in the kernel without interruption when this was called:
+/// a program for a page event, or the removal of a page whose event had just been raised.
+/// KERNEL(7.0, 7.4): kernel/sched/membarrier.c MEMBARRIER_CMD_GLOBAL calls synchronize_rcu
+pub fn grace_period() -> io::Result<()> {
+    // SAFETY: the call takes three numbers.
+    let done = unsafe { libc::syscall(libc::SYS_membarrier, libc::MEMBARRIER_CMD_GLOBAL, 0, 0) };
+    checked(i32::try_from(done).unwrap_or(-1)).map(drop)
+}
+
+/// Whether the file system of this file keeps its files in memory only. False when it does not say
+/// what it is.
+pub fn lies_in_memory(file: &File) -> bool {
+    // SAFETY: all fields are plain numbers, for which zero is a value.
+    let mut about: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: the descriptor is open, and `about` is a valid place for the answer.
+    let answered = checked(unsafe { libc::fstatfs(file.as_raw_fd(), &raw mut about) }).is_ok();
+    // KERNEL(7.0, 7.4): include/uapi/linux/magic.h TMPFS_MAGIC, RAMFS_MAGIC, HUGETLBFS_MAGIC
+    answered && [0x0102_1994, 0x8584_58f6, 0x9584_58f6].contains(&about.f_type)
+}
+
 /// The first bytes of a file in our own memory. Nobody reads them.
 pub struct Mapped {
     place: std::ptr::NonNull<libc::c_void>,
     bytes: usize,
 }
+
+// SAFETY: this is only the address of a mapping, and any thread may take the mapping away.
+unsafe impl Send for Mapped {}
 
 impl Mapped {
     pub fn new(file: &File, bytes: usize) -> io::Result<Mapped> {

@@ -232,7 +232,8 @@ pub struct InRam {
 }
 
 /// Bytes of a copy in ordinary memory that are in RAM, counted from the start of the tensor. A copy
-/// keeps the order of its experts, and the slice of each has the same size as in the file.
+/// keeps the order of its experts, and the slice of each has the same size as in the file. Of a copy
+/// of a table only the number of bytes is told, as if they lay at its start.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Copied {
     pub tensor: TensorNo,

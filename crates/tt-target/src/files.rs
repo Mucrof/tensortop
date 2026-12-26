@@ -8,11 +8,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use tt_model::Model;
+use tt_model::{Model, ModelFile};
+use tt_probe::MappedFile;
 
 use crate::{
     memory::{FileId, Mapping, Mappings, Process},
-    system,
+    system::{self, Mapped},
 };
 
 /// A model on the disk.
@@ -20,45 +21,89 @@ pub struct OnDisk {
     /// As the engine sees it.
     pub path: PathBuf,
     pub model: Model,
-    /// Each of its files, as the lists of mappings name it.
-    ids: Vec<FileId>,
+    parts: Vec<Part>,
+}
+
+/// One file of a model.
+struct Part {
+    id: FileId,
+    /// The kernel answers questions about the pages of a file only to those who have mapped it.
+    mapped: Mapped,
+    size_bytes: u64,
+    /// It lies on no disk, so nothing is ever read of it.
+    in_memory: bool,
+}
+
+impl Part {
+    fn new(file: &File, of: &ModelFile) -> io::Result<Part> {
+        let bytes = usize::try_from(of.size_bytes).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        let mapped = Mapped::new(file, bytes)?;
+        Ok(Part {
+            id: id_at(&mapped)?,
+            mapped,
+            size_bytes: of.size_bytes,
+            in_memory: system::lies_in_memory(file),
+        })
+    }
 }
 
 impl OnDisk {
     /// Which of its files lies here, by its place among the files of the model.
     pub fn file_at(&self, mapping: &Mapping) -> Option<usize> {
         let id = mapping.file.as_ref()?;
-        self.ids.iter().position(|own| own == id)
+        self.parts.iter().position(|part| part.id == *id)
+    }
+
+    fn ids(&self) -> impl Iterator<Item = &FileId> {
+        self.parts.iter().map(|part| &part.id)
+    }
+
+    /// Its files as this process has mapped them, for as long as this lives.
+    pub fn mapped(&self, page_bytes: u64) -> impl Iterator<Item = MappedFile> {
+        self.parts.iter().map(move |part| MappedFile {
+            address: part.mapped.address().0,
+            pages: part.size_bytes.div_ceil(page_bytes),
+        })
+    }
+
+    /// Whether all of it lies in memory and on no disk.
+    pub fn lies_in_memory(&self) -> bool {
+        self.parts.iter().all(|part| part.in_memory)
     }
 
     /// `path` leads there from here.
     fn open(path: &Path, seen_as: PathBuf) -> Result<OnDisk, String> {
         let model = tt_model::open(path).map_err(|why| why.to_string())?;
-        let id = |name: &str| id_of(&File::open(path.with_file_name(name))?);
-        let ids: io::Result<Vec<FileId>> = model.files().iter().map(|f| id(&f.name)).collect();
+        let part = |of: &ModelFile| Part::new(&File::open(path.with_file_name(&of.name))?, of);
+        let parts: io::Result<Vec<Part>> = model.files().iter().map(part).collect();
         Ok(OnDisk {
             path: seen_as,
+            parts: parts.map_err(|why| why.to_string())?,
             model,
-            ids: ids.map_err(|why| why.to_string())?,
         })
     }
 
     /// The same for a file that is deleted or covered by another one, and to which only this link
     /// still leads. The other parts of a split model cannot be found from there.
     fn open_link(link: &Path, seen_as: PathBuf) -> Result<OnDisk, String> {
-        let model = tt_model::open(link).map_err(|why| why.to_string())?;
-        let id = File::open(link)
-            .and_then(|f| id_of(&f))
-            .map_err(|why| why.to_string())?;
-        let mut table = model.table().clone();
-        if let ([file], Some(name)) = (table.files.as_mut_slice(), seen_as.file_name()) {
+        let mut table = tt_model::open(link)
+            .map_err(|why| why.to_string())?
+            .table()
+            .clone();
+        let [file] = table.files.as_mut_slice() else {
+            return Err("only one of its files is left".to_owned());
+        };
+        if let Some(name) = seen_as.file_name() {
             file.name = name.to_string_lossy().into_owned();
         }
+        let part = File::open(link)
+            .and_then(|link| Part::new(&link, file))
+            .map_err(|why| why.to_string())?;
         let model = Model::new(table).map_err(|why| why.to_string())?;
         Ok(OnDisk {
             path: seen_as,
             model,
-            ids: vec![id],
+            parts: vec![part],
         })
     }
 }
@@ -66,7 +111,10 @@ impl OnDisk {
 /// The name of a file as the kernel writes it into the lists of mappings. `stat` can name another
 /// device for the same file, so the file is mapped here and looked up in our own list.
 fn id_of(file: &File) -> io::Result<FileId> {
-    let mapped = system::Mapped::new(file, 1)?;
+    id_at(&Mapped::new(file, 1)?)
+}
+
+fn id_at(mapped: &Mapped) -> io::Result<FileId> {
     let maps = fs::read_to_string("/proc/self/maps").map(|text| Mappings::parse(&text))?;
     let mapping = maps.at(mapped.address()).and_then(|m| m.file.clone());
     mapping.ok_or_else(|| io::ErrorKind::NotFound.into())
@@ -149,7 +197,10 @@ impl Files {
         let id = by_link
             .as_ref()
             .and_then(|link| id_of(&File::open(link).ok()?).ok());
-        let known = |on_disk: &OnDisk| id.as_ref().is_some_and(|id| on_disk.ids.contains(id));
+        let known = |on_disk: &OnDisk| {
+            id.as_ref()
+                .is_some_and(|id| on_disk.parts.iter().any(|part| part.id == *id))
+        };
         if self.found.iter().any(known) {
             return;
         }
@@ -160,7 +211,7 @@ impl Files {
             .filter(|on_disk| id.is_none() || known(on_disk));
         let found = by_path.or_else(|| OnDisk::open_link(&by_link?, path.to_path_buf()).ok());
         if let Some(found) = found
-            && !self.found.iter().any(|other| other.ids == found.ids)
+            && !self.found.iter().any(|other| other.ids().eq(found.ids()))
         {
             self.found.push(found);
         }

@@ -4,6 +4,8 @@
 //! This is the only crate that interprets the memory of an engine. It hands over observations.
 
 mod about;
+mod ask;
+mod cache;
 mod calls;
 mod engine;
 mod error;
@@ -15,6 +17,7 @@ mod image;
 mod list;
 mod memory;
 mod place;
+mod ram;
 mod story;
 mod system;
 

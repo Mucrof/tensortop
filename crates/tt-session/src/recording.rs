@@ -113,7 +113,9 @@
 //! and bytes of tables. What is not listed is not in RAM. Until the first `ram` line of a model,
 //! nobody knows what is, and a `disk` line does not change that. Copies are found through the work
 //! lists. So when a `ram` line does not list a copy, it is not in RAM if a `list` line had named it
-//! before. Otherwise nobody knows it until the next `ram` line.
+//! before. Otherwise nobody knows it until the next `ram` line. The periods that led to this state
+//! have their `disk` lines before the `ram` line. Of a copy of a table only the number of bytes is
+//! told, as if they lay at its start.
 //!
 //! `disk` tells what the page cache did during a period that ended at `at`. The period belongs to
 //! all passes that are named, or lies between two passes when none is. `read` are pages that were

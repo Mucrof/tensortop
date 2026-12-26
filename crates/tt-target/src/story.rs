@@ -1,12 +1,17 @@
 //! Tells the session what the engine does, in the words of the model file: which tensors a pass
 //! reads, where each of them is, and which experts it uses.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use tt_model::{Model, SetNo, TensorNo, TensorType};
+use tt_probe::Taken;
 use tt_session::{
-    CallNo, ChosenExperts, ExpertProduct, Home, How, ListNo, ModelNo, Observation, PassBegan,
-    PassEnded, Read, Reason, SchedulerNo, Source, SourceState, TableRows, Time, WorkList,
+    CallNo, ChosenExperts, DiskPeriod, ExpertProduct, Home, How, InRam, ListNo, ModelNo,
+    Observation, PassBegan, PassEnded, Read, Reason, SchedulerNo, Source, SourceState, Start,
+    TableRows, Time, WorkList,
 };
 
 use crate::{
@@ -14,7 +19,11 @@ use crate::{
     files::{Files, OnDisk},
     list::{List, News, Weight, WeightNo},
     memory::{Address, Mappings, Process},
+    ram::Ram,
 };
+
+/// A period names so many passes at most. No engine computes more while a period is taken.
+const MOST_PASSES: usize = 1000;
 
 /// A list in the words of the model file.
 #[derive(Clone)]
@@ -52,7 +61,8 @@ pub struct Story<T> {
     maps: Mappings,
     cache_bytes: Option<u64>,
     schedulers: HashMap<Address, Scheduler>,
-    models: HashMap<usize, ModelNo>,
+    /// The models that the engine has loaded, by their place among the files.
+    models: BTreeMap<usize, ModelNo>,
     next_scheduler: u32,
     next_model: u32,
     lists: Vec<WorkList>,
@@ -61,10 +71,24 @@ pub struct Story<T> {
     running: HashMap<u64, Running>,
     /// A check has failed, and nothing about the tensors is believed any more.
     failed: bool,
+    /// None when nobody can see what is in RAM.
+    ram: Option<Ram>,
+    /// The kernel says what it reads. For files in memory it does not.
+    sees_disk: bool,
+    /// The passes that were told and that a period can still belong to, each with its model.
+    passes: BTreeMap<u64, ModelNo>,
+    /// When the last period ended.
+    watched: Time,
 }
 
 impl<T: FnMut(Observation)> Story<T> {
-    pub fn new(process: Process, files: Files, began_ns: u64, tell: T) -> Story<T> {
+    pub fn new(
+        process: Process,
+        files: Files,
+        ram: Option<Ram>,
+        began_ns: u64,
+        tell: T,
+    ) -> Story<T> {
         Story {
             process,
             files,
@@ -74,13 +98,52 @@ impl<T: FnMut(Observation)> Story<T> {
             maps: Mappings::default(),
             cache_bytes: None,
             schedulers: HashMap::new(),
-            models: HashMap::new(),
+            models: BTreeMap::new(),
             next_scheduler: 1,
             next_model: 1,
             lists: Vec::new(),
             last: HashMap::new(),
             running: HashMap::new(),
             failed: false,
+            ram,
+            sees_disk: false,
+            passes: BTreeMap::new(),
+            watched: Time(0),
+        }
+    }
+
+    /// Tells the start and the models that were found, so that they are known before the first pass.
+    pub fn begin(&mut self, start: Start, now_ns: u64) {
+        let disk = (Source::Disk, SourceState::Working);
+        self.sees_disk = start.sources.contains(&disk);
+        self.tell(Observation::Start(start));
+        for on_disk in 0..self.files.found.len() {
+            self.model(on_disk, self.time(now_ns));
+        }
+        if let Some(ram) = &mut self.ram {
+            ram.ask_all(true);
+        }
+    }
+
+    /// Comes once a second. `missed` is the number of page events that nobody has noted, and
+    /// `swap_bytes` how much of the engine is swapped out.
+    pub fn second(&mut self, missed: u64, swap_bytes: u64, now_ns: u64) {
+        let ram = self.ram.as_mut();
+        let lost = ram.map_or(0, |ram| ram.second(missed, swap_bytes, now_ns));
+        self.lost_pages(lost, now_ns);
+    }
+
+    fn lost_pages(&mut self, count: u64, now_ns: u64) {
+        if count > 0 && self.sees_disk {
+            let (source, at) = (Source::Disk, self.time(now_ns));
+            self.tell(Observation::Lost { source, count, at });
+        }
+    }
+
+    /// Nobody waits for an answer about RAM any more.
+    pub fn stop_asking(&mut self) {
+        if let Some(ram) = &mut self.ram {
+            ram.stop_asking();
         }
     }
 
@@ -105,7 +168,7 @@ impl<T: FnMut(Observation)> Story<T> {
                 list,
             } => {
                 if !self.failed {
-                    self.began(call, at_ns, scheduler, list);
+                    self.began(call, at_ns, scheduler, list, now_ns);
                 }
             }
             Message::Ended {
@@ -121,6 +184,81 @@ impl<T: FnMut(Observation)> Story<T> {
                     at,
                 });
             }
+            Message::Period { taken, calls } => self.period(taken, &calls),
+            Message::Answer(answer) => {
+                let ram = self.ram.as_mut();
+                if let Some(why) = ram.and_then(|ram| ram.answered(answer, now_ns)) {
+                    let (source, at) = (Source::Ram, self.time(now_ns));
+                    let state = SourceState::Missing(why);
+                    self.tell(Observation::SourceChanged { source, state, at });
+                }
+            }
+            Message::Settled => {
+                let differed = self.ram.as_mut().map_or(0, |ram| ram.settled(now_ns));
+                self.lost_pages(differed, now_ns);
+            }
+        }
+        self.tell_ram(now_ns);
+    }
+
+    /// Tells what is in RAM of the models of which something new is known.
+    fn tell_ram(&mut self, now_ns: u64) {
+        let Some(ram) = &mut self.ram else {
+            return;
+        };
+        let at = Time(now_ns.saturating_sub(self.began_ns));
+        for (on_disk, model) in &self.models {
+            if let Some((pages, copies, tables)) = ram.due(*on_disk) {
+                (self.tell)(Observation::InRam(InRam {
+                    model: *model,
+                    at,
+                    pages,
+                    copies,
+                    tables,
+                }));
+            }
+        }
+    }
+
+    fn period(&mut self, taken: Taken, calls: &[u64]) {
+        let Some(ram) = &mut self.ram else {
+            return;
+        };
+        let moved = ram.moved(&taken);
+        if !self.sees_disk {
+            ram.tell_all(&moved);
+            return;
+        }
+        // A call says when it has ended a period, and it may have looked at the clock before the last
+        // one was over.
+        let at = Time(taken.ended_ns.saturating_sub(self.began_ns)).max(self.watched);
+        self.watched = at;
+        // A call that is no pass was not told, and neither was one whose list is not known.
+        let ran = calls
+            .iter()
+            .filter_map(|call| Some((*call, *self.passes.get(call)?)));
+        let ran: Vec<(u64, ModelNo)> = ran.take(MOST_PASSES).collect();
+        for (on_disk, moved) in moved.into_iter().enumerate() {
+            let own = |model: &&ModelNo| ran.iter().any(|(_, of)| of == *model);
+            let model = self.models.get(&on_disk);
+            let Some(model) = model.filter(|m| ram.is_news(on_disk, &moved, own(m))) else {
+                continue;
+            };
+            let has_read =
+                !moved.read.is_empty() || moved.tables.iter().any(|table| table.read_bytes > 0);
+            (self.tell)(Observation::Disk(DiskPeriod {
+                model: *model,
+                calls: ran.iter().map(|(call, _)| CallNo(*call)).collect(),
+                at,
+                read: moved.read,
+                gone: moved.gone,
+                tables: moved.tables,
+                uncertain: has_read && taken.added_by_others > 0,
+            }));
+        }
+        // No later period belongs to a call before these.
+        if let Some(first) = calls.iter().min() {
+            self.passes = self.passes.split_off(first);
         }
     }
 
@@ -134,6 +272,9 @@ impl<T: FnMut(Observation)> Story<T> {
             self.weights.clear();
             self.schedulers.clear();
             self.last.clear();
+            if let Some(ram) = &mut self.ram {
+                ram.forget();
+            }
         }
         self.cache_bytes = news.cache_bytes.or(self.cache_bytes);
         if news.weights.is_empty() {
@@ -147,7 +288,7 @@ impl<T: FnMut(Observation)> Story<T> {
         }
     }
 
-    fn began(&mut self, call: u64, at_ns: u64, scheduler: Address, list: Arc<List>) {
+    fn began(&mut self, call: u64, at_ns: u64, scheduler: Address, list: Arc<List>, now_ns: u64) {
         // Not every call is a pass. One that moves the engine's memory of the text reads no weight,
         // and one without tokens is no step in a text.
         let (false, Some(tokens)) = (list.reads.is_empty(), list.tokens) else {
@@ -161,7 +302,7 @@ impl<T: FnMut(Observation)> Story<T> {
         let told = match known {
             Some((_, told)) => told.clone(),
             None => {
-                let told = self.translate(scheduler, &list, at);
+                let told = self.translate(scheduler, &list, at, now_ns);
                 self.last.insert(scheduler, (list.clone(), told.clone()));
                 told
             }
@@ -174,6 +315,9 @@ impl<T: FnMut(Observation)> Story<T> {
             });
             return;
         };
+        if let Some(scheduler) = self.schedulers.get(&scheduler) {
+            self.passes.insert(call, scheduler.model);
+        }
         let outputs = list.outputs.unwrap_or(tokens).min(tokens);
         let (call_no, list_no) = (CallNo(call), told.list);
         self.tell(Observation::PassBegan(PassBegan {
@@ -233,7 +377,13 @@ impl<T: FnMut(Observation)> Story<T> {
 
     /// Says a list in the words of the model file, and tells the session when it is a new one. None
     /// when no file fits, or when the file contradicts the list.
-    fn translate(&mut self, scheduler: Address, list: &List, at: Time) -> Option<Told> {
+    fn translate(
+        &mut self,
+        scheduler: Address,
+        list: &List,
+        at: Time,
+        now_ns: u64,
+    ) -> Option<Told> {
         let (scheduler, model_no, on_disk) = self.scheduler(scheduler, list, at)?;
         let model = &self.files.found[on_disk].model;
         if let Some(name) = self.misplaced(list, &self.files.found[on_disk]) {
@@ -318,6 +468,17 @@ impl<T: FnMut(Observation)> Story<T> {
             new.list = ListNo(u32::try_from(self.lists.len()).unwrap_or(u32::MAX - 1) + 1);
             self.lists.push(new.clone());
             (self.tell)(Observation::List(new.clone()));
+            if let Some(ram) = &mut self.ram {
+                let copy = |weight: &Weight, home| {
+                    matches!(home, Home::Converted | Home::Copied)
+                        .then_some((weight.data, weight.size_bytes))
+                };
+                let named = list.reads.iter().filter_map(|(no, how)| {
+                    let (weight, home) = self.weights.get(no.0)?;
+                    Some((model.find(&weight.name)?, *how, copy(weight, *home)))
+                });
+                ram.named(on_disk, named, now_ns);
+            }
             new.list
         });
         Some(Told {
@@ -328,7 +489,20 @@ impl<T: FnMut(Observation)> Story<T> {
         })
     }
 
-    /// The model that a scheduler computes. It is told when the first of its lists comes.
+    /// The number of a model. It is told when it is new.
+    fn model(&mut self, on_disk: usize, at: Time) -> ModelNo {
+        if let Some(known) = self.models.get(&on_disk) {
+            return *known;
+        }
+        let model = ModelNo(self.next_model);
+        self.next_model += 1;
+        self.models.insert(on_disk, model);
+        let table = self.files.found[on_disk].model.table().clone();
+        self.tell(Observation::ModelLoaded { model, at, table });
+        model
+    }
+
+    /// The model that a scheduler computes.
     fn scheduler(
         &mut self,
         at: Address,
@@ -339,18 +513,7 @@ impl<T: FnMut(Observation)> Story<T> {
             return Some((known.no, known.model, known.on_disk));
         }
         let on_disk = self.best_model(list)?;
-        let model = self.models.get(&on_disk).copied().unwrap_or_else(|| {
-            let model = ModelNo(self.next_model);
-            self.next_model += 1;
-            self.models.insert(on_disk, model);
-            let table = self.files.found[on_disk].model.table().clone();
-            (self.tell)(Observation::ModelLoaded {
-                model,
-                at: time,
-                table,
-            });
-            model
-        });
+        let model = self.model(on_disk, time);
         let no = SchedulerNo(self.next_scheduler);
         self.next_scheduler += 1;
         self.schedulers.insert(at, Scheduler { no, model, on_disk });
@@ -439,12 +602,21 @@ mod tests {
     use std::{
         fs::{self, File},
         path::PathBuf,
+        sync::mpsc::channel,
     };
 
     use tt_fixtures::Made;
+    use tt_model::{PageSize, Piece};
+    use tt_probe::Word;
+    use tt_session::{Session, TableTraffic};
 
     use super::*;
-    use crate::{list::Product, system::Mapped};
+    use crate::{
+        ask::{Answer, Question},
+        cache::Seen,
+        list::Product,
+        system::Mapped,
+    };
 
     /// A model that this process has mapped. It stands in the place of an engine.
     struct Loaded {
@@ -492,7 +664,8 @@ mod tests {
     fn told(messages: Vec<Message>) -> Vec<Observation> {
         let (process, mut told) = (Process::own(), Vec::new());
         let files = Files::new(process, &[]).unwrap();
-        let mut story = Story::new(process, files, 1000, |observation| told.push(observation));
+        let tell = |observation| told.push(observation);
+        let mut story = Story::new(process, files, None, 1000, tell);
         for message in messages {
             story.take(message, 1000);
         }
@@ -734,6 +907,137 @@ mod tests {
             model: ModelNo(1),
             at: Time(0)
         }));
+    }
+
+    /// The session accepts all of this, and the numbers are those of the observations before.
+    #[test]
+    fn a_period_names_its_passes_and_what_they_read() {
+        let loaded = Loaded::new("aligned-4096", "period");
+        let page = PageSize::new(4096).unwrap();
+        let files = Files::new(Process::own(), &loaded.made.files).unwrap();
+        let (ask, questions) = channel();
+        let ram = Ram::new(files.found.iter().map(|f| &f.model), page, ask);
+        let (table, query) = ("token_embd.weight", "blk.0.attn_q.weight");
+        let mut told = Vec::new();
+        let tell = |observation| told.push(observation);
+        let mut story = Story::new(Process::own(), files, Some(ram), 1000, tell);
+        let sources = [Source::Tensors, Source::Ram, Source::Disk];
+        let start = Start {
+            version: "0".to_owned(),
+            date: None,
+            made_up: true,
+            page,
+            machine: None,
+            target: None,
+            engine: None,
+            sources: sources.map(|s| (s, SourceState::Working)).to_vec(),
+        };
+        story.begin(start, 1000);
+
+        // Nothing is in RAM.
+        let Ok(Question::Pages { blocks, .. }) = questions.try_recv() else {
+            panic!("everything has to be asked at the start");
+        };
+        let nothing = blocks.into_iter().map(|at| (at, [Seen::default(); 64]));
+        let known = [
+            Message::Answer(Answer::Pages(nothing.collect())),
+            Message::Settled,
+        ];
+        let first_page = |name: &str| {
+            let tensor = loaded.made.tensors.iter().find(|t| t.name == name).unwrap();
+            assert_eq!(tensor.offset_bytes % 4096, 0);
+            tensor.offset_bytes / 4096
+        };
+        let period = |ended_ns, added_by_others, read: &[u64], calls: &[u64]| {
+            let word = |page: &u64| Word {
+                at: usize::try_from(page / 64).unwrap(),
+                read: 1 << (page % 64),
+                gone: 0,
+                first: 1 << (page % 64),
+            };
+            Message::Period {
+                taken: Taken {
+                    ended_ns,
+                    files: vec![read.iter().map(word).collect()],
+                    added_by_others,
+                    ..Taken::default()
+                },
+                calls: calls.to_vec(),
+            }
+        };
+        let (of_table, of_query) = (first_page(table), first_page(query));
+        // The engine reads one page of the table by row and one of the other tensor whole.
+        let mut list = whole(&[1]);
+        list.reads.insert(0, (WeightNo(0), How::Rows));
+        let no_pass = List {
+            tokens: None,
+            ..list.clone()
+        };
+        let messages = known.into_iter().chain([
+            period(2000, 0, &[], &[]),
+            period(3000, 0, &[], &[]),
+            news(vec![loaded.weight(table), loaded.weight(query)]),
+            began(1, 1, &list),
+            began(2, 1, &no_pass),
+            period(5000, 0, &[of_query], &[1, 2]),
+            // The clock of the kernel was read before the last period had ended.
+            period(4000, 1, &[of_table], &[1]),
+            period(6000, 1, &[], &[]),
+        ]);
+        for message in messages {
+            story.take(message, 7000);
+        }
+        drop(story);
+
+        let model = Model::new(
+            tt_model::open(&loaded.made.files[0])
+                .unwrap()
+                .table()
+                .clone(),
+        );
+        let model = model.unwrap();
+        let periods = told.iter().filter_map(|o| match o {
+            Observation::Disk(period) => Some(period),
+            _ => None,
+        });
+        let periods: Vec<_> = periods
+            .map(|p| {
+                let read = p.read.iter().map(|run| run.pages.start).collect();
+                (p.at.0, p.calls.clone(), read, p.tables.clone(), p.uncertain)
+            })
+            .collect();
+        let row = TableTraffic {
+            tensor: model.find(table).unwrap(),
+            read_bytes: 4096,
+            gone_bytes: 0,
+        };
+        let expected = [
+            (1000, vec![], vec![], vec![], false),
+            // The call that is no pass was not told, so nobody knows its number.
+            (4000, vec![CallNo(1)], vec![of_query], vec![], false),
+            (4000, vec![CallNo(1)], vec![], vec![row], true),
+            (5000, vec![], vec![], vec![], false),
+        ];
+        assert_eq!(periods, expected);
+
+        // Before the list came, nobody knew that the query is not read by row.
+        let in_ram = told.iter().filter(|o| matches!(o, Observation::InRam(_)));
+        assert_eq!(in_ram.count(), 2);
+        let mut session = Session::new(1 << 20);
+        for observation in told {
+            session.observe(observation).unwrap();
+        }
+        let no = session.models()[0];
+        let now = session.now(no).unwrap();
+        let file = |name| {
+            now.facts(&[Piece::Tensor(model.find(name).unwrap())])
+                .homes
+                .file
+        };
+        assert_eq!(
+            [file(table), file(query)].map(|home| home.in_ram_bytes),
+            [4096; 2]
+        );
     }
 
     #[test]

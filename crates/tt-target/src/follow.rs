@@ -1,30 +1,38 @@
 //! Follows an engine: attaches the programs, and hands over what comes of it.
 //!
-//! One thread reads what the programs send and copies work lists. A list has to be here before its
-//! pass is over, also when the engine keeps every processor busy, so this thread goes before all
-//! others and does nothing that can wait. The thread that calls [`Engine::follow`] does the rest: it
-//! puts a probe on every new address that a compute call returns to, looks things up in the model
+//! One thread reads what the programs send, copies work lists, and takes the periods of the page
+//! cache. A list has to be here before its pass is over, also when the engine keeps every processor
+//! busy, so this thread goes before all others and does nothing that can wait. A second one asks
+//! what is in RAM, which can take a second. The thread that calls [`Engine::follow`] does the rest:
+//! it puts a probe on every new address that a compute call returns to, looks things up in the model
 //! file, reads the counters once a second, and tells the session.
 
 use std::{
+    cell::RefCell,
     fs, iter,
     os::fd::AsFd,
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
 
-use tt_probe::{Attached, Events, Fields, Loaded, Program, Resets};
+use tt_probe::{Attached, Events, Fields, Loaded, MappedFile, Pages, Program, Resets};
 use tt_session::{Alive, Observation, Reason, Source, SourceState};
 
 use crate::{
     Error,
+    ask::{Answer, Asker},
     calls::{self, Calls, Message},
     engine::{Engine, LOOK_UP},
+    files::OnDisk,
     ggml::tensor,
     list::{List, Lists, News},
     memory::{Address, Process},
     place::{self, Place},
+    ram::Ram,
     story::Story,
     system::{self, Bell, now_ns, wait},
 };
@@ -65,12 +73,21 @@ impl calls::Lists for Live<'_> {
     }
 }
 
-/// Rings when it goes away, so that the thread that waits for it ends on every way out.
+/// Rings when it goes away, so that whoever waits for it learns of every way out.
 struct RingAtEnd<'a>(&'a Bell);
 
 impl Drop for RingAtEnd<'_> {
     fn drop(&mut self) {
         self.0.ring();
+    }
+}
+
+/// Is set when it goes away.
+struct SetAtEnd<'a>(&'a AtomicBool);
+
+impl Drop for SetAtEnd<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
@@ -114,15 +131,41 @@ impl Engine {
             .as_ref()
             .filter(|_| unseen.is_none())
             .cloned();
+        let models = || self.files.found.iter();
+        let mapped = models().flat_map(|model| model.mapped(start.page.bytes()));
+        let mapped: Vec<MappedFile> = mapped.collect();
+        let pages = programs.follow_pages(self.process.0, &mapped);
+        // The number of lost events belongs to it: without it, nobody knows whether to believe them.
+        let pages = pages.and_then(|pages| pages.missed().map(|_| pages)).ok();
+        let lacks = |what: &str| SourceState::Missing(Reason::KernelLacks(what.to_owned()));
+        let (ram, disk) = match &pages {
+            None => {
+                let what = "events of the page cache that can be read here";
+                (lacks(what), lacks(what))
+            }
+            Some(_) if models().all(OnDisk::lies_in_memory) => {
+                let disk = lacks("events for the pages of a file that lies in memory");
+                (SourceState::Working, disk)
+            }
+            Some(_) => (SourceState::Working, SourceState::Working),
+        };
         start.sources = vec![
             (Source::Tensors, SourceState::Working),
             (Source::Experts, experts),
+            (Source::Ram, ram),
+            (Source::Disk, disk),
         ];
 
         let bell =
             || Bell::new().map_err(|why| Error::System(format!("a counter for events: {why}")));
-        let (news, done) = (bell()?, bell()?);
+        let (news, done, answered) = (bell()?, bell()?, bell()?);
         let (to_here, messages) = mpsc::channel();
+        let (ask, questions) = mpsc::channel();
+        let leaving = AtomicBool::new(false);
+        let page_bytes = start.page.bytes();
+        let ram = pages
+            .is_some()
+            .then(|| Ram::new(models().map(|on_disk| &on_disk.model), start.page, ask));
         let (events, resets) = (programs.events()?, programs.resets());
         let Engine {
             process,
@@ -132,26 +175,53 @@ impl Engine {
             files,
             ..
         } = self;
-        let mut story = Story::new(process, files, now_ns(), tell);
 
         thread::scope(|scope| {
+            // It goes away with this closure, whatever happens, and with it the end of the channel
+            // on which the asking thread waits.
+            let mut story = Story::new(process, files, ram, now_ns(), tell);
             let live = Live {
                 lists: Lists::new(process, layout),
                 resets,
             };
+            let send = {
+                let news = &news;
+                move |message| {
+                    // Nobody listens any more only when everything ends.
+                    let _ = to_here.send(message);
+                    news.ring();
+                }
+            };
+            let asker = pages.as_ref().map(|pages| {
+                let (answered, send) = (&answered, send.clone());
+                let asker = Asker {
+                    process,
+                    pages,
+                    files: &mapped,
+                    page_bytes,
+                    leaving: &leaving,
+                };
+                scope.spawn(move || {
+                    for question in questions {
+                        let Some(answer) = asker.answer(&question) else {
+                            continue;
+                        };
+                        let is_about_pages = matches!(answer, Answer::Pages(_));
+                        send(Message::Answer(answer));
+                        if is_about_pages {
+                            answered.ring();
+                        }
+                    }
+                })
+            });
             let reader = scope.spawn({
-                let (news, done) = (&news, &done);
+                let (news, bells, pages) = (&news, [&done, &answered], pages.as_ref());
                 move || {
-                    let send = |message| {
-                        // Nobody listens any more only when everything ends.
-                        let _ = to_here.send(message);
-                        news.ring();
-                    };
                     let _at_the_end = RingAtEnd(news);
-                    read(&events, done, Calls::new(live, unseen, send))
+                    read(&events, pages, bells, Calls::new(live, unseen, send))
                 }
             });
-            let at_the_end = RingAtEnd(&done);
+            let at_the_end = (RingAtEnd(&done), SetAtEnd(&leaving));
 
             let attach = |program, place: &Place| {
                 programs.attach(program, process.0, &place.file, place.offset)
@@ -166,7 +236,7 @@ impl Engine {
             // The probe on the address that the first call returns to has to be there before that
             // call ends. Without the priority its end can be missed, and nothing else.
             let _ = system::go_first(true);
-            story.tell(Observation::Start(start));
+            story.begin(start, now_ns());
 
             let mut returns: Vec<Attached> = Vec::new();
             let mut next = Instant::now();
@@ -193,8 +263,12 @@ impl Engine {
                 }
                 if Instant::now() >= next {
                     next += SECOND;
-                    if let Some(alive) = alive(process, story.time(now_ns())) {
+                    let now = now_ns();
+                    if let Some(alive) = alive(process, story.time(now)) {
+                        let swap_bytes = alive.swap_bytes;
                         story.tell(Observation::Alive(alive));
+                        let missed = pages.as_ref().and_then(|pages| pages.missed().ok());
+                        story.second(missed.unwrap_or(0), swap_bytes, now);
                     }
                 }
             };
@@ -203,10 +277,13 @@ impl Engine {
             take_out(iter::once(on_compute).chain(on_look_up));
             take_out(iter::once(on_reset).chain(returns));
             drop(at_the_end);
+            story.stop_asking();
             let _ = system::go_first(false);
             let read = reader
                 .join()
                 .map_err(|_| Error::System("reading the events failed".to_owned()));
+            let asked = asker.map_or(Ok(()), |asker| asker.join());
+            asked.map_err(|_| Error::System("asking what is in RAM failed".to_owned()))?;
             for message in messages.try_iter() {
                 story.take(message, now_ns());
             }
@@ -250,25 +327,55 @@ fn place_of_return(process: Process, address: Address) -> Result<Place, Error> {
     place::of_return(process, &maps, address).map_err(Error::NoPlace)
 }
 
-/// Reads what the programs send until the bell rings, and once more after that. The answer is how
-/// many lost records were told.
+/// Reads what the programs send until the first bell rings, and once more after that. The second
+/// bell says that somebody waits for all periods that have begun by now. The answer is how many
+/// lost records were told.
 fn read<L: calls::Lists>(
     events: &Events,
-    done: &Bell,
-    mut calls: Calls<L, impl FnMut(Message)>,
+    pages: Option<&Pages>,
+    [done, answered]: [&Bell; 2],
+    calls: Calls<L, impl FnMut(Message)>,
 ) -> Result<u32, Error> {
     // Without the priority some lists come too late, and they are counted.
     let _ = system::go_first(true);
-    let reader = events.reader(|event| calls.take(&event))?;
-    loop {
-        let stopped = wait([events.as_fd(), done.as_fd()], None).map_or(true, |[_, done]| done);
+    let calls = RefCell::new(calls);
+    let reader = events.reader(|event| calls.borrow_mut().take(&event))?;
+    // The lists come first, because the engine overwrites them. A period stays until it is taken.
+    let take = || -> Result<bool, Error> {
         reader.read()?;
+        let taken = pages.map_or(Ok(None), |pages| reader.take_period(pages))?;
+        let is_over = taken.is_some();
+        if let Some(taken) = taken {
+            calls.borrow_mut().over(taken);
+        }
+        Ok(is_over)
+    };
+    let mut last = Instant::now();
+    loop {
+        // A call that begins ends the period before it. When none begins for a second, this does.
+        let longest = pages.map(|_| SECOND.saturating_sub(last.elapsed()));
+        let files = [events.as_fd(), done.as_fd(), answered.as_fd()];
+        let [_, stopped, wanted] = wait(files, longest).unwrap_or([false, true, false]);
+        if take()? {
+            last = Instant::now();
+        }
+        if let Some(pages) = pages
+            && (stopped || wanted || last.elapsed() >= SECOND)
+        {
+            pages.end_period(now_ns());
+            take()?;
+            last = Instant::now();
+        }
+        if wanted {
+            answered.quiet();
+            calls.borrow_mut().settled();
+        }
         if stopped {
             break;
         }
     }
     drop(reader);
-    Ok(calls.lost)
+    Ok(calls.into_inner().lost)
 }
 
 /// The counters of the process. None when it has just ended.
