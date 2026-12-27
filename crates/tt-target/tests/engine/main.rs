@@ -26,6 +26,16 @@ struct Seen {
     before: usize,
 }
 
+/// Ends the following also when the work does not do what a test expects. The test would wait for its
+/// threads for ever, and never say what went wrong.
+struct EndOfWork<'a>(&'a Stop);
+
+impl Drop for EndOfWork<'_> {
+    fn drop(&mut self) {
+        self.0.now();
+    }
+}
+
 /// Follows the engine once for each of `engines` while it works. A few passes go before the work: one
 /// of these small models is over in less than a millisecond, and that is not enough to read the
 /// first list, nor to see the end of the first pass.
@@ -38,6 +48,7 @@ fn follow(server: &Server, engines: Vec<Engine>, work: impl FnOnce()) -> Vec<See
             .collect::<Vec<usize>>()
     };
     let before = thread::scope(|scope| {
+        let end = EndOfWork(&stop);
         let followers: Vec<_> = engines
             .into_iter()
             .zip(&seen)
@@ -60,7 +71,7 @@ fn follow(server: &Server, engines: Vec<Engine>, work: impl FnOnce()) -> Vec<See
         work();
         // The end of the last pass is on its way.
         thread::sleep(Duration::from_millis(200));
-        stop.now();
+        drop(end);
         for follower in followers {
             follower.join().unwrap().unwrap();
         }
