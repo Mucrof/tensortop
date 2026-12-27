@@ -86,6 +86,8 @@ pub struct Moved {
     pub read: Vec<PageRun>,
     pub gone: Vec<PageRun>,
     pub tables: Vec<TableTraffic>,
+    /// What was read of pages that had been read before in the same period.
+    pub again_bytes: u64,
     /// Another process than the engine has added some of the pages.
     pub by_others: bool,
 }
@@ -323,6 +325,9 @@ impl Cache {
         for (file, taken) in self.files.iter_mut().zip(&taken.files) {
             let (moved, words) = (&mut all[file.model], &taken.words);
             moved.by_others |= taken.added_by_others > 0;
+            let once: u32 = words.iter().map(|word| word.read.count_ones()).sum();
+            let again = taken.added.saturating_sub(once.into());
+            moved.again_bytes += again * self.page.bytes();
             for word in words {
                 file.apply(word, is_new, &mut moved.tables, self.page.bytes());
             }
@@ -548,6 +553,23 @@ pub mod tests {
         let moved = apply(&mut cache, &[word(1, 0, all, 0)]);
         assert_eq!(plain(&moved.gone), [(70, 128, 0)]);
         assert_eq!(traffic(&moved.tables), [(TABLE, 0, 6)]);
+    }
+
+    #[test]
+    fn a_page_that_comes_twice_is_listed_once_and_its_bytes_are_counted() {
+        let mut cache = cache();
+        let taken = Taken {
+            files: vec![InFile {
+                words: vec![word(0, 0b1111, 0b1000, 1)],
+                added: 7,
+                added_by_others: 0,
+            }],
+            ..Taken::default()
+        };
+        let moved = cache.apply(&taken, true).remove(0);
+        assert_eq!(plain(&moved.read), [(0, 1, 2)]);
+        assert_eq!(traffic(&moved.tables), [(TABLE, 3, 1)]);
+        assert_eq!(moved.again_bytes, 3 * PAGE);
     }
 
     #[test]

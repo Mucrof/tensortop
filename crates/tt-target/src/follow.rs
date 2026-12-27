@@ -21,12 +21,13 @@ use std::{
 };
 
 use tt_probe::{Attached, Events, Fields, Loaded, MappedFile, Pages, Program, Resets, Text};
-use tt_session::{Alive, Observation, Reason, Source, SourceState};
+use tt_session::{Observation, Reason, Source, SourceState};
 
 use crate::{
     Error,
     ask::{Answer, Asker},
     calls::{self, Calls, Message},
+    counters::{Elsewhere, alive},
     engine::{Engine, LOOK_UP},
     files::OnDisk,
     ggml::tensor,
@@ -222,9 +223,11 @@ impl Engine {
             });
             let reader = scope.spawn({
                 let (news, bells, pages) = (&news, [&done, &answered], pages.as_ref());
+                let elsewhere = Elsewhere::new(process, page_bytes);
                 move || {
                     let _at_the_end = RingAtEnd(news);
-                    read(&events, pages, bells, Calls::new(live, unseen, send))
+                    let calls = Calls::new(live, unseen, send);
+                    read(&events, pages, bells, calls, elsewhere)
                 }
             });
             let at_the_end = (RingAtEnd(&done), SetAtEnd(&leaving));
@@ -379,18 +382,23 @@ fn read<L: calls::Lists>(
     pages: Option<&Pages>,
     [done, answered]: [&Bell; 2],
     calls: Calls<L, impl FnMut(Message)>,
+    mut elsewhere: Elsewhere,
 ) -> Result<u32, Error> {
     // Without the priority some lists come too late, and they are counted.
     let _ = system::go_first(true);
     let calls = RefCell::new(calls);
     let reader = events.reader(|event| calls.borrow_mut().take(&event))?;
     // The lists come first, because the engine overwrites them. A period stays until it is taken.
-    let take = || -> Result<bool, Error> {
+    let mut take = || -> Result<bool, Error> {
         reader.read()?;
-        let taken = pages.map_or(Ok(None), |pages| reader.take_period(pages))?;
+        let Some(pages) = pages else {
+            return Ok(false);
+        };
+        let taken = reader.take_period(pages)?;
         let is_over = taken.is_some();
         if let Some(taken) = taken {
-            calls.borrow_mut().over(taken);
+            let elsewhere_bytes = elsewhere.since(&taken, pages);
+            calls.borrow_mut().over(taken, elsewhere_bytes);
         }
         Ok(is_over)
     };
@@ -420,35 +428,6 @@ fn read<L: calls::Lists>(
     }
     drop(reader);
     Ok(calls.into_inner().lost)
-}
-
-/// The counters of the process. None when it has just ended.
-fn alive(process: Process, at: tt_session::Time) -> Option<Alive> {
-    let read = |name: &str| fs::read_to_string(process.file(name)).ok();
-    let field = |text: Option<String>, name: &str| -> Option<u64> {
-        let text = text?;
-        let line = text.lines().find_map(|line| line.strip_prefix(name))?;
-        line.trim_start_matches(':')
-            .split_whitespace()
-            .next()?
-            .parse()
-            .ok()
-    };
-    // The name of the program stands in brackets and can hold anything, so the fields are counted
-    // from the last bracket on. The time in user mode is the 12th behind it, that in the kernel the
-    // 13th.
-    let stat = read("stat")?;
-    let mut times = stat.rsplit_once(')')?.1.split_whitespace().skip(11);
-    let mut ticks = || times.next()?.parse::<u64>().ok();
-    let ticks = ticks()?.checked_add(ticks()?)?;
-    Some(Alive {
-        at,
-        cpu_ns: ticks.checked_mul(1_000_000_000 / system::ticks_per_second()?)?,
-        read_bytes: field(read("io"), "read_bytes").unwrap_or(0),
-        swap_bytes: field(read("status"), "VmSwap")
-            .unwrap_or(0)
-            .saturating_mul(1024),
-    })
 }
 
 #[cfg(test)]

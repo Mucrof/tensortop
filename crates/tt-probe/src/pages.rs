@@ -26,7 +26,7 @@ use libbpf_rs::{Link, MapCore, Object, ObjectBuilder, ProgramInput, ProgramMut};
 
 use crate::{
     load::{Error, Loaded, Reader, refused},
-    shared::{Answer, BLOCK_WORDS, Block, Counts, Periods, Shared, Touched},
+    shared::{Added, Answer, BLOCK_WORDS, Block, Counts, Periods, Shared, Touched},
 };
 
 static PROGRAMS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pages.o"));
@@ -206,6 +206,17 @@ impl Pages {
                 Some(at * 64 + bit)
             })
         })
+    }
+
+    /// How many pages the target has added that no period holds that was taken. Right after one was
+    /// taken, these are the pages that were added since its end.
+    pub fn added_by_target(&self) -> u64 {
+        let in_set = |set: &Added| {
+            set.pages
+                .load(SeqCst)
+                .saturating_sub(set.by_others.load(SeqCst))
+        };
+        self.counts.iter().flat_map(|of| &of.set).map(in_set).sum()
     }
 
     /// How many events were not noted since the start: those that a program could not place, and

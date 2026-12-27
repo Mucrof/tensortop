@@ -7,6 +7,7 @@ mod about;
 mod ask;
 mod cache;
 mod calls;
+mod counters;
 mod doctor;
 mod engine;
 mod error;

@@ -107,6 +107,19 @@ fn made(name: &str) -> Routed {
     routed(&dir, 6).unwrap()
 }
 
+/// Starts the engine with a library that does what this variable says in the middle of every pass.
+fn start_with(made: &Routed, variable: (&str, &str)) -> Server {
+    let library = made.file.with_file_name("in_a_pass.so");
+    let built = Command::new("c++")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&library)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/in_a_pass.cpp"))
+        .status();
+    assert!(built.unwrap().success());
+    let variables = [("LD_PRELOAD", library.to_str().unwrap()), variable];
+    Server::start(&made.file, &[], &variables).unwrap()
+}
+
 /// The experts that a pass over these tokens uses in each layer. The last layer is computed only
 /// for the token whose score is asked for.
 fn expected(model: &Routed, tokens: &[u32]) -> Vec<ChosenExperts> {
@@ -290,19 +303,8 @@ fn root_an_engine_can_end_at_any_moment() {
 #[ignore = "needs root and the engine"]
 fn root_survives_an_error_while_it_is_followed() {
     let made = made("error");
-    let library = made.file.with_file_name("throw_once.so");
-    let built = Command::new("c++")
-        .args(["-shared", "-fPIC", "-o"])
-        .arg(&library)
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/throw_once.cpp"))
-        .status();
-    assert!(built.unwrap().success());
     // Its own two passes at the start and the ones before the work are fewer.
-    let variables = [
-        ("LD_PRELOAD", library.to_str().unwrap()),
-        ("THROW_AT", "40"),
-    ];
-    let server = Server::start(&made.file, &[], &variables).unwrap();
+    let server = start_with(&made, ("THROW_AT", "40"));
     let mut answers = Vec::new();
     let seen = follow(&server, vec![engine(&server)], || {
         answers = (0..5)

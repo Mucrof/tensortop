@@ -204,7 +204,8 @@ impl<T: FnMut(Observation)> Story<T> {
                 taken,
                 calls,
                 others,
-            } => self.period(taken, &calls, others),
+                elsewhere_bytes,
+            } => self.period(taken, &calls, others, elsewhere_bytes),
             Message::Answer(answer) => {
                 let ram = self.ram.as_mut();
                 if let Some(why) = ram.and_then(|ram| ram.answered(answer, now_ns)) {
@@ -240,7 +241,7 @@ impl<T: FnMut(Observation)> Story<T> {
         }
     }
 
-    fn period(&mut self, taken: Taken, calls: &[u64], others: bool) {
+    fn period(&mut self, taken: Taken, calls: &[u64], others: bool, elsewhere_bytes: u64) {
         let Some(ram) = &mut self.ram else {
             return;
         };
@@ -277,8 +278,8 @@ impl<T: FnMut(Observation)> Story<T> {
                 read: moved.read,
                 gone: moved.gone,
                 tables: moved.tables,
-                again_bytes: 0,
-                other_bytes: 0,
+                again_bytes: moved.again_bytes,
+                other_bytes: elsewhere_bytes,
                 uncertain: has_read && (unknown || moved.by_others),
             }));
         }
@@ -1090,13 +1091,15 @@ mod tests {
                     ended_ns,
                     files: vec![InFile {
                         words: read.iter().map(word).collect(),
-                        added: read.len() as u64,
+                        // Every page came twice.
+                        added: 2 * read.len() as u64,
                         added_by_others,
                     }],
                     ..Taken::default()
                 },
                 calls: calls.to_vec(),
                 others: false,
+                elsewhere_bytes: 512,
             }
         };
         let (of_table, of_query) = (first_page(table), first_page(query));
@@ -1144,7 +1147,9 @@ mod tests {
         });
         let periods: Vec<_> = periods
             .map(|p| {
-                let read = p.read.iter().map(|run| run.pages.start).collect();
+                let read: Vec<u64> = p.read.iter().map(|run| run.pages.start).collect();
+                let again_bytes = 4096 * (read.len() + p.tables.len()) as u64;
+                assert_eq!((p.again_bytes, p.other_bytes), (again_bytes, 512));
                 (p.at.0, p.calls.clone(), read, p.tables.clone(), p.uncertain)
             })
             .collect();

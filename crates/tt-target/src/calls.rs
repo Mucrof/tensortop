@@ -72,11 +72,12 @@ pub enum Message {
         at_ns: u64,
     },
     /// A period of the page cache is over, and these calls ran in it. `others` says that some ran
-    /// that are not known.
+    /// that are not known. `elsewhere_bytes` is what the engine has read that is not from the model.
     Period {
         taken: Taken,
         calls: Vec<u64>,
         others: bool,
+        elsewhere_bytes: u64,
     },
     Answer(Answer),
     /// All periods have been told that had begun before the last answer about pages.
@@ -273,7 +274,7 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
 
     /// Takes a period that is over. All records of the calls that began or ended in it have to be
     /// here.
-    pub fn over(&mut self, taken: Taken) {
+    pub fn over(&mut self, taken: Taken, elsewhere_bytes: u64) {
         let now = taken.period;
         let ran = |span: &&Span| span.first <= now && span.last.is_none_or(|last| last >= now);
         let mut others = self
@@ -293,6 +294,7 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
             taken,
             calls,
             others,
+            elsewhere_bytes,
         });
     }
 
@@ -824,10 +826,11 @@ mod tests {
         });
         for (period, events) in (0..).zip(groups) {
             events.iter().for_each(|event| calls.take(event));
-            calls.over(Taken {
+            let taken = Taken {
                 period,
                 ..Taken::default()
-            });
+            };
+            calls.over(taken, 0);
         }
         drop(calls);
         told.into_inner()

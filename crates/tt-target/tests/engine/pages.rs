@@ -4,6 +4,7 @@
 
 use std::{
     fs::{self, File},
+    io::Write,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::Path,
 };
@@ -12,7 +13,7 @@ use tt_fixtures::Server;
 use tt_model::{Piece, SetNo};
 use tt_session::{Amount, AtHome, FromDisk, Observation, Session, Source, SourceState, Use};
 
-use crate::{Seen, engine, follow, made};
+use crate::{Seen, engine, follow, made, start_with};
 
 const PAGE: u64 = 4096;
 
@@ -117,6 +118,17 @@ pub fn told_as_read(seen: &Seen) -> u64 {
     seen.work().iter().map(of_one).sum()
 }
 
+/// What they say about pages of the model that came more than once in a period, and about everything
+/// else that the engine has read, in bytes.
+fn told_beside(seen: &Seen) -> (u64, u64) {
+    let of_one = |o: &Observation| match o {
+        Observation::Disk(period) => (period.again_bytes, period.other_bytes),
+        _ => (0, 0),
+    };
+    let all = seen.work().iter().map(of_one);
+    all.fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1))
+}
+
 pub fn session(seen: &Seen) -> Session {
     let mut session = Session::new(64 << 20);
     for observation in &seen.all {
@@ -174,7 +186,7 @@ fn root_what_a_pass_reads_from_the_disk_is_known() {
         .find(|o| matches!(o, Observation::Lost { source, .. } if *source == Source::Disk));
     assert_eq!(lost, None);
     assert!(read > 0);
-    assert_eq!(told_as_read(&seen), read);
+    assert_eq!((told_as_read(&seen), told_beside(&seen)), (read, (0, 0)));
 
     let session = session(&seen);
     assert_same_as_kernel(&session, &file);
@@ -199,6 +211,35 @@ fn root_what_a_pass_reads_from_the_disk_is_known() {
         }
     }
     assert!(used_bytes > 0);
+}
+
+/// The engine reads another file in the middle of every pass, and nothing of the model.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_what_the_engine_reads_elsewhere_is_told_apart() {
+    const BYTES: u64 = 24 * PAGE;
+    let made = made("elsewhere");
+    let path = made.file.with_file_name("another-file");
+    let file = File::create(&path).unwrap();
+    let server = start_with(&made, ("READ_FILE", path.to_str().unwrap()));
+    let mut read = 0;
+    let seen = follow(&server, vec![engine(&server)], || {
+        // It was empty for the passes before the work.
+        (&file).write_all(&vec![7; size(BYTES)]).unwrap();
+        file.sync_all().unwrap();
+        // SAFETY: the file is open, and the rest are numbers.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        let before = read_bytes(server.pid());
+        assert!(server.complete(&[4, 5, 6], 10).unwrap());
+        read = read_bytes(server.pid()) - before;
+    });
+    let passes = seen[0].passes().len() as u64;
+    assert!(passes >= 10);
+    assert_eq!(read, passes * BYTES);
+    assert_eq!(
+        (told_as_read(&seen[0]), told_beside(&seen[0])),
+        (0, (0, read))
+    );
 }
 
 /// The engine has made its own copy of most tensors, and the pages of the file are not needed any

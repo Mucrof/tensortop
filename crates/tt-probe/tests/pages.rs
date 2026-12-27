@@ -230,12 +230,15 @@ fn root_every_page_is_noted_in_the_period_of_its_call() {
         );
         assert!(first.ended_ns > 1_000_000);
         assert_eq!(take(&reader, &pages), None);
+        // Those of the period that nobody has taken yet.
+        assert_eq!(pages.added_by_target(), 3);
 
         pages.end_period(77);
         let second = take(&reader, &pages).unwrap();
         assert_eq!((second.period, second.ended_ns), (2, 77));
         let of_small = vec![low(0b0110_1000, 0b10_0010_0000)];
         assert_eq!(second.files, [in_file(of_small, 3, 0), InFile::default()]);
+        assert_eq!(pages.added_by_target(), 0);
 
         // What is there now: 3, 4 and 6 of one file, and of the other the page behind its first block.
         let (one, other) = (pages.table(0, 0).unwrap(), pages.table(1, 1).unwrap());
@@ -271,6 +274,7 @@ fn root_units_are_those_of_the_kernel() {
         let pages = programs.follow_pages(1, &[file.mapped]).unwrap();
         let read = |_| {
             (0..3000).for_each(|page| file.read(page, 1));
+            assert_eq!(pages.added_by_target(), 0);
             pages.end_period(1);
             let all = take(&reader, &pages).unwrap();
             if all.files[0].words.iter().all(|word| word.gone == 0) {
