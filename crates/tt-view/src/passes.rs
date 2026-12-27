@@ -66,6 +66,9 @@ enum Listed<'a> {
 
 /// `end` is the first row that is not free.
 fn list(paper: &mut Paper, loaded: &Loaded, end: u16) {
+    // The files hold more than the tensors, and no pass uses the rest.
+    let tensors = loaded.model.tensors().map(|(_, tensor)| tensor);
+    let whole = tensors.map(|tensor| tensor.range.len_bytes()).sum();
     for (end, name) in [
         (PASS, "pass"),
         (TIME, "time"),
@@ -100,9 +103,9 @@ fn list(paper: &mut Paper, loaded: &Loaded, end: u16) {
         match listed {
             Listed::Pass(pass) if place == chosen => {
                 paper.text(0, row, CHOSEN, STRONG);
-                line(paper, row, loaded, pass, STRONG);
+                line(paper, row, loaded, whole, pass, STRONG);
             }
-            Listed::Pass(pass) => line(paper, row, loaded, pass, PLAIN),
+            Listed::Pass(pass) => line(paper, row, loaded, whole, pass, PLAIN),
             Listed::Between { read_bytes } => {
                 paper.text(WORK, row, "between passes", FAINT);
                 paper.text_before(DISK, row, &bytes(*read_bytes), PLAIN);
@@ -111,7 +114,8 @@ fn list(paper: &mut Paper, loaded: &Loaded, end: u16) {
     }
 }
 
-fn line(paper: &mut Paper, row: u16, loaded: &Loaded, pass: &Pass, style: Style) {
+/// `whole` are the bytes of all tensors.
+fn line(paper: &mut Paper, row: u16, loaded: &Loaded, whole: u64, pass: &Pass, style: Style) {
     let mut number = |end, text: &str| paper.text_before(end, row, text, style);
     number(PASS, &pass.no.0.to_string());
     let time = match pass.end {
@@ -126,7 +130,6 @@ fn line(paper: &mut Paper, row: u16, loaded: &Loaded, pass: &Pass, style: Style)
         Use::Yes(amount) => amount.bytes(),
         Use::No | Use::Unknown(_) => 0,
     };
-    let whole = loaded.model.size_bytes();
     match &used {
         Use::Unknown(_) => number(USED, "?"),
         Use::Yes(Amount::AtLeast(least)) => {

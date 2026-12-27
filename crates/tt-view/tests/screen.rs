@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used)]
 
 use ratatui::buffer::Buffer;
-use tt_fixtures::{InMemory, MadeRecording, Part, Used, recordings};
+use tt_fixtures::{Answer, InMemory, MadePass, MadeRecording, Part, Used, recordings};
 use tt_model::Reading;
 use tt_session::recording::Reader;
 use tt_session::{Observation, PassNo, Session};
@@ -148,6 +148,68 @@ fn the_head_says_about_a_pass_what_is_known_from_the_recording() {
                 Some(_) => " from disk   ",
             };
             assert!(rows[2].starts_with(disk), "{what}");
+            compared += 1;
+        }
+    }
+    assert!(compared > 10, "only {compared} passes were compared");
+}
+
+/// The columns of the list have the same places in every picture.
+#[test]
+fn the_list_of_passes_says_what_is_known_from_the_recording() {
+    let mut compared = 0;
+    for made in recordings() {
+        let session = played(&made);
+        let about_all = |answer: &&Answer| {
+            answer.part == Part::Everything && Some(&answer.model) == made.models.first()
+        };
+        for answer in made.answers.iter().filter(about_all) {
+            let of_answer =
+                |pass: &&MadePass| (pass.model, pass.pass) == (answer.model, answer.pass);
+            let pass = made.passes.iter().find(of_answer).unwrap();
+            let mut screen = live();
+            screen.stay_at(PassNo(pass.pass));
+            screen.press(Key::Character('p'), &session);
+            let rows = drawn(&mut screen, &session);
+            let what = format!("{}, pass {}: {rows:#?}", made.label, pass.pass);
+            let row = rows.iter().find(|row| row.starts_with('>'));
+            let row: Vec<char> = row.unwrap_or_else(|| panic!("{what}")).chars().collect();
+            let column = |from: usize, to: usize| -> String {
+                let text: String = row.iter().skip(from).take(to - from).collect();
+                text.trim().to_owned()
+            };
+
+            let whole = answer.size_bytes;
+            let (least, used_bytes) = match answer.used {
+                Used::Yes { bytes, at_least } => (if at_least { "≥ " } else { "" }, bytes),
+                Used::No | Used::Unknown(_) => ("", 0),
+            };
+            let used = match answer.used {
+                Used::No => ["0".to_owned(), "0 %".to_owned()],
+                Used::Unknown(_) => ["?".to_owned(), String::new()],
+                Used::Yes { bytes, .. } => [amount(bytes, whole), percent(bytes, whole)]
+                    .map(|amount| format!("{least}{amount}")),
+            };
+            assert_eq!([column(38, 50), column(50, 59)], used, "{what}");
+
+            let later = pass.disk_shared_with.iter().max();
+            let (disk, share) = (column(60, 70), column(70, 80));
+            let shared = !pass.disk_shared_with.is_empty();
+            match (later.filter(|later| **later > pass.pass), answer.traffic) {
+                (Some(later), _) => {
+                    assert_eq!([disk, share], [format!("with {later}"), String::new()])
+                }
+                (None, None) => assert_eq!([&*disk, &*share], ["?", ""], "{what}"),
+                (None, Some(traffic)) => {
+                    assert!(stands_for(&disk, Some(traffic.read_bytes)), "{what}");
+                    let expected = if used_bytes > 0 && !shared {
+                        percent(traffic.read_bytes, used_bytes)
+                    } else {
+                        String::new()
+                    };
+                    assert_eq!(share, expected, "{what}");
+                }
+            }
             compared += 1;
         }
     }
