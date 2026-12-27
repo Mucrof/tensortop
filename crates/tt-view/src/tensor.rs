@@ -9,7 +9,7 @@ use tt_model::{Model, PageSize, Piece, Reading, Tensor, TensorNo};
 use tt_session::{Amount, Facts, Homes, Use};
 
 use crate::below::{Below, always, tensors};
-use crate::beside::{homes, in_ram};
+use crate::beside::{Unnamed, homes, in_ram};
 use crate::layer::{heading, short};
 use crate::layout::Layout;
 use crate::live::{Look, above_a_part, hints};
@@ -80,7 +80,10 @@ pub(crate) fn page(
     title(paper, row, width, tensor, &heading(model, place));
     let mut said = in_file(model, tensor);
     said.extend([
-        ("read from", read_from(loaded, &facts.homes, colours)),
+        (
+            "read from",
+            read_from(&facts.homes, Unnamed::of(loaded, &whole), colours),
+        ),
         ("in RAM", Line::from(amount_in_ram(&facts))),
         ("used", Line::from(used(loaded, no, &facts.used))),
         ("from disk", Line::from(from_disk(&facts))),
@@ -221,12 +224,14 @@ fn in_file(model: &Model, tensor: &Tensor) -> Vec<(&'static str, Line<'static>)>
 }
 
 /// The work list of a pass says where the engine reads a tensor.
-fn read_from(loaded: &Loaded, at: &Homes, colours: Colours) -> Line<'static> {
-    match (at.unnamed_bytes, loaded.pass) {
-        (0, _) => homes(at, colours),
-        (_, Some(_)) => Line::from("not known, because no pass has used it so far"),
-        (_, None) => Line::from("not known yet"),
-    }
+fn read_from(at: &Homes, unnamed: Unnamed, colours: Colours) -> Line<'static> {
+    let why = match unnamed {
+        _ if at.unnamed_bytes == 0 => return homes(at, unnamed, colours),
+        Unnamed::NotLoaded => "nowhere, because the model is not loaded",
+        Unnamed::NoPass => "not known yet",
+        Unnamed::NotUsed => "not known, because no pass since the load has used it",
+    };
+    Line::from(why)
 }
 
 fn amount_in_ram(facts: &Facts) -> String {

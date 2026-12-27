@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 
 use ratatui::text::{Line, Span};
 use tt_model::{Piece, Reading, Tensor, TensorNo};
-use tt_session::{Amount, AtHome, Facts, Home, Homes, Use, Uses};
+use tt_session::{Amount, AtHome, Facts, Home, Homes, Presence, Use, Uses};
 
 use crate::Colours;
 use crate::layout::{self, About};
@@ -21,6 +21,37 @@ pub(crate) struct Beside<'a> {
     pub map: &'a Map<'a>,
     /// The map shows the last passes together.
     pub window: bool,
+}
+
+/// Why no work list says where the engine reads something.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Unnamed {
+    /// The engine has given back the memory of the model.
+    NotLoaded,
+    /// No pass has begun since the model was loaded.
+    NoPass,
+    /// No pass has used it since then.
+    NotUsed,
+}
+
+impl Unnamed {
+    /// `whole` is about all of the model. Every pass has a list, so where one has begun or was chosen,
+    /// some of it has a name.
+    pub(crate) fn of(loaded: &Loaded, whole: &Facts) -> Unnamed {
+        match loaded.presence {
+            _ if whole.homes.unnamed_bytes < whole.size_bytes => Unnamed::NotUsed,
+            Presence::Gone => Unnamed::NotLoaded,
+            Presence::Loading | Presence::Loaded => Unnamed::NoPass,
+        }
+    }
+
+    /// It stands where another tensor has the name of a home.
+    fn word(self) -> &'static str {
+        match self {
+            Unnamed::NotLoaded => "not now",
+            Unnamed::NoPass | Unnamed::NotUsed => "not yet",
+        }
+    }
 }
 
 /// What stands at the start of a row when there are no colours.
@@ -107,7 +138,7 @@ impl Beside<'_> {
 
     /// A model without experts uses all of its layers for every token, so what is left to see is
     /// where the bytes are.
-    pub(crate) fn layers(&self, paper: &mut Paper, colours: Colours) {
+    pub(crate) fn layers(&self, paper: &mut Paper, unnamed: Unnamed, colours: Colours) {
         let at = self.map.layout.columns.words;
         let [in_ram_at, disk_at, reads_at] = [at, at + 10, at + 21];
         let above = self.map.row;
@@ -125,15 +156,15 @@ impl Beside<'_> {
             paper.text(in_ram_at, row, &in_ram, PLAIN);
             let disk = facts.disk.map(|disk| bytes(disk.read_bytes));
             paper.text(disk_at, row, &disk.unwrap_or_else(unknown), PLAIN);
-            paper.line(reads_at, row, &homes(&facts.homes, colours), room);
+            paper.line(reads_at, row, &homes(&facts.homes, unnamed, colours), room);
         }
     }
 }
 
 /// `113 MiB converted, 29 MiB file`
-pub(crate) fn homes(homes: &Homes, colours: Colours) -> Line<'static> {
+pub(crate) fn homes(homes: &Homes, unnamed: Unnamed, colours: Colours) -> Line<'static> {
     let mut line = Line::default();
-    for (home, at_home) in largest_first(homes, colours) {
+    for (home, at_home) in largest_first(homes, unnamed, colours) {
         let gap = if line.spans.is_empty() { "" } else { ", " };
         line.push_span(format!("{gap}{} ", bytes(at_home)));
         line.push_span(home);
@@ -142,9 +173,9 @@ pub(crate) fn homes(homes: &Homes, colours: Colours) -> Line<'static> {
 }
 
 /// `converted, file`
-pub(crate) fn names_of(homes: &Homes, colours: Colours) -> Line<'static> {
+pub(crate) fn names_of(homes: &Homes, unnamed: Unnamed, colours: Colours) -> Line<'static> {
     let mut line = Line::default();
-    for (home, _) in largest_first(homes, colours) {
+    for (home, _) in largest_first(homes, unnamed, colours) {
         if !line.spans.is_empty() {
             line.push_span(", ");
         }
@@ -153,8 +184,8 @@ pub(crate) fn names_of(homes: &Homes, colours: Colours) -> Line<'static> {
     line
 }
 
-/// The names of the homes that hold anything. What no pass has used has no home yet.
-fn largest_first(homes: &Homes, colours: Colours) -> Vec<(Span<'static>, u64)> {
+/// The names of the homes that hold anything, and the word for what has none.
+fn largest_first(homes: &Homes, unnamed: Unnamed, colours: Colours) -> Vec<(Span<'static>, u64)> {
     let of_home = |(home, at): (Home, AtHome)| {
         let bytes = match home {
             Home::File => read_at_the_file(homes),
@@ -163,7 +194,7 @@ fn largest_first(homes: &Homes, colours: Colours) -> Vec<(Span<'static>, u64)> {
         (home_name(home, colours), bytes)
     };
     let mut parts: Vec<_> = homes.all().map(of_home).into();
-    parts.push((Span::from("not yet"), homes.unnamed_bytes));
+    parts.push((Span::from(unnamed.word()), homes.unnamed_bytes));
     parts.retain(|(_, bytes)| *bytes > 0);
     parts.sort_by_key(|(_, bytes)| Reverse(*bytes));
     parts

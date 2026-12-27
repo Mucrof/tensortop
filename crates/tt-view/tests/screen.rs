@@ -4,6 +4,8 @@
 // The setting that lets tests unwrap does not reach the functions beside them.
 #![allow(clippy::unwrap_used)]
 
+use std::collections::BTreeSet;
+
 use ratatui::buffer::Buffer;
 use ratatui::style::Modifier;
 use tt_fixtures::{Answer, InMemory, MadePass, MadeRecording, OfNoPiece, Part, Used, recordings};
@@ -531,6 +533,58 @@ fn a_pause_holds_the_model_as_long_as_anything_is_known_about_it() {
     assert_eq!(state(&mut screen, &session), following);
 }
 
+/// A server gives its model back and loads it again. After that only the lists of new passes say
+/// where it reads the model. A pass that was chosen shows it as it was.
+#[test]
+fn where_a_model_is_read_is_known_from_the_passes_since_its_load() {
+    let (mut session, mut screen) = (empty(), live());
+    let mut now = None;
+    let mut seen = BTreeSet::new();
+    for told in observations(&recording("sleep")) {
+        match told {
+            Observation::ModelFound { .. } | Observation::ModelLoading { .. } => {
+                now = Some(("?", "not known yet"));
+            }
+            Observation::ModelGone { .. } => {
+                now = Some(("not now", "nowhere, because the model is not loaded"));
+            }
+            Observation::List(_) | Observation::PassBegan(_) => {
+                now = Some(("converted", "converted"));
+            }
+            _ => {}
+        }
+        session.observe(told).unwrap();
+        let Some((in_list, in_words)) = now else {
+            continue;
+        };
+        seen.insert(in_list);
+        screen.press(Key::Enter, &session);
+        let layer = drawn(&mut screen, &session);
+        let tensor = layer.iter().find(|row| row.starts_with(">attn_output "));
+        assert!(tensor.unwrap().ends_with(in_list), "{layer:#?}");
+        screen.press(Key::Enter, &session);
+        let tensor = drawn(&mut screen, &session);
+        let row = tensor.iter().find(|row| row.starts_with(" read from "));
+        assert!(row.unwrap().ends_with(in_words), "{tensor:#?}");
+        for _ in 0..2 {
+            screen.press(Key::Escape, &session);
+        }
+    }
+    assert_eq!(seen.len(), 3);
+    screen.stay_at(ModelNo(1), PassNo(2));
+    for _ in 0..2 {
+        screen.press(Key::Enter, &session);
+    }
+    let text = drawn(&mut screen, &session).join("\n");
+    for words in [
+        " NO MODEL",
+        " read from   16 KiB converted",
+        " This model is not loaded any more.",
+    ] {
+        assert!(text.contains(words), "{text}");
+    }
+}
+
 #[test]
 fn a_page_opens_and_closes_with_its_key() {
     let session = played(&recording("first"));
@@ -730,7 +784,7 @@ fn the_strip_of_a_tensor_shows_what_is_known_from_the_recording() {
                 rows.iter().any(|row| row.starts_with(&format!(" {name} "))),
                 "{what}"
             );
-            let unnamed = " read from   not known, because no pass has used it so far";
+            let unnamed = " read from   not known, because no pass since the load has used it";
             let is_unnamed = rows.iter().any(|row| row == unnamed);
             assert_eq!(is_unnamed, answer.unnamed_bytes > 0, "{what}");
             let strip: Vec<&String> = rows.iter().filter(|row| row.ends_with('|')).collect();
@@ -827,7 +881,7 @@ fn the_sources_say_where_the_engine_reads_the_model_and_what_no_pass_has_used() 
             for (words, bytes) in words {
                 assert_eq!(told.contains(words), bytes > 0, "{words}: {what}");
             }
-            let more = text.contains("No pass has used the other ");
+            let more = text.contains("No pass since the load has used the other ");
             assert_eq!(more, answer.unnamed_bytes > 0, "{what}");
             whole += u32::from(!more);
             with_more += u32::from(more);

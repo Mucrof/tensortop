@@ -9,7 +9,7 @@ use tt_model::{Model, TensorNo};
 use tt_session::Facts;
 
 use crate::below::{Below, Hint, always, layers, wrap_all};
-use crate::beside::Beside;
+use crate::beside::{Beside, Unnamed};
 use crate::head::{Head, title};
 use crate::layout::{Layout, places, tensors_at};
 use crate::map::Map;
@@ -290,7 +290,7 @@ fn map_page(
     let dense = layout.columns.blocks.is_empty();
     // Two layers in one row have no room for the words about each of them.
     if dense && !look.halves {
-        beside.layers(paper, colours);
+        beside.layers(paper, Unnamed::of(loaded, &whole), colours);
     }
     let letters = match colours {
         Colours::None => beside.letters(paper),

@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use tt_model::{Model, Piece};
 use tt_session::{
     After, Amount, CallNo, Engine, EngineState, Facts, FromDisk, Matched, ModelNo, OfNoPiece, Pass,
-    PassEnd, PassKind, PassNo, Run, Session, Source, SourceState, Start, Use, Uses, WorkingSet,
+    PassEnd, PassKind, PassNo, Presence, Run, Session, Source, SourceState, Start, Use, Uses,
+    WorkingSet,
 };
 
 use crate::Origin;
@@ -30,7 +31,7 @@ pub struct Moment<'a> {
     pub notes: Vec<String>,
     /// Nothing more will be observed, so nobody knows what the engine does now.
     pub over: bool,
-    /// None when no model is loaded.
+    /// None as long as nobody has seen a model.
     pub model: Option<Loaded<'a>>,
 }
 
@@ -43,10 +44,13 @@ pub type AskPass<'a, Answer> = Box<dyn Fn(PassNo) -> Answer + 'a>;
 /// A model, and what is known about it at the pass that is shown.
 pub struct Loaded<'a> {
     pub model: &'a Model,
-    /// The place of this model among the loaded ones, counted from 1, or None when it is not loaded
-    /// any more.
+    /// Whether the engine has it now.
+    pub presence: Presence,
+    /// The place of this model among those that can be shown, counted from 1. These are the ones that
+    /// the engine has, or when it has none, those that went away last. None for a model that is only
+    /// shown because the user has chosen a pass of it.
     pub place: Option<usize>,
-    /// How many models are loaded.
+    /// How many models can be shown.
     pub models: usize,
     /// None when no pass was seen yet.
     pub pass: Option<&'a Pass>,
@@ -259,6 +263,7 @@ impl<'a> Loaded<'a> {
         }
         Loaded {
             model,
+            presence: session.presence(no).unwrap_or(Presence::Gone),
             place: place.map(|place| place + 1),
             models: models.len(),
             pass,
@@ -286,7 +291,7 @@ impl<'a> Loaded<'a> {
         }
     }
 
-    /// Whether other models are loaded.
+    /// Whether other models can be shown.
     pub(crate) fn has_others(&self) -> bool {
         self.models > usize::from(self.place.is_some())
     }

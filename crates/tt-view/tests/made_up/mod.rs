@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use tt_model::{Model, PageSize, Piece, Reading, SetNo, Tensor, TensorNo};
 use tt_session::{
     About, Amount, AtHome, CallNo, Engine, EngineState, Facts, FromDisk, Home, Homes, Machine,
-    Matched, ModelNo, OfNoPiece, Pass, PassEnd, PassKind, PassNo, Reason, Source, SourceState,
-    Start, Target, Time, Use, Uses, WorkingSet,
+    Matched, ModelNo, OfNoPiece, Pass, PassEnd, PassKind, PassNo, Presence, Reason, Source,
+    SourceState, Start, Target, Time, Use, Uses, WorkingSet,
 };
 use tt_view::{Loaded, Moment, Origin, ReadByPass, Total, everything};
 
@@ -81,9 +81,10 @@ pub struct Scene {
     pub printed: bool,
     pub notes: Vec<String>,
     pub over: bool,
-    /// The place of the model among those that are loaded.
+    /// The place of the model among those that can be shown.
     pub place: (usize, usize),
-    pub loaded: bool,
+    /// None as long as nobody has seen a model.
+    pub presence: Option<Presence>,
     /// The oldest pass that is kept, and the latest.
     pub kept: Option<(u64, u64)>,
     pub cache_bytes: Option<u64>,
@@ -153,7 +154,7 @@ impl Scene {
             notes: Vec::new(),
             over: false,
             place: (1, 1),
-            loaded: true,
+            presence: Some(Presence::Loaded),
             kept: None,
             cache_bytes: Some(123 << 20),
             read_ahead_bytes: Some(128 << 10),
@@ -425,17 +426,18 @@ impl Scene {
             printed: self.printed,
             notes: self.notes.clone(),
             over: self.over,
-            model: self.loaded.then(|| self.seen()),
+            model: self.presence.map(|presence| self.seen(presence)),
         }
     }
 
-    fn seen(&self) -> Loaded<'_> {
+    fn seen(&self, presence: Presence) -> Loaded<'_> {
         let latest = self.done.last();
         let prompt = latest.filter(|done| done.pass.kind == PassKind::Prompt);
         let prompt = prompt.map(|_| self.done.iter().rev());
         let prompt = prompt.map(|done| done.take_while(|done| done.pass.kind == PassKind::Prompt));
         Loaded {
             model: &self.model,
+            presence,
             place: Some(self.place.0),
             models: self.place.1,
             pass: latest.map(|done| &done.pass),

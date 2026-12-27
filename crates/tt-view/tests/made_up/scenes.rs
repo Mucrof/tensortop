@@ -1,6 +1,8 @@
 //! Models at work, each in a state that shows something else.
 
-use tt_session::{EngineState, Home, PassEnd, PassKind, Reason, Source, SourceState, Target};
+use tt_session::{
+    EngineState, Home, PassEnd, PassKind, Presence, Reason, Source, SourceState, Target,
+};
 use tt_view::Origin;
 
 use super::{Like, ONE_TOKEN, Scene, models};
@@ -10,7 +12,7 @@ const MIB: u64 = 1 << 20;
 
 /// Every scene of this file. The example that draws them names one after the other.
 #[allow(dead_code)]
-pub const ALL: [fn() -> Scene; 25] = [
+pub const ALL: [fn() -> Scene; 29] = [
     low_memory,
     text,
     words_lost,
@@ -29,7 +31,11 @@ pub const ALL: [fn() -> Scene; 25] = [
     end_not_seen,
     no_passes,
     no_model,
+    asleep,
     loading,
+    loading_again,
+    loading_another,
+    loaded_again,
     ended,
     paused,
     cut_recording,
@@ -223,7 +229,7 @@ pub fn end_not_seen() -> Scene {
 
 pub fn no_passes() -> Scene {
     let mut scene = olmoe();
-    scene.loaded = false;
+    scene.presence = None;
     scene.state(EngineState::NoPasses, 9);
     scene
 }
@@ -238,9 +244,40 @@ pub fn no_model() -> Scene {
     scene
 }
 
+/// Nobody asked for anything, so the engine gave the model back.
+pub fn asleep() -> Scene {
+    let mut scene = low_memory();
+    scene.presence = Some(Presence::Gone);
+    scene.state(EngineState::NoModel, 600);
+    scene
+}
+
 pub fn loading() -> Scene {
-    let mut scene = no_passes();
+    let mut scene = waiting();
+    scene.presence = Some(Presence::Loading);
     scene.state(EngineState::Loading, 2);
+    scene
+}
+
+pub fn loading_again() -> Scene {
+    let mut scene = low_memory();
+    scene.presence = Some(Presence::Loading);
+    scene.state(EngineState::Loading, 2);
+    scene
+}
+
+/// The map shows the model that the engine has already.
+pub fn loading_another() -> Scene {
+    let mut scene = low_memory();
+    scene.place = (1, 2);
+    scene.state(EngineState::Loading, 2);
+    scene
+}
+
+/// No pass has begun since.
+pub fn loaded_again() -> Scene {
+    let mut scene = low_memory();
+    scene.state(EngineState::Waiting, 1);
     scene
 }
 

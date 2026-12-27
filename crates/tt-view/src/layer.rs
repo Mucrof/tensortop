@@ -8,7 +8,7 @@ use tt_model::{Model, Piece, Tensor, TensorNo};
 use tt_session::{Amount, Uses};
 
 use crate::below::{Below, always, tensors};
-use crate::beside::{in_ram, names_of};
+use crate::beside::{Unnamed, in_ram, names_of};
 use crate::file;
 use crate::layout::{Layout, Part};
 use crate::live::{Look, SMALLEST, above_a_part, hints};
@@ -128,6 +128,7 @@ pub(crate) fn page(
         chosen: look.tensor,
         width,
     };
+    let unnamed = Unnamed::of(loaded, &whole);
     let mut row = list.draw(paper, top..end, &LIVE, |no, tensor| {
         let piece = [Piece::Tensor(no)];
         let facts = (loaded.facts)(&piece);
@@ -142,10 +143,10 @@ pub(crate) fn page(
             }),
             Line::from(used_by((loaded.uses)(&piece), passes)),
             Line::from(disk.unwrap_or_else(|| "?".to_owned())),
-            match (facts.homes.unnamed_bytes, loaded.pass) {
+            match (facts.homes.unnamed_bytes, unnamed) {
                 // The work list of a pass says it.
-                (1.., None) => Line::from("?"),
-                _ => names_of(&facts.homes, colours),
+                (1.., Unnamed::NoPass) => Line::from("?"),
+                _ => names_of(&facts.homes, unnamed, colours),
             },
         ]
     });

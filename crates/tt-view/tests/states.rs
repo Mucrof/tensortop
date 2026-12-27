@@ -76,9 +76,24 @@ fn every_state_of_the_engine_has_a_word_and_a_sentence_of_its_own() {
             "ollama has no model loaded. Ask it something and the map appears.",
         ),
         (
+            scenes::asleep(),
+            "NO MODEL",
+            "llama-server has no model loaded. The map shows the last one.",
+        ),
+        (
             scenes::loading(),
             "LOADING",
-            "The engine loads a model. The history starts again.",
+            "The engine loads the model. The map shows what is in RAM so far.",
+        ),
+        (
+            scenes::loading_again(),
+            "LOADING",
+            "The engine loads the model again. The map shows the last pass.",
+        ),
+        (
+            scenes::loaded_again(),
+            "WAITING",
+            "The engine waits for a request. The map shows the last pass.",
         ),
         (
             scenes::ended(),
@@ -113,6 +128,24 @@ fn every_state_of_the_engine_has_a_word_and_a_sentence_of_its_own() {
     assert!(legend.starts_with("█ used"), "{legend}");
 }
 
+/// The map can show a model that the engine has already, and nobody has to know what is in RAM.
+#[test]
+fn a_load_is_only_told_of_the_model_that_loads() {
+    let another = scenes::loading_another();
+    let text = shown(&another, &mut Look::default(), 80, 40).join("\n");
+    for sentence in [
+        "The engine loads another model.",
+        "Model 1 of 2. Press m to see the other.",
+    ] {
+        assert!(text.contains(sentence), "{text}");
+    }
+    let mut scene = scenes::loading();
+    let missing = SourceState::Missing(Reason::NeedsRoot);
+    scene.sources.insert(Source::Ram, missing);
+    let text = drawn(&scene).join("\n");
+    assert!(text.contains(" The engine loads the model.\n"), "{text}");
+}
+
 #[test]
 fn a_recording_and_a_pause_say_so_beside_the_state() {
     let mut scene = scenes::ended();
@@ -138,6 +171,11 @@ fn a_recording_gives_no_advice_about_the_engine() {
             scenes::no_model(),
             "ollama has no model loaded. Ask it something and the map appears.",
             "ollama has no model loaded.",
+        ),
+        (
+            scenes::loaded_again(),
+            "The engine waits for a request. The map shows the last pass.",
+            "The engine waits for a request. The map shows the last pass.",
         ),
         (
             latest,

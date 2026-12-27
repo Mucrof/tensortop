@@ -162,8 +162,8 @@ fn unseen_experts(loaded: &Loaded) -> Option<String> {
     None
 }
 
-/// `The engine reads 0.98 GiB in the file and 2.94 GiB in converted copies.` None before the first
-/// pass, which shows it.
+/// `The engine reads 0.98 GiB in the file and 2.94 GiB in converted copies.` None as long as no pass
+/// has shown it since the model was loaded.
 fn homes(whole: &Facts) -> Option<String> {
     let homes = &whole.homes;
     let of_all = |bytes| like(bytes, whole.size_bytes);
@@ -180,7 +180,10 @@ fn homes(whole: &Facts) -> Option<String> {
     .collect();
     let unnamed = match homes.unnamed_bytes {
         0 => String::new(),
-        bytes => format!(" No pass has used the other {} so far.", of_all(bytes)),
+        bytes => format!(
+            " No pass since the load has used the other {}.",
+            of_all(bytes)
+        ),
     };
     (!parts.is_empty()).then(|| format!("The engine reads {}.{unnamed}", list(&parts)))
 }

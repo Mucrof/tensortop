@@ -2,7 +2,9 @@
 //! and sentences below the map.
 
 use tt_model::Model;
-use tt_session::{EngineState, Facts, Pass, PassEnd, PassNo, Reason, Source, SourceState};
+use tt_session::{
+    EngineState, Facts, Pass, PassEnd, PassNo, Presence, Reason, Source, SourceState,
+};
 
 use crate::Origin;
 use crate::live::SMALLEST;
@@ -95,7 +97,7 @@ pub(crate) fn sentences(moment: &Moment, found: Option<Found>) -> Vec<String> {
             if !moment.printed {
                 lines.push(looking_back(moment, loaded));
             }
-            if loaded.place.is_none() {
+            if loaded.presence == Presence::Gone {
                 lines.push("This model is not loaded any more.".to_owned());
             }
             lines.extend(loaded.pass.and_then(end_not_seen));
@@ -216,15 +218,18 @@ fn about_engine(moment: &Moment) -> Option<String> {
         EngineState::Waiting | EngineState::NoPasses if sees_nothing.is_some() => {
             return sees_nothing;
         }
-        EngineState::Waiting if recorded => "No pass has begun yet.".to_owned(),
-        EngineState::Waiting => "Attached. Send the engine a request and the map fills.".to_owned(),
+        // The model can have passes from before it was loaded again.
+        EngineState::Waiting | EngineState::Idle => match pass {
+            Some(pass) => match end_not_seen(pass) {
+                Some(sentence) => sentence,
+                None => "The engine waits for a request. The map shows the last pass.".to_owned(),
+            },
+            None if recorded => "No pass has begun yet.".to_owned(),
+            None => "Attached. Send the engine a request and the map fills.".to_owned(),
+        },
         EngineState::Working => {
             "This pass still runs, and its numbers grow until it ends.".to_owned()
         }
-        EngineState::Idle => match pass.and_then(end_not_seen) {
-            Some(sentence) => sentence,
-            None => "The engine waits for a request. The map shows the last pass.".to_owned(),
-        },
         EngineState::NoPasses => {
             "The engine is busy, but tensortop sees no pass. It may be loading a model.".to_owned()
         }
@@ -232,17 +237,34 @@ fn about_engine(moment: &Moment) -> Option<String> {
             let target = moment.start.and_then(|start| start.target.as_ref());
             let program = target.map(|target| plain(&target.program));
             let program = program.unwrap_or_else(|| "The engine".to_owned());
-            // Nobody can ask an engine of which only a recording is left.
-            let ask = if recorded {
-                ""
-            } else {
-                " Ask it something and the map appears."
+            let map = match loaded {
+                Some(_) => " The map shows the last one.",
+                // Nobody can ask an engine of which only a recording is left.
+                None if recorded => "",
+                None => " Ask it something and the map appears.",
             };
-            format!("{program} has no model loaded.{ask}")
+            format!("{program} has no model loaded.{map}")
         }
-        EngineState::Loading => "The engine loads a model. The history starts again.".to_owned(),
+        EngineState::Loading => loads(moment, loaded),
         EngineState::Ended => ended(moment),
     })
+}
+
+/// How far the load has come is seen by what is in RAM of the model.
+fn loads(moment: &Moment, loaded: Option<&Loaded>) -> String {
+    let ram_known = moment.sources.get(&Source::Ram) == Some(&SourceState::Working);
+    let sentence = match loaded.map(|loaded| (loaded.presence, loaded.pass)) {
+        Some((Presence::Loading, Some(_))) => {
+            "The engine loads the model again. The map shows the last pass."
+        }
+        Some((Presence::Loading, None)) if ram_known => {
+            "The engine loads the model. The map shows what is in RAM so far."
+        }
+        Some((Presence::Loading, None)) => "The engine loads the model.",
+        Some((Presence::Loaded | Presence::Gone, _)) => "The engine loads another model.",
+        None => "The engine loads a model.",
+    };
+    sentence.to_owned()
 }
 
 /// An error in the engine can have ended the pass. The first passes after attaching can also have
