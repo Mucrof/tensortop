@@ -5,7 +5,7 @@ use crate::Part;
 use crate::story::{Disk, Home, How, List, Model, Ram, Set};
 
 /// A loaded model without a work list. So nobody knows how a tensor is read, and the lines list only
-/// the pages that no tensor has for itself: 0, 6 and 12.
+/// the pages of the experts, and those that no tensor has for itself: 0, 9 and 15.
 pub(super) fn waiting() -> Story {
     let mut tell = Teller::new();
     first_look(&mut tell);
@@ -13,8 +13,8 @@ pub(super) fn waiting() -> Story {
     tell.alive(2_000_000, 53248, 0);
     // Another program needs memory.
     tell.disk(Disk {
-        gone: vec![pages(12, 1)],
-        tables: vec![(0, 0, 4096), (2, 0, 8192)],
+        gone: vec![pages(13, 3)],
+        tables: vec![(0, 0, 4096)],
         ..quiet(1, &[])
     });
     tell.wait();
@@ -55,14 +55,16 @@ pub(super) fn attached() -> Story {
     tell.list(list(1, How::Whole));
     let word = tell.begin(1, 1, 1);
     tell.end(word, vec![known(&[0, 3])], vec![(0, 1)]);
+    // It reads all of the attention. Some of that leaves again.
     tell.disk(Disk {
-        tables: vec![(0, 4096, 0), (2, 0, 8192)],
+        gone: vec![pages(12, 2)],
+        tables: vec![(0, 4096, 0), (1, 8192, 8192)],
         ..quiet(1, &[word])
     });
     tell.ram(Ram {
         model: 1,
         at: 0,
-        pages: vec![pages(0, 1), pages(5, 4), pages(11, 2)],
+        pages: vec![pages(0, 1), pages(5, 2), pages(9, 3), pages(14, 2)],
         copies: Vec::new(),
         tables: vec![(0, 12288)],
     });
@@ -70,22 +72,15 @@ pub(super) fn attached() -> Story {
     let prompt = tell.begin(2, 2, 0);
     tell.end(prompt, vec![known(&[1, 2])], vec![(0, 2), (1, 2)]);
     tell.disk(Disk {
-        read: vec![pages(9, 2)],
+        read: vec![pages(12, 2)],
         ..quiet(1, &[prompt])
-    });
-    let mut parts = parts();
-    // The first eight of its rows.
-    parts.push(Part::Bytes {
-        tensor: "blk.0.attn_output.weight".to_owned(),
-        start: 0,
-        end: 1024,
     });
     Story {
         label: "attached",
         head: Head::plain(),
         events: tell.story,
         engine: tell.engine,
-        parts: vec![(1, parts)],
+        parts: vec![(1, parts())],
         after: Vec::new(),
         odd_keys: false,
     }
@@ -101,15 +96,15 @@ fn first_look(tell: &mut Teller) {
         experts_used: vec![2],
         value_experts_used: Vec::new(),
         read_ahead_bytes: None,
-        files: vec![("waiting.gguf", 51456)],
+        files: vec![("waiting.gguf", 63744)],
         tensors: vec![
             // Pages 1 to 4.
             tensor("token_embd.weight", &[64, 64], 4096),
-            // Page 5 and the first half of page 6.
-            tensor("blk.0.attn_output.weight", &[32, 48], 20480),
-            // One and a half pages for each expert, up to the middle of page 12.
-            stack("blk.0.ffn_down_exps.weight", [32, 48], 4, 26624),
-            tensor("output_norm.weight", &[64], 51200),
+            // Pages 5 to 8 and the first half of page 9.
+            tensor("blk.0.attn_output.weight", &[32, 144], 20480),
+            // One and a half pages for each expert, up to the middle of page 15.
+            stack("blk.0.ffn_down_exps.weight", [32, 48], 4, 38912),
+            tensor("output_norm.weight", &[64], 63488),
         ],
         scheduler: 1,
         later: Vec::new(),
@@ -118,9 +113,9 @@ fn first_look(tell: &mut Teller) {
     tell.ram(Ram {
         model: 1,
         at: 0,
-        pages: vec![pages(0, 1), pages(6, 1), pages(12, 1)],
+        pages: vec![pages(0, 1), pages(9, 7)],
         copies: Vec::new(),
-        tables: vec![(0, 8192), (1, 4096), (2, 20480)],
+        tables: vec![(0, 8192), (1, 8192)],
     });
 }
 
@@ -134,6 +129,12 @@ fn parts() -> Vec<Part> {
         Part::Everything,
         tensor("token_embd.weight"),
         tensor("blk.0.attn_output.weight"),
+        // The first eight of its rows.
+        Part::Bytes {
+            tensor: "blk.0.attn_output.weight".to_owned(),
+            start: 0,
+            end: 1024,
+        },
         tensor("blk.0.ffn_down_exps.weight"),
         expert(0),
         expert(1),

@@ -260,8 +260,9 @@ impl<'a> SoFar<'a> {
         let tables: BTreeSet<usize> = by_row.map(|read| read.tensor).collect();
         let named: BTreeSet<usize> = reads.map(|read| read.tensor).collect();
         let is_counted = |tensor: &usize| {
-            let has_rows = model.tensors[*tensor].name == "token_embd.weight";
-            has_rows || tables.contains(tensor) || !named.contains(tensor)
+            let of = &model.tensors[*tensor];
+            let may_be_table = of.experts.is_none() && !named.contains(tensor);
+            of.name == "token_embd.weight" || tables.contains(tensor) || may_be_table
         };
         (0..model.tensors.len()).filter(is_counted).collect()
     }

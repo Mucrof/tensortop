@@ -262,8 +262,8 @@ pub struct PageRun {
 /// The answer of a query: everything of this model that is in RAM at this moment. What is not
 /// listed is not in RAM. For a copy this holds only when a work list or [`Placed`] had named it before.
 ///
-/// Which rows of a table were read is the text itself. So the pages that lie wholly in a table, or
-/// in a tensor of which nobody knows how it is read, are not listed, here and in [`DiskPeriod`].
+/// Which rows of a table were read is the text itself. So the pages that lie wholly in a table, or in a
+/// tensor that no list has named yet and that could be one, are not listed, here and in [`DiskPeriod`].
 /// Only their bytes are counted. A page that holds bytes of a neighbour as well is listed.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct InRam {

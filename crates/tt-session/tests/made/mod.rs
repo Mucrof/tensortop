@@ -461,17 +461,18 @@ impl Maker {
     }
 
     /// The pages that a look only counts now. They lie wholly in the token table, in another tensor
-    /// that a list has read by row, or in one that no list has named.
+    /// that a list has read by row, or in one without experts that no list has named.
     fn to_count(&self, place: usize) -> Vec<(FileNo, PageRange)> {
         let of = &self.models[place];
         let lists = self.lists.iter().filter(|list| list.model == of.no);
         let reads: Vec<&Read> = lists.flat_map(|list| &list.reads).collect();
-        let is_counted = |tensor: TensorNo| {
+        let is_counted = |tensor: TensorNo, has_experts: bool| {
             let mut hows = reads.iter().filter(|read| read.tensor == tensor);
-            let is_named = hows.clone().next().is_some();
-            tensor == TensorNo(0) || !is_named || hows.any(|read| read.how == How::Rows)
+            let is_known = has_experts || hows.clone().next().is_some();
+            tensor == TensorNo(0) || !is_known || hows.any(|read| read.how == How::Rows)
         };
-        let tensors = of.model.tensors().filter(|(no, _)| is_counted(*no));
+        let tensors = of.model.tensors();
+        let tensors = tensors.filter(|(no, of)| is_counted(*no, of.expert_set.is_some()));
         let pages = tensors.map(|(_, tensor)| (tensor.range.file, self.page.filled(&tensor.range)));
         pages.filter(|(_, pages)| !pages.is_empty()).collect()
     }

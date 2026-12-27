@@ -15,11 +15,9 @@ pub(super) struct Memory {
     copies: Vec<(usize, u64, u64)>,
     /// The tensors of which a copy was known when somebody last looked.
     looked_for: BTreeSet<usize>,
-    /// Those with rows, as far as somebody knew it then. Of a copy of one the bytes are told as if
-    /// they lay at its start.
-    tables: BTreeSet<usize>,
-    /// Those of whose pages only the sum is told: the ones with rows, and the ones that no list had
-    /// named when somebody last looked.
+    /// Those of whose pages only the sum is told: the ones with rows, and the ones that could have some,
+    /// because they hold no experts and no list had named them when somebody last looked. Of a copy of
+    /// one the bytes are told as if they lay at its start.
     counted: BTreeSet<usize>,
 }
 
@@ -61,11 +59,17 @@ impl Memory {
         let mut tables: BTreeSet<usize> = by_row.map(|read| read.tensor).collect();
         let is_token_table = |tensor: &Tensor| tensor.name == "token_embd.weight";
         tables.extend(model.tensors.iter().position(is_token_table));
-        let named: BTreeSet<usize> = reads.clone().map(|read| read.tensor).collect();
-        let is_counted = |tensor: &usize| tables.contains(tensor) || !named.contains(tensor);
+        let mut known: BTreeSet<usize> = reads.clone().map(|read| read.tensor).collect();
+        // Whatever holds experts is no table.
+        let tensors = model.tensors.iter().enumerate();
+        known.extend(
+            tensors
+                .filter(|(_, of)| of.experts.is_some())
+                .map(|(no, _)| no),
+        );
+        let is_counted = |tensor: &usize| tables.contains(tensor) || !known.contains(tensor);
         Memory {
             counted: (0..model.tensors.len()).filter(is_counted).collect(),
-            tables,
             pages: ram.pages.iter().flat_map(pages_in).collect(),
             unlisted: ram.tables.iter().copied().collect(),
             copies: ram.copies.clone(),
@@ -153,7 +157,7 @@ impl Memory {
         }
         let told_bytes: u64 = ranges().map(|(_, start, end)| end - start).sum();
         let is_mixed = 0 < told_bytes && told_bytes < asked.tensor.size_bytes;
-        if self.tables.contains(&asked.number) && is_mixed && !asked.is_whole() {
+        if self.counts(asked.number) && is_mixed && !asked.is_whole() {
             return unknown(asked);
         }
         InMemory {

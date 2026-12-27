@@ -285,15 +285,48 @@ fn a_pass_that_is_kept_keeps_the_places_of_its_time() {
     }
 }
 
-/// The first look came before any list, so it only counted the pages of the stack. That stays so until
-/// the next look, also when a list has named the stack meanwhile.
+/// Whatever holds experts is no table, so its pages are listed before any list has named it.
+#[test]
+fn the_pages_of_experts_can_be_listed_from_the_start() {
+    let mut session = after(&[START, MODEL]);
+    for line in [
+        r#"{"ram":1,"at":0,"pages":[[0,9,2,0]],"copies":[],"tables":[]}"#,
+        r#"{"disk":[],"at":1000,"model":1,"read":[[0,11,3,0]],"gone":[],"tables":[]}"#,
+    ] {
+        play(&mut session, line);
+    }
+    // The first expert ends within page 11, and the second one within page 13.
+    let expert = |expert| {
+        let slice = [Piece::Slice {
+            tensor: TensorNo(2),
+            expert,
+        }];
+        let file = session.now(THIS).unwrap().facts(&slice).homes.file;
+        (file.in_ram_bytes, file.not_in_ram_bytes, file.unknown_bytes)
+    };
+    assert_eq!(
+        [0, 1, 2, 3].map(expert),
+        [(8192, 0, 0), (8192, 0, 0), (3072, 5120, 0), (0, 8192, 0)]
+    );
+}
+
+/// The first look came before any list, so it only counted the pages of a tensor without experts. That
+/// stays so until the next look, also when a list has named it meanwhile.
 #[test]
 fn pages_that_are_only_counted_cannot_be_listed() {
+    let without_experts = |line: &str| {
+        let line = line.replace(
+            r#"ffn_up_exps.weight",0,[64,32,4]"#,
+            r#"attn_q.weight",0,[64,128]"#,
+        );
+        line.replace(r#"[2,"experts","file"]"#, r#"[2,"whole","file"]"#)
+            .replace(r#""experts":[[2,2]]"#, r#""experts":[]"#)
+    };
     let mut session = after(&[
         START,
-        MODEL,
+        &without_experts(MODEL),
         r#"{"ram":1,"at":0,"pages":[[0,9,1,0]],"copies":[],"tables":[[2,16384]]}"#,
-        LIST,
+        &without_experts(LIST),
         r#"{"begin":1,"at":1000,"list":7,"tokens":1,"outputs":1}"#,
     ]);
     let line = |read: &str, gone: &str| {
@@ -305,12 +338,12 @@ fn pages_that_are_only_counted_cannot_be_listed() {
         assert_eq!(why, "listed pages of a tensor that is only counted");
     };
     let in_ram = |session: &Session| {
-        let stack = [Piece::Tensor(TensorNo(2))];
-        let file = session.now(THIS).unwrap().facts(&stack).homes.file;
+        let matrix = [Piece::Tensor(TensorNo(2))];
+        let file = session.now(THIS).unwrap().facts(&matrix).homes.file;
         assert_eq!(file.unknown_bytes, 0);
         file.in_ram_bytes
     };
-    // Pages 10 to 16 hold nothing but the stack.
+    // Pages 10 to 16 hold nothing but this matrix.
     for (read, gone) in [
         ("[0,10,1,0]", ""),
         ("", "[0,10,7,0]"),
@@ -324,7 +357,7 @@ fn pages_that_are_only_counted_cannot_be_listed() {
     // Pages 9 and 17 belong to others as well.
     play(&mut session, &line("[0,17,1,0]", "[0,9,1,0]"));
     assert_eq!(in_ram(&session), 16384 + 1024);
-    // The next look knows how the stack is read. The token table is still only counted.
+    // The next look knows how the matrix is read. The token table is still only counted.
     play(
         &mut session,
         r#"{"ram":1,"at":2000,"pages":[[0,9,3,0]],"copies":[],"tables":[]}"#,

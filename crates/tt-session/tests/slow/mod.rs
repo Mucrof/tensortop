@@ -84,9 +84,7 @@ struct Memory {
     pages: BTreeMap<(u32, u64), (bool, u8)>,
     hidden: BTreeMap<TensorNo, u64>,
     copies: BTreeMap<TensorNo, Vec<(u64, u64)>>,
-    /// The tensors with rows. Of their copies only the number of bytes was told.
-    tables: BTreeSet<TensorNo>,
-    /// The tensors of whose pages only the sum was told.
+    /// The tensors of whose pages and copies only the sum was told.
     counted: BTreeSet<TensorNo>,
 }
 
@@ -822,7 +820,6 @@ impl Slow {
                 for table in &ram.tables {
                     *memory.hidden.entry(table.tensor).or_default() += table.bytes;
                 }
-                memory.tables = self.tables_before(model, of, at);
                 memory.counted = self.counted_by(model, of, at);
                 memory.copies.clear();
                 for tensor in self.copies_named_before(model, at) {
@@ -886,7 +883,7 @@ impl Slow {
     }
 
     /// The tensors of which a `ram` line at this place lists no page that lies wholly in them: those
-    /// with rows, and those that no list has named by then.
+    /// with rows, and those without experts that no list has named by then.
     fn counted_by(&self, model: ModelNo, of: &Model, line: usize) -> BTreeSet<TensorNo> {
         let mut counted: BTreeSet<TensorNo> = of.tensors().map(|(no, _)| no).collect();
         for (at, list) in self.lists.values() {
@@ -895,6 +892,9 @@ impl Slow {
                     .iter()
                     .for_each(|read| _ = counted.remove(&read.tensor));
             }
+        }
+        for set in of.expert_sets() {
+            set.tensors.iter().for_each(|no| _ = counted.remove(no));
         }
         counted.extend(self.tables_before(model, of, line));
         counted
@@ -914,7 +914,7 @@ impl Slow {
         };
         let there = merged(copy.clone());
         let is_part_of_it = 0 < length(&there) && length(&there) < size;
-        if memory.tables.contains(&tensor) && is_part_of_it && all < size {
+        if memory.counted.contains(&tensor) && is_part_of_it && all < size {
             return (0, all);
         }
         (shared(asked, &there), 0)

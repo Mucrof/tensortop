@@ -151,9 +151,10 @@
 //!
 //! Which rows of a table were read is the text itself, and so is which of its bytes are in RAM. A
 //! **table** is a tensor that a `list` line before reads by row, or whose name says that engines do,
-//! like `token_embd.weight`. Of a copy of a table only the number of bytes in RAM is told, as if they
-//! lay at its start. So about some of its rows nobody knows it, unless all of the copy is in RAM or
-//! nothing of it.
+//! like `token_embd.weight`. As long as no `list` line has named a tensor, nobody knows how it is read.
+//! So it could be a table, unless it is a stack of experts. Of a copy of one that is or could be a table
+//! only the number of bytes in RAM is told, as if they lay at its start. So about some of its rows
+//! nobody knows it, unless all of the copy is in RAM or nothing of it.
 //!
 //! `disk` tells what the page cache did during a period that ended at `at`. The period belongs to
 //! all passes that are named, or lies between two passes when none is. `read` are pages that were
@@ -177,10 +178,9 @@
 //! periods of one model follow each other, so their `at` never goes back. One period names at most
 //! 1,000 passes.
 //!
-//! Which rows of a table were read is the text itself. So pages that lie wholly in a table never
-//! stand in one of these lines, and neither do those of a tensor that no `list` line has named yet,
-//! because nobody knows how it is read. `tables` counts the bytes in the pages that are left out for
-//! this reason. (The first and the last page of a table often hold bytes of a neighbour as well. Such
+//! For the same reason pages that lie wholly in a table never stand in one of these lines, and neither
+//! do those of a tensor that could be one. `tables` counts the bytes in the pages that are left out.
+//! (The first and the last page of a table often hold bytes of a neighbour as well. Such
 //! a page stands in the lists, and does not count here.) In a `ram` line an entry is `[tensor, bytes
 //! in RAM]`, and in a `disk` line `[tensor, bytes read, bytes gone]`: what was in RAM before, plus the
 //! bytes read, less the bytes gone, is in RAM afterwards. So a page that was dropped and read again

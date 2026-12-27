@@ -64,24 +64,20 @@ pub(super) fn homes() -> Story {
 
     let mut tell = Teller::new();
     tell.model(model);
-    // No list says yet how a tensor is read, so of all of them only the bytes are told. The whole
-    // file is in RAM after the load.
+    // No list says yet how a tensor is read, so of those without experts only the bytes are told. The
+    // whole file is in RAM after the load.
     tell.ram(Ram {
         model: 1,
         at: 0,
-        pages: [0, 8, 12, 18, 24, 32, 36]
-            .map(|page| pages(page, 1))
-            .to_vec(),
-        copies: Vec::new(),
-        tables: vec![
-            (0, 28672),
-            (1, 12288),
-            (2, 20480),
-            (3, 20480),
-            (4, 16384),
-            (5, 12288),
-            (7, 12288),
+        pages: vec![
+            pages(0, 1),
+            pages(8, 1),
+            pages(12, 13),
+            pages(32, 1),
+            pages(36, 1),
         ],
+        copies: Vec::new(),
+        tables: vec![(0, 28672), (1, 12288), (4, 16384), (5, 12288), (7, 12288)],
     });
     // Nobody finds out where the last attention matrix is.
     tell.list(without_output(1, Home::Unknown));

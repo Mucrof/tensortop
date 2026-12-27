@@ -217,7 +217,9 @@ impl Show {
                 tensor.offset_bytes <= page * PAGE && (page + 1) * PAGE <= end
             };
             let found = tensors.find(|(_, tensor)| whole(tensor));
-            found.filter(|(tensor, _)| without_list || *tensor == TABLE)
+            // Whatever holds experts is no table.
+            let may_be_table = |of: &Tensor| without_list && of.experts.is_none();
+            found.filter(|(tensor, of)| *tensor == TABLE || may_be_table(of))
         };
         let mut runs: Vec<Run> = Vec::new();
         let mut counted = BTreeMap::new();

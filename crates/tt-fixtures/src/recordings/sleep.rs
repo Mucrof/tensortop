@@ -18,7 +18,7 @@ pub(super) fn sleep() -> Story {
     tell.does(Doing::NoModel, 0);
 
     // Of the file only the start is in RAM, which says what stands in it. As long as no list says how
-    // a tensor is read, only the sum of its pages is told.
+    // a tensor without experts is read, only the sum of its pages is told.
     tell.wait();
     tell.model(model());
     tell.loading(1);
@@ -40,7 +40,8 @@ pub(super) fn sleep() -> Story {
     tell.does(Doing::Loading, asked);
     tell.wait();
     tell.disk(Disk {
-        tables: vec![(1, 8192, 0), (2, 16384, 0), (3, 16384, 0)],
+        read: vec![pages(9, 4)],
+        tables: vec![(1, 8192, 0), (3, 16384, 0)],
         ..quiet(1, &[])
     });
     tell.loaded(1);

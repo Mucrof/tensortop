@@ -446,9 +446,11 @@ impl Loaded {
         let mut copies = Vec::with_capacity(self.tensors.len());
         let tensors = self.tensors.iter_mut().zip(&self.places.tensors);
         for (no, (known, of)) in tensors.enumerate() {
-            let is_table = of.has_rows || known.by_row;
+            // A stack of experts is no table. Of anything else nobody knows it before a list says how it
+            // is read.
+            let may_be_table = !known.is_named && of.set.is_none();
             let own = Own {
-                is_counted: is_table || !known.is_named,
+                is_counted: of.has_rows || known.by_row || may_be_table,
                 bytes: look.hidden.remove(&no).unwrap_or(0),
             };
             let (start, end) = of.own_pages;
@@ -461,7 +463,7 @@ impl Loaded {
             copies.push(match look.copies.remove(&no) {
                 // Where no copy was named, nobody has looked for one.
                 None if !known.has_copy => InCopy::NotKnown,
-                ranges if is_table => {
+                ranges if own.is_counted => {
                     let ranges = ranges.unwrap_or_default();
                     InCopy::SoMany(ranges.iter().map(|(start, end)| end - start).sum())
                 }

@@ -41,7 +41,6 @@ pub(super) fn asked() -> Story {
     let prompt = tell.begin(1, 2, 0);
     tell.end(prompt, vec![known(&[0, 1])], vec![(0, 2)]);
     tell.disk(Disk {
-        // The table, and the experts of which only the sum is told until somebody looks again.
         read: vec![pages(5, 1)],
         ..quiet(1, &[prompt])
     });
@@ -75,9 +74,10 @@ fn first_look(tell: &mut Teller) {
     tell.ram(Ram {
         model: 1,
         at: 0,
-        pages: vec![pages(0, 1)],
+        // The experts are at the file. Which of their pages are in RAM is known from the start.
+        pages: vec![pages(0, 1), pages(10, 4)],
         copies: vec![(0, 0, 16384), (2, 0, 12288)],
-        tables: vec![(0, 16384), (3, 16384)],
+        tables: vec![(0, 16384)],
     });
     tell.wait();
     tell.alive(2_000_000, 86016, 0);
