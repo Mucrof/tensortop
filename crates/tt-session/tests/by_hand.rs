@@ -172,3 +172,33 @@ fn a_copy_of_a_table_is_only_counted_whatever_a_list_says() {
         assert_eq!(copied(bytes(3, 128, 256)), [0, 128, 0]);
     }
 }
+
+/// Two lists take turns, and one of them has the router in another place. Without room for the past
+/// nobody knows any more what was in RAM after the older passes, but where each of them read the router
+/// does not change.
+#[test]
+fn a_pass_that_is_kept_keeps_the_places_of_its_time() {
+    let list = |number: u64, home: &str| {
+        format!(
+            r#"{{"list":{number},"model":1,"scheduler":1,"reads":[[1,"whole","{home}"]],"experts":[],"matched":1}}"#
+        )
+    };
+    let mut session = Session::new(0);
+    for line in [START, MODEL, &list(0, "file"), &list(1, "converted")] {
+        play(&mut session, line);
+    }
+    for call in 1..=10 {
+        let (at, list) = (1000 * call, call % 2);
+        play(
+            &mut session,
+            &format!(r#"{{"begin":{call},"at":{at},"list":{list},"tokens":1,"outputs":1}}"#),
+        );
+        for pass in 1..=call {
+            let after = session.after(THIS, PassNo(pass)).unwrap();
+            let homes = after.facts(&[Piece::Tensor(TensorNo(1))]).homes;
+            let wanted = if pass % 2 == 0 { [1024, 0] } else { [0, 1024] };
+            let bytes = [homes.file.bytes(), homes.converted.bytes()];
+            assert_eq!(bytes, wanted, "pass {pass} after pass {call}");
+        }
+    }
+}

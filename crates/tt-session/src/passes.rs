@@ -5,6 +5,7 @@
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::numbers::count;
 use crate::past::Line;
@@ -23,6 +24,11 @@ pub(crate) struct Record {
     pub line: Line,
     /// The place of its list among those of the model.
     pub list: usize,
+    /// For every tensor how the engine read it, and from where. Nearly always it is that of the pass
+    /// before.
+    pub ways: Arc<[u16]>,
+    /// The memory that `ways` takes, when no pass that was kept had it before.
+    pub ways_bytes: usize,
     /// How many passes of other schedulers began since the pass before this one.
     pub others: u32,
     pub end: Option<End>,
@@ -67,7 +73,8 @@ impl Record {
             size_of_val(&*end.seen) + size_of_val(&*end.unsure) + size_of_val(&*end.rows)
         });
         let text = pass.text.as_ref().map_or(0, String::capacity);
-        size_of::<Record>() + end + text + pass.disk_shared_with.capacity() * size_of::<PassNo>()
+        let shared = pass.disk_shared_with.capacity() * size_of::<PassNo>();
+        size_of::<Record>() + self.ways_bytes + end + text + shared
     }
 }
 
@@ -319,6 +326,7 @@ impl Passes {
             }
             let (call, bytes) = (record.pass.call, record.bytes());
             record.end = None;
+            record.ways = Arc::default();
             record.pass.text = None;
             record.pass.disk_shared_with = Vec::new();
             self.bytes = self.bytes.saturating_sub(bytes);
@@ -375,6 +383,8 @@ mod tests {
             },
             line: no,
             list: 0,
+            ways: Arc::default(),
+            ways_bytes: 0,
             others: 0,
             end: None,
             periods: None,

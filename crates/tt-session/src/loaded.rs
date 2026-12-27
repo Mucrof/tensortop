@@ -3,6 +3,7 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use tt_model::Model;
 
@@ -29,8 +30,6 @@ pub(crate) enum InCopy {
 /// What is known about one tensor.
 #[derive(Default, Debug)]
 pub(crate) struct Known {
-    /// How the engine reads it, and from where. For each way, the latest list that names it counts.
-    pub ways: Past<u16>,
     /// How many bytes are in RAM of its pages that are not listed.
     pub hidden: Past<u64>,
     pub copy: Past<InCopy>,
@@ -44,7 +43,6 @@ pub(crate) struct Known {
 #[derive(Clone, Copy, Debug)]
 enum Old {
     Block(u32),
-    Ways(usize),
     Hidden(usize),
     Copy(usize),
 }
@@ -87,6 +85,9 @@ pub(crate) struct Loaded {
     /// How much the scheduler reads that reads most of it, and the line of its first list.
     rank: Option<Rank>,
     pub tensors: Vec<Known>,
+    /// For every tensor how the engine reads it now, and from where. For each way, the latest list that
+    /// names it counts. A pass keeps the one of its time.
+    pub ways: Arc<[u16]>,
     /// The list that was told or used last.
     named: Option<usize>,
     pub ram: Ram,
@@ -147,6 +148,7 @@ impl Loaded {
         Loaded {
             ram: Ram::new(places.pages(), places.page_bytes),
             tensors: places.tensors.iter().map(|_| Known::default()).collect(),
+            ways: places.tensors.iter().map(|_| 0).collect(),
             model,
             places,
             line,
@@ -261,11 +263,11 @@ impl Loaded {
             known.has_copy |= ways & (at(Home::Converted) | at(Home::Copied)) != 0;
         }
         self.lists.push(list);
-        self.name(line, self.lists.len() - 1);
+        self.name(self.lists.len() - 1);
     }
 
-    /// From this line on the engine reads what the list names from where it says.
-    pub(crate) fn name(&mut self, line: Line, list: usize) {
+    /// From now on the engine reads what the list names from where it says.
+    pub(crate) fn name(&mut self, list: usize) {
         let Some(named) = self.lists.get(list) else {
             return;
         };
@@ -273,19 +275,17 @@ impl Loaded {
         if self.named.replace(list) == Some(list) {
             return;
         }
-        for (no, (known, ways)) in self.tensors.iter_mut().zip(&named.ways).enumerate() {
-            let before = known.ways.now().copied().unwrap_or(0);
-            let ways_of = |way: u16| {
-                if ways & way == 0 {
-                    before & way
-                } else {
-                    ways & way
-                }
+        let after = |(before, named): (&u16, &u16)| {
+            let of = |way: u16| match named & way {
+                0 => before & way,
+                named => named,
             };
-            let after = ways_of(WHOLE) | ways_of(ROWS) | ways_of(EXPERTS);
-            if after != before && known.ways.set(line, after) {
-                self.old.push_back((line, Old::Ways(no)));
-            }
+            of(WHOLE) | of(ROWS) | of(EXPERTS)
+        };
+        let ways: Arc<[u16]> = self.ways.iter().zip(&named.ways).map(after).collect();
+        // Passes that read everything from the same places share them.
+        if ways != self.ways {
+            self.ways = ways;
         }
     }
 
@@ -559,7 +559,6 @@ impl Loaded {
             self.old.pop_front();
             match old {
                 Old::Block(block) => self.ram.forget_part(block),
-                Old::Ways(no) => _ = self.tensors[no].ways.forget_oldest(),
                 Old::Hidden(no) => _ = self.tensors[no].hidden.forget_oldest(),
                 Old::Copy(no) => {
                     let copy = self.tensors[no].copy.forget_oldest();

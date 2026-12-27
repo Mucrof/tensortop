@@ -6,6 +6,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use tt_model::{Model, PageSize, Piece};
 
@@ -278,18 +279,22 @@ impl Session {
             .get_mut(&at.model)
             .ok_or("nobody knows the model")?;
         let begun_before = model.begun_before(at.stream);
+        let stream = model.streams.get(at.stream).ok_or("an unknown list")?;
+        let before = stream.passes.last();
+        if before.is_some_and(|last| last.pass.call >= told.call || last.pass.began > told.at) {
+            return Err("a call that goes back".into());
+        }
+        let is_open = before.is_some_and(|last| last.end.is_none());
+        model.name(at.list);
+        let ways = Arc::clone(&model.ways);
+        // The model has one of them, and this is another one.
+        let is_new = Arc::strong_count(&ways) == 2;
         let stream = model.streams.get_mut(at.stream).ok_or("an unknown list")?;
-        if let Some(before) = stream.passes.last() {
-            if before.pass.call >= told.call || before.pass.began > told.at {
-                return Err("a call that goes back".into());
-            }
-            let is_open = before.end.is_none();
+        if is_open {
             let before = stream.passes.kept().end - 1;
-            if is_open {
-                stream
-                    .passes
-                    .change(before, |pass| pass.pass.end = PassEnd::BrokenOff);
-            }
+            stream
+                .passes
+                .change(before, |pass| pass.pass.end = PassEnd::BrokenOff);
         }
         let others = u32::try_from(self.begun - begun_before).unwrap_or(u32::MAX);
         self.begun += 1;
@@ -317,13 +322,14 @@ impl Session {
             },
             line,
             list: at.list,
+            ways_bytes: if is_new { size_of_val(&*ways) } else { 0 },
+            ways,
             others,
             end: None,
             periods: None,
             last_period: None,
         });
         model.sign = Some(Sign::began(model.sign, told.at));
-        model.name(line, at.list);
         model.choose_main(at.stream);
         self.look_at_open_passes();
         Ok(told.at)
@@ -554,7 +560,7 @@ impl Session {
             of,
             pass: Some(no),
             ram: (ram >= of.forgotten).then_some(ram),
-            homes: pass.line.max(of.forgotten),
+            ways: &pass.ways,
         })
     }
 
@@ -566,7 +572,7 @@ impl Session {
             of,
             pass: of.passes().and_then(|passes| passes.kept().next_back()),
             ram: Some(self.line),
-            homes: self.line,
+            ways: &of.ways,
         })
     }
 }
@@ -650,8 +656,8 @@ pub struct After<'a> {
     pass: Option<u64>,
     /// The last line that counts for what is in RAM. None when that is forgotten.
     ram: Option<Line>,
-    /// The last line that counts for where the engine reads a tensor.
-    homes: Line,
+    /// For every tensor how the engine reads it, and from where.
+    ways: &'a [u16],
 }
 
 impl<'a> After<'a> {
@@ -700,7 +706,7 @@ impl<'a> After<'a> {
     /// About these pieces, taken together. A byte that belongs to two of them counts once.
     pub fn facts(&self, pieces: &[Piece]) -> Facts {
         let asked = self.asked(pieces);
-        let (homes, beside_copy_bytes) = self.of.homes(&asked, self.ram, self.homes);
+        let (homes, beside_copy_bytes) = self.of.homes(&asked, self.ram, self.ways);
         let used = |pass| self.of.used(pass, &asked);
         Facts {
             size_bytes: asked

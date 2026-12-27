@@ -7,16 +7,13 @@ use crate::places::{Asked, OfTensor};
 use crate::{AtHome, Home, Homes};
 
 impl Loaded {
-    /// The bytes at every home, and those of the file that are in RAM beside a copy. Which homes
-    /// count and what is in RAM can be asked for after different lines. Without a line nothing is
-    /// known about RAM.
-    pub(crate) fn homes(&self, asked: &Asked, ram: Option<Line>, line: Line) -> (Homes, u64) {
+    /// The bytes at every home, and those of the file that are in RAM beside a copy. `ways` says for
+    /// every tensor from where the engine reads it. Without a line nothing is known about RAM.
+    pub(crate) fn homes(&self, asked: &Asked, ram: Option<Line>, ways: &[u16]) -> (Homes, u64) {
         let ram = ram.filter(|line| self.told_ram.is_some_and(|told| told <= *line));
         let (mut homes, mut beside_copy_bytes) = (Homes::default(), 0);
         for tensor in asked.tensors(&self.places) {
-            let known = self.tensors.get(tensor.no);
-            let ways = known.and_then(|known| known.ways.at(line)).copied();
-            let ways = match ways {
+            let ways = match ways.get(tensor.no).copied() {
                 None | Some(0) => at(Home::File) & WHOLE,
                 Some(ways) => ways,
             };
