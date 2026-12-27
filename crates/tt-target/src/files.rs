@@ -257,7 +257,11 @@ impl Files {
         for path in named {
             let file = open(path).map_err(|why| reason(&why));
             let loose = file.and_then(|file| Loose::read(path, &file, true));
-            files.add(loose.map_err(|why| format!("{}: {why}", path.display()))?);
+            let loose = loose.map_err(|why| format!("{}: {why}", path.display()))?;
+            // Somebody can name a file twice, also under two names.
+            if !files.has(&loose.part.id) {
+                files.add(loose);
+            }
         }
         files.join();
         Ok(files)
@@ -674,6 +678,19 @@ mod tests {
         let files = shell.files(&[&parts[1], &parts[0], &parts[2]]);
         assert_eq!(paths(&files), [&parts[0]]);
         assert_eq!(files.found[0].model.table().entries, entries);
+    }
+
+    #[test]
+    fn a_model_that_is_named_twice_is_found_once() {
+        let dir = Directory::new("twice");
+        let file = tt_fixtures::model(&dir.0, "dense").unwrap().files[0].clone();
+        let (link, other) = (dir.0.join("link"), dir.0.join("other-name"));
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        fs::hard_link(&file, &other).unwrap();
+        let (parts, _) = dir.split("split", USUAL);
+        let shell = Shell::new(&[]);
+        let files = shell.files(&[&file, &parts[0], &file, &link, &parts[0], &other, &parts[1]]);
+        assert_eq!(names(&files), [vec!["dense.gguf"], USUAL.to_vec()]);
     }
 
     /// The names of the files of each model that was found, in the order of these names.
