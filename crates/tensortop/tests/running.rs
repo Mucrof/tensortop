@@ -9,15 +9,17 @@
 mod pty;
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use pty::{Terminal, place, wait};
+use rustix::pipe::fcntl_setpipe_size;
 use tt_fixtures::{Routed, Server, routed};
+use tt_model::Tensor;
 use tt_session::recording::Reader;
 use tt_session::{CallNo, Observation, PassEnded};
 
@@ -271,16 +273,21 @@ fn root_no_probe_stays_however_and_whenever_the_program_ends() {
     let mut wrong = Vec::new();
     server.busy_during(|| {
         // Three times each way with each signal.
-        for round in 0..45 {
+        for round in 0..54 {
             let place = self::place("leave_once");
             let name = ["HUP", "TERM", "INT"][round % 3];
-            let what = match round / 3 % 5 {
-                0 => {
-                    // Without a terminal, into a file.
+            let what = match round / 3 % 6 {
+                way @ (0 | 1) => {
+                    // Without a terminal. The second one also ends by itself.
+                    let command: &[&str] = match way {
+                        0 => &["record", "--out", "recording", &pid],
+                        _ => &["show", &pid],
+                    };
                     let mut program = Command::new(PROGRAM)
                         .current_dir(&place)
-                        .args(["record", "--out", "recording", &pid])
+                        .args(command)
                         .stdin(Stdio::null())
+                        .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .spawn()
                         .unwrap();
@@ -291,24 +298,24 @@ fn root_no_probe_stays_however_and_whenever_the_program_ends() {
                     let second = dice.wait_up_to(100);
                     signal("TERM").unwrap();
                     program.wait().unwrap();
-                    format!("record, {name} after {first}, TERM {second} later")
+                    format!("{}, {name} after {first}, TERM {second} later", command[0])
                 }
                 way => {
                     let mut terminal = Terminal::start(&place, &[PROGRAM, "attach", &pid]);
                     let own = terminal.pid();
                     let first = dice.wait_up_to(900);
                     let what = match way {
-                        1 => {
+                        2 => {
                             terminal.signal(name);
                             format!("{name} after {first}")
                         }
-                        2 => {
+                        3 => {
                             terminal.signal(name);
                             let second = dice.wait_up_to(100);
                             terminal.signal("TERM");
                             format!("{name} after {first}, TERM {second} later")
                         }
-                        3 => {
+                        4 => {
                             terminal.press("q");
                             let second = dice.wait_up_to(300);
                             terminal.signal(name);
@@ -364,6 +371,143 @@ fn root_a_recording_that_ends_early_is_named_on_the_screen() {
         fs::metadata(place.join("recording")).unwrap().len(),
         4 * 512
     );
+}
+
+/// What `tensortop show` prints about this engine, with one space between the words, and what it says
+/// beside that. While it prints, none of its probes is left in the engine.
+fn shown(server: &Server) -> (Vec<String>, String) {
+    let mut program = Command::new(PROGRAM)
+        .args(["show", &server.pid().to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = program.stdout.take().unwrap();
+    // The table is longer than that, so the program waits in the middle of it until somebody reads on.
+    fcntl_setpipe_size(&out, 4096).unwrap();
+    let mut printed = String::new();
+    out.by_ref().take(1).read_to_string(&mut printed).unwrap();
+    let changed = server.changed_code().unwrap();
+    let still_prints = program.try_wait().unwrap().is_none();
+    out.read_to_string(&mut printed).unwrap();
+    let mut said = String::new();
+    let mut error = program.stderr.take().unwrap();
+    error.read_to_string(&mut said).unwrap();
+    assert!(program.wait().unwrap().success(), "{said}");
+    assert_eq!((changed.as_slice(), still_prints), (&[][..], true));
+    let words = |line: &str| line.split_whitespace().collect::<Vec<_>>().join(" ");
+    (printed.lines().map(words).collect(), said)
+}
+
+const TITLES: &str = "name type bytes in RAM read from";
+
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_show_tells_where_the_engine_reads_each_tensor() {
+    // The way of loading, and where the engine then reads its experts and everything else.
+    let ways = [
+        (&[][..], "converted", "file"),
+        (&["--no-repack"], "file", "file"),
+        (&["--load-mode", "none"], "converted", "copied"),
+    ];
+    for (options, of_experts, of_others) in ways {
+        let place = place("show");
+        let model = routed(&place, 6).unwrap();
+        let server = Server::start(&model.file, options, &[]).unwrap();
+        let (printed, said) = server.busy_during(|| shown(&server));
+        assert_eq!(said, "");
+
+        let file = tt_model::open(&model.file).unwrap();
+        let tensors: Vec<&Tensor> = file.tensors().map(|(_, tensor)| tensor).collect();
+        // Each begins at a multiple of 4096, and they fill the file from the first one on.
+        let bytes = |tensor: &&Tensor| tensor.range.len_bytes();
+        let filled = tensors.iter().map(bytes).map(|b| b.next_multiple_of(4096));
+        let end = tensors[0].range.start + filled.sum::<u64>();
+        assert_eq!(end, fs::metadata(&model.file).unwrap().len());
+
+        let home = |tensor: &&Tensor| match tensor.name.contains("_exps.") {
+            true => of_experts,
+            false => of_others,
+        };
+        let read_from = |wanted: &str| -> u64 {
+            let there = tensors.iter().filter(|tensor| home(tensor) == wanted);
+            there.map(bytes).sum()
+        };
+        let mut homes = vec![of_others, of_experts];
+        homes.dedup();
+        let homes = homes
+            .iter()
+            .map(|home| format!("{home} {}", read_from(home)));
+        // All of them are in RAM: the engine has just loaded the model, and it is small.
+        let line = |tensor: &&Tensor| {
+            let bytes = bytes(tensor);
+            format!(
+                "{} {} {bytes} {bytes} {}",
+                tensor.name,
+                tensor.ty,
+                home(tensor)
+            )
+        };
+        let all: u64 = tensors.iter().map(bytes).sum();
+        let homes = homes.collect::<Vec<_>>().join(", ");
+        let mut expected = vec![TITLES.to_owned()];
+        expected.extend(tensors.iter().map(line));
+        expected.push(format!("75 tensors {all} {all} {homes}"));
+        assert_eq!(printed, expected, "{options:?}");
+    }
+}
+
+/// Throws a file out of RAM that nobody has mapped. Pages that were just written take another try.
+fn throw_out(file: &Path) {
+    let output = format!("of={}", file.display());
+    let drop = [
+        &*output,
+        "oflag=nocache",
+        "conv=notrunc,fdatasync",
+        "count=0",
+    ];
+    let count = ["--bytes", "--noheadings", "--output", "RES"];
+    wait("the end of the file in RAM", || {
+        let dropped = Command::new("dd").args(drop).output().unwrap();
+        assert!(dropped.status.success());
+        let left = Command::new("fincore").args(count).arg(file).output();
+        left.unwrap().stdout.trim_ascii() == b"0"
+    });
+}
+
+/// It computes nothing, so nobody learns where it reads its tensors. It does so from copies here,
+/// and the file is not in RAM any more.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_show_does_not_wait_long_for_an_idle_engine() {
+    let place = place("show_idle");
+    let model = routed(&place, 6).unwrap();
+    let server = Server::start(&model.file, &["--load-mode", "none"], &[]).unwrap();
+    throw_out(&model.file);
+    let begin = Instant::now();
+    let (printed, said) = shown(&server);
+    let took = begin.elapsed();
+    let seconds = Duration::from_secs;
+    assert!((seconds(3)..seconds(10)).contains(&took), "{took:?}");
+    let idle = "The engine is idle, so it is not known where it reads its tensors, and the bytes in \
+                RAM are those of the file. A request while \"tensortop show\" runs tells the rest.\n";
+    assert_eq!(said, idle);
+
+    let [titles, tensors @ .., sums] = &printed[..] else {
+        panic!("{printed:?}");
+    };
+    assert_eq!(titles, TITLES);
+    assert_eq!(tensors.len(), 75);
+    assert!(tensors.iter().all(|line| line.ends_with(" unknown")));
+    // Whoever reads the front of the file brings some of the first tensors back.
+    let (behind, _): (Vec<&String>, _) = tensors.iter().partition(|l| l.starts_with("blk.5."));
+    assert_eq!(behind.len(), 12);
+    assert!(
+        behind.iter().all(|line| line.ends_with(" 0 unknown")),
+        "{behind:?}"
+    );
+    assert!(sums.ends_with(" unknown 3088384"), "{sums}");
 }
 
 /// What the program prints about the engines, without the help that follows.
