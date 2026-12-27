@@ -21,22 +21,17 @@ struct Entry {
 
 fn entry(pid: u32) -> Option<Entry> {
     let process = Process(i32::try_from(pid).ok()?);
-    let stat = fs::read(process.file("stat")).ok()?;
-    let stat = String::from_utf8_lossy(&stat);
-    // The name of the program stands in brackets and can hold anything, brackets too.
-    let (front, behind) = stat.rsplit_once(')')?;
-    let parent = behind.split_whitespace().nth(1)?.parse().ok()?;
-    let short = front.split_once('(')?.1;
-    // The kernel cuts this name after 15 bytes. The program itself says the rest.
+    let stat = process.stat()?;
+    // The kernel cuts the name, and the program itself says the rest.
     let arguments = process.arguments();
     let whole = arguments.first().and_then(|path| path.rsplit('/').next());
     let program = whole
-        .filter(|name| name.starts_with(short))
-        .unwrap_or(short)
+        .filter(|name| name.starts_with(&stat.program))
+        .unwrap_or(&stat.program)
         .to_owned();
     Some(Entry {
         pid,
-        parent,
+        parent: stat.parent,
         program,
     })
 }

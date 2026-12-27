@@ -50,10 +50,16 @@ pub fn page_bytes() -> Option<u64> {
 }
 
 /// How many times a second the kernel counts, in the files that tell the time in such steps.
-pub fn ticks_per_second() -> Option<u64> {
+fn ticks_per_second() -> Option<u64> {
     // SAFETY: the call takes a number and gives one back.
     let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     u64::try_from(ticks).ok().filter(|t| *t > 0)
+}
+
+/// So much time this many of these steps are.
+pub fn time_of(ticks: u64) -> Duration {
+    let in_a_second = ticks_per_second().unwrap_or(100);
+    Duration::from_nanos(ticks.saturating_mul(1_000_000_000 / in_a_second))
 }
 
 /// Puts the calling thread before all ordinary ones, or back among them. An engine keeps every

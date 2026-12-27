@@ -127,7 +127,33 @@ pub struct Process(pub i32);
 /// A piece of its memory: where it begins, and how many bytes it has.
 pub type Piece = (Address, usize);
 
+/// What the kernel's list of processes says about one of them.
+pub struct Stat {
+    /// The name of the program, cut after 15 bytes.
+    pub program: String,
+    pub parent: u32,
+    /// The processor time of all its threads, in ticks.
+    pub used_ticks: u64,
+}
+
 impl Process {
+    /// None when the process is gone.
+    /// KERNEL(7.0, 7.4): fs/proc/array.c do_task_stat
+    pub fn stat(self) -> Option<Stat> {
+        let line = fs::read(self.file("stat")).ok()?;
+        let line = String::from_utf8_lossy(&line);
+        // The name of the program stands in brackets and can hold anything, brackets too.
+        let (front, behind) = line.rsplit_once(')')?;
+        let fields: Vec<&str> = behind.split_whitespace().collect();
+        let number = |no: usize| fields.get(no)?.parse::<u64>().ok();
+        Some(Stat {
+            program: front.split_once('(')?.1.to_owned(),
+            parent: fields.get(1)?.parse().ok()?,
+            // In user mode, and in the kernel.
+            used_ticks: number(11)?.checked_add(number(12)?)?,
+        })
+    }
+
     /// This one.
     #[cfg(test)]
     pub fn own() -> Process {
@@ -194,6 +220,22 @@ impl Process {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::tests::Shell;
+
+    /// A program can give itself any name, and even one that is no text.
+    #[test]
+    fn a_strange_name_does_not_hide_what_stands_behind_it() {
+        let mut shell = Shell::new(&[]);
+        // It computes until the kernel has counted something.
+        let name = "printf ') Z 1 \\377(' > /proc/$$/comm\n";
+        shell.run(format!(
+            "{name}i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done\n"
+        ));
+        let stat = shell.process().stat().unwrap();
+        assert_eq!(stat.program, ") Z 1 \u{fffd}(");
+        assert_eq!(stat.parent, std::process::id());
+        assert!(stat.used_ticks > 0);
+    }
 
     #[test]
     fn a_line_keeps_a_path_with_spaces() {

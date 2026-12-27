@@ -17,16 +17,10 @@ use crate::{
 pub fn alive(process: Process, at: Time) -> Option<Alive> {
     let read = |name: &str| fs::read_to_string(process.file(name)).ok();
     let field = |file: &str, name: &str| field(&read(file)?, name);
-    // The name of the program stands in brackets and can hold anything, so the fields are counted
-    // from the last bracket on. The time in user mode is the 12th behind it, that in the kernel the
-    // 13th.
-    let stat = read("stat")?;
-    let mut times = stat.rsplit_once(')')?.1.split_whitespace().skip(11);
-    let mut ticks = || times.next()?.parse::<u64>().ok();
-    let ticks = ticks()?.checked_add(ticks()?)?;
+    let used = system::time_of(process.stat()?.used_ticks);
     Some(Alive {
         at,
-        cpu_ns: ticks.checked_mul(1_000_000_000 / system::ticks_per_second()?)?,
+        cpu_ns: u64::try_from(used.as_nanos()).ok()?,
         read_bytes: field("io", "read_bytes").unwrap_or(0),
         swap_bytes: field("status", "VmSwap").unwrap_or(0).saturating_mul(1024),
     })

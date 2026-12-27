@@ -854,7 +854,8 @@ pub mod tests {
             self.run((first..).zip(files).map(open).collect());
         }
 
-        fn run(&mut self, lines: String) {
+        /// Runs these lines, each with its end.
+        pub fn run(&mut self, lines: String) {
             let mut input = self.program.stdin.as_ref().unwrap();
             writeln!(input, "{lines}echo done").unwrap();
             let mut answer = String::new();
