@@ -1,5 +1,6 @@
 //! Follows a running engine until it is known where each of its tensors is, and prints that.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -37,8 +38,9 @@ pub fn show(which: &Which) -> anyhow::Result<End> {
         let can_be_enough = matches!(observation, Observation::InRam(_) | Observation::Alive(_));
         let taken = session.observe(observation);
         wrong = wrong.take().or(taken.err());
-        if can_be_enough && is_enough(known(&session), since.elapsed()) {
-            stop.now();
+        match can_be_enough && is_enough(known(&session), since.elapsed()) {
+            true => ControlFlow::Break(()),
+            false => ControlFlow::Continue(()),
         }
     });
     drop(gone);

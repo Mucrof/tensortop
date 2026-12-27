@@ -6,7 +6,9 @@ mod files;
 mod loads;
 mod pages;
 
-use std::{fs, path::Path, process::Command, sync::Mutex, thread, time::Duration};
+use std::{
+    fs, ops::ControlFlow, path::Path, process::Command, sync::Mutex, thread, time::Duration,
+};
 
 use tt_fixtures::{Routed, Server, routed};
 use tt_model::{Kind, Model};
@@ -55,7 +57,11 @@ fn follow(server: &Server, engines: Vec<Engine>, work: impl FnOnce()) -> Vec<See
             .zip(&seen)
             .map(|(engine, seen)| {
                 let stop = &stop;
-                scope.spawn(move || engine.follow(stop, |o| seen.lock().unwrap().push(o)))
+                let push = |o| {
+                    seen.lock().unwrap().push(o);
+                    ControlFlow::Continue(())
+                };
+                scope.spawn(move || engine.follow(stop, push))
             })
             .collect();
         // The start is told when everything is attached.
@@ -344,7 +350,10 @@ fn root_an_engine_can_end_at_any_moment() {
                 let pid = server.pid().to_string();
                 Command::new("kill").args(["-KILL", &pid]).status().unwrap()
             });
-            engine.follow(&stop, |observation| told.push(observation))
+            engine.follow(&stop, |observation| {
+                told.push(observation);
+                ControlFlow::Continue(())
+            })
         });
         let last = told.last();
         match followed {
@@ -388,13 +397,10 @@ fn root_a_hundred_attachments_leave_its_code_as_it_was() {
     let before = maps();
     server.busy_during(|| {
         for _ in 0..100 {
+            // The start is enough.
+            let tell = |_| ControlFlow::Break(());
             let stop = Stop::new().unwrap();
-            let end_at_start = |o| {
-                if let Observation::Start(_) = o {
-                    stop.now();
-                }
-            };
-            engine(&server).follow(&stop, end_at_start).unwrap();
+            engine(&server).follow(&stop, tell).unwrap();
         }
     });
     assert_eq!(server.changed_code().unwrap(), [""; 0]);

@@ -2,6 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
+use std::ops::ControlFlow;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, fchown};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -146,27 +147,23 @@ pub fn record(out: &Path, wanted: &Wanted, most_passes: Option<u64>) -> anyhow::
                     SourceState::Missing(why) => Some(sees_nothing(why)),
                     _ => None,
                 };
-                match &blind {
-                    // None of the passes that are asked for would come.
-                    Some(_) if most_passes.is_some() => stop.now(),
-                    Some(sentence) => say::say(sentence),
-                    None => {}
+                if let Some(sentence) = blind.as_ref().filter(|_| most_passes.is_none()) {
+                    say::say(sentence);
                 }
             }
             _ => {}
         }
-        if !passes.want(&observation) {
-            return;
+        if passes.want(&observation) {
+            if failed.is_none() {
+                failed = recording.take(&observation).err();
+            }
+            passes.took(&observation);
         }
-        if failed.is_none()
-            && let Err(why) = recording.take(&observation)
-        {
-            failed = Some(why);
-            stop.now();
-        }
-        passes.took(&observation);
-        if passes.are_enough() {
-            stop.now();
+        // When nobody can see them, none of the passes that are asked for would come.
+        let is_blind = blind.is_some() && most_passes.is_some();
+        match failed.is_some() || is_blind || passes.are_enough() {
+            true => ControlFlow::Break(()),
+            false => ControlFlow::Continue(()),
         }
     });
     handle.close();

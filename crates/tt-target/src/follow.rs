@@ -8,9 +8,10 @@
 //! file, reads the counters once a second, and tells the session.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fs::{self, File},
     iter,
+    ops::ControlFlow,
     os::fd::AsFd,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -94,9 +95,20 @@ impl Drop for SetAtEnd<'_> {
 }
 
 impl Engine {
-    /// Follows the engine until it ends or until somebody stops it. `tell` is given every
-    /// observation. The first is the start, and it comes when everything is attached.
-    pub fn follow(self, stop: &Stop, tell: impl FnMut(Observation)) -> Result<(), Error> {
+    /// Follows the engine until it ends, until somebody stops it, or until `tell` has had enough. `tell`
+    /// is given every observation. The first is the start, and it comes when everything is attached.
+    /// What the engine has done before the end is still told after it.
+    pub fn follow(
+        self,
+        stop: &Stop,
+        mut tell: impl FnMut(Observation) -> ControlFlow<()>,
+    ) -> Result<(), Error> {
+        let enough = Cell::new(false);
+        let tell = |observation| {
+            if tell(observation).is_break() {
+                enough.set(true);
+            }
+        };
         let offset = |bytes: usize| {
             u32::try_from(bytes)
                 .map_err(|_| Error::UnknownLayout("a field lies far away".to_owned()))
@@ -112,7 +124,7 @@ impl Engine {
             false => Text::Unread,
         };
         tt_probe::with(fields, text, ROOM_BYTES, |programs| {
-            self.watch(programs, stop, tell)
+            self.watch(programs, stop, &enough, tell)
         })?
     }
 
@@ -120,6 +132,7 @@ impl Engine {
         self,
         programs: &Loaded<'_>,
         stop: &Stop,
+        enough: &Cell<bool>,
         tell: impl FnMut(Observation),
     ) -> Result<(), Error> {
         let mut start = self.start()?;
@@ -262,6 +275,9 @@ impl Engine {
             let mut next = Instant::now();
             let mut next_look = next;
             let ended = 'following: loop {
+                if enough.get() {
+                    break false;
+                }
                 let files = [end.as_fd(), stop.0.as_fd(), news.as_fd()];
                 let first = next.min(next_look);
                 let longest = first.saturating_duration_since(Instant::now());

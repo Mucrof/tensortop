@@ -1,6 +1,7 @@
 //! Follows a running engine, and shows what it does.
 
 use std::io::{self, IsTerminal};
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
@@ -54,6 +55,7 @@ pub fn attach(wanted: &Wanted, record: Option<&Path>, colours: Colours) -> anyho
                     // Nobody waits any more only when everything ends.
                     let _ = started.send(());
                 }
+                ControlFlow::Continue(())
             });
             if let Err(why) = &end {
                 notes.say_last(&format!("tensortop no longer follows the engine: {why}."));
