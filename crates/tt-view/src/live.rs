@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
 use tt_model::{Model, TensorNo};
 use tt_session::Facts;
 
@@ -163,6 +164,25 @@ pub fn picture(
     paper.into_buffer()
 }
 
+/// The map with all layers, however many there are: for an output that is no terminal. It ends with
+/// the last row that has something in it.
+pub(crate) fn printed(moment: &Moment, look: &mut Look, colours: Colours, width: u16) -> Buffer {
+    /// So many rows are enough for the words above and below the map.
+    const WORDS: u16 = 50;
+    let model = moment.model.as_ref().map(|loaded| loaded.model);
+    let rows = model.map_or(0, |model| Layout::rows_needed(model, width, look.halves));
+    let mut paper = Paper::new(width, in_window(rows).saturating_add(WORDS));
+    match &moment.model {
+        Some(loaded) => map_page(&mut paper, moment, loaded, look, colours),
+        None => no_model(&mut paper, moment, look, colours),
+    }
+    let mut picture = paper.into_buffer();
+    let is_empty = |row| (0..width).all(|column| picture[(column, row)].symbol() == " ");
+    let last = (0..picture.area.height).rev().find(|row| !is_empty(*row));
+    picture.resize(Rect::new(0, 0, width, last.map_or(0, |row| row + 1)));
+    picture
+}
+
 /// Whether the window is large enough. If not, it says so.
 pub(crate) fn has_room(paper: &mut Paper) -> bool {
     let (width, height) = (paper.width(), paper.height());
@@ -311,6 +331,9 @@ pub(crate) fn hints(
     mut hints: Vec<Hint>,
     colours: Colours,
 ) -> Vec<Hint> {
+    if moment.printed {
+        return Vec::new();
+    }
     let hint = |key, short: &'static str, rank| Hint {
         key,
         short: Cow::Borrowed(short),

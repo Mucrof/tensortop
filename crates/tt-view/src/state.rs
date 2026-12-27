@@ -35,13 +35,14 @@ pub(crate) fn word(moment: &Moment) -> String {
     if moment.origin == Origin::Recording {
         words.push("REPLAY");
     }
-    if moment.paused {
+    if moment.paused && !moment.printed {
         words.push("PAUSED");
     }
     // Passes that arrive are the usual case, and the other words say more. A recording that is over
-    // is one all the same.
+    // is one all the same. Beside one pass that is printed, no word is about what came after it.
     let usual = engine.state == EngineState::Live || lost_sight(moment);
-    if !usual || (moment.origin == Origin::Live && !moment.paused) {
+    let is_past = moment.paused && moment.printed;
+    if !is_past && (!usual || (moment.origin == Origin::Live && !moment.paused)) {
         words.push(&state);
     }
     let words = words.join(" ");
@@ -89,7 +90,9 @@ pub(crate) fn sentences(moment: &Moment, found: Option<Found>) -> Vec<String> {
     let mut lines = moment.notes.clone();
     match (&moment.model, moment.paused) {
         (Some(loaded), true) => {
-            lines.push(looking_back(loaded));
+            if !moment.printed {
+                lines.push(looking_back(loaded));
+            }
             lines.extend(loaded.pass.and_then(end_not_seen));
         }
         _ if lost_sight(moment) => {}
@@ -104,7 +107,8 @@ pub(crate) fn sentences(moment: &Moment, found: Option<Found>) -> Vec<String> {
     let lost: u64 = moment.losses.values().sum();
     if lost > 0 {
         let lost = several(lost, "observation is", "observations are");
-        lines.push(format!("{lost} missing. Press s to see of what."));
+        let press = press(moment, "s to see of what");
+        lines.push(format!("{lost} missing.{press}"));
     }
     if found.whole.disk.is_some_and(|disk| disk.uncertain) {
         // Another program read the file meanwhile, or passes ran of which nobody knows what they
@@ -112,19 +116,19 @@ pub(crate) fn sentences(moment: &Moment, found: Option<Found>) -> Vec<String> {
         let sentence = "Some of what came from the disk may have been read for something else.";
         lines.push(sentence.to_owned());
     }
-    lines.extend(found.unknown_use.iter().flat_map(unknown_experts));
+    let unknown = found.unknown_use.iter();
+    lines.extend(unknown.flat_map(|reason| unknown_experts(moment, reason)));
     if let Some(SourceState::Missing(why)) = moment.sources.get(&Source::Ram) {
-        lines.push(because("What is in RAM is not known", why));
+        lines.push(because(moment, "What is in RAM is not known", why));
     }
     if let (place, several @ 2..) = loaded.place {
         let other = if several == 2 {
-            "the other"
+            "m to see the other"
         } else {
-            "the next"
+            "m to see the next"
         };
-        lines.push(format!(
-            "Model {place} of {several}. Press m to see {other}."
-        ));
+        let press = press(moment, other);
+        lines.push(format!("Model {place} of {several}.{press}"));
     }
     if found.whole.disk.is_some_and(|disk| disk.read_bytes > 0) {
         let ahead = loaded.read_ahead_bytes;
@@ -162,7 +166,8 @@ fn about_engine(moment: &Moment) -> Option<String> {
     let recorded = moment.origin == Origin::Recording;
     let sees_nothing = match moment.sources.get(&Source::Tensors) {
         Some(SourceState::Missing(why)) if pass.is_none() => {
-            Some(because("tensortop cannot see what the engine uses", why))
+            let sentence = "tensortop cannot see what the engine uses";
+            Some(because(moment, sentence, why))
         }
         _ => None,
     };
@@ -190,7 +195,7 @@ fn about_engine(moment: &Moment) -> Option<String> {
             format!("{program} has no model loaded. Ask it something and the map appears.")
         }
         EngineState::Loading => "The engine loads a model. The history starts again.".to_owned(),
-        EngineState::Ended => ended(loaded),
+        EngineState::Ended => ended(moment),
     })
 }
 
@@ -201,21 +206,24 @@ fn end_not_seen(pass: &Pass) -> Option<String> {
         .then(|| "Nobody saw the end of this pass, so what it used is not known.".to_owned())
 }
 
-fn ended(loaded: Option<&Loaded>) -> String {
-    match loaded.and_then(|loaded| loaded.kept) {
-        None => "The engine ended.".to_owned(),
-        Some((oldest, latest)) => {
-            let passes = several(latest.0, "pass", "passes");
-            let back = match oldest {
-                PassNo(1) => "to the first one".to_owned(),
-                PassNo(oldest) => format!("as far as pass {}", count(oldest)),
-            };
-            format!("The engine ended after {passes}. You can go back {back}.")
+fn ended(moment: &Moment) -> String {
+    let kept = moment.model.as_ref().and_then(|loaded| loaded.kept);
+    let Some((oldest, latest)) = kept else {
+        return "The engine ended.".to_owned();
+    };
+    let ended = several(latest.0, "pass", "passes");
+    let ended = format!("The engine ended after {ended}.");
+    match oldest {
+        _ if moment.printed => ended,
+        PassNo(1) => format!("{ended} You can go back to the first one."),
+        PassNo(oldest) => {
+            let oldest = count(oldest);
+            format!("{ended} You can go back as far as pass {oldest}.")
         }
     }
 }
 
-fn unknown_experts(reason: &Reason) -> Vec<String> {
+fn unknown_experts(moment: &Moment, reason: &Reason) -> Vec<String> {
     match reason {
         Reason::ComputedOnGpu => vec![
             "The GPU computes the experts, so tensortop cannot see which ones ran.".to_owned(),
@@ -223,18 +231,27 @@ fn unknown_experts(reason: &Reason) -> Vec<String> {
         ],
         // The state of the engine or of the pass says it already, and the words beside a table do.
         Reason::NotEnded | Reason::RowsAreText => Vec::new(),
-        _ => vec![because("Which experts ran is not known", reason)],
+        _ => vec![because(moment, "Which experts ran is not known", reason)],
     }
 }
 
 /// A sentence with its reason. When that is long, it has to be looked up, because the smallest
-/// window can have a single line for all of it.
-fn because(sentence: &str, reason: &Reason) -> String {
+/// window can have a single line for all of it. What is printed has room for any.
+fn because(moment: &Moment, sentence: &str, reason: &Reason) -> String {
     let full = format!("{sentence}: {}.", why(reason));
-    if columns(&full) + 2 <= SMALLEST.0 {
+    if moment.printed || columns(&full) + 2 <= SMALLEST.0 {
         full
     } else {
         format!("{sentence}. Press s to see why.")
+    }
+}
+
+/// What a key does, to follow another sentence. Empty when nobody can press it.
+fn press(moment: &Moment, what: &str) -> String {
+    if moment.printed {
+        String::new()
+    } else {
+        format!(" Press {what}.")
     }
 }
 

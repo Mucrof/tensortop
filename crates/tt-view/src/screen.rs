@@ -5,7 +5,7 @@ use tt_model::Model;
 use tt_session::{Pass, PassNo, Session};
 
 use crate::file;
-use crate::live::{Look, Page, picture};
+use crate::live::{Look, Page, picture, printed};
 use crate::moment::{Around, Choice, Moment, Told, find};
 use crate::notes::Notes;
 use crate::{passes, text};
@@ -118,6 +118,25 @@ impl Screen {
     /// The caller holds the session only while this runs, and writes the picture to the terminal
     /// afterwards. It has to be the same session every time: what an old pass read is asked once.
     pub fn picture(&mut self, session: &Session, width: u16, height: u16) -> Buffer {
+        self.draw(session, (width, height), |moment, look, colours| {
+            picture(&moment, look, colours, width, height)
+        })
+    }
+
+    /// All of the map with the words around it, and no keys: for an output that is no terminal.
+    pub fn printed(&mut self, session: &Session, width: u16) -> Buffer {
+        self.draw(session, (width, 0), |mut moment, look, colours| {
+            moment.printed = true;
+            printed(&moment, look, colours, width)
+        })
+    }
+
+    fn draw(
+        &mut self,
+        session: &Session,
+        (width, height): (u16, u16),
+        draw: impl FnOnce(Moment, &mut Look, Colours) -> Buffer,
+    ) -> Buffer {
         let around = match self.look.page {
             Page::Passes => passes::around(height),
             Page::Map if text::is_shown(&self.look, session.sources()) => Around {
@@ -126,15 +145,9 @@ impl Screen {
             },
             _ => Around::for_bars(width),
         };
-        let moment = Moment::of(
-            session,
-            self.origin,
-            self.choice,
-            around,
-            self.notes.noted(),
-            &self.told,
-        );
-        picture(&moment, &mut self.look, self.colours, width, height)
+        let noted = self.notes.noted();
+        let moment = Moment::of(session, self.origin, self.choice, around, noted, &self.told);
+        draw(moment, &mut self.look, self.colours)
     }
 
     fn shown<'a>(&self, session: &'a Session) -> Option<&'a Pass> {

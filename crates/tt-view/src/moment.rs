@@ -24,6 +24,8 @@ pub struct Moment<'a> {
     pub losses: &'a BTreeMap<Source, u64>,
     /// The user looks at one pass and does not follow the latest.
     pub paused: bool,
+    /// The picture goes to a file or a pipe, so nobody can press a key.
+    pub printed: bool,
     /// Sentences that do not come from the session. The first is the most important.
     pub notes: Vec<String>,
     /// Nothing more will be observed, so nobody knows what the engine does now.
@@ -203,6 +205,7 @@ impl<'a> Moment<'a> {
             sources: session.sources(),
             losses: session.losses(),
             paused: choice.pass.is_some(),
+            printed: false,
             notes: noted.sentences,
             over: noted.over,
             model,

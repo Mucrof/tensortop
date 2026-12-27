@@ -40,8 +40,8 @@ pub(crate) fn is_known(sources: &BTreeMap<Source, SourceState>) -> bool {
     sources.get(&Source::Text) == Some(&SourceState::Working)
 }
 
-/// The lines for a part of the rows below the map. There are as many for every pass, so that
-/// nothing below them moves while the text grows.
+/// The lines for a part of the rows below the map. On a screen there are as many for every pass, so
+/// that nothing below them moves while the text grows.
 pub(crate) fn lines(moment: &Moment, loaded: &Loaded, width: u16, room: u16) -> Vec<Line<'static>> {
     let width = width.saturating_sub(columns(NAME) + 2);
     let said = |sentence: String| vec![Line::styled(sentence, PLAIN)];
@@ -49,7 +49,9 @@ pub(crate) fn lines(moment: &Moment, loaded: &Loaded, width: u16, room: u16) -> 
         (Some(SourceState::Working), _) => {
             let rows = room.div_ceil(3).min(ROWS_MOST);
             let mut lines = end_of_text(loaded, width, usize::from(rows));
-            lines.resize(usize::from(rows), Line::default());
+            if !moment.printed {
+                lines.resize(usize::from(rows), Line::default());
+            }
             lines
         }
         (Some(SourceState::Missing(reason)), _) => said(format!("not known: {}", why(reason))),

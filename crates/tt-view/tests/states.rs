@@ -123,6 +123,51 @@ fn a_recording_and_a_pause_say_so_beside_the_state() {
     assert_eq!(told(&scene).0, "MADE UP REPLAY PAUSED ENDED");
 }
 
+/// Nobody can press a key on paper, and a pass that was chosen is shown as it was, whatever the
+/// engine did after it.
+#[test]
+fn a_printed_picture_names_no_key_and_tells_no_later_state() {
+    for scene in scenes::ALL {
+        for paused in [false, true] {
+            let mut scene = scene();
+            scene.origin = Origin::Recording;
+            scene.printed = true;
+            scene.paused = paused;
+            let text = shown(&scene, &mut Look::default(), 80, 60).join("\n");
+            for word in ["Press", "PAUSED", "go back", "quit"] {
+                assert!(!text.contains(word), "{word} stands in {text}");
+            }
+        }
+    }
+    let mut scene = scenes::ended();
+    scene.origin = Origin::Recording;
+    scene.printed = true;
+    let ended = "The engine ended after 1,842 passes.";
+    assert_eq!(told(&scene), ("REPLAY ENDED".to_owned(), ended.to_owned()));
+    scene.paused = true;
+    assert_eq!(told(&scene).0, "REPLAY");
+    assert!(!drawn(&scene).join("\n").contains("The engine"));
+
+    // On a screen a short text has rows left in which it can grow.
+    let mut scene = Scene::new(models::olmoe(), 1 << 30).run(3, ONE_TOKEN);
+    scene.sources.insert(Source::Text, SourceState::Working);
+    for (printed, free) in [(false, true), (true, false)] {
+        scene.printed = printed;
+        let text = shown(&scene, &mut Look::default(), 80, 60).join("\n");
+        let (_, below) = text.split_once(" text ").unwrap();
+        let (words, _) = below.split_once('█').unwrap();
+        assert_eq!(words.contains("\n\n\n"), free, "{text}");
+    }
+
+    // Where a reason cannot be looked up, it stands there, however long it is.
+    let mut scene = scenes::sources_missing();
+    scene.printed = true;
+    let text = shown(&scene, &mut Look::default(), 80, 60).join("\n");
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let sentence = "Which experts ran is not known: the engine's structures are not the known ones";
+    assert!(words.join(" ").contains(sentence), "{text}");
+}
+
 /// The first passes after attaching can end before anybody looks for it, and nothing is wrong with
 /// them. So no page says that an error ended the pass.
 #[test]

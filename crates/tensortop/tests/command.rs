@@ -210,6 +210,9 @@ fn one_pass_of_a_recording_is_printed() {
         let picture = printed(arguments);
         assert!(picture.contains("Small"), "{picture}");
         assert!(picture.contains(&format!("{pass} ")), "{picture}");
+        // Nobody can press a key.
+        let has_keys = ["PAUSED", "Press", "quit"].map(|word| picture.contains(word));
+        assert_eq!(has_keys, [false; 3], "{picture}");
     }
 }
 

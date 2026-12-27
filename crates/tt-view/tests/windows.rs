@@ -12,8 +12,9 @@ use std::path::Path;
 use made_up::{ONE_TOKEN, Scene, models, scenes};
 use ratatui::buffer::Buffer;
 use tt_fixtures::{Made, Place, Row};
-use tt_model::Model;
-use tt_view::{Colours, FileScreen, Key, Look, Page, picture};
+use tt_model::{Model, PageSize};
+use tt_session::{ModelNo, Observation, Session, Start, Time};
+use tt_view::{Colours, FileScreen, Key, Look, Origin, Page, Screen, picture};
 
 /// Every model of the generator, as it was written and as it was read.
 fn generated(test: &str) -> Vec<(Made, Model)> {
@@ -235,11 +236,37 @@ fn a_model_with_a_hundred_and_thirty_experts_says_how_many_share_a_cell() {
     assert!(!wide.join("\n").contains("Every cell stands"));
 }
 
+/// A session that knows this model, and no pass.
+fn loaded(model: &Model) -> Session {
+    let start = Start {
+        version: "0".to_owned(),
+        date: None,
+        made_up: true,
+        page: PageSize::new(4096).unwrap(),
+        machine: None,
+        target: None,
+        engine: None,
+        sources: Vec::new(),
+    };
+    let loaded = Observation::ModelLoaded {
+        model: ModelNo(1),
+        at: Time(0),
+        table: model.table().clone(),
+        read_ahead_bytes: None,
+    };
+    let mut session = Session::new(1 << 20);
+    session.observe(Observation::Start(start)).unwrap();
+    session.observe(loaded).unwrap();
+    session
+}
+
 /// Without a window there is no keys' line and nothing to scroll, so all layers are there.
 #[test]
 fn a_printed_map_has_a_row_for_every_layer() {
     for (made, model) in generated("printed") {
-        let rows = rows(&FileScreen::new(Colours::None).printed(&model, 80));
+        let of_the_file = rows(&FileScreen::new(Colours::None).printed(&model, 80));
+        let mut screen = Screen::new(Colours::None, Origin::Recording);
+        let of_the_session = rows(&screen.printed(&loaded(&model), 80));
         let mut written: Vec<u32> = made
             .tensors
             .iter()
@@ -250,14 +277,17 @@ fn a_printed_map_has_a_row_for_every_layer() {
             .collect();
         written.sort_unstable();
         written.dedup();
-        assert_eq!(layers(&rows), written, "{}: {rows:#?}", made.label);
-        assert!(!rows.join("\n").contains("quit"), "{}", made.label);
+        for rows in [&of_the_file, &of_the_session] {
+            assert_eq!(layers(rows), written, "{}: {rows:#?}", made.label);
+            assert!(!rows.join("\n").contains("quit"), "{}", made.label);
+        }
+        assert_ne!(of_the_session.last().unwrap(), "", "{}", made.label);
         let has_table = made
             .tensors
             .iter()
             .any(|tensor| tensor.place == Place::Table);
         assert_eq!(
-            rows.iter().any(|row| row.contains("token table")),
+            of_the_file.iter().any(|row| row.contains("token table")),
             has_table,
             "{}",
             made.label

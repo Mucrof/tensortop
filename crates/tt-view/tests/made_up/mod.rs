@@ -78,6 +78,7 @@ pub struct Scene {
     pub sources: BTreeMap<Source, SourceState>,
     pub losses: BTreeMap<Source, u64>,
     pub paused: bool,
+    pub printed: bool,
     pub notes: Vec<String>,
     pub over: bool,
     /// The place of the model among those that are loaded.
@@ -148,6 +149,7 @@ impl Scene {
             sources: working.map(|source| (source, SourceState::Working)).into(),
             losses: BTreeMap::new(),
             paused: false,
+            printed: false,
             notes: Vec::new(),
             over: false,
             place: (1, 1),
@@ -420,6 +422,7 @@ impl Scene {
             sources: &self.sources,
             losses: &self.losses,
             paused: self.paused,
+            printed: self.printed,
             notes: self.notes.clone(),
             over: self.over,
             model: self.loaded.then(|| self.seen()),

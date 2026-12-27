@@ -45,7 +45,7 @@ pub fn replay(
         .and_then(|player| player.prepare(&session, &mut screen, pass, print))
         .with_context(cannot_play)?;
     if print {
-        let picture = screen.picture(&locked(&session), 80, 24);
+        let picture = screen.printed(&locked(&session), 80);
         let mut out = io::BufWriter::new(io::stdout().lock());
         terminal::print(&picture, colours, &mut out)?;
         out.flush()?;
