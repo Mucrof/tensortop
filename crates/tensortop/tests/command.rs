@@ -78,7 +78,7 @@ fn the_doctor_says_what_it_could_not_try() {
 fn a_mistake_is_answered_in_one_line() {
     let place = place("mistakes");
     fs::write(place.join("text"), "once upon a time").unwrap();
-    let table: [(&[&str], i32, &str); 13] = [
+    let table: [(&[&str], i32, &str); 16] = [
         (
             &["model", "none.gguf"],
             1,
@@ -139,6 +139,26 @@ fn a_mistake_is_answered_in_one_line() {
             2,
             "tensortop does not understand this command: \
              invalid value '0' for '--pass <N>': the passes are counted 1, 2, 3 and so on. \
+             Run \"tensortop --help\" to see what it can do.",
+        ),
+        (
+            &["replay", ".", "--print"],
+            1,
+            "tensortop cannot play .: it is a directory.",
+        ),
+        // What clap advises for another option is of use, and that a word could look like one is not.
+        (
+            &["replay", "none", "--pas", "3"],
+            2,
+            "tensortop does not understand this command: \
+             unexpected argument '--pas' found; tip: a similar argument exists: '--pass'. \
+             Run \"tensortop --help\" to see what it can do.",
+        ),
+        (
+            &["show", "--passes", "3"],
+            2,
+            "tensortop does not understand this command: \
+             unexpected argument '--passes' found. \
              Run \"tensortop --help\" to see what it can do.",
         ),
         // clap leaves out an escape sequence, and only that.

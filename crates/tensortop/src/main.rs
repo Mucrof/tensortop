@@ -87,12 +87,14 @@ fn print(text: &str) -> anyhow::Result<End> {
     Ok(End::Quit)
 }
 
-/// What clap found wrong, on one line. Its usage and its advice are left out.
+/// What clap found wrong, on one line. Its usage and most of its advice are left out: no command
+/// takes a word that begins like an option.
 fn misunderstood(message: &str) -> String {
+    let left_out = ["Usage:", "For more information", "tip: to pass "];
     let what: Vec<String> = message
         .split("\n\n")
-        .filter(|part| !part.starts_with("Usage:") && !part.starts_with("For more information"))
         .map(|part| part.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|part| !left_out.iter().any(|start| part.starts_with(start)))
         .collect();
     let what = what.join("; ");
     let what = what.strip_prefix("error: ").unwrap_or(&what);

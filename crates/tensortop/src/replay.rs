@@ -111,7 +111,7 @@ struct Player<R: Read> {
 impl<R: Read> Player<R> {
     fn new(recording: R) -> anyhow::Result<Player<R>> {
         Ok(Player {
-            lines: Reader::new(recording)?,
+            lines: Reader::new(recording).map_err(|error| anyhow!(say::why(&error)))?,
             waiting: None,
             began: BTreeMap::new(),
             now: Time(0),
