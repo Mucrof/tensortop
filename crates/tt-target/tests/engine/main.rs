@@ -9,7 +9,13 @@ mod next;
 mod pages;
 
 use std::{
-    fs, ops::ControlFlow, path::Path, process::Command, sync::Mutex, thread, time::Duration,
+    fs,
+    ops::ControlFlow,
+    path::Path,
+    process::Command,
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
 };
 
 use tt_fixtures::{Routed, Server, routed};
@@ -41,17 +47,36 @@ impl Drop for EndOfWork<'_> {
     }
 }
 
+/// Waits until each trace has reported a pass and then nothing more for 100 ms. If the engine loads
+/// its model during the first request, the passes are reported late, because the page cache probes
+/// are set up first. Returns the number of observations in each trace.
+fn wait_until_quiet(seen: &[Mutex<Vec<Observation>>]) -> Vec<usize> {
+    let started = Instant::now();
+    let is_pass = |o: &Observation| matches!(o, Observation::PassBegan(_));
+    let mut before = Vec::new();
+    loop {
+        let seen = seen.iter().map(|seen| seen.lock().unwrap());
+        let (count, has_pass): (Vec<usize>, Vec<bool>) = seen
+            .map(|seen| (seen.len(), seen.iter().any(is_pass)))
+            .unzip();
+        if count == before && !has_pass.contains(&false) {
+            return count;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "no pass was reported within 20 seconds"
+        );
+        before = count;
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Traces the engine with all of `engines` at the same time while `work` runs. A short request
 /// comes first, because a pass of these small models takes less than a millisecond, which is too
 /// short to read the first compute graph or to catch the end of the first pass.
 fn follow(server: &Server, engines: Vec<Engine>, work: impl FnOnce()) -> Vec<Seen> {
     let stop = Stop::new().unwrap();
     let seen: Vec<Mutex<Vec<Observation>>> = engines.iter().map(|_| Mutex::default()).collect();
-    let count = || {
-        seen.iter()
-            .map(|seen| seen.lock().unwrap().len())
-            .collect::<Vec<usize>>()
-    };
     let before = thread::scope(|scope| {
         let end = EndOfWork(&stop);
         let followers: Vec<_> = engines
@@ -67,7 +92,7 @@ fn follow(server: &Server, engines: Vec<Engine>, work: impl FnOnce()) -> Vec<See
             })
             .collect();
         // The start is reported once all probes are attached.
-        while count().contains(&0) {
+        while seen.iter().any(|seen| seen.lock().unwrap().is_empty()) {
             assert!(
                 !followers.iter().any(|f| f.is_finished()),
                 "a trace ended early"
@@ -75,8 +100,7 @@ fn follow(server: &Server, engines: Vec<Engine>, work: impl FnOnce()) -> Vec<See
             thread::sleep(Duration::from_millis(5));
         }
         assert!(server.complete(&[1, 2, 3], 20).unwrap());
-        thread::sleep(Duration::from_millis(100));
-        let before = count();
+        let before = wait_until_quiet(&seen);
         work();
         // The end of the last pass may still be on its way.
         thread::sleep(Duration::from_millis(200));

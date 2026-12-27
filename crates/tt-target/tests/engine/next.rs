@@ -129,6 +129,8 @@ fn root_next_engine_is_a_busy_or_new_one() {
             assert_eq!(taken(&mut next, followed), None, "{followed:?}");
         }
         first.busy_during(|| {
+            // Give the first engine time to use some CPU time before the next scan.
+            thread::sleep(Duration::from_millis(100));
             assert_eq!(taken(&mut next, idle(&first)), None);
             // Both are busy from the first scan on.
             thread::sleep(Duration::from_millis(1500));
