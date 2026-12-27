@@ -1,7 +1,7 @@
 //! Decides when the kernel is asked what is in RAM, and what of it is told.
 //!
-//! Everything is asked at the start. From then on the events say what changes. Once a minute, and
-//! whenever events were lost, everything is asked again.
+//! Everything is asked at the start, and again when a model comes. From then on the events say what
+//! changes. Once a minute, and whenever events were lost, everything is asked again.
 
 use std::{collections::BTreeMap, mem, sync::mpsc::Sender, time::Duration};
 
@@ -51,14 +51,19 @@ struct Of {
 /// Everything of a model that is in RAM.
 pub type Told = (Vec<PageRun>, Vec<Copied>, Vec<TableBytes>);
 
-/// What is known about the models that were there at the start, in their order.
+/// What is known about the models that are followed, in the order in which they came.
 pub struct Ram {
     cache: Cache,
     models: Vec<Of>,
+    /// All pages of so many models are known, from the first model on. One that comes while a question
+    /// is on its way is not in that question.
+    known: usize,
     /// None when nobody asks any more.
     ask: Option<Sender<Question>>,
     /// A question about pages is on its way.
     asking: bool,
+    /// So many models it is about.
+    asked: usize,
     /// When it was asked, and when the last period that is here ended.
     asked_ns: u64,
     ended_ns: u64,
@@ -68,7 +73,7 @@ pub struct Ram {
     open_ns: Option<u64>,
     /// Events were lost while a question was on its way, so it has to be asked once more.
     again: bool,
-    /// When everything was known last.
+    /// When a question about everything was settled last.
     known_ns: Option<u64>,
     missed: u64,
     /// The number of the last question about copies, and when it was asked. None after the answer.
@@ -81,32 +86,14 @@ pub struct Ram {
 }
 
 impl Ram {
-    pub fn new<'a>(
-        models: impl Iterator<Item = &'a Model> + Clone,
-        page: PageSize,
-        ask: Sender<Question>,
-    ) -> Ram {
-        let of = |model: &Model| Of {
-            tensors: model
-                .tensors()
-                .map(|(_, tensor)| Tensor {
-                    size_bytes: tensor.range.len_bytes(),
-                    by_row: matches!(
-                        tensor.reading,
-                        Reading::ByRow { .. } | Reading::ByRowAndWhole { .. }
-                    ),
-                    named: false,
-                })
-                .collect(),
-            copies: Vec::new(),
-            due: true,
-            quiet: false,
-        };
+    pub fn new(page: PageSize, ask: Sender<Question>) -> Ram {
         Ram {
-            cache: Cache::new(models.clone(), page),
-            models: models.map(of).collect(),
+            cache: Cache::new(page),
+            models: Vec::new(),
+            known: 0,
             ask: Some(ask),
             asking: false,
+            asked: 0,
             asked_ns: 0,
             ended_ns: 0,
             answer: None,
@@ -119,6 +106,31 @@ impl Ram {
             look_after_ns: 0,
             swap_bytes: Some(0),
         }
+    }
+
+    /// The pages of this model are followed as well. Nothing is told about it before everything was asked
+    /// once more.
+    pub fn add(&mut self, model: &Model) {
+        let tensor = |tensor: &tt_model::Tensor| Tensor {
+            size_bytes: tensor.range.len_bytes(),
+            by_row: matches!(
+                tensor.reading,
+                Reading::ByRow { .. } | Reading::ByRowAndWhole { .. }
+            ),
+            named: false,
+        };
+        self.cache.add(model);
+        self.models.push(Of {
+            tensors: model.tensors().map(|(_, of)| tensor(of)).collect(),
+            copies: Vec::new(),
+            due: true,
+            quiet: false,
+        });
+    }
+
+    /// How many models are followed.
+    pub fn models(&self) -> usize {
+        self.models.len()
     }
 
     fn send(&self, question: Question) {
@@ -138,7 +150,7 @@ impl Ram {
             self.again |= settle;
             return;
         }
-        self.asked_ns = now_ns;
+        (self.asked, self.asked_ns) = (self.models.len(), now_ns);
         let question = Question::Pages {
             blocks: self.cache.ask(),
             after: Duration::ZERO,
@@ -170,7 +182,7 @@ impl Ram {
             }
             Answer::Copies { .. } => {}
             Answer::Unknown(why) => {
-                self.known_ns = None;
+                (self.known, self.known_ns) = (0, None);
                 self.ask = None;
                 return Some(why);
             }
@@ -200,7 +212,8 @@ impl Ram {
             });
             return compared.differed;
         }
-        (self.asking, self.open_ns, self.known_ns) = (false, None, Some(now_ns));
+        (self.asking, self.open_ns) = (false, None);
+        (self.known, self.known_ns) = (self.asked, Some(now_ns));
         if mem::take(&mut self.again) {
             self.ask_all(true, now_ns);
         }
@@ -330,8 +343,8 @@ impl Ram {
     /// Everything of this model that is in RAM, when it has to be told and is known. From here on the
     /// periods list the same tensors as this.
     pub fn due(&mut self, model: usize) -> Option<Told> {
-        let of = self.models.get_mut(model).filter(|of| of.due)?;
-        self.known_ns?;
+        let known = self.models.get_mut(..self.known)?;
+        let of = known.get_mut(model).filter(|of| of.due)?;
         // Of a tensor with two copies the bytes count that are there in both.
         let mut found: BTreeMap<u32, Vec<Bytes>> = BTreeMap::new();
         for copy in &of.copies {
@@ -409,8 +422,9 @@ mod tests {
     /// One model of 200 pages.
     fn ram() -> (Ram, Receiver<Question>) {
         let (ask, questions) = channel();
-        let page = PageSize::new(PAGE).unwrap();
-        (Ram::new([&model()].into_iter(), page, ask), questions)
+        let mut ram = Ram::new(PageSize::new(PAGE).unwrap(), ask);
+        ram.add(&model());
+        (ram, questions)
     }
 
     /// An answer about the only block: which of the first 64 pages the kernel's table holds, and which
@@ -588,6 +602,53 @@ mod tests {
     }
 
     #[test]
+    fn a_model_that_comes_during_a_question_waits_for_the_next_one() {
+        let (mut ram, questions) = ram();
+        ram.ask_all(true, 0);
+        questions.recv().unwrap();
+        ram.add(&model());
+        ram.ask_all(true, 1);
+        assert!(questions.try_recv().is_err(), "one question at a time");
+
+        // A page of the second model comes meanwhile. That is not all that is known about it.
+        let page = |bit: u32| InFile {
+            words: vec![Word {
+                at: 0,
+                read: 1 << bit,
+                gone: 0,
+                first: 1 << bit,
+            }],
+            ..InFile::default()
+        };
+        ram.moved(&Taken {
+            files: vec![page(8), page(9)],
+            ended_ns: 2,
+            ..Taken::default()
+        });
+        ram.answered(first(0xff, 0xff), 3);
+        ram.settled(3);
+        // The page that came last, and seven more that lie wholly in the table.
+        assert_eq!(ram.due(0).unwrap().2[0].bytes, 8 * PAGE);
+        assert_eq!(ram.due(1), None);
+
+        // The next question is about both.
+        let Ok(Question::Pages { blocks, settle, .. }) = questions.try_recv() else {
+            panic!("somebody has to ask about the second model");
+        };
+        assert_eq!((blocks, settle), (vec![(0, 0), (1, 0)], true));
+        let block = |file: usize, pages: u64| match first(pages, pages) {
+            Answer::Pages(blocks) => ((file, 0), blocks[0].1),
+            _ => unreachable!(),
+        };
+        let both = vec![block(0, 0x1ff), block(1, 0x20f)];
+        ram.answered(Answer::Pages(both), 4);
+        assert_eq!(ram.due(1), None, "events that are older can still come");
+        ram.settled(4);
+        assert_eq!(ram.due(1).unwrap().2[0].bytes, 4 * PAGE);
+        assert_eq!(ram.due(0), None, "nothing is new");
+    }
+
+    #[test]
     fn the_copies_are_looked_at_again_when_swap_changes() {
         let (mut ram, questions) = known(0);
         ram.second(0, 1, SECOND);
@@ -632,7 +693,8 @@ mod tests {
 
     #[test]
     fn a_kernel_that_does_not_say_it_is_not_asked_again() {
-        let (mut ram, questions) = ram();
+        // Everything was known, and something is new.
+        let (mut ram, questions) = known(0);
         ram.ask_all(true, 0);
         questions.recv().unwrap();
         let why = Reason::KernelLacks("table".to_owned());

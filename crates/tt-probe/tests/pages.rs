@@ -289,10 +289,11 @@ fn root_files_that_are_added_later_are_followed_as_well() {
         assert_eq!(take(&reader, &pages), None, "nothing is followed yet");
         assert!(pages.table(0, 0).is_err());
 
-        pages.follow(&[one.mapped]).unwrap();
+        assert_eq!(pages.follow(&[one.mapped]).unwrap(), 0..1);
         one.read(1, 1);
         two.read(0, 1);
-        pages.follow(&[two.mapped, three.mapped]).unwrap();
+        let further = [two.mapped, three.mapped];
+        assert_eq!(pages.follow(&further).unwrap(), 1..3);
         one.read(2, 1);
         two.read(6, 1);
         three.read(4096, 1);
@@ -317,6 +318,9 @@ fn root_files_that_are_added_later_are_followed_as_well() {
         assert_eq!([present(0, 0), present(1, 0)], [0b110, 1 << 6 | 1]);
         assert_eq!([present(2, 0), present(2, 1)], [0, 1]);
         assert!(pages.table(3, 0).is_err());
+        let mapped = [0, 1, 2, 3].map(|file| pages.mapped(file));
+        let all = [one.mapped, two.mapped, three.mapped].map(Some);
+        assert_eq!((&mapped[..3], mapped[3]), (&all[..], None));
         assert_eq!(pages.missed().unwrap(), 0);
     });
     done.unwrap();

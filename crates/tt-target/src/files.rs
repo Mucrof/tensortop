@@ -37,6 +37,9 @@ pub struct OnDisk {
     /// So many bytes the kernel reads at once where a page is missing. None as long as nobody has
     /// asked the kernel.
     pub read_ahead_bytes: Option<u64>,
+    /// Since when every page is noted that comes or leaves, on the clock of the events. None when
+    /// nobody does that.
+    pub followed_ns: Option<u64>,
     /// None when they cannot be read, and as long as nobody has asked for them.
     pub words: Option<Words>,
 }
@@ -161,6 +164,7 @@ impl OnDisk {
             parts,
             first,
             read_ahead_bytes: None,
+            followed_ns: None,
             words: None,
         })
     }

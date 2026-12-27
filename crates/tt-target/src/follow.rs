@@ -35,7 +35,7 @@ use crate::{
     memory::{Address, Process},
     place::{self, Place},
     ram::Ram,
-    story::Story,
+    story::{Story, state_of_disk},
     system::{self, Bell, now_ns, wait},
 };
 
@@ -143,24 +143,27 @@ impl Engine {
             .as_ref()
             .filter(|_| unseen.is_none())
             .cloned();
-        let models = || self.files.found.iter();
-        let mapped = models().flat_map(|model| model.mapped(start.page.bytes()));
-        let mapped: Vec<MappedFile> = mapped.collect();
-        let pages = programs.pages(self.process.0);
-        let pages = pages.and_then(|pages| pages.follow(&mapped).map(|()| pages));
-        // The number of lost events belongs to it: without it, nobody knows whether to believe them.
-        let pages = pages.and_then(|pages| pages.missed().map(|_| pages));
+        let Engine {
+            process,
+            end,
+            layout,
+            places,
+            mut files,
+            ..
+        } = self;
+        let page_bytes = start.page.bytes();
+        let pages = programs.pages(process.0).and_then(|pages| {
+            follow_pages(&pages, &mut files.found, page_bytes)?;
+            // Without the number of lost events, nobody knows whether to believe the others.
+            pages.missed()?;
+            Ok(pages)
+        });
         let (ram, disk) = match &pages {
             Err(why) => {
                 let missing = SourceState::Missing(why_not(why));
                 (missing.clone(), missing)
             }
-            Ok(_) if models().all(OnDisk::lies_in_memory) => {
-                let what = "events for the pages of a file that lies in memory";
-                let disk = SourceState::Missing(Reason::KernelLacks(what.to_owned()));
-                (SourceState::Working, disk)
-            }
-            Ok(_) => (SourceState::Working, SourceState::Working),
+            Ok(_) => (SourceState::Working, state_of_disk(&files.found)),
         };
         let pages = pages.ok();
         start.sources = vec![
@@ -177,32 +180,20 @@ impl Engine {
         let (to_here, messages) = mpsc::channel();
         let (ask, questions) = mpsc::channel();
         let leaving = AtomicBool::new(false);
-        let page_bytes = start.page.bytes();
-        let ram = pages
-            .is_some()
-            .then(|| Ram::new(models().map(|on_disk| &on_disk.model), start.page, ask));
         let (events, resets) = (programs.events()?, programs.resets());
-        let Engine {
-            process,
-            end,
-            layout,
-            places,
-            mut files,
-            ..
-        } = self;
-        if let Some(pages) = &pages {
-            let mut all = (0..mapped.len()).map(|file| pages.read_ahead_pages(file));
-            for model in &mut files.found {
-                let parts = model.mapped(page_bytes).count();
-                let most_pages = all.by_ref().take(parts).max().flatten();
-                model.read_ahead_bytes = most_pages.map(|pages| pages * page_bytes);
+        let follow_later = pages.as_ref().map(|pages| {
+            move |models: &mut [OnDisk]| {
+                follow_pages(pages, models, page_bytes).map_err(|why| why_not(&why))
             }
-        }
+        });
 
         thread::scope(|scope| {
             // It goes away with this closure, whatever happens, and with it the end of the channel
             // on which the asking thread waits.
-            let mut story = Story::new(process, files, ram, now_ns(), tell);
+            let mut story = Story::new(process, files, now_ns(), tell);
+            if let Some(follow) = &follow_later {
+                story = story.watching(Ram::new(start.page, ask), follow);
+            }
             let live = Live {
                 lists: Lists::new(process, layout),
                 resets,
@@ -220,7 +211,6 @@ impl Engine {
                 let asker = Asker {
                     process,
                     pages,
-                    files: &mapped,
                     page_bytes,
                     leaving: &leaving,
                 };
@@ -345,6 +335,25 @@ impl Engine {
             Ok(())
         })
     }
+}
+
+/// Notes from now on which pages of these models come and leave, and learns how much of them the kernel
+/// reads at once. The answer is the time since when.
+fn follow_pages(
+    pages: &Pages,
+    models: &mut [OnDisk],
+    page_bytes: u64,
+) -> Result<u64, tt_probe::Error> {
+    let mapped = models.iter().flat_map(|model| model.mapped(page_bytes));
+    let mapped: Vec<MappedFile> = mapped.collect();
+    let mut numbers = pages.follow(&mapped)?;
+    let since_ns = now_ns();
+    for model in models {
+        let own = numbers.by_ref().take(model.mapped(page_bytes).count());
+        let most_pages = own.filter_map(|file| pages.read_ahead_pages(file)).max();
+        model.read_ahead_bytes = most_pages.map(|pages| pages * page_bytes);
+    }
+    Ok(since_ns)
 }
 
 /// Takes these probes out, all at the same time. For each one the kernel first waits until none of

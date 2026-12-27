@@ -3,6 +3,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    mem,
     sync::Arc,
 };
 
@@ -24,6 +25,9 @@ use crate::{
 
 /// A period names so many passes at most. No engine computes more while a period is taken.
 const MOST_PASSES: usize = 1000;
+
+/// Notes from now on which pages of further models come and leave, and gives the time since when.
+pub type Follow<'a> = dyn Fn(&mut [OnDisk]) -> Result<u64, Reason> + 'a;
 
 /// A list in the words of the model file.
 #[derive(Clone)]
@@ -51,7 +55,7 @@ struct Running {
     scheduler: Address,
 }
 
-pub struct Story<T> {
+pub struct Story<'a, T> {
     process: Process,
     files: Files,
     /// The beginning of a letter with which the words of a scheduler ended. The next word goes on
@@ -77,23 +81,30 @@ pub struct Story<T> {
     failed: bool,
     /// None when nobody can see what is in RAM.
     ram: Option<Ram>,
+    follow: Option<&'a Follow<'a>>,
     /// The kernel says what it reads. For files in memory it does not.
     sees_disk: bool,
-    /// The passes that a period can still belong to, each with its model. One without a model was
-    /// not told, because nobody knows what it computes.
+    /// The passes that a period can still belong to, each with its model. There is none when nobody
+    /// knows what the pass computes, and it was not told. Nor is there one when the pass began before
+    /// the model was followed, because some of what it read was not seen.
     passes: BTreeMap<u64, Option<ModelNo>>,
     /// When the last period ended.
     watched: Time,
 }
 
-impl<T: FnMut(Observation)> Story<T> {
-    pub fn new(
-        process: Process,
-        files: Files,
-        ram: Option<Ram>,
-        began_ns: u64,
-        tell: T,
-    ) -> Story<T> {
+/// Whether the kernel says what it reads of these models. Of one that lies in memory nothing is ever
+/// read, and there are no events for its pages.
+pub fn state_of_disk(models: &[OnDisk]) -> SourceState {
+    if models.is_empty() || !models.iter().all(OnDisk::lies_in_memory) {
+        return SourceState::Working;
+    }
+    let what = "events for the pages of a file that lies in memory";
+    SourceState::Missing(Reason::KernelLacks(what.to_owned()))
+}
+
+impl<'a, T: FnMut(Observation)> Story<'a, T> {
+    /// Tells nothing about RAM and the disk.
+    pub fn new(process: Process, files: Files, began_ns: u64, tell: T) -> Story<'a, T> {
         Story {
             process,
             files,
@@ -111,11 +122,22 @@ impl<T: FnMut(Observation)> Story<T> {
             last: HashMap::new(),
             running: HashMap::new(),
             failed: false,
-            ram,
+            ram: None,
+            follow: None,
             sees_disk: false,
             passes: BTreeMap::new(),
             watched: Time(0),
         }
+    }
+
+    /// Tells of RAM and the disk as well. The models that were found so far are followed already.
+    pub fn watching(mut self, mut ram: Ram, follow: &'a Follow<'a>) -> Story<'a, T> {
+        for model in &mut self.files.found {
+            model.followed_ns = Some(self.began_ns);
+            ram.add(&model.model);
+        }
+        (self.ram, self.follow) = (Some(ram), Some(follow));
+        self
     }
 
     /// Tells the start and the models that were found, so that they are known before the first pass.
@@ -242,10 +264,10 @@ impl<T: FnMut(Observation)> Story<T> {
         let Some(ram) = &mut self.ram else {
             return;
         };
-        let moved = ram.moved(&taken);
+        let mut moved = ram.moved(&taken);
         if !self.sees_disk {
             ram.tell_all(&moved);
-            return;
+            moved.clear();
         }
         // A call says when it has ended a period, and it may have looked at the clock before the last
         // one was over.
@@ -261,6 +283,12 @@ impl<T: FnMut(Observation)> Story<T> {
         let ran: Vec<(u64, ModelNo)> = known().take(MOST_PASSES).collect();
         let unknown = others || passes().count() > ran.len();
         for (on_disk, moved) in moved.into_iter().enumerate() {
+            // Nobody looked at the files of this model while the period ran, so it does not say that
+            // nothing was read.
+            let followed_ns = self.files.found[on_disk].followed_ns;
+            if followed_ns.is_none_or(|since_ns| taken.ended_ns < since_ns) {
+                continue;
+            }
             let own = |model: &&ModelNo| ran.iter().any(|(_, of)| of == *model);
             let model = self.models.get(&on_disk);
             let Some(model) = model.filter(|m| ram.is_news(on_disk, &moved, own(m))) else {
@@ -290,7 +318,7 @@ impl<T: FnMut(Observation)> Story<T> {
         if news.forgotten {
             // The engine has thrown a model away, and what it has loaded since is not known yet.
             let at = self.time(now_ns);
-            for (_, model) in std::mem::take(&mut self.models) {
+            for (_, model) in mem::take(&mut self.models) {
                 self.tell(Observation::ModelGone { model, at });
             }
             self.weights.clear();
@@ -307,9 +335,37 @@ impl<T: FnMut(Observation)> Story<T> {
         }
         self.maps = self.process.mappings().unwrap_or_default();
         self.files.look(&self.maps);
+        self.follow_new(now_ns);
         for weight in news.weights {
             let home = home(&weight, &self.maps, &self.files);
             self.weights.push((weight, home));
+        }
+    }
+
+    /// The models that were found since the last time are followed as well.
+    fn follow_new(&mut self, now_ns: u64) {
+        let (Some(ram), Some(follow)) = (&mut self.ram, self.follow) else {
+            return;
+        };
+        let new = self.files.found.get_mut(ram.models()..);
+        let Some(new) = new.filter(|new| !new.is_empty()) else {
+            return;
+        };
+        let at = Time(now_ns.saturating_sub(self.began_ns));
+        let since_ns = match follow(new) {
+            Ok(since_ns) => since_ns,
+            Err(why) => return self.stop_watching(why, at),
+        };
+        for model in new {
+            model.followed_ns = Some(since_ns);
+            ram.add(&model.model);
+        }
+        ram.ask_all(true, since_ns);
+        let state = state_of_disk(&self.files.found);
+        let sees_disk = state == SourceState::Working;
+        if mem::replace(&mut self.sees_disk, sees_disk) != sees_disk {
+            let source = Source::Disk;
+            self.tell(Observation::SourceChanged { source, state, at });
         }
     }
 
@@ -333,7 +389,7 @@ impl<T: FnMut(Observation)> Story<T> {
             }
         };
         let Some(told) = told else {
-            self.keep(call, None);
+            self.keep(call, at_ns, None);
             self.tell(Observation::Lost {
                 source: Source::Tensors,
                 count: 1,
@@ -341,8 +397,7 @@ impl<T: FnMut(Observation)> Story<T> {
             });
             return;
         };
-        let model = self.schedulers.get(&scheduler).map(|known| known.model);
-        self.keep(call, model);
+        self.keep(call, at_ns, Some(scheduler));
         let outputs = list.outputs.unwrap_or(tokens).min(tokens);
         let (call_no, list_no) = (CallNo(call), told.list);
         self.tell(Observation::PassBegan(PassBegan {
@@ -360,12 +415,19 @@ impl<T: FnMut(Observation)> Story<T> {
         self.running.insert(call, running);
     }
 
-    /// Remembers which model a pass computes, for the periods that name it. Where the kernel does not
-    /// say what is read there are none, and nothing would ever be forgotten.
-    fn keep(&mut self, call: u64, model: Option<ModelNo>) {
-        if self.sees_disk {
-            self.passes.insert(call, model);
+    /// Remembers which model a pass computes, for the periods that name it. When nobody takes periods,
+    /// nothing would ever be forgotten.
+    fn keep(&mut self, call: u64, at_ns: u64, scheduler: Option<Address>) {
+        if self.ram.is_none() {
+            return;
         }
+        let of = scheduler.and_then(|at| self.schedulers.get(&at));
+        let is_seen = |of: &&Scheduler| {
+            let followed_ns = self.files.found[of.on_disk].followed_ns;
+            followed_ns.is_some_and(|since_ns| since_ns <= at_ns)
+        };
+        let model = of.filter(is_seen).map(|of| of.model);
+        self.passes.insert(call, model);
     }
 
     /// The text of the words that went into a pass, by their numbers.
@@ -448,7 +510,7 @@ impl<T: FnMut(Observation)> Story<T> {
         }
 
         if let Some(name) = self.other_file(list, &self.files.found[on_disk]) {
-            self.stop_watching(name, at);
+            self.stop_watching(Reason::OtherFile(name), at);
         }
 
         let found = &self.files.found[on_disk];
@@ -616,9 +678,7 @@ impl<T: FnMut(Observation)> Story<T> {
 
     /// The name of a file that has weights of this model and is none of its files.
     fn other_file(&self, list: &List, on_disk: &OnDisk) -> Option<String> {
-        if self.ram.is_none() && !self.sees_disk {
-            return None;
-        }
+        self.ram.as_ref()?;
         let mut looked_at: Vec<Address> = Vec::new();
         list.reads.iter().find_map(|(no, _)| {
             let weight = &self.weights.get(no.0)?.0;
@@ -633,13 +693,13 @@ impl<T: FnMut(Observation)> Story<T> {
         })
     }
 
-    /// The pages that are watched are not those of which the engine reads. So nothing more is said
+    /// The pages that are watched are not all of those that the engine reads. So nothing more is said
     /// about RAM and the disk.
-    fn stop_watching(&mut self, other_file: String, at: Time) {
+    fn stop_watching(&mut self, why: Reason, at: Time) {
         let had_ram = self.ram.take().is_some();
-        let saw_disk = std::mem::take(&mut self.sees_disk);
+        let saw_disk = mem::take(&mut self.sees_disk);
         self.passes.clear();
-        let state = SourceState::Missing(Reason::OtherFile(other_file));
+        let state = SourceState::Missing(why);
         for (source, worked) in [(Source::Ram, had_ram), (Source::Disk, saw_disk)] {
             if worked {
                 let state = state.clone();
@@ -710,6 +770,7 @@ fn home(weight: &Weight, maps: &Mappings, files: &Files) -> Home {
 #[cfg(test)]
 mod tests {
     use std::{
+        cell::RefCell,
         fs::{self, File},
         path::PathBuf,
         sync::mpsc::channel,
@@ -763,9 +824,11 @@ mod tests {
     }
 
     impl Loaded {
+        /// Its file lies beside this program and so on a disk. A directory for temporary files can lie in
+        /// memory.
         fn new(label: &str, test: &str) -> Loaded {
             let name = format!("tensortop-{}-{test}-{label}", std::process::id());
-            let dir = std::env::temp_dir().join(name);
+            let dir = std::env::current_exe().unwrap().with_file_name(name);
             fs::create_dir_all(&dir).unwrap();
             let made = tt_fixtures::model(&dir, label).unwrap();
             let file = File::open(&made.files[0]).unwrap();
@@ -775,6 +838,27 @@ mod tests {
                 mapped: Mapped::new(&file, bytes).unwrap(),
                 dir,
             }
+        }
+
+        /// What happens to each file when the first page of this tensor is read. Other tests can have models
+        /// of their own in this process.
+        fn reads(&self, name: &str, files: &Files) -> Vec<InFile> {
+            let own = |model: &OnDisk| model.path.starts_with(&self.dir);
+            let place = files.found.iter().position(own).unwrap();
+            let tensor = self.made.tensors.iter().find(|t| t.name == name).unwrap();
+            let page = tensor.offset_bytes / 4096;
+            let mut all = vec![InFile::default(); files.found.len()];
+            all[place] = InFile {
+                words: vec![Word {
+                    at: usize::try_from(page / 64).unwrap(),
+                    read: 1 << (page % 64),
+                    gone: 0,
+                    first: 1 << (page % 64),
+                }],
+                added: 1,
+                added_by_others: 0,
+            };
+            all
         }
 
         /// This tensor as the engine describes it when it computes with the bytes in the file.
@@ -805,7 +889,7 @@ mod tests {
     fn told_of(files: Files, messages: Vec<Message>) -> Vec<Observation> {
         let mut told = Vec::new();
         let tell = |observation| told.push(observation);
-        let mut story = Story::new(Process::own(), files, None, 1000, tell);
+        let mut story = Story::new(Process::own(), files, 1000, tell);
         for message in messages {
             story.take(message, 1000);
         }
@@ -1143,11 +1227,11 @@ mod tests {
         fs::remove_file(&other).unwrap();
 
         let (ask, _questions) = channel();
-        let page = PageSize::new(4096).unwrap();
-        let ram = Ram::new(files.found.iter().map(|f| &f.model), page, ask);
+        let ram = Ram::new(PageSize::new(4096).unwrap(), ask);
         let mut told = Vec::new();
         let tell = |observation| told.push(observation);
-        let mut story = Story::new(Process::own(), files, Some(ram), 1000, tell);
+        let story = Story::new(Process::own(), files, 1000, tell);
+        let mut story = story.watching(ram, &|_| Ok(2000));
         story.begin(start(&[Source::Tensors, Source::Ram, Source::Disk]), 1000);
         for message in [
             news(vec![loaded.weight("blk.0.attn_q.weight")]),
@@ -1160,12 +1244,8 @@ mod tests {
         drop(story);
 
         let state = SourceState::Missing(Reason::OtherFile("other.bin".to_owned()));
-        let changed = told.iter().filter_map(|o| match o {
-            Observation::SourceChanged { source, state, .. } => Some((*source, state.clone())),
-            _ => None,
-        });
         let expected = [Source::Ram, Source::Disk].map(|source| (source, state.clone()));
-        assert_eq!(changed.collect::<Vec<_>>(), expected);
+        assert_eq!(changes(&told), expected);
         // The tensors and the passes are known all the same.
         let homes = lists(&told).iter().map(|list| list.reads[0].home).collect();
         let passes = told
@@ -1174,18 +1254,161 @@ mod tests {
         assert_eq!((homes, passes.count()), (vec![Home::Unknown], 2));
     }
 
+    /// Which sources have changed, and how.
+    fn changes(told: &[Observation]) -> Vec<(Source, SourceState)> {
+        let change = |o: &Observation| match o {
+            Observation::SourceChanged { source, state, .. } => Some((*source, state.clone())),
+            _ => None,
+        };
+        told.iter().filter_map(change).collect()
+    }
+
+    /// What the page cache did in the time of these calls.
+    fn period(ended_ns: u64, calls: &[u64], files: Vec<InFile>) -> Message {
+        Message::Period {
+            taken: Taken {
+                ended_ns,
+                files,
+                ..Taken::default()
+            },
+            calls: calls.to_vec(),
+            others: false,
+            elsewhere_bytes: 0,
+        }
+    }
+
+    /// The periods that were told: when each ended, its passes, and whether what was read may belong to
+    /// something else.
+    fn periods(told: &[Observation]) -> Vec<(u64, Vec<CallNo>, bool)> {
+        let period = |o: &Observation| match o {
+            Observation::Disk(of) => Some((of.at.0, of.calls.clone(), of.uncertain)),
+            _ => None,
+        };
+        told.iter().filter_map(period).collect()
+    }
+
+    /// An engine that has no model at first.
+    #[test]
+    fn a_model_that_is_found_later_is_followed_from_then_on() {
+        let loaded = Loaded::new("aligned-4096", "found-later");
+        let (ask, questions) = channel();
+        let ram = Ram::new(PageSize::new(4096).unwrap(), ask);
+        let told = RefCell::new(Vec::new());
+        let files = Files::new(Process::own(), &[]).unwrap();
+        let tell = |observation| told.borrow_mut().push(observation);
+        let follow = |models: &mut [OnDisk]| {
+            for model in models {
+                model.read_ahead_bytes = Some(8192);
+            }
+            Ok(3000)
+        };
+        let mut story = Story::new(Process::own(), files, 1000, tell).watching(ram, &follow);
+        story.begin(start(&[Source::Tensors, Source::Ram, Source::Disk]), 1000);
+        let list = whole(&[0]);
+        let query = "blk.0.attn_q.weight";
+        story.take(news(vec![loaded.weight(query)]), 2900);
+        // This pass begins at 1001, before the files are followed.
+        story.take(began(1, 1, &list), 3000);
+
+        // The question from before is about no page. The next one is about all.
+        let answer = |story: &mut Story<'_, _>| {
+            let Ok(Question::Pages { blocks, .. }) = questions.try_recv() else {
+                panic!("nobody has asked");
+            };
+            let count = blocks.len();
+            let nothing = blocks.into_iter().map(|at| (at, [Seen::default(); 64]));
+            story.take(Message::Answer(Answer::Pages(nothing.collect())), 3000);
+            story.take(Message::Settled, 3000);
+            count
+        };
+        let is_known = || {
+            let told = told.borrow();
+            told.iter().any(|o| matches!(o, Observation::InRam(_)))
+        };
+        assert_eq!((answer(&mut story), is_known()), (0, false));
+        assert!(answer(&mut story) > 0 && is_known());
+
+        // The first period was over before anybody looked at the file.
+        story.take(period(2999, &[1], Vec::new()), 4000);
+        let read = loaded.reads(query, &story.files);
+        story.take(period(4000, &[1], read.clone()), 4000);
+        story.take(began(3500, 1, &list), 4500);
+        story.take(period(5000, &[3500], read), 5000);
+        drop(story);
+
+        let told = told.into_inner();
+        let read_ahead = told.iter().find_map(|o| match o {
+            Observation::ModelFound {
+                read_ahead_bytes, ..
+            } => Some(*read_ahead_bytes),
+            _ => None,
+        });
+        assert_eq!(read_ahead, Some(Some(8192)));
+        // Nobody saw all that the first pass read, so no period names it.
+        let expected = [(3000, vec![], true), (4000, vec![CallNo(3500)], false)];
+        assert_eq!(periods(&told), expected);
+        assert_eq!(changes(&told), []);
+        let mut session = Session::new(1 << 20);
+        for observation in told {
+            session.observe(observation).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_model_that_cannot_be_followed_ends_both_sources() {
+        let loaded = Loaded::new("dense", "refused");
+        let ram = Ram::new(PageSize::new(4096).unwrap(), channel().0);
+        let mut told = Vec::new();
+        let files = Files::new(Process::own(), &[]).unwrap();
+        let why = Reason::KernelRefused("no more programs".to_owned());
+        let follow = |_: &mut [OnDisk]| Err(why.clone());
+        let story = Story::new(Process::own(), files, 1000, |o| told.push(o));
+        let mut story = story.watching(ram, &follow);
+        story.begin(start(&[Source::Tensors, Source::Ram, Source::Disk]), 1000);
+        story.take(news(vec![loaded.weight("blk.0.attn_q.weight")]), 1000);
+        story.take(began(1, 1, &whole(&[0])), 1000);
+        assert!(story.passes.is_empty());
+        drop(story);
+        let missing = |source| (source, SourceState::Missing(why.clone()));
+        assert_eq!(changes(&told), [Source::Ram, Source::Disk].map(missing));
+        assert_eq!(models(&told).len(), 1);
+    }
+
+    /// Nothing is ever read of a model in memory, so the kernel had nothing to say before.
+    #[test]
+    fn the_disk_is_a_source_as_soon_as_a_model_lies_on_it() {
+        let (loaded, query) = (Loaded::new("dense", "on-disk"), "blk.0.attn_q.weight");
+        let ram = Ram::new(PageSize::new(4096).unwrap(), channel().0);
+        let mut told = Vec::new();
+        let files = Files::new(Process::own(), &[]).unwrap();
+        let story = Story::new(Process::own(), files, 1000, |o| told.push(o));
+        let mut story = story.watching(ram, &|_| Ok(1000));
+        story.begin(start(&[Source::Tensors, Source::Ram]), 1000);
+        // The weights of this pass are in no model that is known.
+        story.take(began(1, 1, &whole(&[0])), 1000);
+        story.take(period(2000, &[1], Vec::new()), 2000);
+        story.take(news(vec![loaded.weight(query)]), 2000);
+        story.take(began(2, 2, &whole(&[0])), 2000);
+        let read = loaded.reads(query, &story.files);
+        story.take(period(3000, &[1, 2], read), 3000);
+        drop(story);
+        assert_eq!(changes(&told), [(Source::Disk, SourceState::Working)]);
+        // The first pass still ran, and may have read some of it.
+        assert_eq!(periods(&told), [(2000, vec![CallNo(2)], true)]);
+    }
+
     /// The session accepts all of this, and the numbers are those of the observations before.
     #[test]
     fn a_period_names_its_passes_and_what_they_read() {
         let loaded = Loaded::new("aligned-4096", "period");
-        let page = PageSize::new(4096).unwrap();
         let files = Files::new(Process::own(), &loaded.made.files).unwrap();
         let (ask, questions) = channel();
-        let ram = Ram::new(files.found.iter().map(|f| &f.model), page, ask);
+        let ram = Ram::new(PageSize::new(4096).unwrap(), ask);
         let (table, query) = ("token_embd.weight", "blk.0.attn_q.weight");
         let mut told = Vec::new();
         let tell = |observation| told.push(observation);
-        let mut story = Story::new(Process::own(), files, Some(ram), 1000, tell);
+        let story = Story::new(Process::own(), files, 1000, tell);
+        let mut story = story.watching(ram, &|_| Ok(2000));
         story.begin(start(&[Source::Tensors, Source::Ram, Source::Disk]), 1000);
 
         // Nothing is in RAM.
@@ -1315,7 +1538,7 @@ mod tests {
     fn a_pass_that_no_period_will_name_is_not_remembered() {
         let loaded = Loaded::new("dense", "forget");
         let files = Files::new(Process::own(), &loaded.made.files).unwrap();
-        let mut story = Story::new(Process::own(), files, None, 1000, |_| {});
+        let mut story = Story::new(Process::own(), files, 1000, |_| {});
         story.take(news(vec![loaded.weight("blk.0.attn_q.weight")]), 1000);
         for call in 1..10 {
             story.take(began(call, 1, &whole(&[0])), 1000);

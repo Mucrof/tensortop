@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use tt_probe::{MappedFile, Pages};
+use tt_probe::Pages;
 use tt_session::Reason;
 
 use crate::{
@@ -57,7 +57,6 @@ pub enum Answer {
 pub struct Asker<'a> {
     pub process: Process,
     pub pages: &'a Pages,
-    pub files: &'a [MappedFile],
     pub page_bytes: u64,
     /// Nobody waits for an answer any more.
     pub leaving: &'a AtomicBool,
@@ -114,7 +113,8 @@ impl Asker<'_> {
             Pages::IN_BLOCK == IN_BLOCK as u64,
             "a block has so many pages"
         );
-        let of = &self.files[file];
+        let of = self.pages.mapped(file);
+        let of = of.ok_or("answer about a file that is not followed")?;
         let first = block * Pages::IN_BLOCK;
         let count = usize::try_from(of.pages.saturating_sub(first)).unwrap_or(IN_BLOCK);
         let mut bytes = [0; IN_BLOCK];

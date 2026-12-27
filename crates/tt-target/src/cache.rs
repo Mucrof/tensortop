@@ -276,21 +276,23 @@ impl File {
 }
 
 impl Cache {
-    /// All files of these models, in their order. Nothing is known about them yet.
-    pub fn new<'a>(models: impl Iterator<Item = &'a Model>, page: PageSize) -> Cache {
-        let mut cache = Cache {
+    /// No model is followed yet.
+    pub fn new(page: PageSize) -> Cache {
+        Cache {
             page,
             models: 0,
             files: Vec::new(),
-        };
-        for model in models {
-            for (no, _) in (0..).zip(model.files()) {
-                let file = File::new(cache.models, FileNo(no), model, page);
-                cache.files.push(file);
-            }
-            cache.models += 1;
         }
-        cache
+    }
+
+    /// All files of this model are followed as well, behind those of the others. Nothing is known about
+    /// them yet.
+    pub fn add(&mut self, model: &Model) {
+        for (no, _) in (0..).zip(model.files()) {
+            let file = File::new(self.models, FileNo(no), model, self.page);
+            self.files.push(file);
+        }
+        self.models += 1;
     }
 
     /// From here on, exactly those tensors of this model are listed that are named here.
@@ -319,7 +321,8 @@ impl Cache {
     }
 
     /// Takes in a period, and says for each model what it did. `is_new` says that it began after the
-    /// question whose answer is still to come.
+    /// question whose answer is still to come. A period says nothing about files that were added after
+    /// it was taken.
     pub fn apply(&mut self, taken: &Taken, is_new: bool) -> Vec<Moved> {
         let mut all = vec![Moved::default(); self.models];
         for (file, taken) in self.files.iter_mut().zip(&taken.files) {
@@ -457,7 +460,7 @@ fn masks(pages: PageRange) -> impl Iterator<Item = (usize, u64)> {
 
 #[cfg(test)]
 pub mod tests {
-    use std::{collections::BTreeSet, iter};
+    use std::collections::BTreeSet;
 
     use tt_model::{ModelFile, Table, TableEntry, TensorType};
     use tt_probe::InFile;
@@ -498,7 +501,9 @@ pub mod tests {
     }
 
     fn cache() -> Cache {
-        Cache::new(iter::once(&model()), PageSize::new(PAGE).unwrap())
+        let mut cache = Cache::new(PageSize::new(PAGE).unwrap());
+        cache.add(&model());
+        cache
     }
 
     fn word(at: usize, read: u64, gone: u64, first: u64) -> Word {
@@ -708,6 +713,39 @@ pub mod tests {
         assert_eq!((result.again.len(), result.differed), (0, 1));
         assert_eq!(result.news, [0]);
         assert_eq!(plain(&cache.in_ram(0).0), [(65, 66, 0)]);
+    }
+
+    #[test]
+    fn a_model_that_comes_later_has_the_files_behind_the_others() {
+        let mut cache = cache();
+        cache.list(0, |_| true);
+        assert_eq!(cache.ask(), [(0, 0)]);
+        cache.add(&model());
+        // This period was taken before, so it has one file only.
+        let page = |bit: u32| InFile {
+            words: vec![word(1, 1 << bit, 0, 1 << bit)],
+            ..InFile::default()
+        };
+        let mut taken = Taken {
+            files: vec![page(3)],
+            ..Taken::default()
+        };
+        let read = |moved: &[Moved]| -> Vec<_> { moved.iter().map(|m| plain(&m.read)).collect() };
+        let moved = cache.apply(&taken, true);
+        assert_eq!(read(&moved), [vec![(67, 68, 0)], vec![]]);
+        assert!(moved[1].is_nothing());
+        // So has the answer to the question from before.
+        let result = cache.compare(&seen(0b1001, 0b1001, 0b1001, 0b1001), false);
+        assert_eq!((result.news, result.again), (vec![0], vec![]));
+        assert_eq!(plain(&cache.in_ram(1).0), []);
+
+        cache.list(1, |_| true);
+        taken.files.push(page(4));
+        let moved = cache.apply(&taken, true);
+        assert_eq!(read(&moved), [vec![(67, 68, 0)], vec![(68, 69, 0)]]);
+        assert_eq!(cache.ask(), [(0, 0), (1, 0)]);
+        assert_eq!(plain(&cache.in_ram(0).0), [(64, 65, 0), (67, 68, 0)]);
+        assert_eq!(plain(&cache.in_ram(1).0), [(68, 69, 0)]);
     }
 
     #[test]

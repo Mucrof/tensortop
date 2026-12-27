@@ -17,6 +17,7 @@
 
 use std::{
     array, fs, io,
+    ops::Range,
     os::fd::{AsFd, AsRawFd, BorrowedFd},
     sync::{
         Mutex, OnceLock, PoisonError,
@@ -42,7 +43,7 @@ const EVENTS: [&str; 2] = ["on_added", "on_removed"];
 const MOST_GROUPS: usize = 64;
 
 /// A file whose pages are followed. It is mapped into this process from its start on, and stays so.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MappedFile {
     pub address: u64,
     pub pages: u64,
@@ -94,6 +95,7 @@ pub struct Table {
 }
 
 struct Followed {
+    mapped: MappedFile,
     first_block: usize,
     blocks: usize,
     /// Where the kernel's table of its pages is.
@@ -207,6 +209,7 @@ impl Group {
             if failed == 0 {
                 let [.., table, read_ahead_pages] = question.map(u64::from_ne_bytes);
                 self.files.push(Followed {
+                    mapped: file,
                     first_block,
                     blocks,
                     table,
@@ -312,11 +315,12 @@ impl Pages {
     /// A block says something about so many pages.
     pub const IN_BLOCK: u64 = 64 * BLOCK_WORDS as u64;
 
-    /// Follows these files from here on. They get the numbers behind those of all files that were
-    /// added before. After an error nobody knows what happens to them.
-    pub fn follow(&self, files: &[MappedFile]) -> Result<(), Error> {
+    /// Follows these files from here on, and gives their numbers, which go on behind those of all
+    /// files that were added before. After an error nobody knows what happens to them.
+    pub fn follow(&self, files: &[MappedFile]) -> Result<Range<usize>, Error> {
         let attached = self.attached.lock();
         let mut attached = attached.unwrap_or_else(PoisonError::into_inner);
+        let first = self.groups().map(|group| group.files.len()).sum();
         let free = self.groups.iter().find(|group| group.get().is_none());
         let free = free.ok_or_else(|| Error::Refused {
             what: "a look at further files",
@@ -335,7 +339,7 @@ impl Pages {
         }
         // From now on a compute call ends a period.
         let _ = self.periods[0].now.compare_exchange(0, 1, SeqCst, SeqCst);
-        Ok(())
+        Ok(first..first + files.len())
     }
 
     fn groups(&self) -> impl Iterator<Item = &Group> {
@@ -352,6 +356,11 @@ impl Pages {
             }
             found
         })
+    }
+
+    /// The file with this number.
+    pub fn mapped(&self, file: usize) -> Option<MappedFile> {
+        self.file(file).map(|(_, file)| file.mapped)
     }
 
     /// So many pages the kernel reads at once where one of this file is missing. This is what the

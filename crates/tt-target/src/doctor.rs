@@ -385,7 +385,6 @@ fn pages(programs: &Loaded<'_>, file: &File, page_bytes: u64) -> Result<(Tried, 
     let asker = Asker {
         process: own(),
         pages: &pages,
-        files: &files,
         page_bytes,
         leaving: &AtomicBool::new(false),
     };
