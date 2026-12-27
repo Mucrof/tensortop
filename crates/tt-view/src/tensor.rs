@@ -247,7 +247,10 @@ fn used(loaded: &Loaded, no: TensorNo, now: &Use) -> String {
 
 fn from_disk(facts: &Facts) -> String {
     match facts.disk {
-        Some(disk) => format!("{} in this pass", bytes(disk.read_bytes)),
+        Some(disk) => {
+            let so_far = if disk.so_far { " so far" } else { "" };
+            format!("{}{so_far} in this pass", bytes(disk.read_bytes))
+        }
         None => "not known".to_owned(),
     }
 }

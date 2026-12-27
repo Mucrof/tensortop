@@ -145,6 +145,34 @@ fn a_pass_whose_end_nobody_saw_is_not_called_broken() {
     assert_eq!(words, [">", "122", "not", "seen", "1"], "{pass}");
 }
 
+/// What a pass read last is told after its end. Until then nobody knows a share of it either.
+#[test]
+fn an_amount_that_can_still_grow_is_marked_on_every_page() {
+    let mut scene = scenes::low_memory();
+    scene.disk_so_far = true;
+    let on = |page| {
+        let mut look = Look::default();
+        look.page = page;
+        shown(&scene, &mut look, 80, 24)
+    };
+    let of_disk = |rows: Vec<String>| -> Vec<String> {
+        let rows = rows.into_iter();
+        rows.filter(|row| row.starts_with(" from disk  ")).collect()
+    };
+    let map = of_disk(on(Page::Map));
+    assert!(map[0].contains("   85 MiB so far   "), "{map:?}");
+    // The first line is about the whole model, and the second one about the tensor.
+    let tensor = of_disk(on(Page::Tensor));
+    assert_eq!(tensor[0], map[0]);
+    assert!(tensor[1].ends_with(" so far in this pass"), "{tensor:?}");
+
+    let list = on(Page::Passes);
+    assert!(list[3].starts_with(">    122 "), "{list:#?}");
+    assert!(list[3].ends_with(" 18 %     85 MiB   so far"), "{list:#?}");
+    // Of the pass before it everything is told.
+    assert!(list[4].ends_with(" 18 %     53 MiB      8 %"), "{list:#?}");
+}
+
 /// The engine tells how many rows it looked up. Whether they were different ones it does not tell.
 #[test]
 fn rows_that_were_looked_up_are_not_told_as_so_many_different_ones() {

@@ -80,6 +80,8 @@ pub struct Scene {
     /// Why nobody knows which experts were used.
     pub experts_hidden: Option<Reason>,
     pub disk_uncertain: bool,
+    /// The latest pass has ended, and what it read last is not told yet.
+    pub disk_so_far: bool,
     /// The number of the first pass. A picture of pass 122 needs no more than some before it.
     first: u64,
     done: Vec<Done>,
@@ -137,6 +139,7 @@ impl Scene {
             cache_bytes: Some(123 << 20),
             experts_hidden: None,
             disk_uncertain: false,
+            disk_so_far: false,
             first: 1,
             done: Vec::new(),
             homes: vec![Home::File; model.tensors().count()],
@@ -392,9 +395,22 @@ impl Scene {
             uses: Box::new(|pieces| self.uses(pieces)),
             around: self.done.iter().map(|done| &done.pass).collect(),
             used: Box::new(|pass| self.find(pass).map_or(Use::No, |done| done.used.clone())),
-            disk: Box::new(|pass| self.find(pass)?.disk),
+            disk: Box::new(|pass| self.disk(pass)),
             afterwards: Box::new(|_| Some(FromDisk::default())),
         }
+    }
+
+    fn disk(&self, pass: PassNo) -> Option<FromDisk> {
+        let latest = self.done.last().map(|done| done.pass.no);
+        let so_far = Some(pass) == latest && self.is_so_far();
+        let disk = self.find(pass)?.disk?;
+        Some(FromDisk { so_far, ..disk })
+    }
+
+    /// Whether the latest pass can have read more than is told.
+    fn is_so_far(&self) -> bool {
+        let running = |done: &Done| done.pass.end == PassEnd::Running;
+        self.disk_so_far || self.done.last().is_some_and(running)
     }
 
     fn find(&self, pass: PassNo) -> Option<&Done> {
@@ -504,10 +520,7 @@ impl Scene {
                     }
                     _ => Amount::Exactly(sum.used_from_disk_bytes),
                 },
-                so_far: self
-                    .done
-                    .last()
-                    .is_some_and(|done| done.pass.end == PassEnd::Running),
+                so_far: self.is_so_far(),
                 ..sum.disk
             }),
             last_use: sum.last_use.map(PassNo),

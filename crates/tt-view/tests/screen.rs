@@ -154,10 +154,11 @@ fn the_head_says_about_a_pass_what_is_known_from_the_recording() {
     assert!(compared > 10, "only {compared} passes were compared");
 }
 
-/// The columns of the list have the same places in every picture.
+/// The columns of the list have the same places in every picture. What a pass read can still grow,
+/// also after its end, and nobody may take such a number for the whole of it.
 #[test]
 fn the_list_of_passes_says_what_is_known_from_the_recording() {
-    let mut compared = 0;
+    let (mut compared, mut so_far) = (0, 0);
     for made in recordings() {
         let session = played(&made);
         let about_all = |answer: &&Answer| {
@@ -202,7 +203,10 @@ fn the_list_of_passes_says_what_is_known_from_the_recording() {
                 (None, None) => assert_eq!([&*disk, &*share], ["?", ""], "{what}"),
                 (None, Some(traffic)) => {
                     assert!(stands_for(&disk, Some(traffic.read_bytes)), "{what}");
-                    let expected = if used_bytes > 0 && !shared {
+                    let expected = if traffic.so_far {
+                        so_far += 1;
+                        "so far".to_owned()
+                    } else if used_bytes > 0 && !shared {
                         percent(traffic.read_bytes, used_bytes)
                     } else {
                         String::new()
@@ -213,7 +217,10 @@ fn the_list_of_passes_says_what_is_known_from_the_recording() {
             compared += 1;
         }
     }
-    assert!(compared > 10, "only {compared} passes were compared");
+    assert!(
+        compared > 10 && so_far > 0,
+        "{compared} passes were compared, {so_far} of them told so far"
+    );
 }
 
 /// The kernel reads on beyond what somebody asked for. So pages of the file arrive of a tensor that
