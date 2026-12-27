@@ -12,7 +12,7 @@ use tt_target::Stop;
 use tt_view::terminal::{self, Before, End};
 use tt_view::{Colours, Origin, Screen, Sessions};
 
-use crate::engines::{cannot_follow, choose};
+use crate::engines::{Span, cannot_follow, choose, follow};
 use crate::options::Wanted;
 use crate::record::Recording;
 use crate::replay::KEEP_BYTES;
@@ -24,7 +24,7 @@ pub fn attach(wanted: &Wanted, record: Option<&Path>, colours: Colours) -> anyho
             "The map of a running engine is drawn on a terminal, and the output does not go to one"
         );
     }
-    let (pid, engine) = choose(wanted)?;
+    let first = choose(wanted)?;
     let mut recording = record.map(Recording::create).transpose()?;
     let sessions = Arc::new(Sessions::new(KEEP_BYTES));
     let stop = Arc::new(Stop::new().map_err(|why| anyhow!("{why}"))?);
@@ -33,31 +33,40 @@ pub fn attach(wanted: &Wanted, record: Option<&Path>, colours: Colours) -> anyho
     let (started, starts) = mpsc::channel();
     let following = thread::spawn({
         let (sessions, stop, notes) = (Arc::clone(&sessions), Arc::clone(&stop), screen.notes());
+        let wanted = wanted.clone();
         move || {
             // The recording is completed before that as well.
             let _at_the_end = gone;
             let (mut wrong, mut lost) = (None, None);
-            let end = engine.follow(&stop, |observation| {
-                if lost.is_none()
-                    && let Some(recording) = &mut recording
-                    && let Err(why) = recording.take(&observation)
-                {
-                    let reason = say::reason(&why);
-                    notes.say(&format!(
-                        "The recording broke off: {reason}. The map goes on without it."
-                    ));
-                    lost = Some(why);
-                }
-                let is_start = matches!(observation, Observation::Start(_));
-                let taken = sessions.observe(observation);
-                wrong = wrong.take().or(taken.err());
-                if is_start {
-                    // Nobody waits any more only when everything ends.
-                    let _ = started.send(());
-                }
-                ControlFlow::Continue(())
-            });
-            if let Err(why) = &end {
+            let awaits_next = |awaits| notes.await_next(awaits);
+            let end = follow(
+                &wanted,
+                first,
+                Span::Endless,
+                &stop,
+                awaits_next,
+                |observation| {
+                    if lost.is_none()
+                        && let Some(recording) = &mut recording
+                        && let Err(why) = recording.take(&observation)
+                    {
+                        let reason = say::reason(&why);
+                        notes.say(&format!(
+                            "The recording broke off: {reason}. The map goes on without it."
+                        ));
+                        lost = Some(why);
+                    }
+                    let is_start = matches!(observation, Observation::Start(_));
+                    let taken = sessions.observe(observation);
+                    wrong = wrong.take().or(taken.err());
+                    if is_start {
+                        // Nobody waits any more only when everything ends.
+                        let _ = started.send(());
+                    }
+                    ControlFlow::Continue(())
+                },
+            );
+            if let Err((_, why)) = &end {
                 notes.say_last(&format!("tensortop no longer follows the engine: {why}."));
             }
             let recorded = match (lost, recording) {
@@ -77,7 +86,7 @@ pub fn attach(wanted: &Wanted, record: Option<&Path>, colours: Colours) -> anyho
     let (end, wrong, recorded) = following
         .join()
         .map_err(|_| anyhow!("Following the engine failed"))?;
-    end.map_err(|why| cannot_follow(pid, &why))?;
+    end.map_err(|(pid, why)| cannot_follow(pid, &why))?;
     if let Some(wrong) = wrong {
         say::say(&format!(
             "Something in the picture was wrong, because tensortop contradicts itself: {wrong}."

@@ -13,7 +13,7 @@ use rustix::termios::{Winsize, tcsetwinsize};
 
 /// How long a test waits for something that has to happen. It takes a moment only, but other
 /// programs can keep the machine busy.
-const PATIENCE: Duration = Duration::from_secs(30);
+pub const PATIENCE: Duration = Duration::from_secs(30);
 
 pub struct Terminal {
     script: Child,
@@ -175,9 +175,18 @@ impl Terminal {
 
     /// Waits until this is on the terminal.
     pub fn wait_for(&self, text: &str) {
-        wait(&format!("{text:?} on the terminal"), || {
-            self.shown().text().contains(text)
-        });
+        let start = Instant::now();
+        loop {
+            let shown = self.shown().text();
+            if shown.contains(text) {
+                return;
+            }
+            assert!(
+                start.elapsed() < PATIENCE,
+                "waited in vain for {text:?} on this terminal:\n{shown}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Waits until the command has ended.

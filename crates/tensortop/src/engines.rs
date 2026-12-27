@@ -1,7 +1,11 @@
 //! The engines that run here: the list of them, and the one that is meant.
 
+use std::ops::ControlFlow;
+use std::time::Duration;
+
 use anyhow::{anyhow, bail};
-use tt_target::{Engine, Error, Found, Running, engines, find, is_root};
+use tt_session::Observation;
+use tt_target::{Engine, Error, Found, Next, Running, Stop, engines, find, is_root};
 use tt_view::engines as view;
 
 use crate::options::{Wanted, Which};
@@ -54,22 +58,135 @@ pub fn cannot_follow(pid: u32, why: &Error) -> anyhow::Error {
     anyhow!("tensortop cannot follow process {pid}: {}", reason(why))
 }
 
-/// The only engine that fits.
-pub fn choose(wanted: &Wanted) -> anyhow::Result<(u32, Engine)> {
-    let (pid, mut engine) = the_one(&wanted.engine)?;
-    if wanted.no_experts {
-        engine = engine.without_experts();
-    }
-    if wanted.text {
-        engine = engine.with_text().map_err(|why| cannot_follow(pid, &why))?;
-    }
-    Ok((pid, engine))
-}
-
-/// The same, with its experts and without the text.
+/// The only engine that fits, with its experts and without the text.
 pub fn the_one(which: &Which) -> anyhow::Result<(u32, Engine)> {
     let process = which.process.as_deref();
     only_one(process, find(process, &which.model))
+}
+
+/// The same, as somebody wants it who follows it for longer. When a process was named that runs no engine
+/// yet, this waits until it has started one that has a model. The user can end that with Ctrl+C.
+pub fn choose(wanted: &Wanted) -> anyhow::Result<(u32, Engine)> {
+    let Which { process, model } = &wanted.engine;
+    let found = find(process.as_deref(), model);
+    // Some of those that it has started can have ended just now.
+    let runs_none = |one: &Found| matches!(one.engine, Err(Error::NoEngine | Error::Gone));
+    let is_there = |one: &&Found| matches!(one.engine, Err(Error::NoEngine));
+    let (pid, engine) = match (process, found.first().filter(is_there)) {
+        (Some(name), Some(first)) if found.iter().all(runs_none) => {
+            say::say(&format!(
+                "{} has no model loaded. tensortop waits until it has one.",
+                first.program
+            ));
+            let mut next = Next::new(Some(name), model);
+            let stop = Stop::new().map_err(|why| anyhow!("{why}"))?;
+            let engine = wait_for(&mut next, Span::Endless, &stop);
+            engine.ok_or_else(|| anyhow!("Process {name} has ended"))?
+        }
+        _ => only_one(process.as_deref(), found)?,
+    };
+    let (engine, text) = as_wanted(wanted, engine);
+    text.map_err(|why| cannot_follow(pid, &why))?;
+    Ok((pid, engine))
+}
+
+/// Leaves out what is not wanted. The error says why the text that is wanted cannot be read, and without
+/// it the engine can be followed all the same.
+fn as_wanted(wanted: &Wanted, engine: Engine) -> (Engine, Result<(), Error>) {
+    let mut engine = match wanted.no_experts {
+        true => engine.without_experts(),
+        false => engine,
+    };
+    let text = match wanted.text {
+        true => engine.read_text(),
+        false => Ok(()),
+    };
+    (engine, text)
+}
+
+/// How long tensortop follows the engines that were asked for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Span {
+    /// Until somebody ends the program. An engine that was named can be started again.
+    Endless,
+    /// Until none of the processes is there any more.
+    WhileTheyLast,
+}
+
+/// The next engine. None when none can come any more, or when somebody ends the program.
+fn wait_for(next: &mut Next, span: Span, stop: &Stop) -> Option<(u32, Engine)> {
+    let mut pause = Duration::ZERO;
+    while !stop.wait(pause) {
+        pause = match next.look(None) {
+            Ok(found) => return Some(found),
+            Err(pause) => pause,
+        };
+        let is_over = match span {
+            Span::Endless => next.is_over(),
+            Span::WhileTheyLast => next.are_gone(),
+        };
+        if is_over {
+            break;
+        }
+    }
+    None
+}
+
+/// Follows this engine. When it does nothing or has ended, another one that was asked for takes its
+/// place as soon as that one works. The first observation of each is its start.
+/// `awaits_next` is told whether another one can come after the engine that is followed now. The answer
+/// is whether this ends because no engine is left, and not because somebody has said so. An error comes
+/// with the number of the process that cannot be followed.
+pub fn follow(
+    wanted: &Wanted,
+    first: (u32, Engine),
+    span: Span,
+    stop: &Stop,
+    awaits_next: impl Fn(bool),
+    mut tell: impl FnMut(Observation) -> ControlFlow<()>,
+) -> Result<bool, (u32, Error)> {
+    let (mut pid, mut engine) = first;
+    let which = match (&wanted.engine.process, span) {
+        // Nobody has named one, so it is the first.
+        (None, Span::WhileTheyLast) => Some(pid.to_string()),
+        (which, _) => which.clone(),
+    };
+    let mut next = Next::new(which.as_deref(), &wanted.engine.model);
+    let mut is_first = true;
+    loop {
+        awaits_next(!next.is_only(pid));
+        let (mut found, mut is_gone) = (None, false);
+        let end = engine.follow_or_leave(
+            stop,
+            |observation| {
+                is_gone |= matches!(observation, Observation::TargetGone { .. });
+                tell(observation)
+            },
+            |rest| match next.look(Some((pid, rest))) {
+                Ok(other) => {
+                    found = Some(other);
+                    ControlFlow::Break(())
+                }
+                Err(pause) => ControlFlow::Continue(pause),
+            },
+        );
+        let has_ended = match end {
+            Ok(()) => is_gone,
+            // One that was found just now can end before everything is attached to it.
+            Err(Error::Ended) if !is_first => true,
+            Err(why) => return Err((pid, why)),
+        };
+        if has_ended {
+            found = wait_for(&mut next, span, stop);
+        }
+        let Some((found, new)) = found else {
+            awaits_next(false);
+            return Ok(has_ended && !stop.wait(Duration::ZERO));
+        };
+        // Its model can be one without words.
+        (pid, engine) = (found, as_wanted(wanted, new).0);
+        is_first = false;
+    }
 }
 
 /// Whether nobody has to choose. An engine with a model comes before all that have none.

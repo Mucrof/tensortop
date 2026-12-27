@@ -148,10 +148,9 @@ impl Engine {
     }
 
     /// Also sees which words go into each pass. They are what somebody writes and reads, so they have
-    /// to be asked for.
-    pub fn with_text(mut self) -> Result<Engine, Error> {
-        self.files.read_words().map_err(Error::NoWords)?;
-        Ok(self)
+    /// to be asked for. After an error none of its models has words, and it can be followed all the same.
+    pub fn read_text(&mut self) -> Result<(), Error> {
+        self.files.read_words().map_err(Error::NoWords)
     }
 
     fn files(process: Process, maps: &Mappings, models: &[PathBuf]) -> Result<Files, Error> {

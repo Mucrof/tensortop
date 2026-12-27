@@ -18,7 +18,7 @@ use tt_target::Stop;
 use tt_view::sees_nothing;
 use tt_view::terminal::End;
 
-use crate::engines::{cannot_follow, choose};
+use crate::engines::{Span, cannot_follow, choose, follow};
 use crate::options::Wanted;
 use crate::say;
 
@@ -101,10 +101,10 @@ impl Recording {
 }
 
 /// Follows an engine without a screen until it ends, until so many passes have ended, or until a
-/// signal comes.
+/// signal comes. When a process was asked for that starts others for its models, all of them are in the
+/// recording, one after the other.
 pub fn record(out: &Path, wanted: &Wanted, most_passes: Option<u64>) -> anyhow::Result<End> {
     let (pid, engine) = choose(wanted)?;
-    let has_model = engine.models().next().is_some();
     let mut recording = Recording::create(out)?;
     let stop = Arc::new(Stop::new().map_err(|why| anyhow!("{why}"))?);
     // From now on none of these ends the program, also not a second one.
@@ -120,56 +120,71 @@ pub fn record(out: &Path, wanted: &Wanted, most_passes: Option<u64>) -> anyhow::
     });
 
     let mut passes = Passes::until(most_passes);
-    let (mut failed, mut is_gone, mut blind) = (None, false, None);
+    let (mut failed, mut blind) = (None, None);
     let private = if wanted.text {
         "The file will hold the words"
     } else {
         "Which experts were used gives a part of the text away"
     };
-    let end = engine.follow(&stop, |observation| {
-        match &observation {
-            Observation::Start(_) => {
-                say::say(&format!(
-                    "Recording process {pid}. {private}, so the file is as private as the \
-                     conversation."
-                ));
-                if !has_model {
-                    say::say("No model was found in it so far. One that it loads is recorded.");
+    let mut begins = vec![format!(
+        "Recording process {pid}. {private}, so the file is as private as the conversation."
+    )];
+    if engine.models().next().is_none() {
+        begins.push("No model was found in it so far. One that it loads is recorded.".to_owned());
+    }
+    let first = (pid, engine);
+    let end = follow(
+        wanted,
+        first,
+        Span::WhileTheyLast,
+        &stop,
+        |_| {},
+        |observation| {
+            match &observation {
+                Observation::Start(start) => {
+                    // That was about the engine before.
+                    blind = None;
+                    match &start.target {
+                        Some(target) if target.pid != pid => say::say(&format!(
+                            "The work has gone to process {}, and from here on that one is recorded.",
+                            target.pid
+                        )),
+                        _ => begins.iter().for_each(|sentence| say::say(sentence)),
+                    }
                 }
-            }
-            Observation::TargetGone { .. } => is_gone = true,
-            Observation::SourceChanged {
-                source: Source::Tensors,
-                state,
-                ..
-            } => {
-                blind = match state {
-                    SourceState::Missing(why) => Some(sees_nothing(why)),
-                    _ => None,
-                };
-                if let Some(sentence) = blind.as_ref().filter(|_| most_passes.is_none()) {
-                    say::say(sentence);
+                Observation::SourceChanged {
+                    source: Source::Tensors,
+                    state,
+                    ..
+                } => {
+                    blind = match state {
+                        SourceState::Missing(why) => Some(sees_nothing(why)),
+                        _ => None,
+                    };
+                    if let Some(sentence) = blind.as_ref().filter(|_| most_passes.is_none()) {
+                        say::say(sentence);
+                    }
                 }
+                _ => {}
             }
-            _ => {}
-        }
-        if passes.want(&observation) {
-            if failed.is_none() {
-                failed = recording.take(&observation).err();
+            if passes.want(&observation) {
+                if failed.is_none() {
+                    failed = recording.take(&observation).err();
+                }
+                passes.took(&observation);
             }
-            passes.took(&observation);
-        }
-        // When nobody can see them, none of the passes that are asked for would come.
-        let is_blind = blind.is_some() && most_passes.is_some();
-        match failed.is_some() || is_blind || passes.are_enough() {
-            true => ControlFlow::Break(()),
-            false => ControlFlow::Continue(()),
-        }
-    });
+            // When nobody can see them, none of the passes that are asked for would come.
+            let is_blind = blind.is_some() && most_passes.is_some();
+            match failed.is_some() || is_blind || passes.are_enough() {
+                true => ControlFlow::Break(()),
+                false => ControlFlow::Continue(()),
+            }
+        },
+    );
     handle.close();
     let _ = listener.join();
     let finished = recording.finish();
-    end.map_err(|why| cannot_follow(pid, &why))?;
+    let is_none_left = end.map_err(|(pid, why)| cannot_follow(pid, &why))?;
     if let Some(why) = failed {
         return Err(why).with_context(|| format!("{} cannot be written", say::name(out)));
     }
@@ -186,7 +201,7 @@ pub fn record(out: &Path, wanted: &Wanted, most_passes: Option<u64>) -> anyhow::
         if let Some(sentence) = blind {
             bail!(sentence);
         }
-        if is_gone {
+        if is_none_left {
             bail!("The engine ended before pass {most}");
         }
     }
@@ -241,6 +256,8 @@ impl Passes {
 
     fn took(&mut self, observation: &Observation) {
         match observation {
+            // Every engine counts its calls anew.
+            Observation::Start(_) => (self.begun, self.last) = (None, None),
             Observation::PassBegan(pass) => self.begun = self.begun.max(Some(pass.call)),
             Observation::PassEnded(pass) => {
                 self.ended += 1;
@@ -340,6 +357,38 @@ mod tests {
             }
         }
         assert_eq!(passes.ended, 2);
+    }
+
+    #[test]
+    fn the_passes_of_all_engines_count_together() {
+        let mut passes = Passes::until(Some(3));
+        let start = r#"{"tensortop":1,"version":"0.1.0","page":4096,"sources":{}}"#;
+        let begin = |call| format!(r#"{{"begin":{call},"at":9,"list":7,"tokens":1,"outputs":1}}"#);
+        let end = |call| format!(r#"{{"pass":{call},"ns":9,"experts":[],"rows":[]}}"#);
+        let read = |calls| {
+            format!(r#"{{"disk":{calls},"at":9,"model":1,"read":[],"gone":[],"tables":[]}}"#)
+        };
+        for (line, wanted) in [
+            (start.to_owned(), true),
+            (begin(8), true),
+            (end(8), true),
+            // This one counts its calls from 1.
+            (start.to_owned(), true),
+            (begin(1), true),
+            (end(1), true),
+            (begin(2), true),
+            (end(2), true),
+            (begin(3), false),
+            (read("[2,3]"), false),
+            (read("[2]"), true),
+        ] {
+            let told = from_line(&line).unwrap().unwrap();
+            assert_eq!(passes.want(&told), wanted, "{line}");
+            if wanted {
+                passes.took(&told);
+            }
+        }
+        assert_eq!(passes.ended, 3);
     }
 
     #[test]

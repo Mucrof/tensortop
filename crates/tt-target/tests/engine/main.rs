@@ -259,7 +259,8 @@ fn root_the_words_of_every_pass_are_seen() {
     let made = made("words");
     let server = Server::start(&made.file, &["-ub", "300"], &[]).unwrap();
     let prompt: Vec<u32> = (0..700).map(|i| i * 7 % 128).collect();
-    let engine = engine(&server).with_text().unwrap();
+    let mut engine = engine(&server);
+    engine.read_text().unwrap();
     let seen = follow(&server, vec![engine], || {
         assert!(server.complete(&prompt, 40).unwrap());
     })

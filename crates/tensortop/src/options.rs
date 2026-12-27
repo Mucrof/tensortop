@@ -38,6 +38,10 @@ pub enum Command {
     ///
     /// Needs root. The engine goes on as it is, and nothing is left behind in it when
     /// you press q.
+    ///
+    /// Some programs start an engine for every model, as Ollama and the router of
+    /// llama.cpp do. Name that program, and the map goes from one engine to the next,
+    /// always to the one that works.
     #[command(verbatim_doc_comment)]
     Attach {
         #[command(flatten)]
@@ -61,6 +65,10 @@ pub enum Command {
     /// Record a running engine, until it ends or you press Ctrl+C
     ///
     /// Needs root. The file belongs to whoever has called sudo.
+    ///
+    /// Some programs start an engine for every model, as Ollama and the router of
+    /// llama.cpp do. Name that program, and the recording holds one engine after the
+    /// other, always the one that works, until the program ends.
     #[command(verbatim_doc_comment)]
     Record {
         /// The file, which must not exist yet.
@@ -99,7 +107,7 @@ pub enum Command {
 }
 
 /// The engine that is wanted, and what is wanted of it.
-#[derive(Args, Debug)]
+#[derive(Args, Clone, Debug)]
 pub struct Wanted {
     #[command(flatten)]
     pub engine: Which,
@@ -121,7 +129,7 @@ pub struct Wanted {
 }
 
 /// One of the engines that run.
-#[derive(Args, Debug)]
+#[derive(Args, Clone, Debug)]
 pub struct Which {
     /// The process, by number or name. Without it: the only engine
     ///

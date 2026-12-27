@@ -39,6 +39,13 @@ impl Server {
         Server::run(|server| server.arg0(name).args(options))
     }
 
+    /// One that loads no model itself. It starts another one for each model in this directory, as soon as
+    /// somebody asks for it by the name of its file, and takes that one with it when it ends.
+    /// ENGINE(llama.cpp b13710): tools/server/server-models.cpp
+    pub fn start_router(models: &Path, options: &[&str]) -> Result<Server> {
+        Server::run(|server| server.arg("--models-dir").arg(models).args(options))
+    }
+
     fn run(with: impl FnOnce(&mut Command) -> &mut Command) -> Result<Server> {
         let engine = std::env::var_os("TENSORTOP_ENGINE_DIR")
             .ok_or_else(|| Error::other("TENSORTOP_ENGINE_DIR is not set"))?;
@@ -87,10 +94,22 @@ impl Server {
 
     /// Lets it write so many tokens after these, always the likeliest. The answer is whether it did.
     pub fn complete(&self, prompt: &[u32], tokens: usize) -> Result<bool> {
+        self.complete_with("", prompt, tokens)
+    }
+
+    /// The same with the model that has this name. Only a router asks for it.
+    pub fn complete_with(&self, model: &str, prompt: &[u32], tokens: usize) -> Result<bool> {
         let body = format!(
-            r#"{{"prompt":{prompt:?},"n_predict":{tokens},"temperature":0,"cache_prompt":false,"ignore_eos":true}}"#
+            r#"{{"model":"{model}","prompt":{prompt:?},"n_predict":{tokens},"temperature":0,"cache_prompt":false,"ignore_eos":true}}"#
         );
         let answer = self.ask("POST /completion", &body)?;
+        Ok(answer.starts_with("HTTP/1.1 200 "))
+    }
+
+    /// Ends the engine that a router has started for this model. The answer is whether there was one.
+    pub fn unload(&self, model: &str) -> Result<bool> {
+        let body = format!(r#"{{"model":"{model}"}}"#);
+        let answer = self.ask("POST /models/unload", &body)?;
         Ok(answer.starts_with("HTTP/1.1 200 "))
     }
 

@@ -12,11 +12,12 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use pty::{Terminal, place, wait};
+use pty::{PATIENCE, Terminal, place, wait};
 use rustix::pipe::fcntl_setpipe_size;
 use tt_fixtures::{Routed, Server, routed};
 use tt_model::Tensor;
@@ -36,7 +37,8 @@ fn engine(place: &Path) -> (Routed, Server) {
 /// `tensortop record`, from the moment on in which it follows the engine.
 struct Recording {
     program: Child,
-    said: BufReader<ChildStderr>,
+    /// Every line that it says, until it ends.
+    said: Receiver<String>,
 }
 
 impl Recording {
@@ -55,17 +57,31 @@ impl Recording {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let said = BufReader::new(program.stderr.take().unwrap());
-        let mut recording = Recording { program, said };
+        let lines = BufReader::new(program.stderr.take().unwrap()).lines();
+        let (to_here, said) = channel();
+        // Nobody listens any more when the test has failed.
+        thread::spawn(move || {
+            lines
+                .map_while(Result::ok)
+                .try_for_each(|line| to_here.send(line))
+        });
+        let recording = Recording { program, said };
         let mut before = String::new();
-        loop {
-            let mut line = String::new();
-            let read = recording.said.read_line(&mut line).unwrap();
-            assert!(read > 0, "{before}");
+        while let Some(line) = recording.line() {
             if line.starts_with("Recording process ") {
                 return (recording, before);
             }
-            before += &line;
+            before += &(line + "\n");
+        }
+        panic!("it has not begun: {before}");
+    }
+
+    /// The next line that it says. None when it has ended.
+    fn line(&self) -> Option<String> {
+        match self.said.recv_timeout(PATIENCE) {
+            Ok(line) => Some(line),
+            Err(RecvTimeoutError::Disconnected) => None,
+            Err(RecvTimeoutError::Timeout) => panic!("it goes on and says nothing"),
         }
     }
 
@@ -78,7 +94,9 @@ impl Recording {
     /// Waits for its end. The answer is what it has said since the beginning.
     fn ended(mut self) -> (ExitStatus, String) {
         let mut said = String::new();
-        while self.said.read_line(&mut said).unwrap() > 0 {}
+        while let Some(line) = self.line() {
+            said += &(line + "\n");
+        }
         (self.program.wait().unwrap(), said)
     }
 }
@@ -289,6 +307,226 @@ fn root_the_live_map_goes_on_until_a_key_ends_it() {
     assert!(printed(&place).contains(&last));
     // The engine has not noticed anything.
     assert!(server.complete(&[1, 2, 3], 5).unwrap());
+}
+
+/// A server that has the models `routed-5` and `routed-6`, and room for so many engines at a time.
+struct Router(Server);
+
+impl Router {
+    fn start(place: &Path, room: &str) -> Router {
+        let models = place.join("models");
+        fs::create_dir(&models).unwrap();
+        for layers in [5, 6] {
+            routed(&models, layers).unwrap();
+        }
+        Router(Server::start_router(&models, &["--models-max", room]).unwrap())
+    }
+
+    fn pid(&self) -> String {
+        self.0.pid().to_string()
+    }
+
+    fn ask(&self, model: &str, tokens: usize) {
+        let answers = self.0.complete_with(model, &[1, 2, 3], tokens);
+        assert!(answers.unwrap());
+    }
+}
+
+/// A router starts an engine for every model and ends it when it needs the room for another one. The map
+/// goes from one to the next, but not while somebody looks at a pass.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_the_map_goes_on_with_the_next_engine_of_a_router() {
+    let place = place("router");
+    let router = Router::start(&place, "1");
+    let pid = router.pid();
+    let command = [PROGRAM, "attach", &pid, "--record", "recording"];
+    let mut terminal = Terminal::start(&place, &command);
+    terminal.wait_for("llama-server has no model loaded. Ask it something and the map appears.");
+    // It computes for so long that somebody can press a key meanwhile.
+    thread::scope(|scope| {
+        scope.spawn(|| router.ask("routed-5", 1500));
+        terminal.wait_for("routed-5");
+        terminal.wait_for(" tokens/s ");
+        terminal.press(" ");
+        terminal.wait_for("PAUSED");
+    });
+    thread::scope(|scope| {
+        scope.spawn(|| router.ask("routed-6", 1500));
+        terminal.wait_for("Another engine has come. Press End to see it.");
+        assert!(terminal.shown().text().contains("routed-5"));
+        terminal.press("\u{1b}[F");
+        terminal.wait_for("routed-6");
+        terminal.wait_for(" tokens/s ");
+    });
+    drop(router);
+    terminal.wait_for("The engine ended after ");
+    // The router itself has ended, so nothing can come after it.
+    terminal.wait_for("You can go back");
+    terminal.press("q");
+    assert_eq!(terminal.ended().status, "0");
+
+    let starts = recorded(&place).into_iter().filter_map(|told| match told {
+        Observation::Start(start) => start.target,
+        _ => None,
+    });
+    let pids: Vec<u32> = starts.map(|target| target.pid).collect();
+    assert!(pids.len() == 3 && pids[0].to_string() == pid, "{pids:?}");
+    assert!(printed(&place).contains("routed-6"));
+}
+
+/// With room for two of them no engine has to end. The one before keeps its model and does nothing, so the
+/// map leaves it, and it comes back as soon as that one works again.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_the_map_goes_where_the_work_is() {
+    let place = place("two_at_a_time");
+    let router = Router::start(&place, "2");
+    let mut terminal = Terminal::start(&place, &[PROGRAM, "attach", &router.pid()]);
+    terminal.wait_for("llama-server has no model loaded.");
+    for model in ["routed-5", "routed-6", "routed-5"] {
+        thread::scope(|scope| {
+            scope.spawn(|| router.ask(model, 3000));
+            terminal.wait_for(model);
+            terminal.wait_for(" tokens/s ");
+        });
+    }
+    terminal.press("q");
+    assert_eq!(terminal.ended().status, "0");
+}
+
+/// So many passes are asked for that both engines are needed for them. The request that starts an engine
+/// is over before anybody follows it.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_a_recording_holds_the_engines_of_a_router_one_after_the_other() {
+    let place = place("recorded_router");
+    let router = Router::start(&place, "1");
+    let recording = Recording::start(&place, &["--text", "--passes", "100", &router.pid()]);
+    let none = "No model was found in it so far. One that it loads is recorded.";
+    assert_eq!(recording.line().unwrap(), none);
+    let mut children = Vec::new();
+    for model in ["routed-5", "routed-6"] {
+        router.ask(model, 1);
+        let line = recording.line().unwrap();
+        let (process, rest) = line.split_once(", and ").unwrap();
+        assert_eq!(rest, "from here on that one is recorded.");
+        let pid = process.strip_prefix("The work has gone to process ");
+        let pid = pid.unwrap();
+        children.push(pid.parse::<u32>().unwrap());
+        router.ask(model, 80);
+    }
+    let (status, said) = recording.ended();
+    let expected = ("recording holds 100 passes.\n", Some(0));
+    assert_eq!((&*said, status.code()), expected);
+
+    // Each with its number, how many passes it has, and how many of those with their words.
+    let mut engines: Vec<(u32, usize, usize)> = Vec::new();
+    for told in recorded(&place) {
+        match told {
+            Observation::Start(start) => engines.push((start.target.unwrap().pid, 0, 0)),
+            Observation::PassEnded(pass) => {
+                let (_, passes, with_words) = engines.last_mut().unwrap();
+                *passes += 1;
+                *with_words += usize::from(pass.text.is_some());
+            }
+            _ => {}
+        }
+    }
+    let expected = [router.0.pid(), children[0], children[1]];
+    assert_eq!(engines.iter().map(|of| of.0).collect::<Vec<_>>(), expected);
+    assert_eq!(engines.iter().map(|of| of.1).sum::<usize>(), 100);
+    let [of_router, of_children @ ..] = &engines[..] else {
+        unreachable!();
+    };
+    assert_eq!(of_router.1, 0);
+    assert!(of_children.iter().all(|of| of.2 > 20), "{engines:?}");
+
+    // Somebody ends a recording while the router has no engine. That is no failure.
+    let again = || {
+        fs::remove_file(place.join("recording")).unwrap();
+        Recording::start(&place, &["--passes", "1000", &router.pid()])
+    };
+    let recording = again();
+    assert!(router.0.unload("routed-6").unwrap());
+    let child = format!("/proc/{}", children[1]);
+    wait("its end", || !Path::new(&child).exists());
+    thread::sleep(Duration::from_millis(500));
+    recording.signal("INT");
+    assert_eq!(recording.ended().0.code(), Some(0));
+
+    // It is one when the router itself ends before there are enough passes.
+    let recording = again();
+    router.ask("routed-5", 80);
+    drop(router);
+    let (status, said) = recording.ended();
+    assert_eq!(status.code(), Some(1), "{said}");
+    assert!(
+        said.ends_with("The engine ended before pass 1000.\n"),
+        "{said}"
+    );
+}
+
+/// The process that is named by its number runs no engine, but starts one later. Here that is the
+/// program of this test.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_a_recording_begins_when_the_process_has_started_an_engine() {
+    let place = place("starts_later");
+    let own = std::process::id().to_string();
+    let (recording, before, server) = thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            thread::sleep(Duration::from_millis(500));
+            engine(&place).1
+        });
+        let arguments = ["--passes", "60", &own];
+        let (recording, before) = Recording::by(&mut Command::new(PROGRAM), &place, &arguments);
+        (recording, before, server.join().unwrap())
+    });
+    let waits = " has no model loaded. tensortop waits until it has one.\n";
+    assert!(before.ends_with(waits), "{before}");
+    assert!(server.complete(&[1, 2, 3], 80).unwrap());
+    let (status, said) = recording.ended();
+    assert_eq!(
+        (&*said, status.code()),
+        ("recording holds 60 passes.\n", Some(0))
+    );
+}
+
+/// Whoever names an engine by its name can start it again, and the map goes on. A recording ends with the
+/// last one that has the name.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_an_engine_that_was_named_can_be_started_again() {
+    let place = place("started_again");
+    let model = routed(&place, 6).unwrap();
+    let name = format!("llama-server-{}", std::process::id());
+    let with_model = ["-m", model.file.to_str().unwrap()];
+    let server = || Server::start_called(&name, &with_model).unwrap();
+    let first = server();
+    let recording = Recording::start(&place, &[&name]);
+    let mut terminal = Terminal::start(&place, &[PROGRAM, "attach", &name]);
+    wait("the screen", || terminal.shown().on_other_screen());
+    assert!(first.complete(&[1, 2, 3], PASSES).unwrap());
+    terminal.wait_for(&format!("pass {PASSES}"));
+    drop(first);
+    let next =
+        format!("The engine ended after {PASSES} passes. The map goes on with the next one.");
+    terminal.wait_for(&next);
+    let (status, _) = recording.ended();
+    assert_eq!(status.code(), Some(0));
+
+    let second = server();
+    wait("the second one", || {
+        assert!(second.complete(&[1, 2, 3], 20).unwrap());
+        terminal.shown().text().contains("LIVE")
+    });
+    let third = server();
+    for server in [&third, &second] {
+        server.busy_during(|| terminal.wait_for(&server.pid().to_string()));
+    }
+    terminal.press("q");
+    assert_eq!(terminal.ended().status, "0");
 }
 
 /// How often the kernel has given up taking a probe away, since it was started or since its log has
