@@ -14,7 +14,10 @@ use std::{
     env,
     fs::File,
     hint::black_box,
-    os::{fd::AsRawFd, unix::fs::FileExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileExt, MetadataExt},
+    },
     path::Path,
     process,
 };
@@ -302,6 +305,55 @@ fn root_units_are_those_of_the_kernel() {
         let gone: u32 = gone.sum();
         assert_eq!(gone, 3000);
         assert_eq!(pages.missed().unwrap(), 0);
+    });
+    done.unwrap();
+}
+
+/// Runs lines for the shell.
+fn shell(lines: &str) -> bool {
+    let mut shell = process::Command::new("sh");
+    shell.args(["-ec", lines]).status().unwrap().success()
+}
+
+/// On btrfs every subvolume gives its files the numbers from 257 on, and the events do not say which
+/// subvolume they mean.
+#[test]
+#[ignore = "needs root"]
+fn root_a_file_with_the_same_number_is_another_file() {
+    if !shell("modprobe btrfs loop") {
+        println!("this kernel has no btrfs, so nothing was tried");
+        return;
+    }
+    let dir = env!("CARGO_TARGET_TMPDIR");
+    assert!(shell(&format!(
+        "cd {dir}; truncate -s 120M btrfs.image; mkfs.btrfs -q btrfs.image; mkdir -p btrfs
+         mount -o loop btrfs.image btrfs
+         btrfs -q subvolume create btrfs/one; btrfs -q subvolume create btrfs/two"
+    )));
+    let files = ["btrfs/one/file", "btrfs/two/file"].map(|name| Holes::new(name, 5000));
+    // It goes when nobody has one of its files open any more.
+    assert!(shell(&format!(
+        "cd {dir}; umount -l btrfs; rm btrfs.image; rmdir btrfs"
+    )));
+    let [one, two] = &files;
+    let number = |of: &Holes| of.file.metadata().unwrap().ino();
+    assert_eq!(number(one), number(two));
+
+    let done = with(FIELDS, 1 << 16, |programs| {
+        let events = programs.events().unwrap();
+        let reader = events.reader(|_| {}).unwrap();
+        let pages = programs.follow_pages(1, &[one.mapped]).unwrap();
+        two.read(0, 100);
+        one.read(3, 1);
+        two.drop(0, 100);
+        pages.end_period(1);
+        let taken = take(&reader, &pages).unwrap();
+        assert_eq!(taken.files, [in_file(vec![low(0b1000, 0)], 1, 1)]);
+        assert_eq!(pages.table(0, 0).unwrap().present[0], 0b1000);
+        assert_eq!(pages.missed().unwrap(), 0);
+
+        // Both at once cannot be told apart by their numbers.
+        assert!(programs.follow_pages(1, &[one.mapped, two.mapped]).is_err());
     });
     done.unwrap();
 }

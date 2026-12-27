@@ -103,19 +103,48 @@ static __noinline void touch(__u32 block, __u64 period)
 		__sync_fetch_and_or(&of->set[period & 1], bit);
 }
 
-static __always_inline int changed(struct trace_event_raw_mm_filemap_op_page_cache *ctx, bool added)
+/* Where the kernel's records of all page frames begin. Zero when it does not say so. */
+static __u64 frames;
+
+/*
+ * Whether a page belongs to another file than the one with this table. On btrfs every subvolume counts its files anew, and the
+ * events name them all by the device of the whole file system. But the record of a unit says which file it belongs to, and where
+ * it lies follows from the number of its first page frame. When the record has another place in the file than the event, the
+ * records are not where they were looked for, and then the numbers of the file have to do.
+ * KERNEL(7.0, 7.4): include/asm-generic/memory_model.h __pfn_to_page
+ */
+static __always_inline bool is_another(__u64 table, __u64 frame, __u64 index)
+{
+	struct folio *unit = (struct folio *)(frames + frame * bpf_core_type_size(struct page));
+	__u64 value = 0;
+
+	if (!frames || bpf_core_read(&value, sizeof(value), &unit->index) || value != index)
+		return false;
+	return !bpf_core_read(&value, sizeof(value), &unit->mapping) && value != table;
+}
+
+/* The file that a page belongs to, when it is one of those that are followed. The pages of all files come by here. This function
+ * has a stack of its own, because that of its caller is full. */
+static __noinline struct tt_file *the_file(struct trace_event_raw_mm_filemap_op_page_cache *ctx)
 {
 	struct tt_file_id id = { ctx->i_ino, ctx->s_dev };
+	struct tt_file *file = bpf_map_lookup_elem(&files, &id);
+
+	return file && !is_another(file->table, ctx->pfn, ctx->index) ? file : 0;
+}
+
+static __always_inline int changed(struct trace_event_raw_mm_filemap_op_page_cache *ctx, bool added)
+{
+	struct tt_file *file = the_file(ctx);
 	struct tt_periods *p;
 	struct tt_block *block;
-	struct tt_file *file;
 	__u64 index, period;
 	__u32 order, key, i;
 
-	/* The pages of all files come by here. */
-	file = bpf_map_lookup_elem(&files, &id);
+	if (!file)
+		return 0;
 	p = the_periods();
-	if (!file || !p)
+	if (!p)
 		return 0;
 	index = ctx->index;
 	order = ctx->order;
@@ -158,43 +187,48 @@ int on_removed(struct trace_event_raw_mm_filemap_op_page_cache *ctx)
 	return changed(ctx, false);
 }
 
-struct found {
-	struct tt_file_id id;
-	__u64 table;
-};
+/* What was found out about the file at an address. Only one thread asks at a time. */
+static struct tt_file_id found;
+static __u64 table_of_found;
 
-static long look(struct task_struct *task, struct vm_area_struct *vma, struct found *found)
+static long look(struct task_struct *task, struct vm_area_struct *vma, void *ctx)
 {
 	struct file *file = vma->vm_file;
 
 	(void)task;
+	(void)ctx;
 	if (!file)
 		return 0;
-	found->id.ino = file->f_inode->i_ino;
-	found->id.dev = file->f_inode->i_sb->s_dev;
-	found->table = (__u64)file->f_mapping;
+	found.ino = file->f_inode->i_ino;
+	found.dev = file->f_inode->i_sb->s_dev;
+	table_of_found = (__u64)file->f_mapping;
 	return 0;
 }
 
 /*
  * Runs on request, once for each file. Finds out how the page events name the file that user space has mapped at this address, and
- * from then on it is followed. Asked this way it also fits file systems on which "stat" gives other numbers.
+ * from then on it is followed. Asked this way it also fits file systems on which "stat" gives other numbers. Two files with the
+ * same numbers cannot both be followed.
  */
 SEC("syscall")
 int find_file(struct tt_mapped *mapped)
 {
 	/* The kernel does not take the question itself as the value of a map. */
 	struct tt_file file = mapped->file;
-	struct found found = {};
+	__u64 at;
 	long failed;
 
-	failed = bpf_find_vma(bpf_get_current_task_btf(), mapped->address, look, &found, 0);
+	table_of_found = 0;
+	failed = bpf_find_vma(bpf_get_current_task_btf(), mapped->address, look, 0, 0);
 	if (failed)
 		return failed;
-	mapped->table = found.table;
-	if (!found.table)
+	mapped->file.table = file.table = table_of_found;
+	if (!file.table)
 		return 0;
-	return bpf_map_update_elem(&files, &found.id, &file, 0);
+	/* KERNEL(7.0, 7.4): arch/x86/kernel/head64.c vmemmap_base. Other processors have no such variable. */
+	if (!frames && !bpf_kallsyms_lookup_name("vmemmap_base", sizeof("vmemmap_base"), 0, &at))
+		bpf_probe_read_kernel(&frames, sizeof(frames), (void *)at);
+	return bpf_map_update_elem(&files, &found, &file, BPF_NOEXIST);
 }
 
 /*

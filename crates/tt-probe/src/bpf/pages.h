@@ -54,13 +54,13 @@ struct tt_file {
 	__u64 first_block;
 	__u64 blocks;
 	__u64 number;
+	__u64 table; /* the address of the kernel's table of its pages. This is the answer of find_file */
 };
 
 /* What find_file is asked. */
 struct tt_mapped {
 	__u64 address; /* where user space has mapped the file */
 	struct tt_file file;
-	__u64 table;   /* the answer: the address of the kernel's table of its pages */
 };
 
 /* What read_table is asked. */
