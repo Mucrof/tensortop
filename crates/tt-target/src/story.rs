@@ -660,6 +660,7 @@ fn home(weight: &Weight, maps: &Mappings, files: &Files) -> Home {
 mod tests {
     use std::{
         fs::{self, File},
+        iter,
         path::PathBuf,
         sync::mpsc::channel,
     };
@@ -941,7 +942,7 @@ mod tests {
     fn a_letter_can_take_two_passes() {
         let loaded = Loaded::new("dense", "text");
         let words = [&b"caf\xc3"[..], b"\xa9", b" \xff!", b"\xe2\x82"];
-        let words = words.into_iter().map(<[u8]>::to_vec).collect();
+        let words = || words.iter().map(|word| word.to_vec()).collect();
         let list = whole(&[0]);
         let mut messages = vec![news(vec![loaded.weight("blk.0.attn_q.weight")])];
         let passes: [(u64, Option<&[u32]>, _); 7] = [
@@ -963,7 +964,8 @@ mod tests {
                 words: words.map(<[u32]>::to_vec),
             });
         }
-        let told = told_with(vec![words], messages);
+        // Another test can have mapped its model before, and then this one is not the first.
+        let told = told_with(iter::repeat_with(words).take(100).collect(), messages);
         let text = |o: &Observation| match o {
             Observation::PassEnded(end) => Some(end.text.clone()),
             _ => None,

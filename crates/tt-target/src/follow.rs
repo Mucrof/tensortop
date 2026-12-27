@@ -447,7 +447,7 @@ fn read<L: calls::Lists>(
 #[cfg(test)]
 mod tests {
     use std::{
-        io::Write,
+        io::{Read, Write},
         process::{Command, Stdio},
     };
 
@@ -468,23 +468,26 @@ mod tests {
     #[test]
     fn a_process_that_becomes_another_program_is_noticed() {
         let mut child = Command::new("sh")
-            .args(["-c", "read line; exec sleep 60"])
+            .args(["-c", "echo; read line; exec sleep 60"])
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap();
         let process = Process(i32::try_from(child.id()).unwrap());
-        let name = || fs::read_to_string(process.file("comm")).unwrap();
-        let until = |wanted: &str| {
-            while name().trim() != wanted {
-                thread::sleep(Duration::from_millis(1));
-            }
-        };
-        until("sh");
+        // Once it says something, it has started for good.
+        let mut said = [0];
+        child
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut said)
+            .unwrap();
         let before = started_as(process);
         assert!(!is_another(before.as_deref(), process));
         child.stdin.take().unwrap().write_all(b"\n").unwrap();
-        until("sleep");
-        assert!(is_another(before.as_deref(), process));
+        while !is_another(before.as_deref(), process) {
+            thread::sleep(Duration::from_millis(1));
+        }
         // One that has ended tells it in another way.
         child.kill().unwrap();
         while !fs::read(process.file("auxv"))
