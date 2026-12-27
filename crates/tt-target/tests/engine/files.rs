@@ -41,9 +41,10 @@ fn assert_it_has(server: &Server, files: &[File]) {
     assert_same_as_kernel(&session(&seen), files);
 }
 
-/// A model in three files with the usual names, in a directory of this name.
+/// A model in three files with the usual names, in a new directory of this name.
 fn split(name: &str) -> Vec<PathBuf> {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("split-{name}"));
+    let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     tt_fixtures::model(&dir, "split").unwrap().files
 }
@@ -59,6 +60,38 @@ fn root_a_model_is_followed_after_its_files_were_replaced() {
         let engine = engine(&server);
         let models: Vec<&Path> = engine.models().map(|(path, _)| path).collect();
         assert_eq!(models, [&paths[0]]);
+        assert_it_has(&server, &files);
+    }
+}
+
+/// An engine that has downloaded a model itself keeps each part under a number, and loads it through
+/// links with the usual names. Other programs do the same with second names, and delete them at once.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_the_parts_of_a_model_are_found_whatever_their_names() {
+    for (way, links, delete) in [
+        ("links", true, false),
+        ("links-that-are-gone", true, true),
+        ("names-that-are-gone", false, true),
+    ] {
+        let names = split(way);
+        let numbers = ["3", "1", "2"].map(|number| names[0].with_file_name(number));
+        for (name, number) in names.iter().zip(&numbers) {
+            fs::rename(name, number).unwrap();
+            if links {
+                symlink(number, name).unwrap();
+            } else {
+                fs::hard_link(number, name).unwrap();
+            }
+        }
+        let files: Vec<File> = names.iter().map(|n| File::open(n).unwrap()).collect();
+        let server = Server::start(&names[0], &["--no-repack"], &[]).unwrap();
+        if delete {
+            names.iter().for_each(|name| fs::remove_file(name).unwrap());
+        }
+        let sizes: Vec<u64> = engine(&server).models().map(|(_, bytes)| bytes).collect();
+        let size = |file: &File| file.metadata().unwrap().len();
+        assert_eq!(sizes, [files.iter().map(size).sum::<u64>()], "{way}");
         assert_it_has(&server, &files);
     }
 }
