@@ -151,7 +151,7 @@ pub fn picture(
     let mut paper = Paper::new(width, height);
     if has_room(&mut paper) {
         match (look.page, &moment.model) {
-            (Page::Passes, _) => passes::page(&mut paper, moment),
+            (Page::Passes, _) => passes::page(&mut paper, moment, look),
             (Page::Sources, _) => sources::page(&mut paper, moment),
             (Page::Help, _) => help::page(&mut paper, moment, colours),
             (_, None) => no_model(&mut paper, moment, look, colours),

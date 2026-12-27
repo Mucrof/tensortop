@@ -11,7 +11,7 @@ use made_up::{Like, ONE_TOKEN, Scene, scenes};
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::style::Modifier;
 use tt_session::{PassKind, Reason, Source, SourceState};
-use tt_view::{Colours, Look, Origin, picture};
+use tt_view::{Colours, Look, Origin, Page, picture};
 
 fn drawn(scene: &Scene, look: &mut Look, width: u16, height: u16) -> Buffer {
     picture(&scene.moment(), look, Colours::Of16, width, height)
@@ -168,6 +168,32 @@ fn of_a_prompt_that_is_longer_than_the_room_the_end_is_shown() {
     let (_, lines) = text(&rows(&drawn(&scene, &mut Look::default(), 80, 40))).unwrap();
     assert_eq!(lines[5], " grow tight. It had");
     assert!(lines[4].ends_with(" boat felt its rope"), "{lines:#?}");
+}
+
+/// The list of passes has the words of each of them, and there one can see what a word has cost.
+#[test]
+fn the_list_of_passes_names_their_words() {
+    let of_a_prompt = Like {
+        tokens: 40,
+        kind: PassKind::Prompt,
+        ..ONE_TOKEN
+    };
+    let scene = scenes::text().run(1, of_a_prompt).run(2, ONE_TOKEN);
+    let mut look = Look::default();
+    look.page = Page::Passes;
+    let mut work = |scene: &Scene| -> Vec<String> {
+        let rows = rows(&drawn(scene, &mut look, 80, 24));
+        let of_row = |row: &String| row.chars().skip(20).take(20).collect::<String>();
+        let rows = rows[2..7].iter().map(of_row);
+        rows.map(|row| row.trim_end().to_owned()).collect()
+    };
+    let listed = ["tokens", "1   lay", "1   It", "40 of a prompt", "1   rope"];
+    assert_eq!(work(&scene), listed);
+    let without = ["tokens", "1", "1", "40 of a prompt", "1"];
+    assert_eq!(
+        work(&scenes::low_memory().run(1, of_a_prompt).run(2, ONE_TOKEN)),
+        without
+    );
 }
 
 /// The records of some passes are lost, and the text has a gap.

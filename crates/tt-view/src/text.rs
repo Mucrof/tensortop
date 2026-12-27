@@ -9,7 +9,7 @@ use tt_session::{Pass, PassKind, Source, SourceState};
 use crate::Origin;
 use crate::live::Look;
 use crate::moment::{Loaded, Moment};
-use crate::paper::{FAINT, PLAIN, STRONG, columns};
+use crate::paper::{FAINT, PLAIN, STRONG, columns, cut};
 use crate::state::why;
 
 /// Stands before the first line of the text. The others begin below its words.
@@ -66,6 +66,15 @@ pub(crate) fn lines(moment: &Moment, loaded: &Loaded, width: u16, room: u16) -> 
         line.spans.insert(0, name);
     }
     lines
+}
+
+/// The words of one pass, for a place of this width. None when they are not known.
+pub(crate) fn of_pass(pass: &Pass, width: u16) -> Option<String> {
+    let mut words = Paragraph::default();
+    let characters = pass.text.as_ref()?.chars();
+    characters.filter_map(of_text).for_each(|c| words.push(c));
+    let letters = words.letters().map(|letter| letter.symbol);
+    Some(cut(&letters.collect::<String>(), width))
 }
 
 /// At most so many lines, up to the words of the pass that is shown.
