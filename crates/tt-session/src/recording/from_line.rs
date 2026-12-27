@@ -460,7 +460,7 @@ fn read_table_rows(json: &mut Json) -> Result<TableRows> {
 fn read_period(json: &mut Json) -> Result<DiskPeriod> {
     let (mut calls, mut at, mut model) = (None, None, None);
     let (mut read, mut gone, mut tables) = (None, None, None);
-    let mut uncertain = false;
+    let (mut again_bytes, mut other_bytes, mut uncertain) = (0, 0, false);
     json.object(|json, key| {
         match key {
             "disk" => calls = Some(json.list(|json| Ok(CallNo(json.number()?)))?),
@@ -469,6 +469,8 @@ fn read_period(json: &mut Json) -> Result<DiskPeriod> {
             "read" => read = Some(json.list(read_run)?),
             "gone" => gone = Some(json.list(read_run)?),
             "tables" => tables = Some(json.list(read_table_traffic)?),
+            "again" => again_bytes = json.number()?,
+            "other" => other_bytes = json.number()?,
             "uncertain" => uncertain = json.boolean()?,
             _ => json.skip()?,
         }
@@ -481,6 +483,8 @@ fn read_period(json: &mut Json) -> Result<DiskPeriod> {
         read: need(read, "read")?,
         gone: need(gone, "gone")?,
         tables: need(tables, "tables")?,
+        again_bytes,
+        other_bytes,
         uncertain,
     })
 }

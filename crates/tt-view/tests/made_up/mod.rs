@@ -127,6 +127,7 @@ impl Scene {
                 state: EngineState::Waiting,
                 since: Time(0),
                 now: Time(0),
+                swap_bytes: None,
             },
             sources: working.map(|source| (source, SourceState::Working)).into(),
             losses: BTreeMap::new(),
@@ -203,6 +204,7 @@ impl Scene {
             state: EngineState::Live,
             since: end,
             now: end,
+            ..self.engine
         };
         let oldest = self.kept.map_or(no, |(oldest, _)| oldest);
         self.kept = Some((oldest, no));
@@ -355,7 +357,12 @@ impl Scene {
     pub fn state(&mut self, state: EngineState, seconds: u64) {
         let since = self.engine.now;
         let now = Time(since.0 + seconds * SECOND);
-        self.engine = Engine { state, since, now };
+        self.engine = Engine {
+            state,
+            since,
+            now,
+            ..self.engine
+        };
     }
 
     pub fn moment(&self) -> Moment<'_> {

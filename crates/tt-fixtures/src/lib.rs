@@ -122,6 +122,8 @@ pub struct MadeRecording {
     pub sources: Vec<(String, MadeState)>,
     /// How many observations of a source are missing.
     pub lost: Vec<(String, u64)>,
+    /// How much of the engine is swapped out, by the last line that says it.
+    pub swap_bytes: Option<u64>,
 }
 
 /// What has to be known about a pass itself, once the whole recording was played.
@@ -150,6 +152,8 @@ pub struct MadePass {
     pub helpers: u32,
     /// The other passes of this model that share a period with it.
     pub disk_shared_with: Vec<u64>,
+    /// What was read in its periods that belongs to no part of the model. None when it has none.
+    pub read_of_no_piece: Option<OfNoPiece>,
     /// What was read of the whole model between this pass and the next one, also while a helper ran.
     /// None where no line is about this time.
     pub read_afterwards: Option<Traffic>,
@@ -270,6 +274,17 @@ pub struct Traffic {
     /// Another program may have caused some of it. Never so when nothing came or went.
     pub uncertain: bool,
     /// A pass that is asked about still runs, or no line tells of the time in which it ended.
+    pub so_far: bool,
+}
+
+/// Bytes that came from the disk and belong to no part of the model.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct OfNoPiece {
+    /// Pages of the model that came more than once in a period, every time after the first one.
+    pub again_bytes: u64,
+    /// What the engine itself read elsewhere.
+    pub other_bytes: u64,
+    /// The same as in [`Traffic`].
     pub so_far: bool,
 }
 

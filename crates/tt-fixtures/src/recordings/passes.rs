@@ -92,7 +92,8 @@ pub(super) fn passes() -> Story {
     tell.end(two, vec![known(&[0, 1, 2]), known(&[])], vec![(0, 4)]);
     tell.list(list(2, &with_output));
     // This one is slow, so it has three periods. In the second and in the third one a page of the
-    // token table is read, for the two rows that it looks up once.
+    // token table is read, for the two rows that it looks up once. Memory is so short meanwhile that
+    // three pages of the model come twice.
     let three = tell.begin(2, 2, 1);
     tell.disk(Disk {
         read: vec![pages(13, 2)],
@@ -118,17 +119,20 @@ pub(super) fn passes() -> Story {
     tell.disk(Disk {
         read: vec![pages(24, 6)],
         tables: vec![(0, 4096, 0)],
+        again_bytes: 8192,
         ..quiet(1, &[three])
     });
     tell.end(three, vec![known(&[1, 3]), known(&[0, 2])], vec![(0, 2)]);
 
     // Pages 5 and 6 are needed again. The second of these two passes begins before anybody has
     // fetched what came for the pass before the first, so they share a period. Page 24 is read for
-    // expert 3 of the last layer, which only the second one uses.
+    // expert 3 of the last layer, which only the second one uses. The engine also reads three pages
+    // of its own memory, which were swapped out.
     let four = tell.begin(2, 1, 1);
     tell.disk(Disk {
         gone: vec![pages(24, 1)],
         tables: vec![(0, 4096, 0)],
+        again_bytes: 4096,
         ..quiet(1, &[three])
     });
     tell.end(four, vec![known(&[0, 1]), known(&[0, 1])], vec![(0, 1)]);
@@ -136,11 +140,13 @@ pub(super) fn passes() -> Story {
     tell.end(five, vec![known(&[2, 3]), known(&[2, 3])], vec![(0, 1)]);
 
     // An error breaks this one off. It has read page 9, and nobody knows whether it used it. What
-    // is dropped before the next pass begins still counts for this one, because nobody saw its end.
+    // is dropped before the next pass begins still counts for this one, because nobody saw its end,
+    // and so does the block of another file that the engine reads.
     let six = tell.begin(2, 1, 1);
     tell.disk(Disk {
         read: vec![pages(5, 2), pages(24, 1)],
         gone: vec![pages(9, 1)],
+        other_bytes: 12288,
         ..quiet(1, &[four, five])
     });
     tell.wait();
@@ -154,6 +160,7 @@ pub(super) fn passes() -> Story {
     let seven = tell.begin(2, 3, 1);
     tell.disk(Disk {
         gone: vec![pages(26, 3)],
+        other_bytes: 512,
         ..quiet(1, &[six])
     });
     tell.end(seven, vec![known(&[0, 2]), known(&[1, 3])], vec![(0, 3)]);
@@ -163,10 +170,12 @@ pub(super) fn passes() -> Story {
         gone: vec![pages(28, 1)],
         ..quiet(1, &[seven])
     });
-    // Before the next pass other programs need memory, and one of them reads the model file.
+    // Before the next pass other programs need memory, and one of them reads the model file. What the
+    // engine reads elsewhere meanwhile belongs to no pass.
     tell.wait();
     tell.disk(Disk {
         gone: vec![pages(10, 2)],
+        other_bytes: 8192,
         ..quiet(1, &[])
     });
 
@@ -203,6 +212,7 @@ pub(super) fn passes() -> Story {
     tell.disk(Disk {
         read: vec![pages(13, 1)],
         gone: vec![pages(21, 1)],
+        again_bytes: 4096,
         ..quiet(1, &[ten])
     });
     Story {

@@ -532,6 +532,8 @@ impl Maker {
             read,
             gone,
             tables,
+            again_bytes: *numbers.pick(&[0, 0, 512, 8_192]),
+            other_bytes: *numbers.pick(&[0, 0, 4_096, u64::MAX]),
             uncertain: numbers.once_in(5),
         })
     }
@@ -581,7 +583,7 @@ impl Maker {
             at: Time(self.now),
             cpu_ns: before.cpu_ns + numbers.pick(&[0, 1_000, 5_000_000_000]),
             read_bytes: before.read_bytes + numbers.pick(&[0, 0, 4_096]),
-            swap_bytes: 0,
+            swap_bytes: *numbers.pick(&[0, 0, 4_096]),
         })
     }
 

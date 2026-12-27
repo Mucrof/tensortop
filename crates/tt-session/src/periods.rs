@@ -18,6 +18,9 @@ pub(crate) struct Period {
     /// Bytes read and dropped in the pages of a table that are not listed, by tensor in ascending
     /// order.
     pub tables: Box<[Moved]>,
+    /// Bytes that belong to no piece of the model.
+    pub again_bytes: u64,
+    pub other_bytes: u64,
     /// The passes of this model that ran in it, in the order in which they began.
     pub passes: Box<[PassOf]>,
 }
@@ -37,7 +40,7 @@ pub(crate) struct PassOf {
 }
 
 impl Period {
-    /// Nothing came and nothing went.
+    /// Nothing of the model came or went.
     pub(crate) fn is_quiet(&self) -> bool {
         self.read.is_empty() && self.gone.is_empty() && self.tables.is_empty()
     }

@@ -25,8 +25,8 @@ mod session;
 mod used;
 
 pub use facts::{
-    Amount, AtHome, Engine, EngineState, Facts, FromDisk, Homes, Matched, Pass, PassEnd, PassKind,
-    PassNo, Use, Uses, WorkingSet,
+    Amount, AtHome, Engine, EngineState, Facts, FromDisk, Homes, Matched, OfNoPiece, Pass, PassEnd,
+    PassKind, PassNo, Use, Uses, WorkingSet,
 };
 pub use observation::{
     About, Alive, CallNo, ChosenExperts, Copied, DiskPeriod, ExpertProduct, Home, How, InRam,

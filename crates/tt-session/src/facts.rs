@@ -137,7 +137,9 @@ pub enum Use {
 /// Bytes of the model file that came from the disk or left RAM again.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct FromDisk {
-    /// What was read twice counts twice.
+    /// What was read in two periods counts twice, and what came twice within one period counts once.
+    /// So what a pass read of the model is the sum of this over all of its pieces, plus the
+    /// `again_bytes` of [`OfNoPiece`].
     pub read_bytes: u64,
     /// How many of these the same pass, or one of those that share the numbers, used from the file.
     /// Of a table that is read by row, at most the bytes of the rows that were looked up. A lower
@@ -151,6 +153,20 @@ pub struct FromDisk {
     /// takes long reads in several periods, and the last one is told after the end of the pass. Of
     /// a pass whose end nobody saw this is not known, and of the time between two passes it is never
     /// said.
+    pub so_far: bool,
+}
+
+/// Bytes that a pass read from the disk, or one of those that share its periods, and that belong to
+/// no piece of the model.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct OfNoPiece {
+    /// Pages of the model that were dropped and read again within one period. Every time after the
+    /// first one counts here, and nobody knows which pages these are.
+    pub again_bytes: u64,
+    /// What the engine itself read that was not from the files of a model: from swap, or from
+    /// another file.
+    pub other_bytes: u64,
+    /// The numbers can still grow, as in [`FromDisk`].
     pub so_far: bool,
 }
 
@@ -234,4 +250,7 @@ pub struct Engine {
     pub since: Time,
     /// The latest time that any observation brought.
     pub now: Time,
+    /// How much of its memory is swapped out, as its counters said last. None before they have said
+    /// anything.
+    pub swap_bytes: Option<u64>,
 }

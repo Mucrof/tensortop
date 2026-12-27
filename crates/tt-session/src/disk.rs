@@ -10,7 +10,7 @@ use crate::periods::{PassOf, Period};
 use crate::places::{Asked, OfTensor, all_ones, seen_bytes, seen_parts};
 use crate::ram::Listed;
 use crate::used::{row_bytes, rows_of};
-use crate::{Amount, FromDisk, Home, PassEnd, Time};
+use crate::{Amount, FromDisk, Home, OfNoPiece, PassEnd, Time};
 
 /// The bytes of the rows that a pass looked up and that no byte from the disk was counted for yet.
 /// A long pass can read in several periods, but it looked up each of its rows once.
@@ -28,21 +28,12 @@ impl Loaded {
     /// What some passes read. A period that several of them share counts once. None when a period of
     /// one of them is not known.
     pub(crate) fn disk(&self, run: &[u64], asked: &Asked) -> Option<FromDisk> {
-        let own = |no: u64| {
-            let pass = PassOf {
-                stream: self.main,
-                no,
-            };
-            let (first, last) = self.passes()?.get(no)?.periods?;
-            let own = self.periods.between(first, last)?;
-            Some(own.filter(move |(_, period)| period.passes.contains(&pass)))
-        };
         let moved = if let [pass] = run {
-            self.moved(own(*pass)?.map(|(_, period)| period), asked)
+            self.moved(self.periods_of(*pass)?.map(|(_, period)| period), asked)
         } else {
             let mut periods: BTreeMap<u64, &Period> = BTreeMap::new();
             for pass in run {
-                periods.extend(own(*pass)?);
+                periods.extend(self.periods_of(*pass)?);
             }
             self.moved(periods.into_values(), asked)
         };
@@ -51,6 +42,30 @@ impl Loaded {
             so_far: passes.any(|pass| self.is_told_so_far(pass)),
             ..moved?
         })
+    }
+
+    /// What a pass read that belongs to no piece of the model. None when a period of it is not known.
+    pub(crate) fn read_of_no_piece(&self, no: u64) -> Option<OfNoPiece> {
+        let mut sum = OfNoPiece {
+            so_far: self.is_told_so_far(self.passes()?.get(no)?),
+            ..OfNoPiece::default()
+        };
+        for (_, period) in self.periods_of(no)? {
+            sum.again_bytes = sum.again_bytes.saturating_add(period.again_bytes);
+            sum.other_bytes = sum.other_bytes.saturating_add(period.other_bytes);
+        }
+        Some(sum)
+    }
+
+    /// The periods of a pass, with their numbers. None when it has none or some are forgotten.
+    fn periods_of(&self, no: u64) -> Option<impl Iterator<Item = (u64, &Period)>> {
+        let pass = PassOf {
+            stream: self.main,
+            no,
+        };
+        let (first, last) = self.passes()?.get(no)?.periods?;
+        let all = self.periods.between(first, last)?;
+        Some(all.filter(move |(_, period)| period.passes.contains(&pass)))
     }
 
     /// Whether another period of a pass can come: it runs, or no period of it reaches up to its

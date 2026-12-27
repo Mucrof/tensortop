@@ -104,7 +104,8 @@
 //!
 //! ```json
 //! {"ram":1,"at":0,"pages":[[0,0,1,2],[0,9,3,2]],"copies":[[0,0,32768]],"tables":[[0,16384]]}
-//! {"disk":[1842],"at":51634000000,"model":1,"read":[[0,12,4,2]],"gone":[[0,9,3,2]],"tables":[[0,0,4096]]}
+//! {"disk":[1842],"at":51634000000,"model":1,"read":[[0,12,4,2]],"gone":[[0,9,3,2]],"tables":[[0,0,4096]],
+//!  "again":8192,"other":12288}
 //! {"disk":[],"at":51640000000,"model":1,"read":[[0,16,2,1]],"gone":[],"tables":[],"uncertain":true}
 //! ```
 //!
@@ -127,6 +128,14 @@
 //! added, `gone` pages whose removal was the last thing that happened to them; a page can be in
 //! both. After the period, a page that is in `read` and not in `gone` is in RAM, and one that is in
 //! `gone` is not. `"uncertain":true` says that another program may have caused some of it.
+//!
+//! Two numbers can stand behind the lists. `again` is what was read of the model on top of them: pages
+//! that came, were dropped, and came again within the period. The lists name such a page once, so
+//! nobody knows which ones these are. What a pass read of the model is the sum of the pages in
+//! `read`, the bytes read of `tables`, and `again`. `other` is what the engine itself read meanwhile
+//! that was not from the files of a model: from swap, or from another file. It is no part of that
+//! sum. When a period has lines for several models, each of them says it. A number that is missing
+//! is 0.
 //!
 //! Every period of a pass has a line, also one in which nothing happened: without a line, nobody
 //! knows what the pass read. A long pass has several. The start of a pass ends the period before

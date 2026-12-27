@@ -3,7 +3,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use tt_fixtures::{
-    Answer, Ended, InMemory, MadePass, MadeRecording, MadeState, Part, PassRun, Traffic, Used, Why,
+    Answer, Ended, InMemory, MadePass, MadeRecording, MadeState, OfNoPiece, Part, PassRun, Traffic,
+    Used, Why,
 };
 use tt_model::{Model, Piece};
 use tt_session::recording::Reader;
@@ -160,6 +161,11 @@ fn pass(session: &Session, wanted: &MadePass) -> MadePass {
         generates: pass.kind == PassKind::Generating,
         helpers: pass.helpers,
         disk_shared_with: pass.disk_shared_with.iter().map(|pass| pass.0).collect(),
+        read_of_no_piece: after.read_of_no_piece().map(|read| OfNoPiece {
+            again_bytes: read.again_bytes,
+            other_bytes: read.other_bytes,
+            so_far: read.so_far,
+        }),
         read_afterwards: after.read_afterwards(&everything).map(traffic),
         cache_bytes: after.cache_bytes(),
         text: pass.text.clone(),
@@ -218,6 +224,7 @@ fn what_is_known_at_the_end_is_right() {
         }
         let models: Vec<u32> = session.models().iter().map(|model| model.0).collect();
         assert_eq!(models, recording.models, "{label}");
+        assert_eq!(session.engine().swap_bytes, recording.swap_bytes, "{label}");
         for wanted in &recording.now {
             let now = session
                 .now(ModelNo(wanted.model))

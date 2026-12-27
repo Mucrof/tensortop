@@ -4,7 +4,7 @@
 //! every page that it is about, so that the code says what the words say.
 
 use crate::story::{Disk, Event, Home, Model};
-use crate::{Answer, Ended, InMemory, MadePass, Part, PassRun, Used};
+use crate::{Answer, Ended, InMemory, MadePass, OfNoPiece, Part, PassRun, Used};
 
 mod asked;
 mod disk;
@@ -220,7 +220,7 @@ impl<'a> Past<'a> {
         }
         let so_far = passes
             .iter()
-            .any(|pass| self.is_told_so_far(pass, &periods));
+            .any(|pass| is_told_so_far(self.told, self.model, pass, &periods));
         let theirs: Vec<&Disk> = periods
             .into_iter()
             .filter(|period| calls.iter().any(|call| period.calls.contains(call)))
@@ -228,22 +228,21 @@ impl<'a> Past<'a> {
         let traffic = disk::traffic(self.told, question, &theirs)?;
         Some(crate::Traffic { so_far, ..traffic })
     }
+}
 
-    /// Whether a pass can have read more than its periods say.
-    fn is_told_so_far(&self, pass: &Seen, periods: &[&Disk]) -> bool {
-        let Some(end) = pass.end else {
-            // When another one has begun behind it, it does not run any more.
-            let scheduler = pass.list.scheduler;
-            let passes = passes::of_scheduler(self.told, self.model.number, scheduler);
-            return passes
-                .last()
-                .is_some_and(|last| last.begin.call == pass.begin.call);
-        };
-        let of_this = periods
-            .iter()
-            .filter(|period| period.calls.contains(&pass.begin.call));
-        of_this.map(|period| period.at).max() < Some(pass.begin.at + end.ns)
-    }
+/// Whether a pass can have read more than its periods say, after these lines.
+fn is_told_so_far(told: &[Event], model: &Model, pass: &Seen, periods: &[&Disk]) -> bool {
+    let Some(end) = pass.end else {
+        // When another one has begun behind it, it does not run any more.
+        let passes = passes::of_scheduler(told, model.number, pass.list.scheduler);
+        return passes
+            .last()
+            .is_some_and(|last| last.begin.call == pass.begin.call);
+    };
+    let of_this = periods
+        .iter()
+        .filter(|period| period.calls.contains(&pass.begin.call));
+    of_this.map(|period| period.at).max() < Some(pass.begin.at + end.ns)
 }
 
 /// The number of a pass, by its place among the passes of its model.
@@ -295,6 +294,7 @@ pub(crate) fn made_passes(story: &[Event]) -> Vec<MadePass> {
                 false => u32::try_from(helpers).unwrap_or(u32::MAX),
             },
             disk_shared_with: sharing(story, model, &own, this),
+            read_of_no_piece: read_of_no_piece(story, model, pass),
             read_afterwards: read_afterwards(story, model, pass, next),
             cache_bytes: pass.list.cache_bytes,
             text: pass.end.and_then(|end| end.text).map(str::to_owned),
@@ -325,6 +325,19 @@ fn sharing(story: &[Event], model: &Model, passes: &[Seen], this: usize) -> Vec<
         .filter(|other| *other != this && with_it(passes[*other].begin.call))
         .map(number)
         .collect()
+}
+
+fn read_of_no_piece(story: &[Event], model: &Model, pass: &Seen) -> Option<OfNoPiece> {
+    let mut periods = disk::periods(story, model.number);
+    periods.retain(|period| period.calls.contains(&pass.begin.call));
+    if periods.is_empty() {
+        return None;
+    }
+    Some(OfNoPiece {
+        again_bytes: periods.iter().map(|period| period.again_bytes).sum(),
+        other_bytes: periods.iter().map(|period| period.other_bytes).sum(),
+        so_far: is_told_so_far(story, model, pass, &periods),
+    })
 }
 
 fn read_afterwards(

@@ -8,9 +8,9 @@ use tt_model::{Model, Piece, TensorNo};
 
 use tt_session::{
     Alive, Amount, AtHome, CallNo, ChosenExperts, DiskPeriod, Engine, EngineState, Facts, FromDisk,
-    Home, Homes, How, InRam, ListNo, Matched, ModelNo, Observation, PageRun, Pass, PassBegan,
-    PassEnd, PassEnded, PassKind, PassNo, Read, Reason, SchedulerNo, Start, TableTraffic, Time,
-    Use, Uses, WorkList, WorkingSet,
+    Home, Homes, How, InRam, ListNo, Matched, ModelNo, Observation, OfNoPiece, PageRun, Pass,
+    PassBegan, PassEnd, PassEnded, PassKind, PassNo, Read, Reason, SchedulerNo, Start,
+    TableTraffic, Time, Use, Uses, WorkList, WorkingSet,
 };
 
 const SOME_SECONDS: u64 = 3_000_000_000;
@@ -1331,6 +1331,22 @@ impl Slow {
         Some(FromDisk { so_far, ..disk })
     }
 
+    /// What a pass read of which no line says to which piece it belongs. Every line about the pass
+    /// has its two numbers.
+    pub fn read_of_no_piece(&self, moment: Moment) -> Option<OfNoPiece> {
+        let pass = moment.pass?;
+        let periods = self.periods_of(pass);
+        let sum = |bytes: fn(&DiskPeriod) -> u64| {
+            let of_each = periods.iter().map(|(_, period)| bytes(period));
+            of_each.fold(0, u64::saturating_add)
+        };
+        (!periods.is_empty()).then(|| OfNoPiece {
+            again_bytes: sum(|period| period.again_bytes),
+            other_bytes: sum(|period| period.other_bytes),
+            so_far: self.is_told_so_far(pass),
+        })
+    }
+
     /// Whether another period of a pass can come: it runs, or no period reaches up to its end.
     fn is_told_so_far(&self, place: usize) -> bool {
         let begin = &self.begins[place].1;
@@ -1533,6 +1549,7 @@ impl Slow {
             state,
             since: Time(since),
             now: self.now,
+            swap_bytes: self.alive.last().map(|alive| alive.swap_bytes),
         }
     }
 

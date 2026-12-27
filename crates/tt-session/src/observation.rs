@@ -303,6 +303,12 @@ pub struct DiskPeriod {
     /// lists.
     pub gone: Vec<PageRun>,
     pub tables: Vec<TableTraffic>,
+    /// What was read of the model on top of `read` and `tables`. A page that came, was dropped and
+    /// came again within the period stands in them once, so nobody knows which ones these are.
+    pub again_bytes: u64,
+    /// What the engine itself read meanwhile that was not from the files of a model: from swap, or
+    /// from another file.
+    pub other_bytes: u64,
     /// Another program may have caused some of it.
     pub uncertain: bool,
 }

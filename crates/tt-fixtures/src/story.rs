@@ -164,6 +164,10 @@ pub(crate) struct Disk {
     pub gone: Vec<Run>,
     /// Tensors whose pages are not listed, and how many bytes of these pages came and left.
     pub tables: Vec<(usize, u64, u64)>,
+    /// What came of the model on top of these, because it was dropped and came again.
+    pub again_bytes: u64,
+    /// What the engine itself read that is not of the model.
+    pub other_bytes: u64,
     pub uncertain: bool,
 }
 
@@ -334,8 +338,12 @@ impl Ram {
 
 impl Disk {
     fn line(&self) -> String {
+        let number = |key: &str, bytes: u64| match bytes {
+            0 => String::new(),
+            _ => format!(r#","{key}":{bytes}"#),
+        };
         format!(
-            r#"{{"disk":{},"at":{},"model":{},"read":{},"gone":{},"tables":{}{}}}"#,
+            r#"{{"disk":{},"at":{},"model":{},"read":{},"gone":{},"tables":{}{}{}{}}}"#,
             list(&self.calls, u64::to_string),
             self.at,
             self.model,
@@ -344,6 +352,8 @@ impl Disk {
             list(&self.tables, |(tensor, read, gone)| format!(
                 "[{tensor},{read},{gone}]"
             )),
+            number("again", self.again_bytes),
+            number("other", self.other_bytes),
             if self.uncertain {
                 r#","uncertain":true"#
             } else {

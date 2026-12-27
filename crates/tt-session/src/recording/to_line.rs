@@ -193,6 +193,12 @@ fn write_period(line: &mut Object, period: &DiskPeriod) {
         let (tensor, read, gone) = (table.tensor.0, table.read_bytes, table.gone_bytes);
         push(text, format_args!("[{tensor},{read},{gone}]"));
     });
+    if period.again_bytes > 0 {
+        line.number("again", period.again_bytes);
+    }
+    if period.other_bytes > 0 {
+        line.number("other", period.other_bytes);
+    }
     if period.uncertain {
         line.word_value("uncertain", "true");
     }

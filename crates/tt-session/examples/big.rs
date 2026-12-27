@@ -286,6 +286,8 @@ impl Engine {
                 read,
                 gone,
                 tables: Vec::new(),
+                again_bytes: 0,
+                other_bytes: 0,
                 uncertain: false,
             })
         };

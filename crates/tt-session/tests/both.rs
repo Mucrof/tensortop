@@ -95,6 +95,11 @@ impl Both {
         assert_eq!(facts, all.facts(slow, pieces), "{label}");
         assert_eq!(fast.used(pieces), facts.used, "{label}");
         assert_eq!(fast.disk(pieces), facts.disk, "{label}");
+        assert_eq!(
+            fast.read_of_no_piece(),
+            all.read_of_no_piece(slow),
+            "{label}"
+        );
         let afterwards = fast.read_afterwards(pieces);
         assert_eq!(afterwards, all.read_afterwards(slow, pieces), "{label}");
         let runs = [

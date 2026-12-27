@@ -8,6 +8,8 @@ use crate::Why;
 use crate::story::{Begin, Disk, End, Event, Home, How, List, Model, Ram, Run, Tensor};
 
 const PAGE: u64 = 4096;
+/// A disk gives no less.
+const BLOCK: u64 = 512;
 
 /// The number of a file and of a page in it.
 type Page = (u32, u64);
@@ -332,7 +334,15 @@ impl<'a> SoFar<'a> {
             self.fits(model, *tensor, *bytes)?;
         }
         self.memory.insert(disk.model, (pages, hidden));
-        Ok(())
+        let came = !read.is_empty() || disk.tables.iter().any(|(_, read, _)| *read > 0);
+        must(
+            disk.again_bytes == 0 || came,
+            "nothing came that can have come again",
+        )?;
+        must(
+            disk.again_bytes.is_multiple_of(PAGE) && disk.other_bytes.is_multiple_of(BLOCK),
+            "a part of a page or of a block",
+        )
     }
 
     /// What a pass used of the file was in RAM, or came while it ran.

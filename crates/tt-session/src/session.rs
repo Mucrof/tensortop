@@ -20,8 +20,8 @@ use crate::periods::PassOf;
 use crate::places::{Asked, Places, all_ones};
 use crate::{
     CallNo, DiskPeriod, Engine, EngineState, Facts, FromDisk, InRam, ListNo, Matched, ModelNo,
-    Observation, Pass, PassBegan, PassEnd, PassEnded, PassKind, PassNo, SchedulerNo, Source,
-    SourceState, Start, Time, Use, Uses, WorkList, WorkingSet,
+    Observation, OfNoPiece, Pass, PassBegan, PassEnd, PassEnded, PassKind, PassNo, SchedulerNo,
+    Source, SourceState, Start, Time, Use, Uses, WorkList, WorkingSet,
 };
 
 /// An observation that does not fit what came before, such as the end of a pass that never began: a
@@ -514,6 +514,7 @@ impl Session {
             state,
             since: Time(since),
             now: self.now,
+            swap_bytes: self.pulse.swap_bytes(),
         }
     }
 
@@ -701,6 +702,12 @@ impl<'a> After<'a> {
     /// The same as `disk` of [`After::facts`], without looking at what is in RAM.
     pub fn disk(&self, pieces: &[Piece]) -> Option<FromDisk> {
         self.of.disk(&[self.pass?], &self.asked(pieces))
+    }
+
+    /// What the pass read from the disk that belongs to no piece of the model. None when that is not
+    /// known, or when there was no pass.
+    pub fn read_of_no_piece(&self) -> Option<OfNoPiece> {
+        self.of.read_of_no_piece(self.pass?)
     }
 
     /// About these pieces, taken together. A byte that belongs to two of them counts once.

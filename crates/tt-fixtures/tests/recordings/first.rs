@@ -1,6 +1,6 @@
 //! A small model whose experts share pages.
 
-use tt_fixtures::{Answer, Ended, MadePass, Part, PassRun, Used};
+use tt_fixtures::{Answer, Ended, MadePass, OfNoPiece, Part, PassRun, Used};
 
 use crate::{NO_PASSES, NOWHERE, after, exactly, in_ram, moved, recording, tensor};
 
@@ -129,6 +129,7 @@ fn a_pass_is_told_by_its_lines() {
         generates: tokens == 1,
         helpers: 0,
         disk_shared_with: Vec::new(),
+        read_of_no_piece: Some(OfNoPiece::default()),
         read_afterwards: None,
         cache_bytes: Some(65536),
         text: None,

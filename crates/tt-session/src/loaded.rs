@@ -474,6 +474,8 @@ impl Loaded {
             read: ends(&read),
             gone: ends(&gone),
             tables: tables.into_values().collect(),
+            again_bytes: told.again_bytes,
+            other_bytes: told.other_bytes,
             passes: passes.into(),
         };
         Ok((period, read, gone))
@@ -530,8 +532,9 @@ impl Loaded {
         }
     }
 
-    /// While the engine idles, every second brings a period in which nothing happens. The first one
-    /// after a pass says that nobody read anything since then, and the others say it again.
+    /// While the engine idles, every second brings a period in which nothing happens to the model. The
+    /// first one after a pass says that nobody read anything of it since then, and the others say it
+    /// again. What the engine read elsewhere is asked for by pass only.
     fn says_nothing_new(&self, period: &Period) -> bool {
         let Some(last) = self.periods.last().filter(|last| last.passes.is_empty()) else {
             return false;

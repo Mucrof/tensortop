@@ -277,6 +277,8 @@ impl<T: FnMut(Observation)> Story<T> {
                 read: moved.read,
                 gone: moved.gone,
                 tables: moved.tables,
+                again_bytes: 0,
+                other_bytes: 0,
                 uncertain: has_read && (unknown || moved.by_others),
             }));
         }

@@ -126,6 +126,10 @@ fn told(story: &Story) -> MadeRecording {
         models: loaded,
         sources: sources_at_the_end(&story.head, events),
         lost: lost(events),
+        swap_bytes: events.iter().rev().find_map(|event| match event {
+            Event::Alive { swap_bytes, .. } => Some(*swap_bytes),
+            _ => None,
+        }),
     }
 }
 
@@ -236,6 +240,8 @@ fn quiet(model: u32, calls: &[u64]) -> Disk {
         read: Vec::new(),
         gone: Vec::new(),
         tables: Vec::new(),
+        again_bytes: 0,
+        other_bytes: 0,
         uncertain: false,
     }
 }

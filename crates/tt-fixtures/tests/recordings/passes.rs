@@ -1,6 +1,6 @@
 //! Passes that share a period, have several, or have none.
 
-use tt_fixtures::{Ended, Part, Traffic, Used, Why};
+use tt_fixtures::{Ended, OfNoPiece, Part, Traffic, Used, Why};
 
 use crate::{after, exactly, expert, in_ram, moved, moved_at_least, pass, tensor};
 
@@ -74,6 +74,27 @@ fn time_between_passes_belongs_to_none() {
 fn without_a_period_nobody_knows_what_was_read() {
     let eight = after("passes", 1, 8, &Part::Everything);
     assert_eq!((eight.traffic, eight.window.traffic), (None, None));
+    assert_eq!(pass("passes", 1, 8).read_of_no_piece, None);
+}
+
+/// Three pages came twice while pass 3 ran, two in its second period and one in its third. The engine
+/// read three pages from swap while passes 4 and 5 ran, a block of another file in the last period
+/// of pass 6, and two pages between passes 7 and 8.
+#[test]
+fn some_bytes_belong_to_no_piece() {
+    let of = |number| {
+        let read = pass("passes", 1, number).read_of_no_piece.unwrap();
+        (read.again_bytes, read.other_bytes)
+    };
+    assert_eq!(of(3), (3 * 4096, 0));
+    assert_eq!((of(4), of(5)), ((0, 3 * 4096), (0, 3 * 4096)));
+    assert_eq!((of(6), of(7)), ((0, 512), (0, 0)));
+    let ten = OfNoPiece {
+        again_bytes: 4096,
+        other_bytes: 0,
+        so_far: true,
+    };
+    assert_eq!(pass("passes", 1, 10).read_of_no_piece, Some(ten));
 }
 
 /// While pass 9 ran, another program read the file too. Page 9 came, and pages 0 and 13 left. Page 0

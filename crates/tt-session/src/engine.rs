@@ -43,6 +43,11 @@ impl Pulse {
         }
     }
 
+    /// How much of the target is swapped out. None before anybody has looked.
+    pub(crate) fn swap_bytes(&self) -> Option<u64> {
+        self.last.map(|last| last.swap_bytes)
+    }
+
     /// Whether a pass cannot be running any more, although nobody saw its end.
     pub(crate) fn is_over(&self, pass: &Record, of: &Loaded) -> bool {
         if self.is_gone || of.gone.is_some() {
