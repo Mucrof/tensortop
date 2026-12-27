@@ -140,6 +140,19 @@ fn a_window_of_any_size_has_a_picture_or_says_that_it_is_too_small() {
     }
 }
 
+/// A model can have its experts in a single layer.
+#[test]
+fn the_line_about_one_token_says_in_how_many_layers_there_are_experts() {
+    let mut single = 0;
+    for (made, model) in generated("one_token") {
+        let mut screen = FileScreen::new(Colours::None);
+        let head = rows(&screen.picture(&model, 120, 40))[1..3].join(" ");
+        assert!(!head.contains(" 1 layers"), "{}: {head}", made.label);
+        single += usize::from(head.contains(" experts in one layer"));
+    }
+    assert!(single > 0);
+}
+
 /// The smallest window has the least room, and every scene says something else in it.
 #[test]
 fn nothing_covers_anything_in_the_smallest_window() {

@@ -299,10 +299,10 @@ fn experts(model: &Model) -> Option<String> {
         }
         _ => "some of the experts".to_owned(),
     };
-    Some(if with_experts == layers {
-        format!("{which} in each layer")
-    } else {
-        format!("{which} in each of {with_experts} layers")
+    Some(match with_experts {
+        some if some == layers => format!("{which} in each layer"),
+        1 => format!("{which} in one layer"),
+        some => format!("{which} in each of {some} layers"),
     })
 }
 
