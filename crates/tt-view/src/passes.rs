@@ -28,8 +28,8 @@ const HEADING: u16 = 2;
 /// So many passes can be needed to fill the list, wherever the chosen one stands in it.
 pub(crate) fn around(height: u16) -> Around {
     Around {
-        before: usize::from(height),
-        behind: usize::from(height),
+        before: u64::from(height),
+        behind: u64::from(height),
     }
 }
 

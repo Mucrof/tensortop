@@ -6,7 +6,7 @@ use tt_session::{Pass, PassNo, Session};
 
 use crate::file;
 use crate::live::{Look, Page, picture};
-use crate::moment::{Around, Choice, Moment};
+use crate::moment::{Around, Choice, Moment, Told, find};
 use crate::notes::Notes;
 use crate::passes;
 
@@ -56,6 +56,7 @@ pub struct Screen {
     choice: Choice,
     look: Look,
     notes: Notes,
+    told: Told,
 }
 
 impl Screen {
@@ -66,6 +67,7 @@ impl Screen {
             choice: Choice::default(),
             look: Look::default(),
             notes: Notes::default(),
+            told: Told::default(),
         }
     }
 
@@ -110,7 +112,7 @@ impl Screen {
     }
 
     /// The caller holds the session only while this runs, and writes the picture to the terminal
-    /// afterwards.
+    /// afterwards. It has to be the same session every time: what an old pass read is asked once.
     pub fn picture(&mut self, session: &Session, width: u16, height: u16) -> Buffer {
         let around = match self.look.page {
             Page::Passes => passes::around(height),
@@ -122,6 +124,7 @@ impl Screen {
             self.choice,
             around,
             self.notes.noted(),
+            &self.told,
         );
         picture(&moment, &mut self.look, self.colours, width, height)
     }
@@ -137,12 +140,12 @@ impl Screen {
         let Some((model, shown)) = model.zip(self.shown(session)) else {
             return;
         };
-        let mut passes = session.passes(model);
         let next = match step {
-            Step::Back => passes.rfind(|pass| pass.no < shown.no),
+            Step::Back => shown.no.0.checked_sub(1),
             Step::Forward if self.choice.pass.is_none() => None,
-            Step::Forward => passes.find(|pass| pass.no > shown.no),
+            Step::Forward => shown.no.0.checked_add(1),
         };
+        let next = next.and_then(|next| find(session, model, PassNo(next)));
         self.choice.pass = Some(next.unwrap_or(shown).no);
     }
 

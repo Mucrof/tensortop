@@ -13,13 +13,12 @@ use crate::map::Map;
 use crate::moment::Loaded;
 use crate::palette::{Place, of_word};
 use crate::paper::{FAINT, PLAIN, Paper};
-use crate::seen::{Seen, rows_are_hidden};
+use crate::seen::{pieces_of, rows_are_hidden};
 use crate::words::{bytes, percent, several};
 
 pub(crate) struct Beside<'a> {
     pub loaded: &'a Loaded<'a>,
     pub map: &'a Map<'a>,
-    pub seen: &'a Seen,
     /// The map shows the last passes together.
     pub window: bool,
 }
@@ -32,8 +31,12 @@ pub(crate) enum Letter {
 }
 
 impl Beside<'_> {
-    fn lines(&self) -> impl Iterator<Item = (&layout::Line, &Facts)> {
-        self.map.layout.lines.iter().zip(&self.seen.lines)
+    /// All lines, each with what is known about everything in it. Only some maps show that, and for
+    /// a model with many experts the question takes long.
+    fn lines(&self) -> impl Iterator<Item = (&layout::Line, Facts)> {
+        let ask = |line| (self.loaded.facts)(&pieces_of(self.loaded.model, line));
+        let lines = self.map.layout.lines.iter();
+        lines.map(move |line| (line, ask(line)))
     }
 
     /// Without colours, a letter says where most of the bytes of a row are: `c` for a copy, `g` for

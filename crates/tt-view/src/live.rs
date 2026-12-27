@@ -257,7 +257,6 @@ fn map_page(
     let beside = Beside {
         loaded,
         map: &map,
-        seen: &seen,
         window: look.window,
     };
     beside.tables(paper);

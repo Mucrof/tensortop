@@ -93,6 +93,32 @@ fn every_moment_of_a_recording_can_be_drawn() {
     }
 }
 
+/// A screen remembers what old passes read from the disk. Nobody may see that it does not ask the
+/// session again: neither above the map, nor in the list of the passes.
+#[test]
+fn a_screen_that_was_there_all_the_time_shows_the_same_as_a_new_one() {
+    for made in recordings() {
+        let (mut session, mut old) = (empty(), live());
+        let observations = observations(&made);
+        let every = observations.len().div_ceil(LOOKS);
+        for (no, observation) in observations.into_iter().enumerate() {
+            session.observe(observation).unwrap();
+            if no % every != 0 {
+                continue;
+            }
+            let mut new = live();
+            let both = [&mut old, &mut new].map(|screen| {
+                let head = drawn(screen, &session)[..4].to_vec();
+                screen.press(Key::Character('p'), &session);
+                let passes = drawn(screen, &session);
+                screen.press(Key::Escape, &session);
+                (head, passes)
+            });
+            assert_eq!(both[0], both[1], "{}, observation {no}", made.label);
+        }
+    }
+}
+
 /// An amount in the unit of the whole, for the sizes that the made-up passes have.
 fn amount(bytes: u64, whole: u64) -> String {
     assert!((10 << 10..1 << 20).contains(&bytes), "{bytes}");

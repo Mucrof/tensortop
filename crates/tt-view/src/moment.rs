@@ -1,12 +1,13 @@
 //! Everything that one picture says about a running model. A session gives it. A test makes it up,
 //! and so does whoever wants to try a new look without an engine.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use tt_model::{Model, Piece};
 use tt_session::{
-    After, Engine, EngineState, Facts, FromDisk, Matched, ModelNo, Pass, PassEnd, PassKind, PassNo,
-    Run, Session, Source, SourceState, Start, Use, Uses, WorkingSet,
+    After, Amount, CallNo, Engine, EngineState, Facts, FromDisk, Matched, ModelNo, Pass, PassEnd,
+    PassKind, PassNo, Run, Session, Source, SourceState, Start, Use, Uses, WorkingSet,
 };
 
 use crate::Origin;
@@ -93,14 +94,13 @@ impl Choice {
     /// The pass that is shown: the one that the user chose, as long as it is kept, or the oldest
     /// one after it. Otherwise the latest.
     pub(crate) fn pass(self, session: &Session, model: ModelNo) -> Option<&Pass> {
-        match self.pass {
-            Some(wanted) => {
-                let mut kept = session.passes(model);
-                kept.find(|pass| pass.no >= wanted)
-                    .or_else(|| session.passes(model).next_back())
-            }
-            None => latest(session, model),
-        }
+        let Some(wanted) = self.pass else {
+            return latest(session, model);
+        };
+        let kept = || session.passes(model);
+        find(session, model, wanted)
+            .or_else(|| kept().next().filter(|oldest| oldest.no > wanted))
+            .or_else(|| kept().next_back())
     }
 
     /// The model as it was after the pass that is shown.
@@ -114,6 +114,12 @@ impl Choice {
             _ => now,
         }
     }
+}
+
+/// A pass that is kept. There can be a hundred thousand of them, so nothing searches through them:
+/// their numbers have no gaps.
+pub(crate) fn find(session: &Session, model: ModelNo, no: PassNo) -> Option<&Pass> {
+    session.after(model, no)?.pass()
 }
 
 /// The latest pass of which all is known that somebody will know. Passes follow each other so
@@ -143,15 +149,15 @@ fn latest(session: &Session, model: ModelNo) -> Option<&Pass> {
 /// So many passes around the one that is shown are wanted.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Around {
-    pub before: usize,
-    pub behind: usize,
+    pub before: u64,
+    pub behind: u64,
 }
 
 impl Around {
     /// As many as the head can show from the disk.
     pub(crate) fn for_bars(width: u16) -> Around {
         Around {
-            before: usize::from(width),
+            before: u64::from(width),
             behind: 0,
         }
     }
@@ -164,10 +170,12 @@ impl<'a> Moment<'a> {
         choice: Choice,
         around: Around,
         noted: Noted,
+        told: &'a Told,
     ) -> Moment<'a> {
         let model = choice.model(session).and_then(|(no, place, of)| {
             let after = choice.after(session, no)?;
-            Some(Loaded::of(session, no, (place + 1, of), after, around))
+            let place = (place + 1, of);
+            Some(Loaded::of(session, no, place, after, around, told))
         });
         Moment {
             origin,
@@ -190,6 +198,7 @@ impl<'a> Loaded<'a> {
         place: (usize, usize),
         after: After<'a>,
         around: Around,
+        told: &'a Told,
     ) -> Loaded<'a> {
         let model = after.model();
         let all = everything(model);
@@ -203,6 +212,10 @@ impl<'a> Loaded<'a> {
         let mut kept = session.passes(no).map(|pass| pass.no);
         let oldest = kept.next();
         let newest = kept.next_back().or(oldest);
+        let around = pass.map_or(Vec::new(), |pass| passes(session, no, pass.no, around));
+        if let Some(first) = around.first() {
+            told.forget_before(first);
+        }
         Loaded {
             model,
             place,
@@ -214,12 +227,12 @@ impl<'a> Loaded<'a> {
             matched: after.matched(),
             facts: Box::new(move |pieces| after.facts(pieces)),
             uses: Box::new(move |pieces| window.uses(pieces)),
-            around: pass.map_or(Vec::new(), |pass| passes(session, no, pass.no, around)),
+            around,
             used: Box::new(move |pass| match session.after(no, pass) {
                 Some(after) => after.used(&everything(model)),
                 None => Use::No,
             }),
-            disk: Box::new(move |pass| session.after(no, pass)?.disk(&everything(model))),
+            disk: Box::new(move |pass| told.disk(session.after(no, pass)?)),
             afterwards: Box::new(move |pass| {
                 let after = session.after(no, pass)?;
                 after.read_afterwards(&everything(model))
@@ -236,12 +249,39 @@ impl<'a> Loaded<'a> {
 }
 
 fn passes(session: &Session, model: ModelNo, shown: PassNo, around: Around) -> Vec<&Pass> {
-    let before = session.passes(model).rev().filter(|pass| pass.no <= shown);
-    let behind = session.passes(model).filter(|pass| pass.no > shown);
-    let mut passes: Vec<&Pass> = before.take(around.before.saturating_add(1)).collect();
-    passes.reverse();
-    passes.extend(behind.take(around.behind));
-    passes
+    let first = shown.0.saturating_sub(around.before);
+    let last = shown.0.saturating_add(around.behind);
+    let numbers = (first..=last).map(PassNo);
+    numbers.filter_map(|no| find(session, model, no)).collect()
+}
+
+/// What passes read from the disk. A picture shows hundreds of them, and the session has to count for
+/// each. So an answer that cannot change any more is kept, also when the session has forgotten what
+/// it rests on.
+#[derive(Default, Debug)]
+pub(crate) struct Told(RefCell<BTreeMap<CallNo, FromDisk>>);
+
+impl Told {
+    fn disk(&self, after: After) -> Option<FromDisk> {
+        let pass = after.pass()?;
+        let told = self.0.borrow().get(&pass.call).copied();
+        if told.is_some() {
+            return told;
+        }
+        let disk = after.disk(&everything(after.model()))?;
+        let has_ended = matches!(pass.end, PassEnd::Took { .. });
+        // Another pass that ran at the same time can still tell what it used.
+        if has_ended && !disk.so_far && matches!(disk.used, Amount::Exactly(_)) {
+            self.0.borrow_mut().insert(pass.call, disk);
+        }
+        Some(disk)
+    }
+
+    /// Only the passes from this one on are shown now.
+    fn forget_before(&self, pass: &Pass) {
+        let mut told = self.0.borrow_mut();
+        *told = told.split_off(&pass.call);
+    }
 }
 
 /// All tensors of a model.
@@ -308,5 +348,36 @@ mod tests {
             let latest = latest(&session, ModelNo(1)).map(|pass| pass.no.0);
             assert_eq!(latest, shown, "after {line}");
         }
+    }
+
+    /// The first pass is broken off, and the last thing that it read is told after that. The second
+    /// one runs together with a pass of another scheduler, which has read the other expert.
+    #[test]
+    fn what_a_pass_has_read_is_remembered_when_it_cannot_change_any_more() {
+        let (mut session, told) = (Session::new(usize::MAX), Told::default());
+        for line in [
+            r#"{"tensortop":1,"version":"0.1.0","page":4096,"sources":{"tensors":"working","ram":"working","disk":"working"}}"#,
+            r#"{"model":1,"at":0,"name":"Tiny","architecture":"llama","experts_used":[1],"value_experts_used":[],"files":[["tiny.gguf",8192]],"tensors":[["blk.0.ffn_up_exps.weight",0,[1024,1,2],0,0,8192]]}"#,
+            r#"{"list":1,"model":1,"scheduler":1,"reads":[[0,"experts","file"]],"experts":[[0,1]],"matched":1}"#,
+            r#"{"list":2,"model":1,"scheduler":2,"reads":[[0,"experts","file"]],"experts":[[0,1]],"matched":1}"#,
+            r#"{"begin":1,"at":1000,"list":1,"tokens":1,"outputs":1}"#,
+            r#"{"disk":[1],"at":2000,"model":1,"read":[],"gone":[],"tables":[]}"#,
+            r#"{"begin":2,"at":3000,"list":1,"tokens":1,"outputs":1}"#,
+            r#"{"disk":[1],"at":2900,"model":1,"read":[[0,0,1,0]],"gone":[],"tables":[]}"#,
+            r#"{"disk":[2],"at":3900,"model":1,"read":[],"gone":[],"tables":[]}"#,
+            r#"{"begin":3,"at":4000,"list":2,"tokens":1,"outputs":1}"#,
+            r#"{"pass":2,"ns":2000,"experts":[[0]],"rows":[]}"#,
+            r#"{"disk":[2,3],"at":5000,"model":1,"read":[[0,1,1,0]],"gone":[],"tables":[]}"#,
+            r#"{"pass":3,"ns":2000,"experts":[[1]],"rows":[]}"#,
+        ] {
+            session.observe(from_line(line).unwrap().unwrap()).unwrap();
+            for no in [PassNo(1), PassNo(2)] {
+                if let Some(after) = session.after(ModelNo(1), no) {
+                    let expected = after.disk(&everything(after.model()));
+                    assert_eq!(told.disk(after), expected, "{no:?} after {line}");
+                }
+            }
+        }
+        assert_eq!(told.0.borrow().len(), 1);
     }
 }

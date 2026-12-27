@@ -16,8 +16,6 @@ use crate::signs::{Mark, Sign, bar, light_of, mark, place_of};
 pub(crate) struct Seen {
     /// By line and by cell. None for the rows of a table of which nobody can know which were read.
     cells: Vec<Vec<Option<Shown>>>,
-    /// About everything in a line together, by line.
-    pub lines: Vec<Facts>,
     /// Why it is not known of some cells whether they were used, each reason once.
     pub unknown_use: Vec<Reason>,
 }
@@ -36,11 +34,10 @@ impl Seen {
     pub(crate) fn of(loaded: &Loaded, layout: &Layout, window: bool) -> Seen {
         let mut seen = Seen {
             cells: Vec::new(),
-            lines: Vec::new(),
             unknown_use: Vec::new(),
         };
         for line in &layout.lines {
-            let hidden = line.table.filter(|no| rows_are_hidden(loaded.model, *no));
+            let hidden = hidden_table(loaded.model, line);
             let mut cells = Vec::new();
             for cell in &line.cells {
                 let shown = (cell.part != Part::Rows || hidden.is_none())
@@ -48,7 +45,6 @@ impl Seen {
                 cells.push(shown);
             }
             seen.cells.push(cells);
-            seen.lines.push((loaded.facts)(&pieces_of(line, hidden)));
         }
         seen
     }
@@ -153,9 +149,15 @@ pub(crate) fn rows_are_hidden(model: &Model, table: TensorNo) -> bool {
     matches!(reading, Some(Reading::ByRow { .. }))
 }
 
+/// The table at the end of a line, when nobody knows which of its rows were read.
+fn hidden_table(model: &Model, line: &Line) -> Option<TensorNo> {
+    line.table.filter(|no| rows_are_hidden(model, *no))
+}
+
 /// Everything in a line. A table whose rows are hidden is asked for as a whole, because only then
 /// is there an answer.
-fn pieces_of(line: &Line, hidden: Option<TensorNo>) -> Vec<Piece> {
+pub(crate) fn pieces_of(model: &Model, line: &Line) -> Vec<Piece> {
+    let hidden = hidden_table(model, line);
     let cells = line.cells.iter();
     let cells = cells.filter(|cell| cell.part != Part::Rows || hidden.is_none());
     let pieces = cells.flat_map(|cell| cell.pieces.iter().copied());
