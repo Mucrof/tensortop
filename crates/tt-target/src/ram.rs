@@ -203,11 +203,17 @@ impl Ram {
         compared.differed
     }
 
-    /// Comes once a second. `missed` is the number of events that nobody has noted, since the start.
-    /// Gives how many of them are new.
-    pub fn second(&mut self, missed: u64, swap_bytes: u64, now_ns: u64) -> u64 {
+    /// Takes the number of events that nobody has noted since the start, and gives how many of them
+    /// are new.
+    pub fn lost(&mut self, missed: u64) -> u64 {
         let lost = missed.saturating_sub(self.missed);
         self.missed += lost;
+        lost
+    }
+
+    /// Comes once a second, with the same number. Gives the same.
+    pub fn second(&mut self, missed: u64, swap_bytes: u64, now_ns: u64) -> u64 {
+        let lost = self.lost(missed);
         let is_old = |known| now_ns.saturating_sub(known) >= CHECK_NS;
         if lost > 0 {
             self.ask_all(true, now_ns);

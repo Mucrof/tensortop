@@ -134,6 +134,12 @@ impl<T: FnMut(Observation)> Story<T> {
         self.lost_pages(lost, now_ns);
     }
 
+    /// The same number, when everything ends. Nobody asks again what is in RAM.
+    pub fn missed(&mut self, missed: u64, now_ns: u64) {
+        let lost = self.ram.as_mut().map_or(0, |ram| ram.lost(missed));
+        self.lost_pages(lost, now_ns);
+    }
+
     fn lost_pages(&mut self, count: u64, now_ns: u64) {
         if count > 0 && self.sees_disk {
             let (source, at) = (Source::Disk, self.time(now_ns));

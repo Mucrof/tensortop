@@ -287,6 +287,9 @@ impl Engine {
             for message in messages.try_iter() {
                 story.take(message, now_ns());
             }
+            if let Some(Ok(missed)) = pages.as_ref().map(Pages::missed) {
+                story.missed(missed, now_ns());
+            }
             // The last records can be among those that were lost.
             let told = read??;
             let count = programs.counts().lost.saturating_sub(u64::from(told));
