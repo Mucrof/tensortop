@@ -341,7 +341,7 @@ impl<T: FnMut(Observation)> Story<T> {
             }
         };
         let Some(told) = told else {
-            self.passes.insert(call, None);
+            self.keep(call, None);
             self.tell(Observation::Lost {
                 source: Source::Tensors,
                 count: 1,
@@ -350,7 +350,7 @@ impl<T: FnMut(Observation)> Story<T> {
             return;
         };
         let model = self.schedulers.get(&scheduler).map(|known| known.model);
-        self.passes.insert(call, model);
+        self.keep(call, model);
         let outputs = list.outputs.unwrap_or(tokens).min(tokens);
         let (call_no, list_no) = (CallNo(call), told.list);
         self.tell(Observation::PassBegan(PassBegan {
@@ -366,6 +366,14 @@ impl<T: FnMut(Observation)> Story<T> {
             scheduler,
         };
         self.running.insert(call, running);
+    }
+
+    /// Remembers which model a pass computes, for the periods that name it. Where the kernel does not
+    /// say what is read there are none, and nothing would ever be forgotten.
+    fn keep(&mut self, call: u64, model: Option<ModelNo>) {
+        if self.sees_disk {
+            self.passes.insert(call, model);
+        }
     }
 
     /// The text of the words that went into a pass, by their numbers.
@@ -1224,6 +1232,19 @@ mod tests {
             [file(table), file(query)].map(|home| home.in_ram_bytes),
             [4096; 2]
         );
+    }
+
+    #[test]
+    fn a_pass_that_no_period_will_name_is_not_remembered() {
+        let loaded = Loaded::new("dense", "forget");
+        let files = Files::new(Process::own(), &loaded.made.files).unwrap();
+        let of = (files, Vec::new());
+        let mut story = Story::new(Process::own(), of, None, 1000, |_| {});
+        story.take(news(vec![loaded.weight("blk.0.attn_q.weight")]), 1000);
+        for call in 1..10 {
+            story.take(began(call, 1, &whole(&[0])), 1000);
+        }
+        assert!(story.passes.is_empty());
     }
 
     #[test]
