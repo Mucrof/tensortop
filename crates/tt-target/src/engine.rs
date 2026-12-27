@@ -22,17 +22,11 @@ use crate::{
 pub const COMPUTE: &str = "ggml_backend_sched_graph_compute_async";
 /// Resets a scheduler, before a new list is written.
 const RESET: &str = "ggml_backend_sched_reset";
-/// Looks up rows of a table, and the weights of the experts that a token uses. It lies in the
-/// library for the processor.
-/// ENGINE(llama.cpp b13710): ggml/src/ggml-cpu/ops.h
-pub const LOOK_UP: &str = "ggml_compute_forward_get_rows";
 
 /// Where the probes go that are there from the start.
 pub struct Places {
     pub compute: Place,
     pub reset: Place,
-    /// None when the engine does not have the function.
-    pub look_up: Option<Place>,
 }
 
 /// Whether we lack the right to read this memory. An ordinary user sees what their own processes have
@@ -67,7 +61,7 @@ fn failed(what: &str) -> impl Fn(io::Error) -> Error {
     }
 }
 
-fn function(process: Process, image: &Image, name: &str) -> Option<Address> {
+pub fn function(process: Process, image: &Image, name: &str) -> Option<Address> {
     image.function(process, name).ok().flatten()
 }
 
@@ -77,6 +71,17 @@ fn engines(process: Process, images: &[Image]) -> Vec<(&Image, Address, Address)
     let function = |image, name| function(process, image, name);
     let engine = |image| Some((image, function(image, COMPUTE)?, function(image, RESET)?));
     images.iter().filter_map(engine).collect()
+}
+
+/// The program and its libraries, with the names of the functions of an engine. Beside them stands why
+/// something was left out.
+pub fn images_of(process: Process, maps: &Mappings) -> (Vec<Image>, Option<String>) {
+    let (mut images, left_out) = images(process, maps);
+    if engines(process, &images).is_empty() {
+        // One that cannot be read has no engine that we could follow.
+        let _ = look_into_program(process, &mut images, "ggml_");
+    }
+    (images, left_out)
 }
 
 impl Engine {
@@ -100,11 +105,7 @@ impl Engine {
         if is_closed(process) {
             return Err(Error::NeedsRoot);
         }
-        let (mut images, left_out) = images(process, &maps);
-        if engines(process, &images).is_empty() {
-            // One that cannot be read has no engine that we could follow.
-            let _ = look_into_program(process, &mut images, "ggml_");
-        }
+        let (images, left_out) = images_of(process, &maps);
         let (library, compute, reset) = match engines(process, &images).as_slice() {
             [] => return Err(left_out.map_or(Error::NoEngine, Error::System)),
             [one] => *one,
@@ -117,19 +118,10 @@ impl Engine {
             let link = format!("map_files/{:x}-{:x}", mapping.start.0, mapping.end.0);
             fs::metadata(process.file(&link)).map_err(failed("the link to its library"))?;
         }
-        let look_ups: Vec<Address> = images
-            .iter()
-            .filter_map(|i| function(process, i, LOOK_UP))
-            .collect();
         let place = |at| place::of_function(process, &maps, at).map_err(Error::NoPlace);
-        let look_up = match look_ups.as_slice() {
-            [one] => Some(place(*one)?),
-            _ => None,
-        };
         let places = Places {
             compute: place(compute)?,
             reset: place(reset)?,
-            look_up,
         };
         let files = Engine::files(process, &maps, models)?;
         let library = library.path.clone();

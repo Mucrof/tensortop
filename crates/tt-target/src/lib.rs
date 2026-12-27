@@ -21,6 +21,7 @@ mod memory;
 mod place;
 mod presence;
 mod ram;
+mod rows;
 mod story;
 mod system;
 

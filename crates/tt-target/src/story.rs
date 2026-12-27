@@ -245,6 +245,11 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         }
     }
 
+    /// What was in the memory of the engine at the last look.
+    pub fn maps(&self) -> &Mappings {
+        &self.maps
+    }
+
     /// Tells what has become of each model by the last look.
     fn tell_presence(&mut self, at_ns: u64) {
         let own_bytes = own_bytes(self.process, &self.maps);

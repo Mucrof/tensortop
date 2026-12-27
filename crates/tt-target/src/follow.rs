@@ -31,13 +31,14 @@ use crate::{
     ask::{Answer, Asker},
     calls::{self, Calls, Message},
     counters::{Elsewhere, alive},
-    engine::{Engine, LOOK_UP},
+    engine::Engine,
     files::OnDisk,
     ggml::tensor,
     list::{List, Lists, News},
     memory::{Address, Process},
     place::{self, Place},
     ram::Ram,
+    rows::{Rows, Unseen},
     story::{Story, state_of_disk},
     system::{self, Bell, now_ns, wait},
 };
@@ -138,26 +139,14 @@ impl Engine {
         tell: impl FnMut(Observation),
     ) -> Result<(), Error> {
         let mut start = self.start()?;
-        let (experts, unseen) = match &self.places.look_up {
-            _ if !self.experts => (SourceState::Off, Some(Reason::NotAsked)),
-            Some(_) => (SourceState::Working, None),
-            None => {
-                let why = Reason::EngineLacks(LOOK_UP.to_owned());
-                (SourceState::Missing(why.clone()), Some(why))
-            }
-        };
-        let text = match &unseen {
-            _ if !self.files.reads_words => SourceState::Off,
+        let (experts, text) = (self.experts, self.files.reads_words);
+        let unseen = Unseen::because((!experts).then_some(Reason::NotAsked));
+        // One probe sees both.
+        let rows_state = |is_wanted: bool| match unseen.why() {
+            _ if !is_wanted => SourceState::Off,
             None => SourceState::Working,
-            // One probe sees both.
-            Some(why) => SourceState::Missing(why.clone()),
+            Some(why) => SourceState::Missing(why),
         };
-        let look_up = self
-            .places
-            .look_up
-            .as_ref()
-            .filter(|_| unseen.is_none())
-            .cloned();
         let Engine {
             process,
             end,
@@ -181,13 +170,6 @@ impl Engine {
             Ok(_) => (SourceState::Working, state_of_disk(&files.found)),
         };
         let pages = pages.ok();
-        start.sources = vec![
-            (Source::Tensors, SourceState::Working),
-            (Source::Experts, experts),
-            (Source::Ram, ram),
-            (Source::Disk, disk),
-            (Source::Text, text),
-        ];
 
         let bell =
             || Bell::new().map_err(|why| Error::System(format!("a counter for events: {why}")));
@@ -244,6 +226,7 @@ impl Engine {
             });
             let reader = scope.spawn({
                 let (news, bells, pages) = (&news, [&done, &answered], pages.as_ref());
+                let unseen = &unseen;
                 let elsewhere = Elsewhere::new(process, page_bytes);
                 move || {
                     let _at_the_end = RingAtEnd(news);
@@ -264,10 +247,24 @@ impl Engine {
             // The resets come first: from the first call on, none may be missed. Then the experts, so
             // that no call begins whose experts nobody sees.
             let on_reset = attach(Program::Reset, &places.reset)?;
-            let on_look_up = look_up
-                .map(|p| attach(Program::RowLookUp, &p))
-                .transpose()?;
+            // Without this one the passes are seen all the same.
+            let attach_rows = |place: &Place| {
+                let probe =
+                    programs.attach(Program::RowLookUp, process.0, &place.file, place.offset);
+                probe.map_err(|why| why_not(&why))
+            };
+            let mut rows = experts.then(|| Rows::new(process, &unseen));
+            if let Some(rows) = &mut rows {
+                rows.follow(&process.mappings().unwrap_or_default(), attach_rows);
+            }
             let on_compute = attach(Program::Compute, &places.compute)?;
+            start.sources = vec![
+                (Source::Tensors, SourceState::Working),
+                (Source::Experts, rows_state(experts)),
+                (Source::Ram, ram),
+                (Source::Disk, disk),
+                (Source::Text, rows_state(text)),
+            ];
             // The probe on the address that the first call returns to has to be there before that
             // call ends. Without the priority its end can be missed, and nothing else.
             let _ = system::go_first(true);
@@ -309,6 +306,15 @@ impl Engine {
                 if Instant::now() >= next_look {
                     let pause = story.look(now_ns);
                     next_look = Instant::now() + pause;
+                    let rows = rows.as_mut();
+                    if rows.is_some_and(|rows| rows.follow(story.maps(), attach_rows)) {
+                        let at = story.time(now_ns());
+                        let sources = [(Source::Experts, experts), (Source::Text, text)];
+                        for (source, _) in sources.into_iter().filter(|(_, wanted)| *wanted) {
+                            let state = rows_state(true);
+                            story.tell(Observation::SourceChanged { source, state, at });
+                        }
+                    }
                 }
                 if Instant::now() >= next {
                     next += SECOND;
@@ -325,7 +331,8 @@ impl Engine {
                 }
             };
 
-            let starts = iter::once(on_compute).chain(on_look_up);
+            let on_rows = rows.and_then(Rows::into_probe);
+            let starts = iter::once(on_compute).chain(on_rows);
             let others = iter::once(on_reset).chain(returns);
             if ended {
                 // Nothing happens any more, so all of them can go at the same time.
@@ -443,7 +450,7 @@ fn read<L: calls::Lists>(
     events: &Events,
     pages: Option<&Pages>,
     [done, answered]: [&Bell; 2],
-    calls: Calls<L, impl FnMut(Message)>,
+    calls: Calls<'_, L, impl FnMut(Message)>,
     mut elsewhere: Elsewhere,
 ) -> Result<u32, Error> {
     // Without the priority some lists come too late, and they are counted.

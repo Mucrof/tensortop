@@ -2,7 +2,7 @@ use std::{
     fs::{self, File},
     io::{Error, Read, Result, Write},
     net::{TcpListener, TcpStream},
-    os::unix::fs::FileExt,
+    os::unix::{fs::FileExt, process::CommandExt},
     path::Path,
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -31,6 +31,12 @@ impl Server {
     pub fn start_unnamed(model: &Path, options: &[&str]) -> Result<Server> {
         // ENGINE(llama.cpp b13710): common/arg.cpp LLAMA_ARG_MODEL
         Server::run(|server| server.env("LLAMA_ARG_MODEL", model).args(options))
+    }
+
+    /// One whose process has this name, which has to begin with the usual one. So nobody else has a
+    /// process that is called like this. Without the option `-m` it has no model.
+    pub fn start_called(name: &str, options: &[&str]) -> Result<Server> {
+        Server::run(|server| server.arg0(name).args(options))
     }
 
     fn run(with: impl FnOnce(&mut Command) -> &mut Command) -> Result<Server> {

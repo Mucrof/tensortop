@@ -29,6 +29,7 @@ use crate::{
     ask::Answer,
     list::{List, News, Product},
     memory::Address,
+    rows::Unseen,
 };
 
 /// The programs in the kernel follow so many tokens of one pass.
@@ -114,15 +115,14 @@ struct Running {
     words: Words,
 }
 
-pub struct Calls<L, T> {
+pub struct Calls<'a, L, T> {
     lists: L,
     tell: T,
     /// The running call of each thread.
     running: HashMap<u32, Running>,
     /// What each scheduler computes until it is reset: the address of the list, and the list.
     current: HashMap<Address, (Address, Arc<List>)>,
-    /// Why nobody sees which experts are used, when nobody does.
-    unseen: Option<Reason>,
+    unseen: &'a Unseen,
     /// Where calls return to, and whether an end was ever seen there.
     returns: HashMap<u64, bool>,
     /// How many records were lost before the last one that came.
@@ -136,8 +136,8 @@ pub struct Calls<L, T> {
     unseen_in: Option<RangeInclusive<u64>>,
 }
 
-impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
-    pub fn new(lists: L, unseen: Option<Reason>, tell: T) -> Calls<L, T> {
+impl<'a, L: Lists, T: FnMut(Message)> Calls<'a, L, T> {
+    pub fn new(lists: L, unseen: &'a Unseen, tell: T) -> Calls<'a, L, T> {
         let (running, current) = (HashMap::new(), HashMap::new());
         Calls {
             lists,
@@ -388,7 +388,8 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
             && status == 0
         {
             let products = run.list.products.iter().zip(&run.seen);
-            let chosen = |(product, seen): (&Product, &Seen)| match &self.unseen {
+            let unseen = self.unseen.why();
+            let chosen = |(product, seen): (&Product, &Seen)| match &unseen {
                 Some(why) => ChosenExperts {
                     seen: Vec::new(),
                     missing: Some(why.clone()),
@@ -616,7 +617,8 @@ mod tests {
     /// What is told when these events arrive, without the address that calls return to.
     fn told(lists: Vec<Option<List>>, events: &[Event<'_>]) -> Vec<String> {
         let mut told = Vec::new();
-        let mut calls = Calls::new(Answers(lists), None, |message| match message {
+        let unseen = Unseen::default();
+        let mut calls = Calls::new(Answers(lists), &unseen, |message| match message {
             Message::ReturnsTo(at) => assert_eq!(at, Address(BACK)),
             Message::News { .. } => {}
             Message::Began { call, list, .. } => {
@@ -829,7 +831,8 @@ mod tests {
     /// one period is over, from 0 on.
     fn periods(lists: Vec<Option<List>>, groups: &[Vec<Event<'static>>]) -> Vec<(Vec<u64>, bool)> {
         let told = std::cell::RefCell::new(Vec::new());
-        let mut calls = Calls::new(Answers(lists), None, |message| {
+        let unseen = Unseen::default();
+        let mut calls = Calls::new(Answers(lists), &unseen, |message| {
             if let Message::Period { calls, others, .. } = message {
                 told.borrow_mut().push((calls, others));
             }
