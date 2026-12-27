@@ -92,9 +92,17 @@ pub(crate) fn page(
     (as_window.window, as_window.halves) = (true, false);
     let passes = loaded.window.passes;
     let words = width.saturating_sub(1);
-    let legend = bars
-        .as_ref()
-        .map(|bars| legend::lines(bars, &as_window, passes, &[], colours, words));
+    let legend = bars.as_ref().map(|bars| {
+        legend::lines(
+            bars,
+            &as_window,
+            passes,
+            &[],
+            colours,
+            words,
+            moment.printed,
+        )
+    });
     let mut sentences = sentences(moment, None);
     sentences.extend(layout.columns.several_in_a_cell().filter(|_| has_experts));
     let below = Below {

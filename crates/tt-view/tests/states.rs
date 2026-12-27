@@ -148,6 +148,15 @@ fn a_printed_picture_names_no_key_and_tells_no_later_state() {
     assert_eq!(told(&scene).0, "REPLAY");
     assert!(!drawn(&scene).join("\n").contains("The engine"));
 
+    // Nor can anybody look up what the signs mean.
+    let mut scene = scenes::low_memory();
+    for printed in [false, true] {
+        scene.printed = printed;
+        let text = shown(&scene, &mut Look::default(), 80, 60).join("\n");
+        let in_full = text.contains("● used, at least partly from the disk");
+        assert_eq!(in_full, printed, "{text}");
+    }
+
     // On a screen a short text has rows left in which it can grow.
     let mut scene = Scene::new(models::olmoe(), 1 << 30).run(3, ONE_TOKEN);
     scene.sources.insert(Source::Text, SourceState::Working);
@@ -166,6 +175,17 @@ fn a_printed_picture_names_no_key_and_tells_no_later_state() {
     let words: Vec<&str> = text.split_whitespace().collect();
     let sentence = "Which experts ran is not known: the engine's structures are not the known ones";
     assert!(words.join(" ").contains(sentence), "{text}");
+}
+
+/// The map does not grow with the window, and the words below it need not stop where it does.
+#[test]
+fn a_wide_window_has_room_for_all_words_about_the_signs() {
+    let rows = shown(&scenes::low_memory(), &mut Look::default(), 110, 24);
+    let map = rows.iter().find(|row| row.starts_with("   0 ")).unwrap();
+    assert!(map.chars().count() < 80, "{map}");
+    let words = " █ used  ● used, from disk  ○ read, not used  ▒ used lately  · in RAM  \
+                 - partly in RAM  blank: not in RAM";
+    assert!(rows.iter().any(|row| row == words), "{rows:#?}");
 }
 
 /// The first passes after attaching can end before anybody looks for it, and nothing is wrong with

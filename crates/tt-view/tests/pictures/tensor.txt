@@ -14,7 +14,7 @@
  48 |·····|     |·····|·····|·····|     |·····|·····|·····|·····|·····|·····|
  60 |·-   |     |·····|     |
 
- · in RAM  - partly  blank: not in RAM
+ · in RAM  - partly in RAM  blank: not in RAM
  █ in RAM, from the file  █ not in RAM
  A line stands between two experts, a cell for 57 or 58 pages of 4 KiB.
 
@@ -36,7 +36,7 @@
  aa accccca     acccccacccccaccccca     acccccacccccacccccacccccacccccaccccca
  aa acd   a     accccca     a
 
- . aa aaa  . aaaaaa  aaaaaa aaa aa aaa
+ . aa aaa  . aaaaaa aa aaa  aaaaaa aaa aa aaa
  c aa aaaa aaaa aaa aaaa  d aaa aa aaa
  . .... ...... ....... ... ........ . .... ... .. .. .. ..... .. . ....
 

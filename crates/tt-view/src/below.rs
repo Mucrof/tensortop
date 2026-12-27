@@ -109,8 +109,9 @@ impl Below {
             .chain(iter::repeat_n(Line::default(), below_the_text))
             .chain(legend.into_iter().cloned())
             .chain(sentences.into_iter().map(Line::from));
+        // The sentences are broken at this width, and the legend can be wider than the map.
         for (row, line) in rows.zip(lines) {
-            paper.line(1, row, &line, width.saturating_sub(1));
+            paper.line(1, row, &line, paper.width().saturating_sub(1));
         }
     }
 

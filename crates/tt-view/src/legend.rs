@@ -28,11 +28,13 @@ pub(crate) fn lines(
     letters: &[Letter],
     colours: Colours,
     width: u16,
+    printed: bool,
 ) -> Vec<Line<'static>> {
     let first = match (look.halves, look.window) {
-        (true, window) => brightness(seen, window, colours),
-        (false, true) => bars(passes, seen.uses_unknown(), width),
-        (false, false) => signs(&look.shown, width),
+        (true, window) => vec![brightness(seen, window, colours)],
+        (false, true) => vec![bars(passes, seen.uses_unknown(), width)],
+        (false, false) if printed => in_full(&look.shown),
+        (false, false) => vec![signs(&look.shown, width)],
     };
     let second = match colours {
         Colours::None => places_by_letter(letters, width),
@@ -40,7 +42,7 @@ pub(crate) fn lines(
             places(&seen.places(), look.window, colours, width)
         }
     };
-    let lines = [first, second].into_iter();
+    let lines = first.into_iter().chain([second]);
     lines.filter(|line| line.width() > 0).collect()
 }
 
@@ -85,6 +87,33 @@ fn signs(shown: &BTreeSet<Sign>, width: u16) -> Line<'static> {
         };
         listed.retain(|sign| sign != next);
     }
+}
+
+/// Everything about every sign, for a picture on paper: there nobody can look it up. What says
+/// something about the use stands at the left, and what only says where the bytes are at the right.
+///
+/// ```text
+/// █ used in this pass                       · not used lately, in RAM
+/// ▒ used one to three passes ago              blank: not used lately, not in RAM
+/// ```
+fn in_full(shown: &BTreeSet<Sign>) -> Vec<Line<'static>> {
+    /// Where the right half begins, as on the page with the help.
+    const RIGHT: usize = 42;
+    let shown = SIGNS.iter().filter(|entry| shown.contains(&entry.sign));
+    let (left, right): (Vec<_>, Vec<_>) = shown.partition(|entry| entry.is_about_the_use());
+    let rows = 0..left.len().max(right.len());
+    let lines = rows.map(|row| {
+        let mut line = Line::default();
+        for (column, half) in [(0, &left), (RIGHT, &right)] {
+            if let Some(entry) = half.get(row) {
+                line.push_span(" ".repeat(column.saturating_sub(line.width())));
+                line.push_span(Span::styled(format!("{} ", entry.character), PLAIN));
+                line.push_span(Span::styled(entry.meaning, FAINT));
+            }
+        }
+        line
+    });
+    lines.collect()
 }
 
 fn of_sign(sign: Sign) -> Entry {
@@ -228,15 +257,18 @@ mod tests {
     /// Of the smallest window, without its edges.
     const WIDTH: u16 = 79;
 
+    /// Every choice of signs that a map can show.
+    fn choices() -> impl Iterator<Item = BTreeSet<Sign>> {
+        (1_u32..1 << SIGNS.len()).map(|chosen| {
+            let shown = SIGNS.iter().zip(0..);
+            let shown = shown.filter(|(_, bit)| chosen >> bit & 1 == 1);
+            shown.map(|(entry, _)| entry.sign).collect()
+        })
+    }
+
     #[test]
     fn whatever_the_map_shows_the_legend_fits_and_names_the_signs_that_matter() {
-        let all: Vec<Sign> = SIGNS.iter().map(|entry| entry.sign).collect();
-        for chosen in 1_u32..1 << all.len() {
-            let shown = all
-                .iter()
-                .zip(0..)
-                .filter(|(_, bit)| chosen >> bit & 1 == 1);
-            let shown: BTreeSet<Sign> = shown.map(|(sign, _)| *sign).collect();
+        for shown in choices() {
             let line = signs(&shown, WIDTH);
             assert!(line.width() <= usize::from(WIDTH), "{line}");
             let text = line.to_string();
@@ -248,6 +280,24 @@ mod tests {
                     "{sign:?} is not in {text}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn on_paper_every_sign_is_explained_in_a_column_of_its_own() {
+        for shown in choices() {
+            let lines = in_full(&shown);
+            let text: Vec<String> = lines.iter().map(ToString::to_string).collect();
+            for entry in SIGNS.iter().filter(|entry| shown.contains(&entry.sign)) {
+                let words = format!("{} {}", entry.character, entry.meaning);
+                let begins = text.iter().find_map(|line| {
+                    let before = line.find(&words)?;
+                    Some(Span::raw(&line[..before]).width())
+                });
+                let column = if entry.is_about_the_use() { 0 } else { 42 };
+                assert_eq!(begins, Some(column), "{words} in {text:#?}");
+            }
+            assert!(lines.iter().all(|line| line.width() <= usize::from(WIDTH)));
         }
     }
 
@@ -264,6 +314,10 @@ mod tests {
         assert_eq!(
             signs(&shown.into(), WIDTH).to_string(),
             "█ used  ● used, from disk  ▒ used lately  · in RAM  - partly  blank: not in RAM"
+        );
+        assert_eq!(
+            signs(&shown.into(), 100).to_string(),
+            "█ used  ● used, from disk  ▒ used lately  · in RAM  - partly in RAM  blank: not in RAM"
         );
         let more = [Sign::ReadAhead].into_iter().chain(shown).collect();
         assert_eq!(

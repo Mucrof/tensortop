@@ -32,8 +32,15 @@ pub(crate) struct Entry {
     pub light: Option<Light>,
     /// For the legend, and in fewer letters when there are many signs.
     pub words: [&'static str; 2],
-    /// For the help.
+    /// For the help, and for a legend on paper, where nobody can press a key for the help.
     pub meaning: &'static str,
+}
+
+impl Entry {
+    /// The other signs only say how much is in RAM.
+    pub(crate) fn is_about_the_use(&self) -> bool {
+        self.rank.is_some()
+    }
 }
 
 /// All signs, in the order of the legend: first those that say something about the use, then those
@@ -53,7 +60,7 @@ pub(crate) const SIGNS: [Entry; 10] = [
         rank: Some(1),
         light: Some(Light::Bright),
         words: ["used, from disk", "from disk"],
-        meaning: "used, and read from the disk for it",
+        meaning: "used, at least partly from the disk",
     },
     Entry {
         sign: Sign::ReadAhead,
@@ -85,7 +92,7 @@ pub(crate) const SIGNS: [Entry; 10] = [
         rank: Some(5),
         light: Some(Light::Normal),
         words: ["used lately, dropped", "dropped"],
-        meaning: "the same, but no longer in RAM",
+        meaning: "used lately, but no longer in RAM",
     },
     Entry {
         sign: Sign::InRam,
@@ -100,7 +107,7 @@ pub(crate) const SIGNS: [Entry; 10] = [
         character: '-',
         rank: None,
         light: Some(Light::Dim),
-        words: ["partly", "partly"],
+        words: ["partly in RAM", "partly"],
         meaning: "not used lately, partly in RAM",
     },
     Entry {
