@@ -17,6 +17,7 @@ use tt_session::{
 };
 
 use crate::{
+    Rest,
     calls::Message,
     counters::own_bytes,
     files::{Files, OnDisk},
@@ -141,6 +142,8 @@ pub struct Story<'a, T> {
     passes: BTreeMap<u64, Option<ModelNo>>,
     /// When the last period ended.
     watched: Time,
+    /// When the last pass began or ended, as far as that was seen.
+    worked_ns: u64,
 }
 
 /// Whether the kernel says what it reads of these models. Of one that lies in memory nothing is ever
@@ -181,6 +184,7 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
             sees_disk: false,
             passes: BTreeMap::new(),
             watched: Time(0),
+            worked_ns: began_ns,
         }
     }
 
@@ -229,11 +233,7 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
             self.tell_presence(now_ns);
             self.tell_ram(now_ns);
         }
-        let is_any = |presence| {
-            let mut models = self.models.values();
-            models.any(|of| of.stay.presence() == presence)
-        };
-        let pause = match is_any(Presence::Loading) || !is_any(Presence::Loaded) {
+        let pause = match self.has_one(Presence::Loading) || !self.has_one(Presence::Loaded) {
             true => SOON,
             false => SECOND,
         };
@@ -248,6 +248,24 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
     /// What was in the memory of the engine at the last look.
     pub fn maps(&self) -> &Mappings {
         &self.maps
+    }
+
+    fn has_one(&self, presence: Presence) -> bool {
+        let mut models = self.models.values();
+        models.any(|of| of.stay.presence() == presence)
+    }
+
+    /// Why the engine does nothing now. None while it works or loads a model.
+    pub fn rest(&self, now_ns: u64) -> Option<Rest> {
+        if self.has_one(Presence::Loading) {
+            return None;
+        }
+        // One that computes a model whose file nobody has found has a model.
+        if !self.lacks_file && !self.has_one(Presence::Loaded) {
+            return Some(Rest::NoModel);
+        }
+        let idle_ns = now_ns.saturating_sub(self.worked_ns);
+        (idle_ns > nanoseconds(SECOND)).then_some(Rest::Idle)
     }
 
     /// Tells what has become of each model by the last look.
@@ -354,6 +372,9 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
 
     /// Takes what the other thread says. `now_ns` is the time of it.
     pub fn take(&mut self, message: Message, now_ns: u64) {
+        if matches!(message, Message::Began { .. } | Message::Ended { .. }) {
+            self.worked_ns = now_ns;
+        }
         match message {
             // Whoever sets the probes sees to this one.
             Message::ReturnsTo(_) => {}
@@ -1111,9 +1132,13 @@ mod tests {
         let weight = loaded.weight("blk.0.attn_q.weight");
         let mut told = Vec::new();
         let mut story = Story::new(shell.process(), files, 1000, |o| told.push(o));
+        assert_eq!(story.rest(1000), Some(Rest::NoModel));
         for message in [news(vec![weight]), began(1, 1, &whole(&[0]))] {
             story.take(message, 1000);
         }
+        // It computes one, and then nobody asks it any more.
+        assert_eq!(story.rest(1000), None);
+        assert_eq!(story.rest(2_000_000_000), Some(Rest::Idle));
         drop(story);
         let [(Source::Tensors, SourceState::Missing(Reason::BadFile(why)))] = &changes(&told)[..]
         else {

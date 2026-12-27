@@ -10,6 +10,7 @@ use tt_session::Start;
 
 use crate::{
     Error, about,
+    counters::own_bytes,
     files::Files,
     ggml::{self, Layout},
     image::{Image, images, look_into_program},
@@ -165,6 +166,20 @@ impl Engine {
             .found
             .iter()
             .map(|f| (f.path.as_path(), f.model.size_bytes()))
+    }
+
+    /// Whether one of its model files is open. That is so while it loads one.
+    pub(crate) fn loads_a_model(&self) -> bool {
+        let mut found = self.files.found.iter();
+        found.any(|of| of.is_among(&self.files.open))
+    }
+
+    /// Whether it has a model in its memory, as far as that is seen from outside.
+    pub(crate) fn has_a_model(&self) -> bool {
+        let maps = self.process.mappings().unwrap_or_default();
+        let own_bytes = own_bytes(self.process, &maps);
+        let mut found = self.files.found.iter();
+        found.any(|of| of.is_mapped(&maps) || own_bytes >= of.least_copied_bytes())
     }
 
     /// What is known before anything is observed, without the sources.

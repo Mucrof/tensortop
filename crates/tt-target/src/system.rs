@@ -16,15 +16,31 @@ use std::{
 
 use crate::memory::Address;
 
-/// `CLOCK_MONOTONIC`, which is also the clock of the programs in the kernel.
-pub fn now_ns() -> u64 {
+fn clock_ns(clock: libc::clockid_t) -> u64 {
     let mut time = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     // SAFETY: `time` is a valid place for the answer.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut time) };
+    unsafe { libc::clock_gettime(clock, &raw mut time) };
     time.tv_sec.unsigned_abs() * 1_000_000_000 + time.tv_nsec.unsigned_abs()
+}
+
+/// `CLOCK_MONOTONIC`, which is also the clock of the programs in the kernel.
+pub fn now_ns() -> u64 {
+    clock_ns(libc::CLOCK_MONOTONIC)
+}
+
+/// `CLOCK_BOOTTIME`, in which the kernel says when a process was started.
+pub fn boot_ns() -> u64 {
+    clock_ns(libc::CLOCK_BOOTTIME)
+}
+
+/// The number of the process or thread that was started last on this machine.
+/// KERNEL(7.0, 7.4): fs/proc/loadavg.c loadavg_proc_show
+pub fn latest_process() -> Option<u32> {
+    let line = std::fs::read_to_string("/proc/loadavg").ok()?;
+    line.split_whitespace().last()?.parse().ok()
 }
 
 /// The present day and time in the ISO 8601 form.

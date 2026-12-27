@@ -3,6 +3,7 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use crate::system;
@@ -127,13 +128,30 @@ pub struct Process(pub i32);
 /// A piece of its memory: where it begins, and how many bytes it has.
 pub type Piece = (Address, usize);
 
-/// What the kernel's list of processes says about one of them.
+/// What the kernel's list of processes says about one of them. Times are in ticks.
 pub struct Stat {
     /// The name of the program, cut after 15 bytes.
     pub program: String,
     pub parent: u32,
-    /// The processor time of all its threads, in ticks.
+    /// Only its number is left, until its parent has asked how it ended.
+    pub is_over: bool,
+    /// The processor time of all its threads.
     pub used_ticks: u64,
+    /// Since the machine was started.
+    pub started_ticks: u64,
+}
+
+impl Stat {
+    /// How long ago the process was started.
+    pub fn age(&self) -> Duration {
+        let now = Duration::from_nanos(system::boot_ns());
+        now.saturating_sub(system::time_of(self.started_ticks))
+    }
+
+    /// Whether that was just now. Somebody wants to use it then.
+    pub fn is_new(&self) -> bool {
+        self.age() < Duration::from_secs(2)
+    }
 }
 
 impl Process {
@@ -149,8 +167,10 @@ impl Process {
         Some(Stat {
             program: front.split_once('(')?.1.to_owned(),
             parent: fields.get(1)?.parse().ok()?,
+            is_over: matches!(*fields.first()?, "Z" | "X"),
             // In user mode, and in the kernel.
             used_ticks: number(11)?.checked_add(number(12)?)?,
+            started_ticks: number(19)?,
         })
     }
 
@@ -234,7 +254,9 @@ mod tests {
         let stat = shell.process().stat().unwrap();
         assert_eq!(stat.program, ") Z 1 \u{fffd}(");
         assert_eq!(stat.parent, std::process::id());
-        assert!(stat.used_ticks > 0);
+        assert!(stat.used_ticks > 0 && !stat.is_over);
+        let own = Process::own().stat().unwrap();
+        assert!(own.started_ticks > 0 && own.started_ticks <= stat.started_ticks);
     }
 
     #[test]

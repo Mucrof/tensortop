@@ -27,7 +27,7 @@ use tt_probe::{
 use tt_session::{Observation, Reason, Source, SourceState};
 
 use crate::{
-    Error,
+    Error, Rest,
     ask::{Answer, Asker},
     calls::{self, Calls, Message},
     counters::{Elsewhere, alive},
@@ -60,6 +60,12 @@ impl Stop {
 
     pub fn now(&self) {
         self.0.ring();
+    }
+
+    /// Waits until somebody has said it, but not longer than this. Whether somebody has.
+    pub fn wait(&self, longest: Duration) -> bool {
+        // When nobody can wait, nobody can be stopped either.
+        wait([self.0.as_fd()], Some(longest)).map_or(true, |[stopped]| stopped)
     }
 }
 
@@ -104,7 +110,19 @@ impl Engine {
     pub fn follow(
         self,
         stop: &Stop,
+        tell: impl FnMut(Observation) -> ControlFlow<()>,
+    ) -> Result<(), Error> {
+        self.follow_or_leave(stop, tell, |_| ControlFlow::Continue(SECOND))
+    }
+
+    /// The same, but it also ends when another engine is worth more. As long as this one does nothing,
+    /// `leave` is asked about that. It ends the following, or says after which time to ask it again. It
+    /// can take some time for that, because nothing happens here meanwhile.
+    pub fn follow_or_leave(
+        self,
+        stop: &Stop,
         mut tell: impl FnMut(Observation) -> ControlFlow<()>,
+        leave: impl FnMut(Rest) -> ControlFlow<(), Duration>,
     ) -> Result<(), Error> {
         let enough = Cell::new(false);
         let tell = |observation| {
@@ -127,7 +145,7 @@ impl Engine {
             false => Text::Unread,
         };
         tt_probe::with(fields, text, ROOM_BYTES, |programs| {
-            self.watch(programs, stop, &enough, tell)
+            self.watch(programs, stop, &enough, tell, leave)
         })?
     }
 
@@ -137,6 +155,7 @@ impl Engine {
         stop: &Stop,
         enough: &Cell<bool>,
         tell: impl FnMut(Observation),
+        mut leave: impl FnMut(Rest) -> ControlFlow<(), Duration>,
     ) -> Result<(), Error> {
         let mut start = self.start()?;
         let (experts, text) = (self.experts, self.files.reads_words);
@@ -272,13 +291,13 @@ impl Engine {
 
             let mut returns: Vec<Attached> = Vec::new();
             let mut next = Instant::now();
-            let mut next_look = next;
+            let (mut next_look, mut next_question) = (next, next);
             let ended = 'following: loop {
                 if enough.get() {
                     break false;
                 }
                 let files = [end.as_fd(), stop.0.as_fd(), news.as_fd()];
-                let first = next.min(next_look);
+                let first = next.min(next_look).min(next_question);
                 let longest = first.saturating_duration_since(Instant::now());
                 let [ended, stopped, rung] = wait(files, Some(longest))
                     .map_err(|why| Error::System(format!("waiting: {why}")))?;
@@ -315,6 +334,14 @@ impl Engine {
                             story.tell(Observation::SourceChanged { source, state, at });
                         }
                     }
+                }
+                if Instant::now() >= next_question {
+                    let pause = match story.rest(now_ns()).map(&mut leave) {
+                        Some(ControlFlow::Break(())) => break false,
+                        Some(ControlFlow::Continue(pause)) => pause,
+                        None => SECOND / 4,
+                    };
+                    next_question = Instant::now() + pause;
                 }
                 if Instant::now() >= next {
                     next += SECOND;
