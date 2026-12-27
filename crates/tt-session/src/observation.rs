@@ -315,7 +315,8 @@ pub struct DiskPeriod {
     /// What the engine itself read meanwhile that was not from the files of a model: from swap, or
     /// from another file.
     pub other_bytes: u64,
-    /// Another program may have caused some of it.
+    /// Some of it may have been read for something else than these passes: for another program, or for
+    /// a pass that nobody knows, because its records were lost or its list fits no model.
     pub uncertain: bool,
 }
 

@@ -130,7 +130,9 @@
 //! all passes that are named, or lies between two passes when none is. `read` are pages that were
 //! added, `gone` pages whose removal was the last thing that happened to them; a page can be in
 //! both. After the period, a page that is in `read` and not in `gone` is in RAM, and one that is in
-//! `gone` is not. `"uncertain":true` says that another program may have caused some of it.
+//! `gone` is not. `"uncertain":true` says that some of it may have been read for something else: for
+//! another program, or for a pass that has no line here, because its records were lost or its list
+//! fits no model.
 //!
 //! Two numbers can stand behind the lists. `again` is what was read of the model on top of them: pages
 //! that came, were dropped, and came again within the period. The lists name such a page once, so

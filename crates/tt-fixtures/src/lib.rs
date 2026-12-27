@@ -275,7 +275,8 @@ pub struct Traffic {
     /// More of them may have been used.
     pub at_least: bool,
     pub dropped_bytes: u64,
-    /// Another program may have caused some of it. Never so when nothing came or went.
+    /// Some of it may have been read for something else than these passes. Never so when nothing came
+    /// or went.
     pub uncertain: bool,
     /// A pass that is asked about still runs, or no line tells of the time in which it ended.
     pub so_far: bool,

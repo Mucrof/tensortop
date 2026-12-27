@@ -148,7 +148,8 @@ pub struct FromDisk {
     /// all known.
     pub used: Amount,
     pub dropped_bytes: u64,
-    /// Another program may have caused some of it.
+    /// Some of it may have been read for something else: for another program, or for a pass that
+    /// nobody knows, because its records were lost or its list fits no model.
     pub uncertain: bool,
     /// The numbers can still grow: a pass runs, or its last period is not told yet. A pass that
     /// takes long reads in several periods, and the last one is told after the end of the pass. Of
