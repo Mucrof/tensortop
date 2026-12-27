@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     ffi::OsStr,
     fs::{self, File, Metadata},
-    io, mem,
+    io, iter, mem,
     os::unix::{
         ffi::OsStrExt,
         fs::{FileExt, MetadataExt},
@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use tt_model::Model;
+use tt_model::{FileNo, Model, TableEntry};
 use tt_probe::MappedFile;
 
 use crate::{
@@ -145,6 +145,32 @@ impl OnDisk {
         Ok(OnDisk { path, model, parts })
     }
 
+    /// Adds the tensors of a further file to the model. Gives the file back when they do not fit.
+    fn add(&mut self, further: OnDisk) -> Result<(), Box<OnDisk>> {
+        let mut table = self.model.table().clone();
+        let more = further.model.table();
+        // Alone in its file, this table replaces the one that the model has.
+        // ENGINE(llama.cpp b13710): src/llama-model-loader.cpp llama_model_loader
+        if let [only] = more.entries.as_slice()
+            && only.name == PER_LAYER
+        {
+            table.entries.retain(|entry| entry.name != PER_LAYER);
+        }
+        let first = u32::try_from(table.files.len()).unwrap_or(u32::MAX);
+        let entries = more.entries.iter().cloned().map(|entry| TableEntry {
+            file: FileNo(first.saturating_add(entry.file.0)),
+            ..entry
+        });
+        table.entries.extend(entries);
+        table.files.extend(more.files.iter().cloned());
+        let Ok(model) = Model::new(table) else {
+            return Err(Box::new(further));
+        };
+        self.model = model;
+        self.parts.extend(further.parts);
+        Ok(())
+    }
+
     /// Which of its files lies here, by its place among the files of the model.
     pub fn file_at(&self, mapping: &Mapping) -> Option<usize> {
         let id = mapping.file.as_ref()?;
@@ -164,6 +190,13 @@ impl OnDisk {
         self.parts.iter().all(|part| part.in_memory)
     }
 }
+
+/// So many paths on a command line are looked at. An engine has far fewer, but anybody can start a
+/// program that looks like one.
+const MOST_PATHS: usize = 1000;
+
+/// A table that models for small devices have. It is the largest part of them.
+const PER_LAYER: &str = "per_layer_token_embd.weight";
 
 /// The kernel puts this behind the path of a file that was deleted, or replaced by another one.
 /// KERNEL(7.0, 7.4): fs/d_path.c d_path
@@ -263,6 +296,7 @@ impl Files {
 
     /// Looks for files that are new since the last time.
     pub fn look(&mut self, maps: &Mappings) {
+        let is_first = self.seen.is_empty();
         self.held.clear();
         for mapping in maps.iter() {
             if let Some(id) = &mapping.file {
@@ -280,15 +314,61 @@ impl Files {
                 self.consider(&path, &by_stat(&about), &link);
             }
         }
-        for argument in self.process.arguments() {
+        let arguments = self.process.arguments();
+        let paths = arguments.iter().flat_map(|argument| {
             let value = argument.split_once('=').map(|(_, value)| value);
-            for path in [Some(argument.as_str()), value].into_iter().flatten() {
-                if !path.is_empty() && !path.starts_with('-') {
-                    self.consider_argument(Path::new(path));
-                }
-            }
+            // One argument can name several files.
+            let several = argument
+                .split(',')
+                .filter(|path| path.len() < argument.len());
+            iter::once(argument.as_str()).chain(value).chain(several)
+        });
+        let paths = paths.filter(|path| !path.is_empty() && !path.starts_with('-'));
+        for path in paths.take(MOST_PATHS) {
+            self.consider_argument(Path::new(path));
         }
         self.join();
+        if is_first {
+            self.add_further_files(&arguments);
+        }
+    }
+
+    /// The engine can be told to take the tensors of further files for its model. They are no parts of
+    /// it by what they say about themselves.
+    /// ENGINE(llama.cpp b13710): common/arg.cpp common_params_parser_init
+    fn add_further_files(&mut self, arguments: &[String]) {
+        let behind = |options: [&'static str; 2]| {
+            let pairs = arguments.iter().zip(arguments.iter().skip(1));
+            let pairs = pairs.filter(move |(option, _)| options.contains(&option.as_str()));
+            pairs.map(|(_, value)| value)
+        };
+        let id = |files: &Files, path: &str| id_of(&files.open_there(Path::new(path)).ok()?).ok();
+        let main = behind(["-m", "--model"]).next_back();
+        let main = main.and_then(|path| id(self, path));
+        let paths = behind(["--ple", "--shard"]).flat_map(|paths| paths.split(','));
+        let mut further = Vec::new();
+        for path in paths.take(MOST_PATHS) {
+            let its = id(self, path).filter(|id| Some(id) != main.as_ref());
+            let is_it = |m: &OnDisk| m.parts.len() == 1 && its.as_ref() == Some(&m.parts[0].id);
+            if let Some(place) = self.found.iter().position(is_it) {
+                further.push(self.found.remove(place));
+            }
+        }
+        let is_main = |m: &&mut OnDisk| m.parts.iter().any(|part| Some(&part.id) == main.as_ref());
+        for one in further {
+            let model = match self.found.as_mut_slice() {
+                // An engine that downloads its model has no path of it on the command line.
+                [only] if main.is_none() => Some(only),
+                several => several.iter_mut().find(is_main),
+            };
+            let left = match model {
+                Some(model) => model.add(one).err().map(|one| *one),
+                // Its model was not found, and alone it is none.
+                None if main.is_some() => None,
+                None => Some(one),
+            };
+            self.found.extend(left);
+        }
     }
 
     /// Opens the file that has this path for the engine.
@@ -539,8 +619,6 @@ mod tests {
         process::{Child, ChildStdout, Command, Stdio},
     };
 
-    use tt_model::TableEntry;
-
     use super::*;
 
     /// A shell in the place of an engine. It has the files open that it is told to open.
@@ -689,6 +767,99 @@ mod tests {
         let files = shell.files(&[&parts[1], &parts[0], &parts[2]]);
         assert_eq!(paths(&files), [&parts[0]]);
         assert_eq!(files.found[0].model.table().entries, entries);
+    }
+
+    /// Writes a model file with these tensors. Each has eight numbers.
+    fn write_model(path: &Path, tensors: &[&str]) {
+        let count = |count: usize| u64::try_from(count).unwrap().to_le_bytes();
+        let text = |text: &str| [&count(text.len())[..], text.as_bytes()].concat();
+        let mut file = [&b"GGUF\x03\0\0\0"[..], &count(tensors.len()), &count(1)].concat();
+        file.extend(text("general.architecture"));
+        file.extend([&8_u32.to_le_bytes()[..], &text("llama")].concat());
+        for (i, name) in tensors.iter().enumerate() {
+            file.extend(text(name));
+            file.extend([1_u32.to_le_bytes(), 8_u32.to_le_bytes(), [0; 4], [0; 4]].concat());
+            file.extend(count(32 * i));
+        }
+        file.resize(file.len().next_multiple_of(32) + 32 * tensors.len(), 0);
+        fs::write(path, file).unwrap();
+    }
+
+    /// The engine takes further files with tensors for its model, wherever they lie.
+    #[test]
+    fn files_that_are_added_to_a_model_belong_to_it() {
+        let dir = Directory::new("added");
+        let path = |name: &str| dir.0.join(name);
+        write_model(&path("model"), &["output.weight", PER_LAYER]);
+        write_model(
+            &path("layer"),
+            &["blk.0.attn_q.weight", "blk.0.attn_k.weight"],
+        );
+        write_model(&path("table"), &[PER_LAYER]);
+        write_model(&path("draft"), &["output.weight"]);
+        let shell = Shell::new_in(
+            &dir.0,
+            &[
+                "-m",
+                "model",
+                "--shard",
+                "layer,none",
+                "--ple",
+                "table",
+                "-md",
+                "draft",
+            ],
+        );
+        let files = shell.files(&[]);
+        assert_eq!(
+            names(&files),
+            [vec!["draft"], vec!["model", "layer", "table"]]
+        );
+        let model = files.found.iter().find(|m| m.path == Path::new("model"));
+        let entries = model.unwrap().model.table().entries.iter();
+        let places: Vec<(&str, u32)> = entries.map(|e| (e.name.as_str(), e.file.0)).collect();
+        // The engine does not read the table that lies in the model then.
+        let expected = [
+            ("output.weight", 0),
+            ("blk.0.attn_q.weight", 1),
+            ("blk.0.attn_k.weight", 1),
+            (PER_LAYER, 2),
+        ];
+        assert_eq!(places, expected);
+    }
+
+    /// The engine needs no part that holds only a table which is given on its own. We do, but that file
+    /// alone is no model.
+    #[test]
+    fn a_file_that_is_added_is_no_model_when_that_one_is_not_found() {
+        let dir = Directory::new("added-to-none");
+        let (parts, _) = dir.split("model", USUAL);
+        fs::remove_file(&parts[1]).unwrap();
+        write_model(&dir.0.join("table"), &[PER_LAYER]);
+        let first = parts[0].to_str().unwrap();
+        let shell = Shell::new_in(&dir.0, &["-m", first, "--ple", "table"]);
+        let files = shell.files(&[]);
+        assert!(files.found.is_empty());
+        let why = files.why_not().unwrap();
+        assert!(
+            why.starts_with(&format!("{first} is part 1 of 3, and part 2 of 3")),
+            "{why}"
+        );
+    }
+
+    /// Then only one of them lies where its name says, and the engine is told about the others.
+    #[test]
+    fn the_parts_of_a_model_can_lie_in_several_directories() {
+        let dir = Directory::new("several");
+        let (parts, _) = dir.split("first", USUAL);
+        let elsewhere = |part: &PathBuf| {
+            let place = dir.0.join(part.file_name().unwrap());
+            fs::rename(part, &place).unwrap();
+            place.to_str().unwrap().to_owned()
+        };
+        let others = [&parts[1], &parts[2]].map(elsewhere).join(",");
+        let shell = Shell::new(&["-m", parts[0].to_str().unwrap(), "--shard", &others]);
+        assert_eq!(names(&shell.files(&[])), [USUAL]);
     }
 
     #[test]

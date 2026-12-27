@@ -49,6 +49,64 @@ fn split(name: &str) -> Vec<PathBuf> {
     tt_fixtures::model(&dir, "split").unwrap().files
 }
 
+/// Writes the tensors of a model into two files. The second one gets those whose names begin like this,
+/// and says nothing else.
+fn cut(model: &Path, beginning: &str, into: [&Path; 2]) {
+    let bytes = fs::read(model).unwrap();
+    let known = tt_model::open(model).unwrap();
+    let count = |count: usize| u64::try_from(count).unwrap().to_le_bytes();
+    let text = |text: &str| [&count(text.len())[..], text.as_bytes()].concat();
+    let place = |place: u64| usize::try_from(place).unwrap();
+    // The settings end where the first tensor is described.
+    let entries = &known.table().entries;
+    let first = text(&entries[0].name);
+    let end = bytes.windows(first.len()).position(|part| part == first);
+    let settings = &bytes[16..end.unwrap()];
+    // The first file keeps what the settings say about gaps. Without settings it is the usual number.
+    let gaps = [(into[0], settings, 4096), (into[1], &[0; 8], 32)];
+    let (second, first): (Vec<_>, Vec<_>) =
+        (entries.iter()).partition(|entry| entry.name.starts_with(beginning));
+    for ((path, settings, align), entries) in gaps.into_iter().zip([first, second]) {
+        let mut file = [b"GGUF\x03\0\0\0", &count(entries.len())[..], settings].concat();
+        let mut data = Vec::new();
+        for entry in entries {
+            file.extend(text(&entry.name));
+            file.extend(u32::try_from(entry.shape.len()).unwrap().to_le_bytes());
+            file.extend(entry.shape.iter().flat_map(|size| size.to_le_bytes()));
+            file.extend(entry.ty.0.to_le_bytes());
+            file.extend(count(data.len()));
+            let start = place(entry.offset_bytes);
+            data.extend(&bytes[start..start + place(entry.size_bytes)]);
+            data.resize(data.len().next_multiple_of(align), 0);
+        }
+        file.resize(file.len().next_multiple_of(align), 0);
+        fs::write(path, [file, data].concat()).unwrap();
+    }
+}
+
+/// The engine can be told to take the tensors of a second file for its model.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_a_file_that_is_added_to_a_model_belongs_to_it() {
+    let whole = made("added").file;
+    let paths = ["model.gguf", "last-layer.gguf"].map(|name| whole.with_file_name(name));
+    cut(&whole, "blk.5.", [&paths[0], &paths[1]]);
+    let files = paths.each_ref().map(|path| File::open(path).unwrap());
+    let size: u64 = files.iter().map(|f| f.metadata().unwrap().len()).sum();
+    for load_mode in ["none", "mmap"] {
+        let added = ["--shard", paths[1].to_str().unwrap()];
+        let options = [&["--no-repack", "--load-mode", load_mode][..], &added].concat();
+        let server = Server::start(&paths[0], &options, &[]).unwrap();
+        let models: Vec<(PathBuf, u64)> = (engine(&server).models())
+            .map(|(path, size)| (path.to_owned(), size))
+            .collect();
+        assert_eq!(models, [(paths[0].clone(), size)], "{load_mode}");
+        if load_mode == "mmap" {
+            assert_it_has(&server, &files);
+        }
+    }
+}
+
 /// The path of a model leads to a newer file then, which the engine has not loaded.
 #[test]
 #[ignore = "needs root and the engine"]
