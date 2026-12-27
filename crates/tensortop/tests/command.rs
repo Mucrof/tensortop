@@ -15,17 +15,17 @@ use std::process::{Command, Output, Stdio};
 const PROGRAM: &str = env!("CARGO_BIN_EXE_tensortop");
 
 /// Creates an empty directory for one test.
-fn place(test: &str) -> PathBuf {
-    let place = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
-    let _ = fs::remove_dir_all(&place);
-    fs::create_dir_all(&place).unwrap();
-    place
+fn test_dir(test: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
 }
 
-fn tensortop(place: &Path, arguments: &[&str]) -> Command {
+fn tensortop(dir: &Path, arguments: &[&str]) -> Command {
     let mut command = Command::new(PROGRAM);
     command
-        .current_dir(place)
+        .current_dir(dir)
         .args(arguments)
         .stdin(Stdio::null());
     command
@@ -44,8 +44,8 @@ fn succeeds(output: &Output) -> &str {
 
 #[test]
 fn help_lists_all_commands() {
-    let place = place("help");
-    let output = tensortop(&place, &[]).output().unwrap();
+    let dir = test_dir("help");
+    let output = tensortop(&dir, &[]).output().unwrap();
     let help = succeeds(&output);
     let commands = help.split("Commands:\n").nth(1).unwrap();
     let commands: Vec<&str> = commands
@@ -56,29 +56,29 @@ fn help_lists_all_commands() {
     let known = ["model", "attach", "show", "record", "replay", "doctor"];
     assert_eq!(commands, known);
     for command in commands {
-        succeeds(&tensortop(&place, &[command, "--help"]).output().unwrap());
+        succeeds(&tensortop(&dir, &[command, "--help"]).output().unwrap());
     }
 }
 
 #[test]
 fn doctor_reports_untested_sources() {
-    let place = place("doctor");
-    let output = tensortop(&place, &["doctor"]).output().unwrap();
-    let said = succeeds(&output);
+    let dir = test_dir("doctor");
+    let output = tensortop(&dir, &["doctor"]).output().unwrap();
+    let output_text = succeeds(&output);
     // The user who runs the tests has just created this directory.
-    let is_root = fs::metadata(&place).unwrap().uid() == 0;
-    let untested = said.matches("  not tested\n").count();
-    assert_eq!(untested, if is_root { 0 } else { 5 }, "{said}");
-    let how = "Run \"sudo tensortop doctor\"";
-    assert_eq!(said.contains(how), !is_root, "{said}");
+    let is_root = fs::metadata(&dir).unwrap().uid() == 0;
+    let untested = output_text.matches("  not tested\n").count();
+    assert_eq!(untested, if is_root { 0 } else { 5 }, "{output_text}");
+    let access = "Run \"sudo tensortop doctor\"";
+    assert_eq!(output_text.contains(access), !is_root, "{output_text}");
 }
 
 /// All errors that can occur before anything is drawn, with the exit status and the message on
 /// stderr.
 #[test]
 fn errors_are_printed_on_one_line() {
-    let place = place("mistakes");
-    fs::write(place.join("text"), "once upon a time").unwrap();
+    let dir = test_dir("mistakes");
+    fs::write(dir.join("text"), "once upon a time").unwrap();
     let table: [(&[&str], i32, &str); 16] = [
         (
             &["model", "none.gguf"],
@@ -170,7 +170,7 @@ fn errors_are_printed_on_one_line() {
         (&["model", "text"], 1, "Cannot read text: not a GGUF file."),
     ];
     for (arguments, status, line) in table {
-        let output = tensortop(&place, arguments).output().unwrap();
+        let output = tensortop(&dir, arguments).output().unwrap();
         assert_eq!(text(&output.stderr), format!("{line}\n"), "{arguments:?}");
         assert_eq!(output.status.code(), Some(status), "{arguments:?}");
         assert_eq!(text(&output.stdout), "", "{arguments:?}");
@@ -180,13 +180,13 @@ fn errors_are_printed_on_one_line() {
 /// As in `tensortop model FILE | head`.
 #[test]
 fn closed_pipe_is_not_an_error() {
-    let place = place("closed_pipe");
-    let file = tt_fixtures::model(&place, "dense").unwrap().files.remove(0);
+    let dir = test_dir("closed_pipe");
+    let file = tt_fixtures::model(&dir, "dense").unwrap().files.remove(0);
     let file = file.to_str().unwrap();
     for arguments in [&["model", file][..], &["--help"]] {
         let (reader, writer) = io::pipe().unwrap();
         drop(reader);
-        let mut command = tensortop(&place, arguments);
+        let mut command = tensortop(&dir, arguments);
         let child = command.stdout(writer).stderr(Stdio::piped()).spawn();
         // The command keeps the write end of the pipe open until it is dropped.
         drop(command);
@@ -197,11 +197,11 @@ fn closed_pipe_is_not_an_error() {
 
 #[test]
 fn files_get_no_colors_unless_requested() {
-    let place = place("colours");
-    let file = tt_fixtures::model(&place, "dense").unwrap().files.remove(0);
-    let printed = |colours: &[&str]| {
-        let mut command = tensortop(&place, &["model", file.to_str().unwrap()]);
-        let output = command.args(colours).output().unwrap();
+    let dir = test_dir("colors");
+    let file = tt_fixtures::model(&dir, "dense").unwrap().files.remove(0);
+    let printed = |colors: &[&str]| {
+        let mut command = tensortop(&dir, &["model", file.to_str().unwrap()]);
+        let output = command.args(colors).output().unwrap();
         succeeds(&output).to_owned()
     };
     let plain = printed(&[]);
@@ -213,10 +213,10 @@ fn files_get_no_colors_unless_requested() {
 
 #[test]
 fn print_shows_the_requested_pass() {
-    let place = place("print");
-    recording::write(&place, &recording::text(9, 1000));
+    let dir = test_dir("print");
+    recording::write(&dir, &recording::text(9, 1000));
     let printed = |arguments: &[&str]| {
-        let mut command = tensortop(&place, &["replay", "recording", "--print"]);
+        let mut command = tensortop(&dir, &["replay", "recording", "--print"]);
         let output = command.args(arguments).output().unwrap();
         succeeds(&output).to_owned()
     };
@@ -233,12 +233,12 @@ fn print_shows_the_requested_pass() {
 /// Each model numbers its own passes, and the numbering continues after the engine has reloaded it.
 #[test]
 fn pass_option_selects_the_first_model_with_enough_passes() {
-    let place = place("several_models");
+    let dir = test_dir("several_models");
     let print = |label: &str, pass: u64| {
-        let mut made = tt_fixtures::recordings().into_iter();
-        let made = made.find(|made| made.label == label);
-        recording::write(&place, &made.unwrap().text);
-        let mut command = tensortop(&place, &["replay", "recording", "--print"]);
+        let mut recordings = tt_fixtures::recordings().into_iter();
+        let recording = recordings.find(|recording| recording.label == label);
+        recording::write(&dir, &recording.unwrap().text);
+        let mut command = tensortop(&dir, &["replay", "recording", "--print"]);
         let pass = pass.to_string();
         command.args(["--pass", &pass]).output().unwrap()
     };
@@ -257,9 +257,9 @@ fn pass_option_selects_the_first_model_with_enough_passes() {
         assert!(line.starts_with(&format!(" pass {pass} ")), "{picture}");
         assert!(line.contains(worked_on), "{picture}");
     }
-    let said = print("states", 6);
+    let output_text = print("states", 6);
     assert_eq!(
-        text(&said.stderr),
+        text(&output_text.stderr),
         "Cannot play recording: there is no pass 6, the last one is 5.\n"
     );
 }
@@ -267,11 +267,11 @@ fn pass_option_selects_the_first_model_with_enough_passes() {
 /// A recording of a router contains several engines, one after the other.
 #[test]
 fn recording_with_several_engines_is_printed() {
-    let place = place("several_engines");
+    let dir = test_dir("several_engines");
     let other = recording::text(5, 1000).replace("Small", "Other");
-    recording::write(&place, &(recording::text(3, 1000) + &other));
+    recording::write(&dir, &(recording::text(3, 1000) + &other));
     let print = |arguments: &[&str]| {
-        let mut command = tensortop(&place, &["replay", "recording", "--print"]);
+        let mut command = tensortop(&dir, &["replay", "recording", "--print"]);
         command.args(arguments).output().unwrap()
     };
     for (arguments, model, pass) in [
@@ -284,9 +284,9 @@ fn recording_with_several_engines_is_printed() {
         assert!(picture.contains(model), "{picture}");
         assert!(picture.contains(&format!(" pass {pass} ")), "{picture}");
     }
-    let said = print(&["--pass", "6"]);
+    let output_text = print(&["--pass", "6"]);
     assert_eq!(
-        text(&said.stderr),
+        text(&output_text.stderr),
         "Cannot play recording: there is no pass 6, the last one is 5.\n"
     );
 }
@@ -294,7 +294,7 @@ fn recording_with_several_engines_is_printed() {
 /// Recordings may come from other people, so every kind of damage needs an understandable message.
 #[test]
 fn damaged_recordings_are_rejected_with_a_reason() {
-    let place = place("damaged");
+    let dir = test_dir("damaged");
     let whole = recording::text(9, 1000);
     let passes_ended_twice = whole.replace(r#"{"pass":4,"#, r#"{"pass":3,"#);
     let table = [
@@ -326,14 +326,17 @@ fn damaged_recordings_are_rejected_with_a_reason() {
         ),
     ];
     for (text, pass, reason) in table {
-        recording::write(&place, &text);
-        let mut command = tensortop(&place, &["replay", "recording", "--print", "--pass", pass]);
+        recording::write(&dir, &text);
+        let mut command = tensortop(&dir, &["replay", "recording", "--print", "--pass", pass]);
         let output = command.output().unwrap();
-        let said = self::text(&output.stderr);
+        let output_text = self::text(&output.stderr);
         let begins = format!("Cannot play recording: {reason}");
-        assert!(said.starts_with(&begins), "{said}");
-        assert!(said.ends_with(".\n") && said.lines().count() == 1, "{said}");
-        assert_eq!(output.status.code(), Some(1), "{said}");
+        assert!(output_text.starts_with(&begins), "{output_text}");
+        assert!(
+            output_text.ends_with(".\n") && output_text.lines().count() == 1,
+            "{output_text}"
+        );
+        assert_eq!(output.status.code(), Some(1), "{output_text}");
         assert_eq!(self::text(&output.stdout), "");
     }
 }
@@ -341,11 +344,11 @@ fn damaged_recordings_are_rejected_with_a_reason() {
 /// A recording ends like this if the machine crashed.
 #[test]
 fn truncated_recording_is_played_up_to_the_cut() {
-    let place = place("cut_off");
+    let dir = test_dir("cut_off");
     let whole = recording::text(9, 1000);
     let end = whole.find(r#""pass":5,"#).unwrap();
-    recording::write(&place, &whole[..end]);
-    let mut command = tensortop(&place, &["replay", "recording", "--print", "--pass", "4"]);
+    recording::write(&dir, &whole[..end]);
+    let mut command = tensortop(&dir, &["replay", "recording", "--print", "--pass", "4"]);
     let output = command.output().unwrap();
     assert_eq!(
         text(&output.stderr),

@@ -8,55 +8,59 @@ use std::thread;
 
 use anyhow::{Context, anyhow, bail};
 use tt_session::Observation;
-use tt_target::Stop;
-use tt_view::terminal::{self, Before, End};
-use tt_view::{Colours, Origin, Screen, Sessions};
+use tt_target::StopSignal;
+use tt_view::terminal::{self, CleanupGuard, ExitReason};
+use tt_view::{ColorSupport, Origin, Screen, Sessions};
 
-use crate::engines::{Span, cannot_follow, choose, follow};
-use crate::options::Wanted;
+use crate::engines::{Until, select_for_tracing, trace, tracing_error};
+use crate::message;
+use crate::options::TraceArgs;
 use crate::record::Recording;
-use crate::replay::KEEP_BYTES;
-use crate::say;
+use crate::replay::MAX_HISTORY_BYTES;
 
-pub fn attach(wanted: &Wanted, record: Option<&Path>, colours: Colours) -> anyhow::Result<End> {
+pub fn attach(
+    args: &TraceArgs,
+    record: Option<&Path>,
+    colors: ColorSupport,
+) -> anyhow::Result<ExitReason> {
     if !io::stdout().is_terminal() {
         bail!("\"tensortop attach\" needs a terminal, but the output is redirected");
     }
-    let first = choose(wanted)?;
+    let first = select_for_tracing(args)?;
     let mut recording = record.map(Recording::create).transpose()?;
-    let sessions = Arc::new(Sessions::new(KEEP_BYTES));
-    let stop = Arc::new(Stop::new().map_err(|why| anyhow!("{why}"))?);
-    let screen = Screen::new(colours, Origin::Live);
-    let (_leaving, gone) = leaving(&stop)?;
+    let sessions = Arc::new(Sessions::new(MAX_HISTORY_BYTES));
+    let stop = Arc::new(StopSignal::new().map_err(|error| anyhow!("{error}"))?);
+    let screen = Screen::new(colors, Origin::Live);
+    let (_cancelled, detached) = detach_before_exit(&stop)?;
     let (started, starts) = mpsc::channel();
     let following = thread::spawn({
         let (sessions, stop, notes) = (Arc::clone(&sessions), Arc::clone(&stop), screen.notes());
-        let wanted = wanted.clone();
+        let args = args.clone();
         move || {
             // Dropped at the end of the thread, after the recording is complete.
-            let _at_the_end = gone;
+            let _detach_on_drop = detached;
             let (mut wrong, mut lost) = (None, None);
-            let awaits_next = |awaits| notes.await_next(awaits);
-            let end = follow(
-                &wanted,
+            let set_awaits_next = |awaits_next| notes.set_awaits_next(awaits_next);
+            let end = trace(
+                &args,
                 first,
-                Span::Endless,
+                Until::UserQuits,
                 &stop,
-                awaits_next,
+                set_awaits_next,
                 |observation| {
                     if lost.is_none()
                         && let Some(recording) = &mut recording
-                        && let Err(why) = recording.take(&observation)
+                        && let Err(error) = recording.write(&observation)
                     {
-                        let reason = say::reason(&why);
-                        notes.say(&format!(
+                        let reason = message::system_error(&error);
+                        notes.add(&format!(
                             "The recording has stopped: {reason}. The map continues."
                         ));
-                        lost = Some(why);
+                        lost = Some(error);
                     }
                     let is_start = matches!(observation, Observation::Start(_));
-                    let taken = sessions.observe(observation);
-                    wrong = wrong.take().or(taken.err());
+                    let result = sessions.observe(observation);
+                    wrong = wrong.take().or(result.err());
                     if is_start {
                         // Sending only fails during shutdown, when the receiver is gone.
                         let _ = started.send(());
@@ -64,11 +68,14 @@ pub fn attach(wanted: &Wanted, record: Option<&Path>, colours: Colours) -> anyho
                     ControlFlow::Continue(())
                 },
             );
-            if let Err((_, why)) = &end {
-                notes.say_last(&format!("Tracing has stopped: {why}."));
+            if let Err((_, error)) = &end {
+                notes.add_last(&format!("Tracing has stopped: {error}."));
             }
             let recorded = match (lost, recording) {
-                (Some(why), _) => Err(anyhow!("The recording has stopped: {}", say::reason(&why))),
+                (Some(error), _) => Err(anyhow!(
+                    "The recording has stopped: {}",
+                    message::system_error(&error)
+                )),
                 (None, Some(recording)) => recording.finish(),
                 (None, None) => Ok(()),
             };
@@ -79,40 +86,40 @@ pub fn attach(wanted: &Wanted, record: Option<&Path>, colours: Colours) -> anyho
     let shown = starts
         .recv()
         .is_ok()
-        .then(|| terminal::follow(&sessions, screen).context("Cannot use the terminal"));
-    stop.now();
+        .then(|| terminal::show_sessions(&sessions, screen).context("Cannot use the terminal"));
+    stop.trigger();
     let (end, wrong, recorded) = following
         .join()
         .map_err(|_| anyhow!("The tracing thread has panicked"))?;
-    end.map_err(|(pid, why)| cannot_follow(pid, &why))?;
+    end.map_err(|(pid, error)| tracing_error(pid, &error))?;
     if let Some(wrong) = wrong {
-        say::say(&format!(
+        message::print_message(&format!(
             "Internal error, the map may have been wrong: {wrong}."
         ));
     }
     recorded?;
-    shown.unwrap_or(Ok(End::Quit))
+    shown.unwrap_or(Ok(ExitReason::Quit))
 }
 
 /// If the program exits while a probe is being detached, the kernel leaves the probe in the engine.
-/// So before a signal or the end of the screen ends the program, the tracing is stopped and `Gone`
-/// has to be dropped.
-pub fn leaving(stop: &Arc<Stop>) -> io::Result<(Before, Gone)> {
-    let gone = Arc::new(OnceLock::new());
-    let before = Before::leaving({
-        let (stop, gone) = (Arc::clone(stop), Arc::clone(&gone));
+/// So before a signal or the end of the screen ends the program, the tracing is stopped and
+/// `DetachedOnDrop` has to be dropped.
+pub fn detach_before_exit(stop: &Arc<StopSignal>) -> io::Result<(CleanupGuard, DetachedOnDrop)> {
+    let detached = Arc::new(OnceLock::new());
+    let before = CleanupGuard::before_exit({
+        let (stop, detached) = (Arc::clone(stop), Arc::clone(&detached));
         move || {
-            stop.now();
-            gone.wait();
+            stop.trigger();
+            detached.wait();
         }
     })?;
-    Ok((before, Gone(gone)))
+    Ok((before, DetachedOnDrop(detached)))
 }
 
 /// Signals on drop that the probes are detached, no matter how the tracing thread ends.
-pub struct Gone(Arc<OnceLock<()>>);
+pub struct DetachedOnDrop(Arc<OnceLock<()>>);
 
-impl Drop for Gone {
+impl Drop for DetachedOnDrop {
     fn drop(&mut self) {
         let _ = self.0.set(());
     }

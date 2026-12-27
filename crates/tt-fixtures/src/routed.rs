@@ -45,18 +45,18 @@ pub fn routed(dir: &Path, layers: u32) -> io::Result<Routed> {
 impl Routed {
     /// Experts that this token uses in this layer, in ascending order.
     pub fn experts(&self, token: u32, layer: u32) -> [u32; 2] {
-        let mut both = [stronger(token, layer), weaker(token, layer)];
+        let mut both = [first_expert(token, layer), second_expert(token, layer)];
         both.sort_unstable();
         both
     }
 
     /// The token that the model predicts after this one.
     pub fn next(&self, token: u32) -> u32 {
-        stronger(token, 0)
+        first_expert(token, 0)
     }
 }
 
-fn stronger(token: u32, layer: u32) -> u32 {
+fn first_expert(token: u32, layer: u32) -> u32 {
     let kind = token % KINDS;
     match layer {
         0 => (5 * kind + 3) % EXPERTS,
@@ -64,8 +64,8 @@ fn stronger(token: u32, layer: u32) -> u32 {
     }
 }
 
-fn weaker(token: u32, layer: u32) -> u32 {
-    (stronger(token, layer) + 7) % EXPERTS
+fn second_expert(token: u32, layer: u32) -> u32 {
+    (first_expert(token, layer) + 7) % EXPERTS
 }
 
 /// Builds a matrix in row-major order from a function of row and column.
@@ -77,8 +77,8 @@ fn matrix(columns: u64, rows: u64, number: impl Fn(u64, u64) -> f32) -> Vec<f32>
         .collect()
 }
 
-fn f32_bytes(numbers: &[f32]) -> Vec<u8> {
-    numbers
+fn f32_bytes(values: &[f32]) -> Vec<u8> {
+    values
         .iter()
         .flat_map(|number| number.to_le_bytes())
         .collect()
@@ -88,8 +88,8 @@ fn f32_bytes(numbers: &[f32]) -> Vec<u8> {
 /// has a 16-bit float as its scale, and a 4-bit value `q` stands for `(q - 8) * scale`. With a
 /// scale of -1/8, 0 stands for 1.0 and 8 for 0.0.
 /// ENGINE(llama.cpp b13710): ggml/src/ggml-common.h block_q4_0
-fn q4_0_bytes(numbers: &[f32]) -> Vec<u8> {
-    const MINUS_AN_EIGHTH: [u8; 2] = [0x00, 0xb0];
+fn q4_0_bytes(values: &[f32]) -> Vec<u8> {
+    const MINUS_ONE_EIGHTH: [u8; 2] = [0x00, 0xb0];
     let step = |number: f32| if number > 0.5 { 0 } else { 8 };
     let block = |block: &[f32; 32]| {
         let (low, high) = block.split_at(16);
@@ -97,16 +97,16 @@ fn q4_0_bytes(numbers: &[f32]) -> Vec<u8> {
             .iter()
             .zip(high)
             .map(|(low, high)| step(*low) | step(*high) << 4);
-        MINUS_AN_EIGHTH
+        MINUS_ONE_EIGHTH
             .into_iter()
             .chain(steps)
             .collect::<Vec<u8>>()
     };
-    numbers.as_chunks().0.iter().flat_map(block).collect()
+    values.as_chunks().0.iter().flat_map(block).collect()
 }
 
 /// First of the 16 dimensions that the experts of this layer write to, one per expert.
-fn written_at(layer: u32) -> u64 {
+fn output_dimension(layer: u32) -> u64 {
     u64::from(KINDS + EXPERTS * layer)
 }
 
@@ -118,15 +118,15 @@ fn bytes(layers: u32) -> io::Result<Vec<u8>> {
     let is = |expert: u64, wanted: u32| expert == u64::from(wanted);
     let token = |number: u64| u32::try_from(number).unwrap_or(u32::MAX);
     let ones = |count: u64| f32_bytes(&matrix(count, 1, |_, _| 1.0));
-    let nothing = f32_bytes(&matrix(WIDTH, WIDTH, |_, _| 0.0));
+    let zeros = f32_bytes(&matrix(WIDTH, WIDTH, |_, _| 0.0));
     let head_width = WIDTH / u64::from(HEADS);
-    let end = written_at(layers);
+    let end = output_dimension(layers);
 
     let embedding = |t: u64, at: u64| 8.0 * one_if(at == t % u64::from(KINDS));
     let output = |t: u64, at: u64| {
-        let of_layers = (u64::from(KINDS)..end).contains(&at);
+        let is_layer_output = (u64::from(KINDS)..end).contains(&at);
         let strength = if t < u64::from(EXPERTS) { 10.0 } else { 4.0 };
-        strength * one_if(of_layers && t == at - u64::from(KINDS))
+        strength * one_if(is_layer_output && t == at - u64::from(KINDS))
     };
     let mut tensors: Vec<(String, Vec<u64>, Type, Vec<u8>)> = vec![
         (
@@ -151,8 +151,8 @@ fn bytes(layers: u32) -> io::Result<Vec<u8>> {
     for layer in 0..layers {
         let router = matrix(WIDTH, EXPERTS.into(), |expert, at| {
             let known = at < u64::from(KINDS);
-            2.0 * one_if(known && is(expert, stronger(token(at), layer)))
-                + 1.9 * one_if(known && is(expert, weaker(token(at), layer)))
+            2.0 * one_if(known && is(expert, first_expert(token(at), layer)))
+                + 1.9 * one_if(known && is(expert, second_expert(token(at), layer)))
         });
         let one_up = |row: u64, at: u64| one_if(row == 0 && at < u64::from(KINDS));
         let up: Vec<f32> = (0..EXPERTS)
@@ -160,19 +160,19 @@ fn bytes(layers: u32) -> io::Result<Vec<u8>> {
             .collect();
         let down: Vec<f32> = (0..EXPERTS)
             .flat_map(|expert| {
-                let to = written_at(layer) + u64::from(expert);
+                let to = output_dimension(layer) + u64::from(expert);
                 matrix(EXPERT_WIDTH, WIDTH, move |row, at| {
                     one_if(at == 0 && row == to)
                 })
             })
             .collect();
         let square = vec![WIDTH, WIDTH];
-        let of_layer = [
+        let layer_tensors = [
             ("attn_norm", vec![WIDTH], Type::F32, ones(WIDTH)),
-            ("attn_q", square.clone(), Type::F32, nothing.clone()),
-            ("attn_k", square.clone(), Type::F32, nothing.clone()),
-            ("attn_v", square.clone(), Type::F32, nothing.clone()),
-            ("attn_output", square, Type::F32, nothing.clone()),
+            ("attn_q", square.clone(), Type::F32, zeros.clone()),
+            ("attn_k", square.clone(), Type::F32, zeros.clone()),
+            ("attn_v", square.clone(), Type::F32, zeros.clone()),
+            ("attn_output", square, Type::F32, zeros.clone()),
             ("attn_q_norm", vec![head_width], Type::F32, ones(head_width)),
             ("attn_k_norm", vec![head_width], Type::F32, ones(head_width)),
             ("ffn_norm", vec![WIDTH], Type::F32, ones(WIDTH)),
@@ -203,14 +203,14 @@ fn bytes(layers: u32) -> io::Result<Vec<u8>> {
         ];
         let named =
             |(name, shape, ty, data)| (format!("blk.{layer}.{name}.weight"), shape, ty, data);
-        tensors.extend(of_layer.into_iter().map(named));
+        tensors.extend(layer_tensors.into_iter().map(named));
     }
 
-    let words: Vec<Value> = (0..TOKENS)
-        .map(|t| Value::text(&format!("tok_{t}")))
+    let tokens: Vec<Value> = (0..TOKENS)
+        .map(|t| Value::string(&format!("tok_{t}")))
         .collect();
     let keys = [
-        ("general.architecture", Value::text("qwen3moe")),
+        ("general.architecture", Value::string("qwen3moe")),
         ("general.alignment", Value::u32(ALIGNMENT)),
         ("qwen3moe.context_length", Value::u32(4096)),
         (
@@ -230,15 +230,20 @@ fn bytes(layers: u32) -> io::Result<Vec<u8>> {
             Value::u32(u32::try_from(EXPERT_WIDTH).unwrap_or(0)),
         ),
         // This tokenizer can't tokenize text, so requests have to contain token IDs.
-        ("tokenizer.ggml.model", Value::text("test")),
-        ("tokenizer.ggml.tokens", Value::list(&words)),
+        ("tokenizer.ggml.model", Value::string("test")),
+        ("tokenizer.ggml.tokens", Value::array(&tokens)),
     ];
     let count = |count: usize| u64::try_from(count).map_err(io::Error::other);
-    let mut file = gguf::head(gguf::VERSION, count(tensors.len())?, count(keys.len())?);
+    let mut file = gguf::header(gguf::VERSION, count(tensors.len())?, count(keys.len())?);
     file.extend(keys.iter().flat_map(|(name, value)| gguf::key(name, value)));
     let mut data = Vec::new();
     for (name, shape, ty, contents) in tensors {
-        file.extend(gguf::record(&name, &shape, ty.number(), count(data.len())?));
+        file.extend(gguf::tensor_info(
+            &name,
+            &shape,
+            ty.number(),
+            count(data.len())?,
+        ));
         data.extend(contents);
         gguf::pad(&mut data, ALIGNMENT);
     }

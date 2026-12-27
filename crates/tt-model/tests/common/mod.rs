@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use tt_fixtures::Made;
+use tt_fixtures::GeneratedModel;
 
 /// Creates an empty directory with this name inside the target directory.
 pub fn directory(name: &str) -> PathBuf {
@@ -24,7 +24,7 @@ pub fn directory(name: &str) -> PathBuf {
 }
 
 /// Returns all generated models. The tests share the files, so they must not be modified.
-pub fn models() -> &'static [Made] {
-    static MODELS: OnceLock<Vec<Made>> = OnceLock::new();
+pub fn models() -> &'static [GeneratedModel] {
+    static MODELS: OnceLock<Vec<GeneratedModel>> = OnceLock::new();
     MODELS.get_or_init(|| tt_fixtures::models(&directory("generated")).unwrap())
 }

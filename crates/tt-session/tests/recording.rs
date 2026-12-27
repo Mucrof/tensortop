@@ -6,19 +6,20 @@
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
-use tt_model::{Piece, SetNo};
+use tt_model::{Piece, SetId};
 use tt_session::recording::{ReadError, Reader, Writer, from_line, to_line};
-use tt_session::{Observation, PassNo, Session};
+use tt_session::{Observation, PassNumber, Session};
 
 /// The observations of all fixture recordings.
 fn recordings() -> Vec<(String, Vec<Observation>)> {
-    let made = tt_fixtures::recordings();
-    assert!(!made.is_empty(), "there are no fixture recordings");
-    made.into_iter()
+    let recordings = tt_fixtures::recordings();
+    assert!(!recordings.is_empty(), "there are no fixture recordings");
+    recordings
+        .into_iter()
         .map(|recording| {
             let lines = Reader::new(recording.text.as_bytes()).unwrap();
             let read: Result<Vec<_>, ReadError> = lines.collect();
-            let read = read.unwrap_or_else(|why| panic!("{}: {why}", recording.label));
+            let read = read.unwrap_or_else(|error| panic!("{}: {error}", recording.label));
             assert!(!read.is_empty(), "{} is empty", recording.label);
             (recording.label, read)
         })
@@ -41,9 +42,9 @@ fn observations_round_trip_through_lines() {
 
 /// A file whose content can be inspected while it's being written.
 #[derive(Clone, Default)]
-struct Shared(Arc<Mutex<Vec<u8>>>);
+struct SharedFile(Arc<Mutex<Vec<u8>>>);
 
-impl Write for Shared {
+impl Write for SharedFile {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.0.lock().unwrap().write(bytes)
     }
@@ -56,7 +57,7 @@ impl Write for Shared {
 #[test]
 fn truncated_file_is_read_up_to_last_flush() {
     let (_, observations) = recordings().swap_remove(0);
-    let file = Shared::default();
+    let file = SharedFile::default();
     let mut writer = Writer::new(file.clone()).unwrap();
     // Size of the file after each observation.
     let mut lengths = Vec::new();
@@ -71,11 +72,11 @@ fn truncated_file_is_read_up_to_last_flush() {
     for cut in 4..=bytes.len() {
         let mut reader = Reader::new(&bytes[..cut]).unwrap();
         let read: Result<Vec<_>, ReadError> = reader.by_ref().collect();
-        let read = read.unwrap_or_else(|why| panic!("cut at {cut}: {why}"));
+        let read = read.unwrap_or_else(|error| panic!("cut at {cut}: {error}"));
         let flushed = lengths.iter().filter(|length| **length <= cut).count();
         assert!(read.len() >= flushed, "cut at {cut}: {} lines", read.len());
         assert_eq!(read, observations[..read.len()], "cut at {cut}");
-        assert_eq!(reader.cut_off(), cut < bytes.len(), "cut at {cut}");
+        assert_eq!(reader.is_truncated(), cut < bytes.len(), "cut at {cut}");
     }
 }
 
@@ -107,33 +108,33 @@ fn damaged(line: &str, next: &mut impl FnMut(usize) -> usize) -> String {
 }
 
 /// Runs all queries, for the current state and as of two earlier passes.
-fn ask(session: &Session) {
+fn run_queries(session: &Session) {
     session.engine();
-    for no in session.models() {
-        let model = session.model(no).unwrap();
-        let mut pieces: Vec<Piece> = model.tensors().map(|(no, _)| Piece::Tensor(no)).collect();
-        for (set, of) in (0..).zip(model.expert_sets()) {
-            pieces.extend((0..of.experts.min(4)).map(|expert| Piece::Expert {
-                set: SetNo(set),
+    for id in session.models() {
+        let model = session.model(id).unwrap();
+        let mut pieces: Vec<Piece> = model.tensors().map(|(id, _)| Piece::Tensor(id)).collect();
+        for (set, info) in (0..).zip(model.expert_sets()) {
+            pieces.extend((0..info.experts.min(4)).map(|expert| Piece::Expert {
+                set: SetId(set),
                 expert,
             }));
         }
-        let kept: Vec<PassNo> = session.passes(no).map(|pass| pass.no).collect();
+        let kept: Vec<PassNumber> = session.passes(id).map(|pass| pass.number).collect();
         let some = [kept.first(), kept.get(kept.len() / 2)];
         let after = some
             .into_iter()
             .flatten()
-            .map(|pass| session.after(no, *pass));
-        for after in after.chain([session.now(no)]).flatten() {
-            after.facts(&pieces);
-            after.read_afterwards(&pieces);
-            after.read_of_no_piece_afterwards();
-            after.read_of_no_piece();
+            .map(|pass| session.at_pass(id, *pass));
+        for after in after.chain([session.current(id)]).flatten() {
+            after.stats(&pieces);
+            after.reads_after_pass(&pieces);
+            after.unattributed_reads_after_pass();
+            after.unattributed_reads();
             for piece in &pieces {
-                after.facts(&[*piece]);
+                after.stats(&[*piece]);
             }
             for run in [after.window(64), after.prompt()] {
-                run.uses(&pieces);
+                run.use_count(&pieces);
                 run.working_set(&pieces);
             }
         }
@@ -145,11 +146,11 @@ fn ask(session: &Session) {
 #[test]
 fn damaged_lines_cause_no_panic() {
     let mut number = 1u64;
-    let mut next = |most: usize| {
+    let mut next = |max: usize| {
         number = number
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
-        usize::try_from(number >> 33).unwrap() % most
+        usize::try_from(number >> 33).unwrap() % max
     };
     let (mut lines, mut read, mut taken) = (0, 0, 0);
     for recording in tt_fixtures::recordings() {
@@ -162,7 +163,7 @@ fn damaged_lines_cause_no_panic() {
                     if session.observe(observation).is_ok() {
                         taken += 1;
                         if next(8) == 0 {
-                            ask(&session);
+                            run_queries(&session);
                         }
                     }
                 }
@@ -171,7 +172,7 @@ fn damaged_lines_cause_no_panic() {
                     _ = session.observe(observation);
                 }
             }
-            ask(&session);
+            run_queries(&session);
         }
     }
     // Check that enough errors get past the parser and into the session.
@@ -205,7 +206,7 @@ fn from_line_accepts_only_valid_lines() {
     ];
     for (line, expected) in table {
         let expected = expected.map(|time| {
-            time.map(|at| Observation::TargetGone {
+            time.map(|at| Observation::TargetExited {
                 at: tt_session::Time(at),
             })
         });
@@ -231,9 +232,9 @@ fn invalid_page_size_is_rejected() {
         assert!(head(page).is_ok(), "{page}");
     }
     for page in [0, 4097, 1 << 31, 1 << 63] {
-        let why = head(page).unwrap_err().to_string();
+        let reason = head(page).unwrap_err().to_string();
         let wanted = format!("invalid page size: {page} bytes");
-        assert_eq!(why, wanted);
+        assert_eq!(reason, wanted);
     }
 }
 
@@ -278,8 +279,8 @@ fn documented_examples_are_valid() {
             "{line}"
         );
         kinds.insert(std::mem::discriminant(&observation));
-        if let Err(why) = session.observe(observation) {
-            panic!("{line}: {why}");
+        if let Err(error) = session.observe(observation) {
+            panic!("{line}: {error}");
         }
     }
     assert_eq!(kinds.len(), 15, "every kind of line needs an example");

@@ -3,20 +3,20 @@
 
 /// Number of a file in a model. Always 0 if the model isn't split.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct FileNo(pub u32);
+pub struct FileIndex(pub u32);
 
 /// Number of a tensor: its index in `Model::tensors`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct TensorNo(pub u32);
+pub struct TensorId(pub u32);
 
 /// Number of an expert set: its index in `Model::expert_sets`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct SetNo(pub u32);
+pub struct SetId(pub u32);
 
 /// Range of bytes in a file. `end` is exclusive.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ByteRange {
-    pub file: FileNo,
+    pub file: FileIndex,
     pub start: u64,
     pub end: u64,
 }

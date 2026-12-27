@@ -1,5 +1,5 @@
-//! Memory that the eBPF programs share with this process. The layout has to match `periods.h` and
-//! `pages.h` in `src/bpf`.
+//! Memory that the eBPF programs share with this process. The layout has to match `intervals.h`
+//! and `pages.h` in `src/bpf`.
 //!
 //! It is accessed through mmap, because the kernel skips tracepoint programs on a CPU that is
 //! executing a map syscall.
@@ -20,67 +20,67 @@ pub const BLOCK_WORDS: usize = 64;
 pub unsafe trait Words {}
 
 #[repr(C)]
-pub struct Set {
+pub struct IntervalSet {
     pub writers: AtomicU64,
     pub ended_ns: AtomicU64,
     padding: [AtomicU64; 6],
 }
 
 #[repr(C)]
-pub struct Periods {
-    pub now: AtomicU64,
-    pub missed: AtomicU64,
-    pub target: AtomicU64,
+pub struct Intervals {
+    pub current: AtomicU64,
+    pub missed_events: AtomicU64,
+    pub target_pid: AtomicU64,
     padding: [AtomicU64; 5],
-    pub sets: [Set; 2],
+    pub sets: [IntervalSet; 2],
 }
 
 #[repr(C)]
-pub struct Bits {
+pub struct PageBits {
     pub read: [AtomicU64; BLOCK_WORDS],
-    pub gone: [AtomicU64; BLOCK_WORDS],
-    pub first: [AtomicU64; BLOCK_WORDS],
+    pub evicted: [AtomicU64; BLOCK_WORDS],
+    pub folio_starts: [AtomicU64; BLOCK_WORDS],
 }
 
 #[repr(C)]
 pub struct Block {
-    pub set: [Bits; 2],
+    pub set: [PageBits; 2],
 }
 
 /// One bit per block for each set, for 64 blocks: set if the block has any events.
 #[repr(C)]
-pub struct Touched {
+pub struct DirtyBlocks {
     pub set: [AtomicU64; 2],
 }
 
 #[repr(C)]
-pub struct Added {
+pub struct AddedPages {
     pub pages: AtomicU64,
     pub by_others: AtomicU64,
 }
 
 #[repr(C)]
-pub struct Counts {
-    pub set: [Added; 2],
+pub struct PageCounts {
+    pub set: [AddedPages; 2],
 }
 
 #[repr(C)]
-pub struct Answer {
+pub struct QueryResult {
     pub present: [AtomicU64; BLOCK_WORDS],
-    pub ready: [AtomicU64; BLOCK_WORDS],
-    pub first: [AtomicU64; BLOCK_WORDS],
+    pub uptodate: [AtomicU64; BLOCK_WORDS],
+    pub folio_starts: [AtomicU64; BLOCK_WORDS],
 }
 
 // SAFETY: all fields are `AtomicU64` or arrays of it.
-unsafe impl Words for Periods {}
+unsafe impl Words for Intervals {}
 // SAFETY: as above.
 unsafe impl Words for Block {}
 // SAFETY: as above.
-unsafe impl Words for Touched {}
+unsafe impl Words for DirtyBlocks {}
 // SAFETY: as above.
-unsafe impl Words for Counts {}
+unsafe impl Words for PageCounts {}
 // SAFETY: as above.
-unsafe impl Words for Answer {}
+unsafe impl Words for QueryResult {}
 
 /// The values of a BPF array map, mapped into this process.
 pub struct Shared<T> {
@@ -99,11 +99,11 @@ impl<T: Words> Shared<T> {
         if usize::try_from(map.value_size()) != Ok(size_of::<T>()) || count == 0 {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let (none, fd) = (std::ptr::null_mut(), map.as_fd().as_raw_fd());
-        let rights = libc::PROT_READ | libc::PROT_WRITE;
+        let (any_address, fd) = (std::ptr::null_mut(), map.as_fd().as_raw_fd());
+        let mode = libc::PROT_READ | libc::PROT_WRITE;
         let bytes = count * size_of::<T>();
         // SAFETY: the kernel picks an unused address.
-        let start = unsafe { libc::mmap(none, bytes, rights, libc::MAP_SHARED, fd, 0) };
+        let start = unsafe { libc::mmap(any_address, bytes, mode, libc::MAP_SHARED, fd, 0) };
         if start == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }

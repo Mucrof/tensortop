@@ -11,16 +11,16 @@ use std::{
 
 use tt_fixtures::Server;
 use tt_session::Observation;
-use tt_target::{Next, Rest, Stop, find};
+use tt_target::{EngineSearch, IdleReason, StopSignal, find_engines};
 
-use crate::{EndOfWork, made};
+use crate::{StopOnDrop, model};
 
 /// Returns the engine that replaces the current one within two seconds, which is at least three
 /// scans.
-fn taken(next: &mut Next, followed: Option<(u32, Rest)>) -> Option<u32> {
+fn next_pid(next: &mut EngineSearch, traced: Option<(u32, IdleReason)>) -> Option<u32> {
     let begin = Instant::now();
     while begin.elapsed() < Duration::from_secs(2) {
-        match next.look(followed) {
+        match next.poll(traced) {
             Ok((pid, _)) => return Some(pid),
             Err(pause) => thread::sleep(pause),
         }
@@ -41,20 +41,20 @@ fn send(signal: &str, pid: u32) {
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_experts_are_reported_if_traced_from_engine_start() {
-    let made = made("from_its_start");
+    let routed = model("from_its_start");
     let name = format!("llama-server-new-{}", process::id());
-    let (stop, passes) = (Stop::new().unwrap(), Mutex::new(Vec::new()));
-    let follow = || {
+    let (stop, passes) = (StopSignal::new().unwrap(), Mutex::new(Vec::new()));
+    let trace_pages = || {
         let begin = Instant::now();
         let (pid, engine) = loop {
             assert!(begin.elapsed() < Duration::from_secs(10));
-            let found = find(Some(&name), &[]).into_iter().next();
-            if let Some((pid, Ok(engine))) = found.map(|found| (found.pid, found.engine)) {
+            let found = find_engines(Some(&name), &[]).into_iter().next();
+            if let Some((pid, Ok(engine))) = found.map(|process| (process.pid, process.engine)) {
                 break (pid, engine);
             }
         };
         send("-STOP", pid);
-        engine.follow(&stop, |observation| {
+        engine.trace(&stop, |observation| {
             match observation {
                 // All probes are attached.
                 Observation::Start(_) => send("-CONT", pid),
@@ -65,9 +65,9 @@ fn root_experts_are_reported_if_traced_from_engine_start() {
         })
     };
     thread::scope(|scope| {
-        let _end = EndOfWork(&stop);
-        let follower = scope.spawn(follow);
-        let server = Server::start_called(&name, &["-m", made.file.to_str().unwrap()]).unwrap();
+        let _end = StopOnDrop(&stop);
+        let tracing = scope.spawn(trace_pages);
+        let server = Server::start_called(&name, &["-m", routed.file.to_str().unwrap()]).unwrap();
         // Wait for the next check for new libraries. The first of these passes are over before
         // their compute graph is read.
         thread::sleep(Duration::from_millis(1200));
@@ -76,15 +76,15 @@ fn root_experts_are_reported_if_traced_from_engine_start() {
         passes.lock().unwrap().clear();
         assert!(server.complete(&[1, 2, 3], 5).unwrap());
         thread::sleep(Duration::from_millis(200));
-        stop.now();
-        follower.join().unwrap().unwrap();
+        stop.trigger();
+        tracing.join().unwrap().unwrap();
     });
     let passes = passes.into_inner().unwrap();
     assert!(passes.len() >= 5, "{passes:?}");
     for pass in passes {
         let experts = &pass.experts;
         assert!(
-            !experts.is_empty() && experts.iter().all(|of| of.missing.is_none()),
+            !experts.is_empty() && experts.iter().all(|used| used.incomplete.is_none()),
             "{pass:?}"
         );
     }
@@ -93,49 +93,49 @@ fn root_experts_are_reported_if_traced_from_engine_start() {
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_next_engine_is_a_busy_or_new_one() {
-    let made = made("next");
+    let routed = model("next");
     let name = format!("llama-server-{}", process::id());
     let start = |options: &[&str]| Server::start_called(&name, options).unwrap();
-    let with_model = ["-m", made.file.to_str().unwrap()];
-    let mut next = Next::new(Some(&name), &[]);
+    let with_model = ["-m", routed.file.to_str().unwrap()];
+    let mut next = EngineSearch::new(Some(&name), &[]);
     let _without_model = start(&[]);
-    assert_eq!(taken(&mut next, None), None, "it has no model");
+    assert_eq!(next_pid(&mut next, None), None, "it has no model");
     let first = start(&with_model);
     assert_eq!(
-        taken(&mut next, None),
+        next_pid(&mut next, None),
         Some(first.pid()),
         "it has just been started"
     );
     let second = start(&with_model);
-    let idle = |server: &Server| Some((server.pid(), Rest::Idle));
-    let without = |server: &Server| Some((server.pid(), Rest::NoModel));
-    assert_eq!(taken(&mut next, idle(&first)), Some(second.pid()));
-    let back = taken(&mut next, idle(&second));
+    let idle = |server: &Server| Some((server.pid(), IdleReason::Idle));
+    let without = |server: &Server| Some((server.pid(), IdleReason::NoModel));
+    assert_eq!(next_pid(&mut next, idle(&first)), Some(second.pid()));
+    let back = next_pid(&mut next, idle(&second));
     assert_eq!(
         back, None,
         "the first one is new as well, but was started earlier"
     );
 
-    // By now, neither of them is new any more.
-    for followed in [None, idle(&first), without(&first)] {
-        assert_eq!(taken(&mut next, followed), None, "{followed:?}");
+    // By now, neither of them is new anymore.
+    for traced in [None, idle(&first), without(&first)] {
+        assert_eq!(next_pid(&mut next, traced), None, "{traced:?}");
     }
     second.busy_during(|| {
-        for followed in [None, idle(&first), without(&first)] {
-            assert_eq!(taken(&mut next, followed), Some(second.pid()));
+        for traced in [None, idle(&first), without(&first)] {
+            assert_eq!(next_pid(&mut next, traced), Some(second.pid()));
         }
         // Its passes aren't traced here, but it uses CPU time.
-        for followed in [idle(&second), without(&second)] {
-            assert_eq!(taken(&mut next, followed), None, "{followed:?}");
+        for traced in [idle(&second), without(&second)] {
+            assert_eq!(next_pid(&mut next, traced), None, "{traced:?}");
         }
         first.busy_during(|| {
             // Give the first engine time to use some CPU time before the next scan.
             thread::sleep(Duration::from_millis(100));
-            assert_eq!(taken(&mut next, idle(&first)), None);
+            assert_eq!(next_pid(&mut next, idle(&first)), None);
             // Both are busy from the first scan on.
             thread::sleep(Duration::from_millis(1500));
             assert_eq!(
-                taken(&mut next, None),
+                next_pid(&mut next, None),
                 Some(second.pid()),
                 "it was started later"
             );
@@ -143,11 +143,14 @@ fn root_next_engine_is_a_busy_or_new_one() {
         // The user selected no other engine than this one.
         let number = first.pid().to_string();
         for which in [None, Some(&*number)] {
-            assert_eq!(taken(&mut Next::new(which, &[]), idle(&first)), None);
+            assert_eq!(
+                next_pid(&mut EngineSearch::new(which, &[]), idle(&first)),
+                None
+            );
         }
     });
     // Both have computed since the last scan, but that was too long ago.
-    assert_eq!(taken(&mut next, None), None, "no engine is busy");
+    assert_eq!(next_pid(&mut next, None), None, "no engine is busy");
 }
 
 /// A server that has unloaded its model loads it again at the next request. Here it is stopped in
@@ -155,19 +158,19 @@ fn root_next_engine_is_a_busy_or_new_one() {
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_next_engine_can_be_one_that_reloads_its_model() {
-    let made = made("loads_again");
+    let routed = model("loads_again");
     let name = format!("llama-server-again-{}", process::id());
-    let model = made.file.to_str().unwrap();
+    let model = routed.file.to_str().unwrap();
     let server = Server::start_called(&name, &["-m", model, "--sleep-idle-seconds", "1"]).unwrap();
-    server.falls_asleep().unwrap();
-    let next = || taken(&mut Next::new(Some(&name), &[]), None);
+    server.wait_until_asleep().unwrap();
+    let next = || next_pid(&mut EngineSearch::new(Some(&name), &[]), None);
     while next().is_some() {}
     let is_open = || {
         let mut files = fs::read_dir(format!("/proc/{}/fd", server.pid())).unwrap();
-        files.any(|file| fs::read_link(file.unwrap().path()).is_ok_and(|to| to == made.file))
+        files.any(|file| fs::read_link(file.unwrap().path()).is_ok_and(|to| to == routed.file))
     };
     thread::scope(|scope| {
-        let asks = scope.spawn(|| server.complete(&[1, 2, 3], 1).unwrap());
+        let request = scope.spawn(|| server.complete(&[1, 2, 3], 1).unwrap());
         let begin = Instant::now();
         loop {
             while !is_open() {
@@ -184,6 +187,6 @@ fn root_next_engine_can_be_one_that_reloads_its_model() {
         let found = next();
         send("-CONT", server.pid());
         assert_eq!(found, Some(server.pid()));
-        assert!(asks.join().unwrap());
+        assert!(request.join().unwrap());
     });
 }

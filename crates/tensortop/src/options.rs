@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use tt_view::Colours;
+use tt_view::ColorSupport;
 
 /// Shows which tensors a running llama.cpp engine uses and where they are stored.
 #[derive(Parser, Debug)]
@@ -44,7 +44,7 @@ pub enum Command {
     #[command(verbatim_doc_comment)]
     Attach {
         #[command(flatten)]
-        engine: Wanted,
+        engine: TraceArgs,
 
         /// Also record to this file.
         #[arg(long, value_name = "FILE")]
@@ -57,7 +57,7 @@ pub enum Command {
     #[command(verbatim_doc_comment)]
     Show {
         #[command(flatten)]
-        engine: Which,
+        engine: EngineArgs,
     },
     /// Record an engine until it exits or you press Ctrl+C
     ///
@@ -78,7 +78,7 @@ pub enum Command {
         passes: Option<u64>,
 
         #[command(flatten)]
-        engine: Wanted,
+        engine: TraceArgs,
     },
     /// Play a recording at its original speed.
     Replay {
@@ -104,9 +104,9 @@ pub enum Command {
 
 /// Engine selection and tracing options.
 #[derive(Args, Clone, Debug)]
-pub struct Wanted {
+pub struct TraceArgs {
     #[command(flatten)]
-    pub engine: Which,
+    pub engine: EngineArgs,
 
     /// Don't trace the experts, to reduce the overhead
     ///
@@ -124,7 +124,7 @@ pub struct Wanted {
 
 /// Selects one of the running engines.
 #[derive(Args, Clone, Debug)]
-pub struct Which {
+pub struct EngineArgs {
     /// PID or name of the engine, or of the process that started it
     ///
     /// Can be omitted if only one engine is running.
@@ -149,46 +149,50 @@ pub enum ColorOption {
     #[value(name = "24bit")]
     Full,
     #[value(name = "256")]
-    Of256,
+    Ansi256,
     #[value(name = "16")]
-    Of16,
+    Ansi16,
     Never,
 }
 
 impl ColorOption {
     /// Resolves `auto`. Output to a file or a pipe only gets colors if they were requested
     /// explicitly.
-    pub fn colours(self, on_terminal: bool) -> Colours {
+    pub fn resolve(self, on_terminal: bool) -> ColorSupport {
         match self {
             ColorOption::Auto if on_terminal => {
-                let of = std::env::var_os;
+                let env = std::env::var_os;
                 detect(
-                    of("NO_COLOR").as_deref(),
-                    of("COLORTERM").as_deref(),
-                    of("TERM").as_deref(),
+                    env("NO_COLOR").as_deref(),
+                    env("COLORTERM").as_deref(),
+                    env("TERM").as_deref(),
                 )
             }
-            ColorOption::Auto | ColorOption::Never => Colours::None,
-            ColorOption::Full => Colours::Full,
-            ColorOption::Of256 => Colours::Of256,
-            ColorOption::Of16 => Colours::Of16,
+            ColorOption::Auto | ColorOption::Never => ColorSupport::None,
+            ColorOption::Full => ColorSupport::Full,
+            ColorOption::Ansi256 => ColorSupport::Ansi256,
+            ColorOption::Ansi16 => ColorSupport::Ansi16,
         }
     }
 }
 
 /// Detects the color support of the terminal from environment variables. An empty `NO_COLOR` is
 /// ignored, as the convention requires.
-fn detect(no_color: Option<&OsStr>, colorterm: Option<&OsStr>, term: Option<&OsStr>) -> Colours {
+fn detect(
+    no_color: Option<&OsStr>,
+    colorterm: Option<&OsStr>,
+    term: Option<&OsStr>,
+) -> ColorSupport {
     let text = |value: Option<&OsStr>| value.unwrap_or_default().to_string_lossy().into_owned();
     let term = text(term);
     if !text(no_color).is_empty() || term.is_empty() || term == "dumb" {
-        Colours::None
+        ColorSupport::None
     } else if ["truecolor", "24bit"].contains(&text(colorterm).as_str()) {
-        Colours::Full
+        ColorSupport::Full
     } else if term.contains("256color") {
-        Colours::Of256
+        ColorSupport::Ansi256
     } else {
-        Colours::Of16
+        ColorSupport::Ansi16
     }
 }
 
@@ -205,13 +209,13 @@ mod tests {
 
     #[test]
     fn help_fits_in_80_columns() {
-        let mut help = vec![Options::command().render_help().to_string()];
+        let mut help_texts = vec![Options::command().render_help().to_string()];
         for mut command in Options::command().get_subcommands().cloned() {
-            help.push(command.render_help().to_string());
-            help.push(command.render_long_help().to_string());
+            help_texts.push(command.render_help().to_string());
+            help_texts.push(command.render_long_help().to_string());
         }
-        assert!(help.len() > 1);
-        for line in help.iter().flat_map(|help| help.lines()) {
+        assert!(help_texts.len() > 1);
+        for line in help_texts.iter().flat_map(|text| text.lines()) {
             assert!(line.chars().count() <= 80, "too long: {line}");
         }
     }
@@ -220,28 +224,38 @@ mod tests {
     fn color_detection_follows_the_environment() {
         // NO_COLOR, COLORTERM, TERM
         let table = [
-            (None, None, None, Colours::None),
-            (None, None, Some("dumb"), Colours::None),
-            (None, Some("truecolor"), Some("dumb"), Colours::None),
-            (None, None, Some("linux"), Colours::Of16),
-            (None, None, Some("xterm"), Colours::Of16),
-            (None, None, Some("xterm-256color"), Colours::Of256),
-            (None, Some("yes"), Some("screen-256color"), Colours::Of256),
+            (None, None, None, ColorSupport::None),
+            (None, None, Some("dumb"), ColorSupport::None),
+            (None, Some("truecolor"), Some("dumb"), ColorSupport::None),
+            (None, None, Some("linux"), ColorSupport::Ansi16),
+            (None, None, Some("xterm"), ColorSupport::Ansi16),
+            (None, None, Some("xterm-256color"), ColorSupport::Ansi256),
+            (
+                None,
+                Some("yes"),
+                Some("screen-256color"),
+                ColorSupport::Ansi256,
+            ),
             (
                 None,
                 Some("truecolor"),
                 Some("xterm-256color"),
-                Colours::Full,
+                ColorSupport::Full,
             ),
-            (None, Some("24bit"), Some("xterm"), Colours::Full),
+            (None, Some("24bit"), Some("xterm"), ColorSupport::Full),
             (
                 Some("1"),
                 Some("truecolor"),
                 Some("xterm-256color"),
-                Colours::None,
+                ColorSupport::None,
             ),
-            (Some("0"), None, Some("xterm"), Colours::None),
-            (Some(""), None, Some("xterm-256color"), Colours::Of256),
+            (Some("0"), None, Some("xterm"), ColorSupport::None),
+            (
+                Some(""),
+                None,
+                Some("xterm-256color"),
+                ColorSupport::Ansi256,
+            ),
         ];
         for (no_color, colorterm, term, expected) in table {
             let found = detect(
@@ -255,8 +269,8 @@ mod tests {
 
     #[test]
     fn files_get_no_colors_unless_requested() {
-        assert_eq!(ColorOption::Auto.colours(false), Colours::None);
-        assert_eq!(ColorOption::Of256.colours(false), Colours::Of256);
-        assert_eq!(ColorOption::Never.colours(true), Colours::None);
+        assert_eq!(ColorOption::Auto.resolve(false), ColorSupport::None);
+        assert_eq!(ColorOption::Ansi256.resolve(false), ColorSupport::Ansi256);
+        assert_eq!(ColorOption::Never.resolve(true), ColorSupport::None);
     }
 }

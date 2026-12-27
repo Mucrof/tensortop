@@ -9,31 +9,36 @@ use std::collections::BTreeSet;
 
 use ratatui::buffer::Buffer;
 use ratatui::style::Modifier;
-use tt_fixtures::{Answer, InMemory, MadePass, MadeRecording, OfNoPiece, Part, Used, recordings};
-use tt_model::Reading;
+use tt_fixtures::{
+    ExpectedPass, ExpectedStats, ExpectedUsage, Part, RamBytes, SyntheticRecording,
+    UnattributedTraffic, recordings,
+};
+use tt_model::ReadPattern;
 use tt_session::recording::{Reader, from_line};
-use tt_session::{ModelNo, Observation, PassNo, Session, Source, SourceState};
-use tt_view::{Colours, Key, Origin, Screen, Wish};
+use tt_session::{ModelId, Observation, PassNumber, Session, Source, SourceState};
+use tt_view::{Action, ColorSupport, Key, Origin, Screen};
 
-fn observations(recording: &MadeRecording) -> Vec<Observation> {
+fn observations(recording: &SyntheticRecording) -> Vec<Observation> {
     let reader = Reader::new(recording.text.as_bytes()).unwrap();
     reader.map(Result::unwrap).collect()
 }
 
-fn empty() -> Session {
+fn empty_session() -> Session {
     Session::new(64 << 20)
 }
 
-fn played(recording: &MadeRecording) -> Session {
-    let mut session = empty();
+fn played_session(recording: &SyntheticRecording) -> Session {
+    let mut session = empty_session();
     for observation in observations(recording) {
         session.observe(observation).unwrap();
     }
     session
 }
 
-fn recording(label: &str) -> MadeRecording {
-    let found = recordings().into_iter().find(|made| made.label == label);
+fn recording(label: &str) -> SyntheticRecording {
+    let found = recordings()
+        .into_iter()
+        .find(|recording| recording.label == label);
     found.unwrap()
 }
 
@@ -49,50 +54,50 @@ fn rows(buffer: &Buffer) -> Vec<String> {
     .collect()
 }
 
-fn live() -> Screen {
-    Screen::new(Colours::Full, Origin::Live)
+fn live_screen() -> Screen {
+    Screen::new(ColorSupport::Full, Origin::Live)
 }
 
 fn drawn(screen: &mut Screen, session: &Session) -> Vec<String> {
-    rows(&screen.picture(session, 80, 24))
+    rows(&screen.draw_frame(session, 80, 24))
 }
 
 /// Maximum number of pictures to draw per recording. Short ones are drawn after every observation.
-const LOOKS: usize = 200;
+const MAX_PICTURES: usize = 200;
 
 #[test]
 fn every_state_of_a_recording_can_be_drawn() {
-    for made in recordings() {
-        let mut session = empty();
+    for recording in recordings() {
+        let mut session = empty_session();
         let letters = ['w', 'h', 'p', 's'].map(|letter| vec![Key::Character(letter)]);
         let into_a_layer = vec![Key::Down, Key::Down, Key::Enter, Key::Down];
         let into_a_tensor = [Key::Enter, Key::Down, Key::Down, Key::Down, Key::Enter];
         let mut keys = vec![vec![], into_a_layer, into_a_tensor.to_vec()];
         keys.extend(letters);
         let screens = keys.iter().map(|keys| {
-            let mut screen = live();
+            let mut screen = live_screen();
             for key in keys {
-                screen.press(*key, &session);
+                screen.handle_key(*key, &session);
             }
             screen
         });
         let mut screens: Vec<Screen> = screens.collect();
-        let observations = observations(&made);
-        let every = observations.len().div_ceil(LOOKS);
-        for (no, observation) in observations.into_iter().enumerate() {
+        let observations = observations(&recording);
+        let every = observations.len().div_ceil(MAX_PICTURES);
+        for (index, observation) in observations.into_iter().enumerate() {
             session.observe(observation).unwrap();
-            if no % every != 0 {
+            if index % every != 0 {
                 continue;
             }
             // Use the screens in turn, so that each of them draws parts of every recording.
-            let next = no / every % screens.len();
+            let next = index / every % screens.len();
             let screen = &mut screens[next];
             let rows = drawn(screen, &session);
-            let what = format!("{}, observation {no}", made.label);
-            assert!(rows[0].starts_with(" tensortop"), "{what}: {}", rows[0]);
-            assert!(rows[23].ends_with("q quit"), "{what}: {}", rows[23]);
+            let context = format!("{}, observation {index}", recording.label);
+            assert!(rows[0].starts_with(" tensortop"), "{context}: {}", rows[0]);
+            assert!(rows[23].ends_with("q quit"), "{context}: {}", rows[23]);
             // This character marks overlapping text.
-            assert!(!rows.join("").contains('#'), "{what}: {rows:#?}");
+            assert!(!rows.join("").contains('#'), "{context}: {rows:#?}");
         }
     }
 }
@@ -101,34 +106,34 @@ fn every_state_of_a_recording_can_be_drawn() {
 /// lines above the map nor in the list of passes.
 #[test]
 fn long_running_screen_matches_a_new_one() {
-    for made in recordings() {
-        let (mut session, mut old) = (empty(), live());
-        let observations = observations(&made);
-        let every = observations.len().div_ceil(LOOKS);
-        for (no, observation) in observations.into_iter().enumerate() {
+    for recording in recordings() {
+        let (mut session, mut old) = (empty_session(), live_screen());
+        let observations = observations(&recording);
+        let every = observations.len().div_ceil(MAX_PICTURES);
+        for (index, observation) in observations.into_iter().enumerate() {
             session.observe(observation).unwrap();
-            if no % every != 0 {
+            if index % every != 0 {
                 continue;
             }
-            let mut new = live();
+            let mut new = live_screen();
             let both = [&mut old, &mut new].map(|screen| {
                 let head = drawn(screen, &session)[..4].to_vec();
-                screen.press(Key::Character('p'), &session);
+                screen.handle_key(Key::Character('p'), &session);
                 let passes = drawn(screen, &session);
-                screen.press(Key::Escape, &session);
+                screen.handle_key(Key::Escape, &session);
                 (head, passes)
             });
-            assert_eq!(both[0], both[1], "{}, observation {no}", made.label);
+            assert_eq!(both[0], both[1], "{}, observation {index}", recording.label);
         }
     }
 }
 
 /// Formats an amount in the unit of the total. Only supports the sizes that occur in the
 /// recordings.
-fn amount(bytes: u64, whole: u64) -> String {
+fn amount(bytes: u64, total: u64) -> String {
     assert!((1 << 10..1 << 20).contains(&bytes), "{bytes}");
     let tenths = (bytes * 10 + 512) / 1024;
-    match (whole, tenths) {
+    match (total, tenths) {
         (0x10_0000.., _) => format!("0.{:02} MiB", (bytes * 100 + (1 << 19)) >> 20),
         (_, ..100) => format!("{}.{} KiB", tenths / 10, tenths % 10),
         _ => format!("{} KiB", (bytes + 512) / 1024),
@@ -136,70 +141,72 @@ fn amount(bytes: u64, whole: u64) -> String {
 }
 
 /// Returns the pass that an answer is about.
-fn pass_of<'a>(made: &'a MadeRecording, answer: &Answer) -> &'a MadePass {
-    let mut passes = made.passes.iter();
-    let pass = passes.find(|pass| (pass.model, pass.pass) == (answer.model, answer.pass));
+fn pass_of<'a>(recording: &'a SyntheticRecording, expected: &ExpectedStats) -> &'a ExpectedPass {
+    let mut passes = recording.passes.iter();
+    let pass = passes.find(|pass| (pass.model, pass.pass) == (expected.model, expected.pass));
     pass.unwrap()
 }
 
 /// Returns how many bytes this pass read from disk: from the model, and from anywhere else.
-fn read_by(pass: &MadePass, about_all: &Answer) -> Option<(u64, u64)> {
-    let OfNoPiece {
-        again_bytes,
+fn disk_reads(pass: &ExpectedPass, about_all: &ExpectedStats) -> Option<(u64, u64)> {
+    let UnattributedTraffic {
+        reread_bytes,
         other_bytes,
         ..
-    } = pass.read_of_no_piece?;
-    Some((about_all.traffic?.read_bytes + again_bytes, other_bytes))
+    } = pass.unattributed_reads?;
+    Some((about_all.traffic?.read_bytes + reread_bytes, other_bytes))
 }
 
-fn percent(part: u64, whole: u64) -> String {
-    match (part * 1000 + whole / 2) / whole {
+fn percent(part: u64, total: u64) -> String {
+    match (part * 1000 + total / 2) / total {
         tenths @ 1..10 => format!("0.{tenths} %"),
-        _ => format!("{} %", (part * 100 + whole / 2) / whole),
+        _ => format!("{} %", (part * 100 + total / 2) / total),
     }
 }
 
 #[test]
 fn head_matches_the_expected_answers() {
     let (mut compared, mut others) = (0, 0);
-    for made in recordings() {
-        let session = played(&made);
-        let whole = made
+    for recording in recordings() {
+        let session = played_session(&recording);
+        let whole = recording
             .answers
             .iter()
-            .filter(|answer| answer.part == Part::Everything);
-        for answer in whole {
-            let mut screen = live();
-            screen.stay_at(ModelNo(answer.model), PassNo(answer.pass));
+            .filter(|expected| expected.part == Part::WholeModel);
+        for expected in whole {
+            let mut screen = live_screen();
+            screen.select_pass(ModelId(expected.model), PassNumber(expected.pass));
             let rows = drawn(&mut screen, &session);
-            let what = format!("{}, pass {}: {rows:#?}", made.label, answer.pass);
+            let context = format!("{}, pass {}: {rows:#?}", recording.label, expected.pass);
             assert!(
-                rows[1].starts_with(&format!(" pass {} ", answer.pass)),
-                "{what}"
+                rows[1].starts_with(&format!(" pass {} ", expected.pass)),
+                "{context}"
             );
-            let least = match answer.used {
-                Used::Yes { at_least: true, .. } => "≥ ",
+            let least = match expected.usage {
+                ExpectedUsage::Yes { at_least: true, .. } => "≥ ",
                 _ => "",
             };
             // If there's little room, only one of the two numbers is shown.
-            let [first, second] = match answer.used {
-                Used::No => ["used 0".to_owned(), "used 0".to_owned()],
-                Used::Yes { bytes, .. } => [
-                    amount(bytes, answer.size_bytes),
-                    percent(bytes, answer.size_bytes),
+            let [first, second] = match expected.usage {
+                ExpectedUsage::No => ["used 0".to_owned(), "used 0".to_owned()],
+                ExpectedUsage::Yes { bytes, .. } => [
+                    amount(bytes, expected.size_bytes),
+                    percent(bytes, expected.size_bytes),
                 ]
                 .map(|amount| format!("used {least}{amount}")),
-                Used::Unknown(_) => ["used: unknown".to_owned(), "used: unknown".to_owned()],
+                ExpectedUsage::Unknown(_) => {
+                    ["used: unknown".to_owned(), "used: unknown".to_owned()]
+                }
             };
             let row = rows[1].replace("at least", "≥");
             assert!(
                 row.contains(&first) || row.contains(&second),
-                "{first} {what}"
+                "{first} {context}"
             );
             let row = rows[2].strip_prefix(" from disk   ");
-            let row = row.unwrap_or_else(|| panic!("{what}"));
-            match read_by(pass_of(&made, answer), answer) {
-                None => assert!(row.starts_with("unknown"), "{what}"),
+            let row = row.unwrap_or_else(|| panic!("{context}"));
+            match disk_reads(pass_of(&recording, expected), expected) {
+                None => assert!(row.starts_with("unknown"), "{context}"),
                 Some((read, other)) => {
                     let words: Vec<&str> = row.split([' ', ',']).take(2).collect();
                     let shown = if read == 0 {
@@ -207,10 +214,10 @@ fn head_matches_the_expected_answers() {
                     } else {
                         words.join(" ")
                     };
-                    assert!(matches_amount(&shown, Some(read)), "{what}");
+                    assert!(matches_amount(&shown, Some(read)), "{context}");
                     let is_named = row.contains(" other data");
                     let counts = other > 0 && other >= read / 10;
-                    assert_eq!(is_named, counts, "{what}");
+                    assert_eq!(is_named, counts, "{context}");
                     others += u32::from(is_named && row.contains(" in passes "));
                 }
             }
@@ -227,24 +234,31 @@ fn head_matches_the_expected_answers() {
 #[test]
 fn uncertain_and_lost_numbers_are_reported_on_every_page() {
     let (mut uncertain, mut incomplete, mut compared) = (0, 0, 0);
-    for made in recordings() {
-        let session = played(&made);
-        let lost: u64 = made.lost.iter().map(|(_, lost)| lost).sum();
-        for answer in made.answers.iter().filter(|answer| answer.pass > 0) {
-            if answer.part != Part::Everything {
+    for recording in recordings() {
+        let session = played_session(&recording);
+        let lost: u64 = recording.lost.iter().map(|(_, lost)| lost).sum();
+        for expected in recording
+            .answers
+            .iter()
+            .filter(|expected| expected.pass > 0)
+        {
+            if expected.part != Part::WholeModel {
                 continue;
             }
-            let mut screen = live();
-            screen.stay_at(ModelNo(answer.model), PassNo(answer.pass));
-            let in_doubt = answer.traffic.is_some_and(|read| read.uncertain);
+            let mut screen = live_screen();
+            screen.select_pass(ModelId(expected.model), PassNumber(expected.pass));
+            let in_doubt = expected.traffic.is_some_and(|read| read.uncertain);
             for page in ["map", "layer", "tensor"] {
-                let text = rows(&screen.picture(&session, 120, 60)).join("\n");
-                let what = format!("{}, pass {}, {page}: {text}", made.label, answer.pass);
-                let doubt = " may belong to other passes or programs.";
-                assert_eq!(text.contains(doubt), in_doubt, "{what}");
+                let text = rows(&screen.draw_frame(&session, 120, 60)).join("\n");
+                let context = format!(
+                    "{}, pass {}, {page}: {text}",
+                    recording.label, expected.pass
+                );
+                let uncertain_reason = " may belong to other passes or programs.";
+                assert_eq!(text.contains(uncertain_reason), in_doubt, "{context}");
                 let lost_events = " lost. Press s for details.";
-                assert_eq!(text.contains(lost_events), lost > 0, "{what}");
-                screen.press(Key::Enter, &session);
+                assert_eq!(text.contains(lost_events), lost > 0, "{context}");
+                screen.handle_key(Key::Enter, &session);
             }
             uncertain += u32::from(in_doubt);
             incomplete += u32::from(lost > 0);
@@ -260,68 +274,70 @@ fn uncertain_and_lost_numbers_are_reported_on_every_page() {
 fn pass_list_matches_the_expected_answers() {
     let (mut compared, mut so_far, mut bounds, mut between) = (0, 0, 0, 0);
     let mut uncertain = 0;
-    for made in recordings() {
-        let session = played(&made);
-        let answers = made.answers.iter();
-        for answer in answers.filter(|answer| answer.part == Part::Everything) {
-            let pass = pass_of(&made, answer);
-            let mut screen = live();
-            screen.stay_at(ModelNo(pass.model), PassNo(pass.pass));
-            screen.press(Key::Character('p'), &session);
+    for recording in recordings() {
+        let session = played_session(&recording);
+        let answers = recording.answers.iter();
+        for stats in answers.filter(|expected| expected.part == Part::WholeModel) {
+            let pass = pass_of(&recording, stats);
+            let mut screen = live_screen();
+            screen.select_pass(ModelId(pass.model), PassNumber(pass.pass));
+            screen.handle_key(Key::Character('p'), &session);
             let rows = drawn(&mut screen, &session);
-            let what = format!("{}, pass {}: {rows:#?}", made.label, pass.pass);
-            let chosen = rows.iter().position(|row| row.starts_with('>'));
-            let chosen = chosen.unwrap_or_else(|| panic!("{what}"));
-            let of_row = |row: &str, from: usize, to: usize| -> String {
+            let context = format!("{}, pass {}: {rows:#?}", recording.label, pass.pass);
+            let selected = rows.iter().position(|row| row.starts_with('>'));
+            let selected = selected.unwrap_or_else(|| panic!("{context}"));
+            let cells = |row: &str, from: usize, to: usize| -> String {
                 let text: String = row.chars().skip(from).take(to - from).collect();
                 text.trim().to_owned()
             };
-            let column = |from, to| of_row(&rows[chosen], from, to);
+            let column = |from, to| cells(&rows[selected], from, to);
 
             // The latest pass is at the top, so what was read after a pass is in the row above it.
-            let traffic = pass.read_afterwards.unwrap_or_default();
-            let again = pass.of_no_piece_afterwards.map_or(0, |of| of.again_bytes);
-            let read = traffic.read_bytes + again;
-            let above = &rows[chosen - 1];
-            assert_eq!(above.contains("between passes"), read > 0, "{what}");
+            let traffic = pass.traffic_after_pass.unwrap_or_default();
+            let reread_pages = pass
+                .unattributed_reads_after_pass
+                .map_or(0, |traffic| traffic.reread_bytes);
+            let read = traffic.read_bytes + reread_pages;
+            let above = &rows[selected - 1];
+            assert_eq!(above.contains("between passes"), read > 0, "{context}");
             if read > 0 {
-                let shown = of_row(above, 60, 70);
-                assert_eq!(shown.starts_with("≤ "), traffic.uncertain, "{what}");
+                let shown = cells(above, 60, 70);
+                assert_eq!(shown.starts_with("≤ "), traffic.uncertain, "{context}");
                 let shown = shown.trim_start_matches("≤ ");
-                assert!(matches_amount(shown, Some(read)), "{what}");
-                between += u32::from(again > 0);
+                assert!(matches_amount(shown, Some(read)), "{context}");
+                between += u32::from(reread_pages > 0);
             }
 
-            let whole = answer.size_bytes;
-            let (least, used_bytes) = match answer.used {
-                Used::Yes { bytes, at_least } => (if at_least { "≥ " } else { "" }, bytes),
-                Used::No | Used::Unknown(_) => ("", 0),
+            let total = stats.size_bytes;
+            let (least, used_bytes) = match stats.usage {
+                ExpectedUsage::Yes { bytes, at_least } => (if at_least { "≥ " } else { "" }, bytes),
+                ExpectedUsage::No | ExpectedUsage::Unknown(_) => ("", 0),
             };
-            let used = match answer.used {
-                Used::No => ["0".to_owned(), "0 %".to_owned()],
-                Used::Unknown(_) => ["?".to_owned(), String::new()],
-                Used::Yes { bytes, .. } => [amount(bytes, whole), percent(bytes, whole)]
+            let used = match stats.usage {
+                ExpectedUsage::No => ["0".to_owned(), "0 %".to_owned()],
+                ExpectedUsage::Unknown(_) => ["?".to_owned(), String::new()],
+                ExpectedUsage::Yes { bytes, .. } => [amount(bytes, total), percent(bytes, total)]
                     .map(|amount| format!("{least}{amount}")),
             };
-            assert_eq!([column(38, 50), column(50, 59)], used, "{what}");
+            assert_eq!([column(38, 50), column(50, 59)], used, "{context}");
 
             let later = pass.disk_shared_with.iter().max();
             let (disk, share) = (column(60, 70), column(70, 80));
             let shared = !pass.disk_shared_with.is_empty();
-            let read = read_by(pass, answer);
+            let read = disk_reads(pass, stats);
             match (later.filter(|later| **later > pass.pass), read) {
                 (Some(later), _) => {
                     assert_eq!([disk, share], [format!("with {later}"), String::new()])
                 }
-                (None, None) => assert_eq!([&*disk, &*share], ["?", ""], "{what}"),
+                (None, None) => assert_eq!([&*disk, &*share], ["?", ""], "{context}"),
                 (None, Some((read, _))) => {
-                    let traffic = answer.traffic.unwrap();
-                    assert_eq!(disk.starts_with("≤ "), traffic.uncertain, "{what}");
+                    let traffic = stats.traffic.unwrap();
+                    assert_eq!(disk.starts_with("≤ "), traffic.uncertain, "{context}");
                     let disk = disk.trim_start_matches("≤ ");
-                    assert!(matches_amount(disk, Some(read)), "{what}");
+                    assert!(matches_amount(disk, Some(read)), "{context}");
                     let part = percent(traffic.used_bytes, used_bytes.max(1));
                     let expected = match (traffic.at_least, least.is_empty()) {
-                        _ if traffic.so_far => "so far".to_owned(),
+                        _ if traffic.is_partial => "so far".to_owned(),
                         _ if used_bytes == 0 || shared => String::new(),
                         // If both are lower bounds, the percentage is unknown.
                         (true, false) => "?".to_owned(),
@@ -330,20 +346,20 @@ fn pass_list_matches_the_expected_answers() {
                         (false, false) if traffic.used_bytes > 0 => format!("≤ {part}"),
                         (false, _) => part,
                     };
-                    so_far += u32::from(traffic.so_far);
+                    so_far += u32::from(traffic.is_partial);
                     bounds += u32::from(expected.starts_with(['≤', '≥']));
-                    assert_eq!(share, expected, "{what}");
+                    assert_eq!(share, expected, "{context}");
                 }
             }
             // The explanation below the list begins with the same symbol.
-            let signs = rows[3..]
+            let symbols = rows[3..]
                 .iter()
                 .filter(|row| !row.contains("other passes or programs"));
-            let marked = signs
-                .map(|row| of_row(row, 60, 70))
+            let marked = symbols
+                .map(|row| cells(row, 60, 70))
                 .any(|disk| disk.starts_with('≤'));
             let explained = rows.iter().any(|row| row.starts_with(" ≤ means that "));
-            assert_eq!(explained, marked, "{what}");
+            assert_eq!(explained, marked, "{context}");
             uncertain += u32::from(marked);
             compared += 1;
         }
@@ -358,24 +374,29 @@ fn pass_list_matches_the_expected_answers() {
 #[test]
 fn highlighted_text_matches_the_recording() {
     let mut compared = 0;
-    for made in recordings() {
-        let session = played(&made);
+    for recording in recordings() {
+        let session = played_session(&recording);
         let sources = session.sources();
-        let is_there = sources.get(&Source::Text) == Some(&SourceState::Working);
-        for answer in &made.answers {
-            if answer.part != Part::Everything {
+        let is_present = sources.get(&Source::Text) == Some(&SourceState::Working);
+        for stats in &recording.answers {
+            if stats.part != Part::WholeModel {
                 continue;
             }
-            let pass = pass_of(&made, answer);
-            let mut screen = live();
-            screen.stay_at(ModelNo(pass.model), PassNo(pass.pass));
-            let buffer = screen.picture(&session, 80, 40);
-            let what = format!("{}, pass {}: {:#?}", made.label, pass.pass, rows(&buffer));
+            let pass = pass_of(&recording, stats);
+            let mut screen = live_screen();
+            screen.select_pass(ModelId(pass.model), PassNumber(pass.pass));
+            let buffer = screen.draw_frame(&session, 80, 40);
+            let context = format!(
+                "{}, pass {}: {:#?}",
+                recording.label,
+                pass.pass,
+                rows(&buffer)
+            );
             let named = rows(&buffer).iter().any(|row| row.starts_with(" text  "));
-            assert_eq!(named, is_there, "{what}");
+            assert_eq!(named, is_present, "{context}");
             let cells = buffer.content.iter();
             let words = cells.filter(|cell| cell.modifier.contains(Modifier::UNDERLINED));
-            let words: String = words.map(|cell| cell.symbol()).collect();
+            let underlined_text: String = words.map(|cell| cell.symbol()).collect();
             let shown = |character| match character {
                 '\n' => Some('¶'),
                 '\t' => Some(' '),
@@ -384,13 +405,17 @@ fn highlighted_text_matches_the_recording() {
                 _ => Some(character),
             };
             let expected = match &pass.text {
-                _ if !is_there => String::new(),
+                _ if !is_present => String::new(),
                 Some(text) => text.chars().filter_map(shown).collect(),
                 None => "[?]".to_owned(),
             };
             // The second cell of a wide character contains a space.
-            assert_eq!(words.replace(' ', ""), expected.replace(' ', ""), "{what}");
-            compared += u32::from(is_there && pass.text.is_some());
+            assert_eq!(
+                underlined_text.replace(' ', ""),
+                expected.replace(' ', ""),
+                "{context}"
+            );
+            compared += u32::from(is_present && pass.text.is_some());
         }
     }
     assert!(compared > 3, "only {compared} passes were compared");
@@ -401,17 +426,20 @@ fn highlighted_text_matches_the_recording() {
 /// from disk.
 #[test]
 fn tensors_outside_the_file_are_not_shown_as_read_from_disk() {
-    let made = recording("homes");
+    let recording = recording("locations");
     let copied = Part::Tensor("blk.1.attn_output.weight".to_owned());
-    let mut answers = made.answers.iter().filter(|answer| answer.part == copied);
-    let answer = answers.find(|answer| answer.traffic.is_some_and(|disk| disk.read_bytes > 0));
-    let answer = answer.unwrap();
-    assert_eq!(answer.traffic.map(|disk| disk.used_bytes), Some(0));
-    assert!(matches!(answer.used, Used::Yes { .. }));
+    let mut answers = recording
+        .answers
+        .iter()
+        .filter(|expected| expected.part == copied);
+    let answer = answers.find(|expected| expected.traffic.is_some_and(|disk| disk.read_bytes > 0));
+    let expected = answer.unwrap();
+    assert_eq!(expected.traffic.map(|disk| disk.used_bytes), Some(0));
+    assert!(matches!(expected.usage, ExpectedUsage::Yes { .. }));
 
-    let mut screen = live();
-    screen.stay_at(ModelNo(answer.model), PassNo(answer.pass));
-    let rows = drawn(&mut screen, &played(&made));
+    let mut screen = live_screen();
+    screen.select_pass(ModelId(expected.model), PassNumber(expected.pass));
+    let rows = drawn(&mut screen, &played_session(&recording));
     let layer = rows.iter().find(|row| row.starts_with("   1 "));
     assert_eq!(layer.unwrap(), "   1      █ █", "{rows:#?}");
 }
@@ -424,22 +452,22 @@ fn maximum_numbers_in_a_recording_do_not_overflow() {
         ("passes", "other"),
         ("models", "count"),
     ] {
-        let mut made = recording(label);
+        let mut recording = recording(label);
         let key = format!("\"{name}\":");
-        let mut parts = made.text.split(&key);
+        let mut parts = recording.text.split(&key);
         let mut text = parts.next().unwrap().to_owned();
         for part in parts {
-            let behind = part.trim_start_matches(|digit: char| digit.is_ascii_digit());
-            text += &format!("{key}{}{behind}", u64::MAX);
+            let rest = part.trim_start_matches(|digit: char| digit.is_ascii_digit());
+            text += &format!("{key}{}{rest}", u64::MAX);
         }
-        assert_ne!(text, made.text);
-        made.text = text;
-        let session = played(&made);
-        for pass in &made.passes {
+        assert_ne!(text, recording.text);
+        recording.text = text;
+        let session = played_session(&recording);
+        for pass in &recording.passes {
             for key in [Key::Escape, Key::Character('p'), Key::Character('s')] {
-                let mut screen = live();
-                screen.stay_at(ModelNo(pass.model), PassNo(pass.pass));
-                screen.press(key, &session);
+                let mut screen = live_screen();
+                screen.select_pass(ModelId(pass.model), PassNumber(pass.pass));
+                screen.handle_key(key, &session);
                 drawn(&mut screen, &session);
             }
         }
@@ -447,7 +475,7 @@ fn maximum_numbers_in_a_recording_do_not_overflow() {
 }
 
 /// Returns the label at the right end of the title, and the number of the shown pass.
-fn state(screen: &mut Screen, session: &Session) -> (String, u64) {
+fn title_state(screen: &mut Screen, session: &Session) -> (String, u64) {
     let rows = drawn(screen, session);
     let (_, word) = rows[0].rsplit_once("  ").unwrap();
     let pass = rows[1].split_whitespace().nth(1).unwrap();
@@ -456,13 +484,13 @@ fn state(screen: &mut Screen, session: &Session) -> (String, u64) {
 
 #[test]
 fn pause_and_arrow_keys_select_a_pass() {
-    let made = recording("first");
-    let session = played(&made);
-    let latest = made.passes.last().unwrap().pass;
-    let mut screen = live();
+    let recording = recording("first");
+    let session = played_session(&recording);
+    let latest = recording.passes.last().unwrap().pass;
+    let mut screen = live_screen();
     let following = ("SYNTHETIC LIVE".to_owned(), latest);
     let paused = |pass| ("SYNTHETIC PAUSED".to_owned(), pass);
-    assert_eq!(state(&mut screen, &session), following);
+    assert_eq!(title_state(&mut screen, &session), following);
     for (key, expected) in [
         (Key::Character(' '), paused(latest)),
         (Key::Left, paused(latest - 1)),
@@ -475,19 +503,19 @@ fn pause_and_arrow_keys_select_a_pass() {
         (Key::Left, paused(latest - 1)),
         (Key::End, following.clone()),
     ] {
-        assert_eq!(screen.press(key, &session), Wish::GoOn);
-        assert_eq!(state(&mut screen, &session), expected, "{key:?}");
+        assert_eq!(screen.handle_key(key, &session), Action::Continue);
+        assert_eq!(title_state(&mut screen, &session), expected, "{key:?}");
     }
     for _ in 0..latest + 3 {
-        screen.press(Key::Left, &session);
+        screen.handle_key(Key::Left, &session);
     }
-    assert_eq!(state(&mut screen, &session).1, 1);
+    assert_eq!(title_state(&mut screen, &session).1, 1);
 }
 
 /// A model with a single tensor.
-fn small_model(no: u32, at: u64) -> Observation {
+fn small_model(number: u32, at: u64) -> Observation {
     let line = format!(
-        r#"{{"model":{no},"at":{at},"name":"","architecture":"llama","experts_used":[],"value_experts_used":[],"files":[["m",4096]],"tensors":[["output.weight",0,[1024],0,0,4096]]}}"#
+        r#"{{"model":{number},"at":{at},"name":"","architecture":"llama","experts_used":[],"value_experts_used":[],"files":[["m",4096]],"tensors":[["output.weight",0,[1024],0,0,4096]]}}"#
     );
     from_line(&line).unwrap().unwrap()
 }
@@ -496,51 +524,56 @@ fn small_model(no: u32, at: u64) -> Observation {
 /// engine has another model.
 #[test]
 fn paused_screen_keeps_an_unloaded_model_until_it_is_dropped() {
-    let (mut session, mut screen) = (empty(), live());
-    let mut held = Vec::new();
+    let (mut session, mut screen) = (empty_session(), live_screen());
+    let mut paused = Vec::new();
     let mut observations = observations(&recording("models"));
-    observations.retain(|told| !matches!(told, Observation::TargetGone { .. }));
+    observations.retain(|observation| !matches!(observation, Observation::TargetExited { .. }));
     for observation in observations {
-        if matches!(observation, Observation::ModelGone { model, .. } if model == ModelNo(1)) {
-            screen.press(Key::Character(' '), &session);
-            held = drawn(&mut screen, &session);
+        if matches!(observation, Observation::ModelUnloaded { model, .. } if model == ModelId(1)) {
+            screen.handle_key(Key::Character(' '), &session);
+            paused = drawn(&mut screen, &session);
         }
         session.observe(observation).unwrap();
     }
-    assert!(held[1].starts_with(" pass 2 "), "{held:#?}");
-    let map = held.iter().position(String::is_empty).unwrap();
+    assert!(paused[1].starts_with(" pass 2 "), "{paused:#?}");
+    let map = paused.iter().position(String::is_empty).unwrap();
     let rows = drawn(&mut screen, &session);
-    assert_eq!(rows[1..map], held[1..map]);
-    let sentence = "This model has been unloaded.";
-    assert!(rows.join("\n").contains(sentence), "{rows:#?}");
+    assert_eq!(rows[1..map], paused[1..map]);
+    let message = "This model has been unloaded.";
+    assert!(rows.join("\n").contains(message), "{rows:#?}");
     assert!(rows[23].contains(" m next model "), "{rows:#?}");
-    assert!(!held.join("\n").contains(sentence), "{held:#?}");
+    assert!(!paused.join("\n").contains(message), "{paused:#?}");
 
-    let following = ("SYNTHETIC LIVE, DATA LOST".to_owned(), 5);
-    let mut other = live();
-    other.stay_at(ModelNo(1), PassNo(2));
+    let latest = ("SYNTHETIC LIVE, DATA LOST".to_owned(), 5);
+    let mut other = live_screen();
+    other.select_pass(ModelId(1), PassNumber(2));
     for (screen, key) in [(&mut screen, Key::End), (&mut other, Key::Character('m'))] {
-        screen.press(key, &session);
-        assert_eq!(state(screen, &session), following, "{key:?}");
+        screen.handle_key(key, &session);
+        assert_eq!(title_state(screen, &session), latest, "{key:?}");
     }
 
     // The session keeps the last 16 unloaded models. The first one is dropped once 16 others have
     // been unloaded after it.
-    screen.stay_at(ModelNo(1), PassNo(2));
-    for no in 10..10 + 16 {
-        assert_eq!(state(&mut screen, &session).1, 2, "{no}");
+    screen.select_pass(ModelId(1), PassNumber(2));
+    for number in 10..10 + 16 {
+        assert_eq!(title_state(&mut screen, &session).1, 2, "{number}");
         let at = session.engine().now.0;
-        session.observe(small_model(no, at)).unwrap();
-        let gone = format!(r#"{{"model_gone":{no},"at":{at}}}"#);
-        session.observe(from_line(&gone).unwrap().unwrap()).unwrap();
+        session.observe(small_model(number, at)).unwrap();
+        let unload = format!(r#"{{"model_gone":{number},"at":{at}}}"#);
+        session
+            .observe(from_line(&unload).unwrap().unwrap())
+            .unwrap();
     }
-    assert_eq!(state(&mut screen, &session), following);
+    assert_eq!(title_state(&mut screen, &session), latest);
 }
 
 /// Each engine has its own session, in which the same numbers refer to other models and passes.
 #[test]
 fn screen_switches_to_the_next_engine_unless_paused() {
-    let (mut first, mut next) = (played(&recording("passes")), played(&recording("reasons")));
+    let (mut first, mut next) = (
+        played_session(&recording("passes")),
+        played_session(&recording("reasons")),
+    );
     // Both get a second model without any passes.
     for session in [&mut first, &mut next] {
         let at = session.engine().now.0;
@@ -549,30 +582,30 @@ fn screen_switches_to_the_next_engine_unless_paused() {
     for page in [&[][..], &[Key::Character('p')], &[Key::Enter]] {
         let open = |screen: &mut Screen, session| {
             for key in page {
-                screen.press(*key, session);
+                screen.handle_key(*key, session);
             }
         };
-        let mut fresh = live();
+        let mut fresh = live_screen();
         open(&mut fresh, &next);
         let expected = drawn(&mut fresh, &next);
 
-        let mut screen = live();
+        let mut screen = live_screen();
         for key in [Key::Down, Key::Down] {
-            screen.press(key, &first);
+            screen.handle_key(key, &first);
         }
         open(&mut screen, &first);
         drawn(&mut screen, &first);
         // The user selects a pass, and later returns to the latest one.
-        screen.press(Key::Left, &first);
-        assert!(!screen.turns_to_next());
+        screen.handle_key(Key::Left, &first);
+        assert!(!screen.switch_to_next_engine());
         let text = drawn(&mut screen, &first).join("\n");
-        let sentence = "Another engine is active. Press End to switch to it.";
-        assert!(text.contains(sentence), "{text}");
+        let message = "Another engine is active. Press End to switch to it.";
+        assert!(text.contains(message), "{text}");
         // On the map, the second key also selects the other model.
         for key in [Key::End, Key::Character('m')] {
-            screen.press(key, &first);
+            screen.handle_key(key, &first);
         }
-        assert!(screen.turns_to_next());
+        assert!(screen.switch_to_next_engine());
         assert_eq!(drawn(&mut screen, &next), expected, "{page:?}");
     }
 }
@@ -581,86 +614,89 @@ fn screen_switches_to_the_next_engine_unless_paused() {
 /// until a new pass shows them. An earlier pass still has the old locations.
 #[test]
 fn tensor_locations_are_unknown_after_a_reload() {
-    let (mut session, mut screen) = (empty(), live());
+    let (mut session, mut screen) = (empty_session(), live_screen());
     let mut now = None;
     let mut seen = BTreeSet::new();
-    for told in observations(&recording("sleep")) {
-        match told {
+    for observation in observations(&recording("sleep")) {
+        match observation {
             Observation::ModelFound { .. } | Observation::ModelLoading { .. } => {
                 now = Some(("?", "unknown until the first pass"));
             }
-            Observation::ModelGone { .. } => {
+            Observation::ModelUnloaded { .. } => {
                 now = Some(("unloaded", "not loaded"));
             }
-            Observation::List(_) | Observation::PassBegan(_) => {
+            Observation::Graph(_) | Observation::PassBegan(_) => {
                 now = Some(("repacked", "repacked"));
             }
             _ => {}
         }
-        session.observe(told).unwrap();
+        session.observe(observation).unwrap();
         let Some((in_list, in_words)) = now else {
             continue;
         };
         seen.insert(in_list);
-        screen.press(Key::Enter, &session);
+        screen.handle_key(Key::Enter, &session);
         let layer = drawn(&mut screen, &session);
         let tensor = layer.iter().find(|row| row.starts_with(">attn_output "));
         assert!(tensor.unwrap().ends_with(in_list), "{layer:#?}");
-        screen.press(Key::Enter, &session);
+        screen.handle_key(Key::Enter, &session);
         let tensor = drawn(&mut screen, &session);
         let row = tensor.iter().find(|row| row.starts_with(" read from "));
         assert!(row.unwrap().ends_with(in_words), "{tensor:#?}");
         for _ in 0..2 {
-            screen.press(Key::Escape, &session);
+            screen.handle_key(Key::Escape, &session);
         }
     }
     assert_eq!(seen.len(), 3);
-    screen.stay_at(ModelNo(1), PassNo(2));
+    screen.select_pass(ModelId(1), PassNumber(2));
     for _ in 0..2 {
-        screen.press(Key::Enter, &session);
+        screen.handle_key(Key::Enter, &session);
     }
     let text = drawn(&mut screen, &session).join("\n");
-    for words in [
+    for expected in [
         " NO MODEL",
         " read from   16 KiB repacked",
         " This model has been unloaded.",
     ] {
-        assert!(text.contains(words), "{text}");
+        assert!(text.contains(expected), "{text}");
     }
 }
 
 #[test]
 fn page_keys_open_and_close_pages() {
-    let session = played(&recording("first"));
-    let mut screen = live();
+    let session = played_session(&recording("first"));
+    let mut screen = live_screen();
     let map = drawn(&mut screen, &session);
-    for (key, words) in [
+    for (key, text) in [
         ('p', "from disk  of used"),
         ('s', "Data sources"),
         ('?', " Columns"),
     ] {
         for back in [Key::Character(key), Key::Escape, Key::Enter] {
-            screen.press(Key::Character(key), &session);
+            screen.handle_key(Key::Character(key), &session);
             let page = drawn(&mut screen, &session).join("\n");
-            assert!(page.contains(words), "{key}: {page}");
-            screen.press(back, &session);
+            assert!(page.contains(text), "{key}: {page}");
+            screen.handle_key(back, &session);
             assert_eq!(drawn(&mut screen, &session), map);
         }
     }
-    assert_eq!(screen.press(Key::Character('q'), &session), Wish::Quit);
+    assert_eq!(
+        screen.handle_key(Key::Character('q'), &session),
+        Action::Quit
+    );
 }
 
 /// Presses the keys that open the layer of a tensor, starting from the map.
-fn open_layer(screen: &mut Screen, session: &Session, model: ModelNo, name: &str) {
+fn open_layer(screen: &mut Screen, session: &Session, model: ModelId, name: &str) {
     let model = session.model(model).unwrap();
     let layer = model.tensor(model.find(name).unwrap()).unwrap().layer;
     let mut layers = model.layers().iter();
-    let place = layers.position(|other| Some(other.number) == layer);
+    let index = layers.position(|other| Some(other.number) == layer);
     // The first press selects the first layer.
-    for _ in 0..=place.unwrap_or(model.layers().len()) {
-        screen.press(Key::Down, session);
+    for _ in 0..=index.unwrap_or(model.layers().len()) {
+        screen.handle_key(Key::Down, session);
     }
-    screen.press(Key::Enter, session);
+    screen.handle_key(Key::Enter, session);
 }
 
 /// Whether the text shows this amount, within the precision of two digits. An unknown amount has to
@@ -684,62 +720,75 @@ fn matches_amount(text: &str, bytes: Option<u64>) -> bool {
 #[test]
 fn layer_page_matches_the_expected_answers() {
     let mut compared = 0;
-    for made in recordings() {
-        let session = played(&made);
-        for answer in &made.answers {
-            let Part::Tensor(name) = &answer.part else {
+    for recording in recordings() {
+        let session = played_session(&recording);
+        for expected in &recording.answers {
+            let Part::Tensor(name) = &expected.part else {
                 continue;
             };
-            if answer.pass == 0 {
+            if expected.pass == 0 {
                 continue;
             }
-            let mut screen = live();
-            screen.stay_at(ModelNo(answer.model), PassNo(answer.pass));
-            open_layer(&mut screen, &session, ModelNo(answer.model), name);
-            let rows = rows(&screen.picture(&session, 120, 60));
-            let what = format!("{}, pass {}, {name}: {rows:#?}", made.label, answer.pass);
+            let mut screen = live_screen();
+            screen.select_pass(ModelId(expected.model), PassNumber(expected.pass));
+            open_layer(&mut screen, &session, ModelId(expected.model), name);
+            let rows = rows(&screen.draw_frame(&session, 120, 60));
+            let context = format!(
+                "{}, pass {}, {name}: {rows:#?}",
+                recording.label, expected.pass
+            );
             let short = name.strip_suffix(".weight").unwrap_or(name);
             let short = short.splitn(3, '.').nth(2).unwrap_or(short);
             let row = rows
                 .iter()
                 .find(|row| row[1..].starts_with(&format!("{short} ")));
-            let row = row.unwrap_or_else(|| panic!("no row: {what}"));
+            let row = row.unwrap_or_else(|| panic!("no row: {context}"));
             let column = |from, to| -> String {
                 let text: String = row.chars().skip(from).take(to - from).collect();
                 text.trim().to_owned()
             };
 
             assert!(
-                matches_amount(&column(28, 37), Some(answer.size_bytes)),
-                "{what}"
+                matches_amount(&column(28, 37), Some(expected.size_bytes)),
+                "{context}"
             );
-            let sum = |of: fn(&InMemory) -> u64| answer.homes.iter().map(of).sum::<u64>();
+            let sum =
+                |field: fn(&RamBytes) -> u64| expected.locations.iter().map(field).sum::<u64>();
             let (in_ram, unknown) = (sum(|at| at.in_ram_bytes), sum(|at| at.unknown_bytes));
             let text = column(37, 47);
-            assert_eq!(text.starts_with("≥ "), unknown > 0 && in_ram > 0, "{what}");
+            assert_eq!(
+                text.starts_with("≥ "),
+                unknown > 0 && in_ram > 0,
+                "{context}"
+            );
             let known = (unknown == 0 || in_ram > 0).then_some(in_ram);
             assert!(
                 matches_amount(text.trim_start_matches("≥ "), known),
-                "{what}"
+                "{context}"
             );
-            let window = answer.window;
+            let window = expected.window;
             let passes = match (window.used_in, window.unknown_in) {
                 (0, 1..) => "?".to_owned(),
                 (used, 0) => format!("{used} of {}", window.passes),
                 (used, _) => format!("≥ {used} of {}", window.passes),
             };
-            assert_eq!(column(47, 58), passes, "{what}");
-            let read = answer.traffic.map(|disk| disk.read_bytes);
-            assert!(matches_amount(&column(58, 69), read), "{what}");
-            let at =
-                |home: &InMemory| home.in_ram_bytes + home.not_in_ram_bytes + home.unknown_bytes;
+            assert_eq!(column(47, 58), passes, "{context}");
+            let read = expected.traffic.map(|disk| disk.read_bytes);
+            assert!(matches_amount(&column(58, 69), read), "{context}");
+            let at = |bytes: &RamBytes| {
+                bytes.in_ram_bytes + bytes.not_in_ram_bytes + bytes.unknown_bytes
+            };
             let names = ["file", "repacked", "copied", "GPU", "unknown"];
-            let mut bytes: Vec<u64> = answer.homes.iter().map(at).collect();
+            let mut bytes: Vec<u64> = expected.locations.iter().map(at).collect();
             // Tensors with an unknown location count under the file, but are shown as unknown.
-            bytes[0] -= answer.unnamed_bytes;
-            bytes[4] += answer.unnamed_bytes;
+            bytes[0] -= expected.assumed_file_bytes;
+            bytes[4] += expected.assumed_file_bytes;
             for (name, bytes) in names.iter().zip(bytes) {
-                assert_eq!(column(70, 120).contains(name), bytes > 0, "{name}: {what}");
+                assert_eq!(
+                    column(70, 120).contains(name),
+                    bytes > 0,
+                    "{name}: {context}"
+                );
             }
             compared += 1;
         }
@@ -752,41 +801,48 @@ fn layer_page_matches_the_expected_answers() {
 #[test]
 fn window_map_marks_lower_bounds() {
     let (mut exact, mut bounds) = (0, 0);
-    for made in recordings() {
-        let session = played(&made);
-        for answer in made.answers.iter().filter(|answer| answer.pass > 0) {
-            let Part::Tensor(name) = &answer.part else {
+    for recording in recordings() {
+        let session = played_session(&recording);
+        for expected in recording
+            .answers
+            .iter()
+            .filter(|expected| expected.pass > 0)
+        {
+            let Part::Tensor(name) = &expected.part else {
                 continue;
             };
-            let model = session.model(ModelNo(answer.model)).unwrap();
+            let model = session.model(ModelId(expected.model)).unwrap();
             let tensor = model.tensor(model.find(name).unwrap()).unwrap();
-            if !matches!(tensor.reading, Reading::ByRow { .. }) {
+            if !matches!(tensor.read_pattern, ReadPattern::ByRow { .. }) {
                 continue;
             }
-            let mut screen = live();
-            screen.stay_at(ModelNo(answer.model), PassNo(answer.pass));
-            screen.press(Key::Character('w'), &session);
-            let rows = rows(&screen.picture(&session, 120, 60));
-            let window = answer.window;
+            let mut screen = live_screen();
+            screen.select_pass(ModelId(expected.model), PassNumber(expected.pass));
+            screen.handle_key(Key::Character('w'), &session);
+            let rows = rows(&screen.draw_frame(&session, 120, 60));
+            let window = expected.window;
             let used = match (window.used_in, window.unknown_in) {
                 (0, 1..) => "number of passes unknown".to_owned(),
                 (used, 0) => format!("used by {used} of {} passes", window.passes),
                 (used, _) => format!("used by at least {used} of {} passes", window.passes),
             };
-            let what = format!("{}, pass {}, {used}: {rows:#?}", made.label, answer.pass);
+            let context = format!(
+                "{}, pass {}, {used}: {rows:#?}",
+                recording.label, expected.pass
+            );
             let table = format!("  {used}, ");
-            assert!(rows.iter().any(|row| row.contains(&table)), "{what}");
+            assert!(rows.iter().any(|row| row.contains(&table)), "{context}");
 
             // In a window of this size, every tensor and every expert has its own cells.
-            let mut others = made.answers.iter();
+            let mut others = recording.answers.iter();
             let one_is_a_bound = others.any(|other| {
                 let window = other.window;
                 let is_a_bound = window.used_in > 0 && window.unknown_in > 0;
-                (other.model, other.pass) == (answer.model, answer.pass) && is_a_bound
+                (other.model, other.pass) == (expected.model, expected.pass) && is_a_bound
             });
             let legend = rows.iter().find(|row| row.starts_with(" passes"));
-            let legend = legend.unwrap_or_else(|| panic!("no legend: {what}"));
-            assert_eq!(legend.contains(", at least: "), one_is_a_bound, "{what}");
+            let legend = legend.unwrap_or_else(|| panic!("no legend: {context}"));
+            assert_eq!(legend.contains(", at least: "), one_is_a_bound, "{context}");
             exact += u32::from(!one_is_a_bound);
             bounds += u32::from(one_is_a_bound);
         }
@@ -794,51 +850,57 @@ fn window_map_marks_lower_bounds() {
     assert!(exact > 10 && bounds > 10, "{exact} exact, {bounds} bounds");
 }
 
-const ROWS_NOT_TOLD: &str = "individual rows would reveal the text";
-const ONLY_THE_SUM: &str = "this may be an embedding table";
+const ROWS_NOT_RECORDED: &str = "individual rows would reveal the text";
+const ONLY_TOTAL_RECORDED: &str = "this may be an embedding table";
 
 /// In a wide window, every page of these small tensors has its own cell, and there's a line between
 /// two experts. The bytes in RAM can therefore be added up from the picture.
 #[test]
 fn tensor_strip_matches_the_expected_answers() {
     let (mut compared, mut partly_in_ram) = (0, 0);
-    for made in recordings() {
-        let session = played(&made);
+    for recording in recordings() {
+        let session = played_session(&recording);
         let page = session.start().unwrap().page.bytes();
-        for answer in &made.answers {
-            let Part::Tensor(name) = &answer.part else {
+        for expected in &recording.answers {
+            let Part::Tensor(name) = &expected.part else {
                 continue;
             };
-            if answer.pass == 0 {
+            if expected.pass == 0 {
                 continue;
             }
-            let mut screen = live();
-            screen.stay_at(ModelNo(answer.model), PassNo(answer.pass));
-            open_layer(&mut screen, &session, ModelNo(answer.model), name);
-            let model = session.model(ModelNo(answer.model)).unwrap();
-            let no = model.find(name).unwrap();
-            let tensor = model.tensor(no).unwrap();
-            let of_layer = model
+            let mut screen = live_screen();
+            screen.select_pass(ModelId(expected.model), PassNumber(expected.pass));
+            open_layer(&mut screen, &session, ModelId(expected.model), name);
+            let model = session.model(ModelId(expected.model)).unwrap();
+            let id = model.find(name).unwrap();
+            let tensor = model.tensor(id).unwrap();
+            let layer_tensors = model
                 .tensors()
                 .filter(|(_, other)| other.layer == tensor.layer);
-            let before = of_layer.take_while(|(other, _)| *other != no);
+            let before = layer_tensors.take_while(|(other, _)| *other != id);
             for _ in 0..before.count() {
-                screen.press(Key::Down, &session);
+                screen.handle_key(Key::Down, &session);
             }
-            screen.press(Key::Enter, &session);
-            let rows = rows(&screen.picture(&session, 400, 80));
-            let what = format!("{}, pass {}, {name}: {rows:#?}", made.label, answer.pass);
+            screen.handle_key(Key::Enter, &session);
+            let rows = rows(&screen.draw_frame(&session, 400, 80));
+            let context = format!(
+                "{}, pass {}, {name}: {rows:#?}",
+                recording.label, expected.pass
+            );
             assert!(
                 rows.iter().any(|row| row.starts_with(&format!(" {name} "))),
-                "{what}"
+                "{context}"
             );
             let unnamed = " read from   unknown, not used since the model was loaded";
             let is_unnamed = rows.iter().any(|row| row == unnamed);
-            assert_eq!(is_unnamed, answer.unnamed_bytes > 0, "{what}");
+            assert_eq!(is_unnamed, expected.assumed_file_bytes > 0, "{context}");
             let strip: Vec<&String> = rows.iter().filter(|row| row.ends_with('|')).collect();
-            if matches!(tensor.reading, Reading::ByRow { .. }) {
-                assert!(strip.is_empty(), "{what}");
-                assert!(rows.iter().any(|row| row.contains(ROWS_NOT_TOLD)), "{what}");
+            if matches!(tensor.read_pattern, ReadPattern::ByRow { .. }) {
+                assert!(strip.is_empty(), "{context}");
+                assert!(
+                    rows.iter().any(|row| row.contains(ROWS_NOT_RECORDED)),
+                    "{context}"
+                );
                 continue;
             }
             if !rows
@@ -853,35 +915,38 @@ fn tensor_strip_matches_the_expected_answers() {
                 experts.skip(1).collect::<Vec<_>>()
             });
             let experts: Vec<&str> = experts.collect();
-            let expert_bytes = answer.size_bytes / u64::try_from(experts.len()).unwrap();
+            let expert_bytes = expected.size_bytes / u64::try_from(experts.len()).unwrap();
             let mut seen = [0; 4];
             let mut start = tensor.range.start;
             for expert in experts {
                 let end = start + expert_bytes;
                 let pages = start / page..end.div_ceil(page);
-                assert_eq!(expert.chars().count(), pages.clone().count(), "{what}");
-                for (page_no, sign) in pages.zip(expert.chars()) {
+                assert_eq!(expert.chars().count(), pages.clone().count(), "{context}");
+                for (page_no, symbol) in pages.zip(expert.chars()) {
                     let bytes = end.min((page_no + 1) * page) - start.max(page_no * page);
-                    let place = ['·', ' ', '-', '_'].iter().position(|known| *known == sign);
-                    seen[place.unwrap()] += bytes;
+                    let index = ['·', ' ', '-', '_']
+                        .iter()
+                        .position(|known| *known == symbol);
+                    seen[index.unwrap()] += bytes;
                 }
                 start = end;
             }
-            let sum = |of: fn(&InMemory) -> u64| answer.homes.iter().map(of).sum::<u64>();
+            let sum =
+                |field: fn(&RamBytes) -> u64| expected.locations.iter().map(field).sum::<u64>();
             let [in_ram, not_in_ram, partly, unknown] = seen;
-            assert!(in_ram <= sum(|at| at.in_ram_bytes), "{what}");
-            assert!(not_in_ram <= sum(|at| at.not_in_ram_bytes), "{what}");
+            assert!(in_ram <= sum(|at| at.in_ram_bytes), "{context}");
+            assert!(not_in_ram <= sum(|at| at.not_in_ram_bytes), "{context}");
             // If the strip shows less than the total above it, the page has to explain why.
-            let says = |words: &str| rows.iter().any(|row| row.contains(words));
-            let table = matches!(tensor.reading, Reading::ByRowAndWhole { .. });
-            let hidden = unknown > 0 && sum(|at| at.unknown_bytes) == 0;
-            assert_eq!(says(ROWS_NOT_TOLD), hidden && table, "{what}");
-            assert_eq!(says(ONLY_THE_SUM), hidden && !table, "{what}");
+            let says = |text: &str| rows.iter().any(|row| row.contains(text));
+            let table = matches!(tensor.read_pattern, ReadPattern::ByRowAndWhole { .. });
+            let is_hidden = unknown > 0 && sum(|at| at.unknown_bytes) == 0;
+            assert_eq!(says(ROWS_NOT_RECORDED), is_hidden && table, "{context}");
+            assert_eq!(says(ONLY_TOTAL_RECORDED), is_hidden && !table, "{context}");
             // A tensor in two locations counts in both, but the strip shows it once.
-            let at_homes = sum(|at| at.in_ram_bytes + at.not_in_ram_bytes + at.unknown_bytes);
-            if partly == 0 && unknown == 0 && at_homes == answer.size_bytes {
-                assert_eq!(in_ram, sum(|at| at.in_ram_bytes), "{what}");
-                assert_eq!(not_in_ram, sum(|at| at.not_in_ram_bytes), "{what}");
+            let by_location = sum(|at| at.in_ram_bytes + at.not_in_ram_bytes + at.unknown_bytes);
+            if partly == 0 && unknown == 0 && by_location == expected.size_bytes {
+                assert_eq!(in_ram, sum(|at| at.in_ram_bytes), "{context}");
+                assert_eq!(not_in_ram, sum(|at| at.not_in_ram_bytes), "{context}");
                 partly_in_ram += u32::from(in_ram > 0 && not_in_ram > 0);
             }
             compared += 1;
@@ -898,23 +963,29 @@ fn tensor_strip_matches_the_expected_answers() {
 #[test]
 fn sources_page_shows_tensor_locations() {
     let (mut all_used, mut partly_used, mut without_graph) = (0, 0, 0);
-    for made in recordings() {
-        let session = played(&made);
-        let now = made.now.iter().filter(|_| made.models.len() == 1);
-        let passes = made.answers.iter().filter(|answer| answer.pass > 0);
-        let now = now.map(|answer| (answer, None));
-        let passes = passes.map(|answer| (answer, Some(PassNo(answer.pass))));
-        for (answer, pass) in passes.chain(now) {
-            if answer.part != Part::Everything {
+    for recording in recordings() {
+        let session = played_session(&recording);
+        let now = recording
+            .answers_at_end
+            .iter()
+            .filter(|_| recording.models.len() == 1);
+        let passes = recording
+            .answers
+            .iter()
+            .filter(|expected| expected.pass > 0);
+        let now = now.map(|expected| (expected, None));
+        let passes = passes.map(|expected| (expected, Some(PassNumber(expected.pass))));
+        for (stats, pass) in passes.chain(now) {
+            if stats.part != Part::WholeModel {
                 continue;
             }
-            let mut screen = live();
+            let mut screen = live_screen();
             if let Some(pass) = pass {
-                screen.stay_at(ModelNo(answer.model), pass);
+                screen.select_pass(ModelId(stats.model), pass);
             }
-            screen.press(Key::Character('s'), &session);
-            let rows = rows(&screen.picture(&session, 100, 40));
-            let what = format!("{}, {pass:?}: {rows:#?}", made.label);
+            screen.handle_key(Key::Character('s'), &session);
+            let rows = rows(&screen.draw_frame(&session, 100, 40));
+            let context = format!("{}, {pass:?}: {rows:#?}", recording.label);
             let text = rows.iter().map(|row| row.trim()).collect::<Vec<_>>();
             let text = text.join(" ");
             let has = |source: &str| {
@@ -922,30 +993,35 @@ fn sources_page_shows_tensor_locations() {
                 rows.iter().any(|row| row.starts_with(&line))
             };
 
-            let bytes =
-                |home: &InMemory| home.in_ram_bytes + home.not_in_ram_bytes + home.unknown_bytes;
-            let [file, copies @ ..] = answer.homes.each_ref().map(bytes);
+            let bytes = |bytes: &RamBytes| {
+                bytes.in_ram_bytes + bytes.not_in_ram_bytes + bytes.unknown_bytes
+            };
+            let [file, copies @ ..] = stats.locations.each_ref().map(bytes);
             let locations = [
-                ("mapped from the file", file - answer.unnamed_bytes),
+                ("mapped from the file", file - stats.assumed_file_bytes),
                 ("repacked", copies[0]),
                 ("copied to RAM", copies[1]),
                 ("on the GPU", copies[2]),
                 ("at an unknown location", copies[3]),
             ];
-            for (words, bytes) in locations {
+            for (label, bytes) in locations {
                 let expected = has("in RAM") && bytes > 0;
-                assert_eq!(text.contains(words), expected, "{words}: {what}");
+                assert_eq!(text.contains(label), expected, "{label}: {context}");
             }
             // Tensors that no compute graph has used since the model was loaded.
-            let unused = answer.unnamed_bytes + answer.only_placed_bytes;
-            let has_graph = unused < answer.size_bytes;
+            let unused = stats.assumed_file_bytes + stats.scan_only_bytes;
+            let has_graph = unused < stats.size_bytes;
             let is_known = has("in RAM") && locations.iter().any(|(_, bytes)| *bytes > 0);
             let expected = is_known && has_graph && unused > 0;
-            assert_eq!(text.contains("No pass has used "), expected, "{what}");
-            let expected = is_known && !has_graph && answer.unnamed_bytes > 0;
-            assert_eq!(text.contains("The location of "), expected, "{what}");
-            let is_searched = answer.pass == 0 && answer.only_placed_bytes > 0;
-            assert_eq!(text.contains("Found by searching"), is_searched, "{what}");
+            assert_eq!(text.contains("No pass has used "), expected, "{context}");
+            let expected = is_known && !has_graph && stats.assumed_file_bytes > 0;
+            assert_eq!(text.contains("The location of "), expected, "{context}");
+            let is_searched = stats.pass == 0 && stats.scan_only_bytes > 0;
+            assert_eq!(
+                text.contains("Found by searching"),
+                is_searched,
+                "{context}"
+            );
             all_used += u32::from(is_known && unused == 0);
             partly_used += u32::from(is_known && has_graph && unused > 0);
             without_graph += u32::from(is_known && !has_graph);
@@ -960,20 +1036,20 @@ fn sources_page_shows_tensor_locations() {
 
 #[test]
 fn locations_are_unknown_before_the_first_pass() {
-    let session = played(&recording("waiting"));
-    let mut screen = live();
+    let session = played_session(&recording("waiting"));
+    let mut screen = live_screen();
     let [down, enter] = [Key::Down, Key::Enter];
     let page = |screen: &mut Screen, keys: &[Key]| {
         for key in keys {
-            screen.press(*key, &session);
+            screen.handle_key(*key, &session);
         }
         drawn(screen, &session)
     };
     let layer = page(&mut screen, &[down, enter]);
-    let of_it = layer.iter().filter(|row| row.contains(" F32 "));
-    let columns: Vec<char> = of_it.filter_map(|row| row.chars().nth(71)).collect();
+    let f32_rows = layer.iter().filter(|row| row.contains(" F32 "));
+    let columns: Vec<char> = f32_rows.filter_map(|row| row.chars().nth(71)).collect();
     assert!(!columns.is_empty(), "{layer:#?}");
-    assert!(columns.iter().all(|sign| *sign == '?'), "{layer:#?}");
+    assert!(columns.iter().all(|symbol| *symbol == '?'), "{layer:#?}");
     let tensor = page(&mut screen, &[enter]);
     let has = |line: &str| tensor.iter().any(|row| row == line);
     assert!(
@@ -985,10 +1061,10 @@ fn locations_are_unknown_before_the_first_pass() {
 
 #[test]
 fn locations_found_by_a_memory_search_are_shown() {
-    let session = played(&recording("idle"));
-    let mut screen = live();
-    screen.press(Key::Down, &session);
-    screen.press(Key::Enter, &session);
+    let session = played_session(&recording("idle"));
+    let mut screen = live_screen();
+    screen.handle_key(Key::Down, &session);
+    screen.handle_key(Key::Enter, &session);
     let layer = drawn(&mut screen, &session);
     let locations = layer.iter().filter(|row| row.contains(" F32 "));
     let locations: Vec<&str> = locations
@@ -1000,10 +1076,10 @@ fn locations_found_by_a_memory_search_are_shown() {
 /// Pages such as the help open on top of the current page.
 #[test]
 fn escape_returns_to_the_previous_page() {
-    let session = played(&recording("first"));
-    let mut screen = live();
+    let session = played_session(&recording("first"));
+    let mut screen = live_screen();
     let map = drawn(&mut screen, &session);
-    screen.press(Key::Enter, &session);
+    screen.handle_key(Key::Enter, &session);
     let layer = drawn(&mut screen, &session);
     assert!(
         layer.iter().any(|row| row.starts_with(" layer 0 ")),
@@ -1015,49 +1091,49 @@ fn escape_returns_to_the_previous_page() {
         Key::Character('p'),
     ] {
         for back in [key, Key::Escape, Key::Enter] {
-            screen.press(key, &session);
+            screen.handle_key(key, &session);
             assert_ne!(drawn(&mut screen, &session), layer);
-            screen.press(back, &session);
+            screen.handle_key(back, &session);
             assert_eq!(drawn(&mut screen, &session), layer);
         }
     }
-    screen.press(Key::Escape, &session);
-    let chosen = drawn(&mut screen, &session);
+    screen.handle_key(Key::Escape, &session);
+    let selected = drawn(&mut screen, &session);
     assert!(
-        chosen.iter().any(|row| row.starts_with(">  0 ")),
-        "{chosen:#?}"
+        selected.iter().any(|row| row.starts_with(">  0 ")),
+        "{selected:#?}"
     );
-    screen.press(Key::Escape, &session);
+    screen.handle_key(Key::Escape, &session);
     assert_eq!(drawn(&mut screen, &session), map);
 }
 
 /// The latest pass is at the top of the list, so the down key goes back in time.
 #[test]
 fn pass_selected_in_the_list_is_shown_on_the_map() {
-    let made = recording("first");
-    let session = played(&made);
-    let latest = made.passes.last().unwrap().pass;
-    let mut screen = live();
-    screen.press(Key::Character('p'), &session);
-    screen.press(Key::Down, &session);
+    let recording = recording("first");
+    let session = played_session(&recording);
+    let latest = recording.passes.last().unwrap().pass;
+    let mut screen = live_screen();
+    screen.handle_key(Key::Character('p'), &session);
+    screen.handle_key(Key::Down, &session);
     let rows = drawn(&mut screen, &session);
-    let chosen = rows.iter().find(|row| row.starts_with('>')).unwrap();
+    let selected = rows.iter().find(|row| row.starts_with('>')).unwrap();
     assert_eq!(
-        chosen.split_whitespace().nth(1),
+        selected.split_whitespace().nth(1),
         Some(&*(latest - 1).to_string())
     );
-    screen.press(Key::Enter, &session);
-    assert_eq!(state(&mut screen, &session).1, latest - 1);
+    screen.handle_key(Key::Enter, &session);
+    assert_eq!(title_state(&mut screen, &session).1, latest - 1);
 }
 
 /// File names and error messages can contain escape sequences.
 #[test]
 fn notes_are_escaped_and_stay_on_the_screen() {
-    let session = played(&recording("first"));
-    let mut screen = live();
+    let session = played_session(&recording("first"));
+    let mut screen = live_screen();
     let notes = screen.notes();
     let elsewhere = notes.clone();
-    std::thread::spawn(move || elsewhere.say("The recording ended: no\x1b[2Jspace."))
+    std::thread::spawn(move || elsewhere.add("The recording ended: no\x1b[2Jspace."))
         .join()
         .unwrap();
     let text = drawn(&mut screen, &session).join("\n");
@@ -1065,20 +1141,20 @@ fn notes_are_escaped_and_stay_on_the_screen() {
         text.contains("The recording ended: no\\u{1b}[2Jspace."),
         "{text}"
     );
-    let (before, _) = state(&mut screen, &session);
+    let (before, _) = title_state(&mut screen, &session);
     assert_ne!(before, "DETACHED");
 
-    notes.say_last("Following ended: the engine is stuck.");
-    let rows = rows(&screen.picture(&session, 80, 40));
-    let place = |start: &str| rows.iter().position(|row| row.contains(start)).unwrap();
+    notes.add_last("Following ended: the engine is stuck.");
+    let rows = rows(&screen.draw_frame(&session, 80, 40));
+    let column_of = |start: &str| rows.iter().position(|row| row.contains(start)).unwrap();
     // The latest message comes first.
-    assert!(place("Following ended") < place("The recording ended"));
+    assert!(column_of("Following ended") < column_of("The recording ended"));
 }
 
 #[test]
 fn empty_session_can_be_drawn() {
-    let session = empty();
-    let mut screen = live();
+    let session = empty_session();
+    let mut screen = live_screen();
     for key in [
         Key::Left,
         Key::Right,
@@ -1086,7 +1162,7 @@ fn empty_session_can_be_drawn() {
         Key::Character(' '),
         Key::Character('m'),
     ] {
-        screen.press(key, &session);
+        screen.handle_key(key, &session);
         let rows = drawn(&mut screen, &session);
         assert!(rows[0].ends_with("NO MODEL"), "{}", rows[0]);
     }

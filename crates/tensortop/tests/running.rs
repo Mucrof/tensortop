@@ -17,18 +17,18 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use pty::{PATIENCE, Terminal, place, wait};
+use pty::{TIMEOUT, Terminal, test_dir, wait_until};
 use rustix::pipe::fcntl_setpipe_size;
 use tt_fixtures::{Routed, Server, routed};
 use tt_model::Tensor;
 use tt_session::recording::Reader;
-use tt_session::{CallNo, Observation, PassEnded};
+use tt_session::{CallId, Observation, PassEnded};
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_tensortop");
 
 /// Starts a server with a small MoE model.
-fn engine(place: &Path) -> (Routed, Server) {
-    let model = routed(place, 6).unwrap();
+fn engine(dir: &Path) -> (Routed, Server) {
+    let model = routed(dir, 6).unwrap();
     let server = Server::start(&model.file, &[], &[]).unwrap();
     (model, server)
 }
@@ -37,37 +37,40 @@ fn engine(place: &Path) -> (Routed, Server) {
 struct Recording {
     program: Child,
     /// The lines that it prints to stderr.
-    said: Receiver<String>,
+    messages: Receiver<String>,
 }
 
 impl Recording {
-    fn start(place: &Path, arguments: &[&str]) -> Recording {
-        let (recording, before) = Recording::by(&mut Command::new(PROGRAM), place, arguments);
+    fn start(dir: &Path, arguments: &[&str]) -> Recording {
+        let (recording, before) = Recording::start_with(&mut Command::new(PROGRAM), dir, arguments);
         assert_eq!(before, "");
         recording
     }
 
     /// Starts the program through another command. Also returns what it printed before the
     /// recording began.
-    fn by(command: &mut Command, place: &Path, arguments: &[&str]) -> (Recording, String) {
+    fn start_with(command: &mut Command, dir: &Path, arguments: &[&str]) -> (Recording, String) {
         let mut program = command
-            .current_dir(place)
+            .current_dir(dir)
             .args([&["record", "--out", "recording"], arguments].concat())
             .stdin(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let lines = BufReader::new(program.stderr.take().unwrap()).lines();
-        let (to_here, said) = channel();
+        let (message_sender, output_text) = channel();
         // Sending fails if the test has failed and dropped the receiver.
         thread::spawn(move || {
             lines
                 .map_while(Result::ok)
-                .try_for_each(|line| to_here.send(line))
+                .try_for_each(|line| message_sender.send(line))
         });
-        let recording = Recording { program, said };
+        let recording = Recording {
+            program,
+            messages: output_text,
+        };
         let mut before = String::new();
-        while let Some(line) = recording.line() {
+        while let Some(line) = recording.next_message() {
             if line.starts_with("Recording process ") {
                 return (recording, before);
             }
@@ -77,8 +80,8 @@ impl Recording {
     }
 
     /// Returns the next line, or `None` when the program has ended.
-    fn line(&self) -> Option<String> {
-        match self.said.recv_timeout(PATIENCE) {
+    fn next_message(&self) -> Option<String> {
+        match self.messages.recv_timeout(TIMEOUT) {
             Ok(line) => Some(line),
             Err(RecvTimeoutError::Disconnected) => None,
             Err(RecvTimeoutError::Timeout) => panic!("no output, but the program is still running"),
@@ -93,20 +96,20 @@ impl Recording {
 
     /// Waits until the program has ended. Returns everything that it printed since the recording
     /// began.
-    fn ended(mut self) -> (ExitStatus, String) {
-        let mut said = String::new();
-        while let Some(line) = self.line() {
-            said += &(line + "\n");
+    fn wait_for_exit(mut self) -> (ExitStatus, String) {
+        let mut output_text = String::new();
+        while let Some(line) = self.next_message() {
+            output_text += &(line + "\n");
         }
-        (self.program.wait().unwrap(), said)
+        (self.program.wait().unwrap(), output_text)
     }
 }
 
 /// Reads all observations from the recording in this directory.
-fn recorded(place: &Path) -> Vec<Observation> {
-    let mut lines = Reader::new(File::open(place.join("recording")).unwrap()).unwrap();
+fn read_recording(dir: &Path) -> Vec<Observation> {
+    let mut lines = Reader::new(File::open(dir.join("recording")).unwrap()).unwrap();
     let all = lines.by_ref().map(Result::unwrap).collect();
-    assert!(!lines.cut_off(), "the recording is truncated");
+    assert!(!lines.is_truncated(), "the recording is truncated");
     all
 }
 
@@ -114,7 +117,7 @@ fn recorded(place: &Path) -> Vec<Observation> {
 /// passes is missing, because the address for that probe is only known after the first call. With
 /// this tiny model a dozen passes are over by then, or more on a busy machine.
 const PASSES: usize = 100;
-const WITH_AN_END: usize = 50;
+const MIN_PASS_ENDS: usize = 50;
 
 /// Returns the ends of all recorded passes, in the order in which they ended.
 fn pass_ends(recorded: &[Observation]) -> Vec<&PassEnded> {
@@ -128,9 +131,9 @@ fn pass_ends(recorded: &[Observation]) -> Vec<&PassEnded> {
 }
 
 /// Returns the output of `tensortop replay --print` for the recording in this directory.
-fn printed(place: &Path) -> String {
+fn print_recording(dir: &Path) -> String {
     let output = Command::new(PROGRAM)
-        .current_dir(place)
+        .current_dir(dir)
         .args(["replay", "recording", "--print"])
         .output()
         .unwrap();
@@ -142,16 +145,16 @@ fn printed(place: &Path) -> String {
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_recording_contains_the_experts_of_each_pass() {
-    let place = place("record_passes");
-    let (model, server) = engine(&place);
+    let dir = test_dir("record_passes");
+    let (model, server) = engine(&dir);
     let pid = server.pid().to_string();
-    let recording = Recording::start(&place, &["--passes", "60", "--text", &pid]);
+    let recording = Recording::start(&dir, &["--passes", "60", "--text", &pid]);
     assert!(server.complete(&[1, 2, 3], 80).unwrap());
-    let (status, said) = recording.ended();
-    assert_eq!(said, "Recorded 60 passes to recording.\n");
+    let (status, output_text) = recording.wait_for_exit();
+    assert_eq!(output_text, "Recorded 60 passes to recording.\n");
     assert_eq!(status.code(), Some(0));
 
-    let recorded = recorded(&place);
+    let recorded = read_recording(&dir);
     let pass_ends = pass_ends(&recorded);
     assert_eq!(pass_ends.len(), 60);
     // The prompt is the first pass. Each later pass processes the token that the previous one
@@ -163,7 +166,7 @@ fn root_recording_contains_the_experts_of_each_pass() {
     let mut compared = 0;
     for end in &pass_ends {
         // Calls are numbered from 1.
-        let CallNo(call) = end.call;
+        let CallId(call) = end.call;
         if call < 2 || end.experts.len() != 6 {
             continue;
         }
@@ -172,7 +175,7 @@ fn root_recording_contains_the_experts_of_each_pass() {
         for (layer, experts) in (0..).zip(&end.experts) {
             let mut known = model.experts(token, layer).to_vec();
             known.sort_unstable();
-            assert_eq!(experts.seen, known, "pass {call}, layer {layer}");
+            assert_eq!(experts.experts, known, "pass {call}, layer {layer}");
         }
         compared += 1;
     }
@@ -181,7 +184,7 @@ fn root_recording_contains_the_experts_of_each_pass() {
         "only {compared} of 60 passes have expert data"
     );
 
-    let file = fs::metadata(place.join("recording")).unwrap();
+    let file = fs::metadata(dir.join("recording")).unwrap();
     assert_eq!(file.mode() & 0o777, 0o600);
     let user = std::env::var("SUDO_UID").map_or(0, |id| id.parse().unwrap());
     assert_eq!(
@@ -189,68 +192,71 @@ fn root_recording_contains_the_experts_of_each_pass() {
         user,
         "the file must belong to the user who ran sudo"
     );
-    let shown = printed(&place);
+    let shown = print_recording(&dir);
     assert!(shown.contains("pass "));
     // The recording must not need the model file.
     fs::remove_file(&model.file).unwrap();
-    assert_eq!(printed(&place), shown);
+    assert_eq!(print_recording(&dir), shown);
 }
 
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_recording_is_complete_after_a_signal_or_engine_exit() {
     for signal in ["INT", "TERM", "HUP"] {
-        let place = place(&format!("record_{signal}"));
-        let (_, server) = engine(&place);
-        let recording = Recording::start(&place, &[&server.pid().to_string()]);
+        let dir = test_dir(&format!("record_{signal}"));
+        let (_, server) = engine(&dir);
+        let recording = Recording::start(&dir, &[&server.pid().to_string()]);
         assert!(server.complete(&[1, 2, 3], PASSES).unwrap());
         thread::sleep(Duration::from_millis(200));
         recording.signal(signal);
-        let (status, said) = recording.ended();
+        let (status, output_text) = recording.wait_for_exit();
         assert_eq!(status.code(), Some(0));
-        let pass_ends = pass_ends(&recorded(&place)).len();
-        assert_eq!(said, format!("Recorded {pass_ends} passes to recording.\n"));
-        assert!(pass_ends >= WITH_AN_END, "{pass_ends} of {PASSES} passes");
+        let pass_ends = pass_ends(&read_recording(&dir)).len();
+        assert_eq!(
+            output_text,
+            format!("Recorded {pass_ends} passes to recording.\n")
+        );
+        assert!(pass_ends >= MIN_PASS_ENDS, "{pass_ends} of {PASSES} passes");
     }
 
     // If the engine exits first, that is only an error if more passes were requested.
-    let asked = ["--passes", "1000"];
+    let with_passes = ["--passes", "1000"];
     let last = "The engine exited before pass 1000.\n";
     for (name, options, status, last) in [
         ("record_engine_ends", &[][..], 0, ""),
-        ("record_engine_ends_early", &asked, 1, last),
+        ("record_engine_ends_early", &with_passes, 1, last),
     ] {
-        let place = place(name);
-        let (_, server) = engine(&place);
+        let dir = test_dir(name);
+        let (_, server) = engine(&dir);
         let pid = server.pid().to_string();
-        let recording = Recording::start(&place, &[options, &[&pid]].concat());
+        let recording = Recording::start(&dir, &[options, &[&pid]].concat());
         assert!(server.complete(&[1, 2, 3], 40).unwrap());
         drop(server);
-        let (ended, said) = recording.ended();
-        assert_eq!(ended.code(), Some(status), "{said}");
-        let all = recorded(&place);
+        let (ended, output_text) = recording.wait_for_exit();
+        assert_eq!(ended.code(), Some(status), "{output_text}");
+        let all = read_recording(&dir);
         let pass_ends = pass_ends(&all).len();
         assert_eq!(
-            said,
+            output_text,
             format!("Recorded {pass_ends} passes to recording.\n{last}")
         );
-        assert!(matches!(all.last(), Some(Observation::TargetGone { .. })));
+        assert!(matches!(all.last(), Some(Observation::TargetExited { .. })));
     }
 
     // An existing recording is not overwritten.
-    let place = place("record_again");
-    let (_, server) = engine(&place);
-    fs::write(place.join("recording"), "an older one").unwrap();
-    let again = Command::new(PROGRAM)
-        .current_dir(&place)
+    let dir = test_dir("record_again");
+    let (_, server) = engine(&dir);
+    fs::write(dir.join("recording"), "an older one").unwrap();
+    let second = Command::new(PROGRAM)
+        .current_dir(&dir)
         .args(["record", "-o", "recording", &server.pid().to_string()])
         .output()
         .unwrap();
-    assert_eq!(again.status.code(), Some(1));
-    let said = String::from_utf8(again.stderr).unwrap();
-    let why = "the file already exists";
-    assert_eq!(said, format!("Cannot write recording: {why}.\n"));
-    let after = fs::read(place.join("recording")).unwrap();
+    assert_eq!(second.status.code(), Some(1));
+    let output_text = String::from_utf8(second.stderr).unwrap();
+    let reason = "the file already exists";
+    assert_eq!(output_text, format!("Cannot write recording: {reason}.\n"));
+    let after = fs::read(dir.join("recording")).unwrap();
     assert_eq!(after, b"an older one");
 }
 
@@ -258,23 +264,23 @@ fn root_recording_is_complete_after_a_signal_or_engine_exit() {
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_recording_starts_if_chown_fails() {
-    let place = place("record_no_owner");
-    let (_, server) = engine(&place);
+    let dir = test_dir("record_no_owner");
+    let (_, server) = engine(&dir);
     let mut command = Command::new("setpriv");
     command.args(["--bounding-set=-chown", PROGRAM]);
     command.env("SUDO_UID", "1234").env("SUDO_GID", "1234");
     let pid = server.pid().to_string();
-    let (recording, before) = Recording::by(&mut command, &place, &["--passes", "1", &pid]);
+    let (recording, before) = Recording::start_with(&mut command, &dir, &["--passes", "1", &pid]);
     let refused = "Cannot change the owner of recording: Operation not permitted.\n";
     assert_eq!(before, refused);
     assert!(server.complete(&[1, 2, 3], PASSES).unwrap());
-    let (status, said) = recording.ended();
+    let (status, output_text) = recording.wait_for_exit();
     assert_eq!(
-        (status.code(), &*said),
+        (status.code(), &*output_text),
         (Some(0), "Recorded 1 pass to recording.\n")
     );
-    assert_eq!(pass_ends(&recorded(&place)).len(), 1);
-    let file = fs::metadata(place.join("recording")).unwrap();
+    assert_eq!(pass_ends(&read_recording(&dir)).len(), 1);
+    let file = fs::metadata(dir.join("recording")).unwrap();
     assert_eq!((file.uid(), file.mode() & 0o777), (0, 0o600));
 }
 
@@ -282,66 +288,67 @@ fn root_recording_starts_if_chown_fails() {
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_failed_recording_leaves_no_file() {
-    let place = place("cannot_begin");
-    let (_, server) = engine(&place);
+    let dir = test_dir("cannot_begin");
+    let (_, server) = engine(&dir);
     let output = Command::new("setpriv")
         .args(["--bounding-set=-bpf,-perfmon,-sys_admin", PROGRAM])
         .args(["record", "--out", "recording", &server.pid().to_string()])
-        .current_dir(&place)
+        .current_dir(&dir)
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
-    let said = String::from_utf8(output.stderr).unwrap();
+    let output_text = String::from_utf8(output.stderr).unwrap();
     assert!(
-        said.contains("root lacks the required capabilities"),
-        "{said}"
+        output_text.contains("root lacks the required capabilities"),
+        "{output_text}"
     );
-    assert!(!place.join("recording").exists());
+    assert!(!dir.join("recording").exists());
 }
 
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_live_map_runs_until_q_is_pressed() {
-    let place = place("attach");
-    let (_, server) = engine(&place);
+    let dir = test_dir("attach");
+    let (_, server) = engine(&dir);
     let pid = server.pid().to_string();
     let command = [PROGRAM, "attach", &pid, "--record", "recording"];
-    let mut terminal = Terminal::start(&place, &command);
-    wait("the screen", || terminal.shown().on_other_screen());
+    let mut terminal = Terminal::start(&dir, &command);
+    wait_until("the screen", || terminal.contents().is_alternate_screen());
     assert!(server.complete(&[1, 2, 3], PASSES).unwrap());
     let last = format!("pass {PASSES}");
-    terminal.wait_for(&last);
+    terminal.wait_for_text(&last);
     terminal.press("q");
-    let ended = terminal.ended();
+    let ended = terminal.wait_for_exit();
     assert_eq!(ended.status, "0");
     assert_eq!(ended.settings[0], ended.settings[1]);
-    let left = terminal.left();
-    assert!(!left.on_other_screen() && !left.cursor_hidden);
+    let left = terminal.final_contents();
+    assert!(!left.is_alternate_screen() && !left.cursor_hidden);
     assert_eq!(left.text().trim(), "the end", "unexpected output");
-    assert!(pass_ends(&recorded(&place)).len() >= WITH_AN_END);
-    assert!(printed(&place).contains(&last));
+    assert!(pass_ends(&read_recording(&dir)).len() >= MIN_PASS_ENDS);
+    assert!(print_recording(&dir).contains(&last));
     // The engine still works after tensortop has detached.
     assert!(server.complete(&[1, 2, 3], 5).unwrap());
 }
 
-/// A router with the models `routed-5` and `routed-6`. `room` limits the number of running engines.
+/// A router with the models `routed-5` and `routed-6`. `max_engines` limits the number of running
+/// engines.
 struct Router(Server);
 
 impl Router {
-    fn start(place: &Path, room: &str) -> Router {
-        let models = place.join("models");
+    fn start(dir: &Path, max_engines: &str) -> Router {
+        let models = dir.join("models");
         fs::create_dir(&models).unwrap();
         for layers in [5, 6] {
             routed(&models, layers).unwrap();
         }
-        Router(Server::start_router(&models, &["--models-max", room]).unwrap())
+        Router(Server::start_router(&models, &["--models-max", max_engines]).unwrap())
     }
 
     fn pid(&self) -> String {
         self.0.pid().to_string()
     }
 
-    fn ask(&self, model: &str, tokens: usize) {
+    fn request(&self, model: &str, tokens: usize) {
         let answers = self.0.complete_with(model, &[1, 2, 3], tokens);
         assert!(answers.unwrap());
     }
@@ -352,42 +359,44 @@ impl Router {
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_map_continues_with_the_next_engine_of_a_router() {
-    let place = place("router");
-    let router = Router::start(&place, "1");
+    let dir = test_dir("router");
+    let router = Router::start(&dir, "1");
     let pid = router.pid();
     let command = [PROGRAM, "attach", &pid, "--record", "recording"];
-    let mut terminal = Terminal::start(&place, &command);
-    terminal.wait_for("llama-server has no model loaded. Send it a request to load one.");
+    let mut terminal = Terminal::start(&dir, &command);
+    terminal.wait_for_text("llama-server has no model loaded. Send it a request to load one.");
     // This request runs long enough to press a key meanwhile.
     thread::scope(|scope| {
-        scope.spawn(|| router.ask("routed-5", 1500));
-        terminal.wait_for("routed-5");
-        terminal.wait_for(" tokens/s ");
+        scope.spawn(|| router.request("routed-5", 1500));
+        terminal.wait_for_text("routed-5");
+        terminal.wait_for_text(" tokens/s ");
         terminal.press(" ");
-        terminal.wait_for("PAUSED");
+        terminal.wait_for_text("PAUSED");
     });
     thread::scope(|scope| {
-        scope.spawn(|| router.ask("routed-6", 1500));
-        terminal.wait_for("Another engine is active. Press End to switch to it.");
-        assert!(terminal.shown().text().contains("routed-5"));
+        scope.spawn(|| router.request("routed-6", 1500));
+        terminal.wait_for_text("Another engine is active. Press End to switch to it.");
+        assert!(terminal.contents().text().contains("routed-5"));
         terminal.press("\u{1b}[F");
-        terminal.wait_for("routed-6");
-        terminal.wait_for(" tokens/s ");
+        terminal.wait_for_text("routed-6");
+        terminal.wait_for_text(" tokens/s ");
     });
     drop(router);
-    terminal.wait_for("The engine exited after ");
+    terminal.wait_for_text("The engine exited after ");
     // The router has exited too, so no other engine can appear.
-    terminal.wait_for("are still available.");
+    terminal.wait_for_text("are still available.");
     terminal.press("q");
-    assert_eq!(terminal.ended().status, "0");
+    assert_eq!(terminal.wait_for_exit().status, "0");
 
-    let starts = recorded(&place).into_iter().filter_map(|told| match told {
-        Observation::Start(start) => start.target,
-        _ => None,
-    });
+    let starts = read_recording(&dir)
+        .into_iter()
+        .filter_map(|observation| match observation {
+            Observation::Start(start) => start.target,
+            _ => None,
+        });
     let pids: Vec<u32> = starts.map(|target| target.pid).collect();
     assert!(pids.len() == 3 && pids[0].to_string() == pid, "{pids:?}");
-    assert!(printed(&place).contains("routed-6"));
+    assert!(print_recording(&dir).contains("routed-6"));
 }
 
 /// With room for two engines, the first one keeps running but is idle. The map switches to the
@@ -395,19 +404,19 @@ fn root_map_continues_with_the_next_engine_of_a_router() {
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_map_switches_to_the_engine_that_is_working() {
-    let place = place("two_at_a_time");
-    let router = Router::start(&place, "2");
-    let mut terminal = Terminal::start(&place, &[PROGRAM, "attach", &router.pid()]);
-    terminal.wait_for("llama-server has no model loaded.");
+    let dir = test_dir("two_at_a_time");
+    let router = Router::start(&dir, "2");
+    let mut terminal = Terminal::start(&dir, &[PROGRAM, "attach", &router.pid()]);
+    terminal.wait_for_text("llama-server has no model loaded.");
     for model in ["routed-5", "routed-6", "routed-5"] {
         thread::scope(|scope| {
-            scope.spawn(|| router.ask(model, 3000));
-            terminal.wait_for(model);
-            terminal.wait_for(" tokens/s ");
+            scope.spawn(|| router.request(model, 3000));
+            terminal.wait_for_text(model);
+            terminal.wait_for_text(" tokens/s ");
         });
     }
     terminal.press("q");
-    assert_eq!(terminal.ended().status, "0");
+    assert_eq!(terminal.wait_for_exit().status, "0");
 }
 
 /// The first engine contributes at most 80 of the 100 passes, because the request that starts it is
@@ -415,28 +424,28 @@ fn root_map_switches_to_the_engine_that_is_working() {
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_recording_contains_all_engines_of_a_router() {
-    let place = place("recorded_router");
-    let router = Router::start(&place, "1");
-    let recording = Recording::start(&place, &["--text", "--passes", "100", &router.pid()]);
+    let dir = test_dir("recorded_router");
+    let router = Router::start(&dir, "1");
+    let recording = Recording::start(&dir, &["--text", "--passes", "100", &router.pid()]);
     let none = "No model is loaded yet. It will be recorded as soon as it is.";
-    assert_eq!(recording.line().unwrap(), none);
+    assert_eq!(recording.next_message().unwrap(), none);
     let mut children = Vec::new();
     for model in ["routed-5", "routed-6"] {
-        router.ask(model, 1);
-        let line = recording.line().unwrap();
+        router.request(model, 1);
+        let line = recording.next_message().unwrap();
         let pid = line.strip_prefix("Switched to process ").unwrap();
         let pid = pid.strip_suffix(", which is working now.").unwrap();
         children.push(pid.parse::<u32>().unwrap());
-        router.ask(model, 80);
+        router.request(model, 80);
     }
-    let (status, said) = recording.ended();
+    let (status, output_text) = recording.wait_for_exit();
     let expected = ("Recorded 100 passes to recording.\n", Some(0));
-    assert_eq!((&*said, status.code()), expected);
+    assert_eq!((&*output_text, status.code()), expected);
 
     // For each engine: PID, number of passes, and number of passes with text.
     let mut engines: Vec<(u32, usize, usize)> = Vec::new();
-    for told in recorded(&place) {
-        match told {
+    for observation in read_recording(&dir) {
+        match observation {
             Observation::Start(start) => engines.push((start.target.unwrap().pid, 0, 0)),
             Observation::PassEnded(pass) => {
                 let (_, passes, with_words) = engines.last_mut().unwrap();
@@ -447,36 +456,42 @@ fn root_recording_contains_all_engines_of_a_router() {
         }
     }
     let expected = [router.0.pid(), children[0], children[1]];
-    assert_eq!(engines.iter().map(|of| of.0).collect::<Vec<_>>(), expected);
-    assert_eq!(engines.iter().map(|of| of.1).sum::<usize>(), 100);
+    assert_eq!(
+        engines.iter().map(|engine| engine.0).collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(engines.iter().map(|engine| engine.1).sum::<usize>(), 100);
     let [of_router, of_children @ ..] = &engines[..] else {
         unreachable!();
     };
     assert_eq!(of_router.1, 0);
-    assert!(of_children.iter().all(|of| of.2 >= 20), "{engines:?}");
+    assert!(
+        of_children.iter().all(|engine| engine.2 >= 20),
+        "{engines:?}"
+    );
 
     // Stopping the recording while the router has no engine is not an error.
-    let again = || {
-        fs::remove_file(place.join("recording")).unwrap();
-        Recording::start(&place, &["--passes", "1000", &router.pid()])
+    let record_again = || {
+        fs::remove_file(dir.join("recording")).unwrap();
+        Recording::start(&dir, &["--passes", "1000", &router.pid()])
     };
-    let recording = again();
+    let recording = record_again();
     assert!(router.0.unload("routed-6").unwrap());
     let child = format!("/proc/{}", children[1]);
-    wait("the engine to exit", || !Path::new(&child).exists());
+    wait_until("the engine to exit", || !Path::new(&child).exists());
     thread::sleep(Duration::from_millis(500));
     recording.signal("INT");
-    assert_eq!(recording.ended().0.code(), Some(0));
+    assert_eq!(recording.wait_for_exit().0.code(), Some(0));
 
     // It is an error if the router exits before enough passes were recorded.
-    let recording = again();
-    router.ask("routed-5", 80);
+    let recording = record_again();
+    router.request("routed-5", 80);
     drop(router);
-    let (status, said) = recording.ended();
-    assert_eq!(status.code(), Some(1), "{said}");
+    let (status, output_text) = recording.wait_for_exit();
+    assert_eq!(status.code(), Some(1), "{output_text}");
     assert!(
-        said.ends_with("The engine exited before pass 1000.\n"),
-        "{said}"
+        output_text.ends_with("The engine exited before pass 1000.\n"),
+        "{output_text}"
     );
 }
 
@@ -484,23 +499,24 @@ fn root_recording_contains_all_engines_of_a_router() {
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_recording_waits_for_the_process_to_start_an_engine() {
-    let place = place("starts_later");
+    let dir = test_dir("starts_later");
     let own = std::process::id().to_string();
     let (recording, before, server) = thread::scope(|scope| {
         let server = scope.spawn(|| {
             thread::sleep(Duration::from_millis(500));
-            engine(&place).1
+            engine(&dir).1
         });
         let arguments = ["--passes", "60", &own];
-        let (recording, before) = Recording::by(&mut Command::new(PROGRAM), &place, &arguments);
+        let (recording, before) =
+            Recording::start_with(&mut Command::new(PROGRAM), &dir, &arguments);
         (recording, before, server.join().unwrap())
     });
     let waits = " has no model loaded. Waiting for one.\n";
     assert!(before.ends_with(waits), "{before}");
     assert!(server.complete(&[1, 2, 3], 80).unwrap());
-    let (status, said) = recording.ended();
+    let (status, output_text) = recording.wait_for_exit();
     assert_eq!(
-        (&*said, status.code()),
+        (&*output_text, status.code()),
         ("Recorded 60 passes to recording.\n", Some(0))
     );
 }
@@ -510,40 +526,40 @@ fn root_recording_waits_for_the_process_to_start_an_engine() {
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_restarted_engine_is_traced_again_by_name() {
-    let place = place("started_again");
-    let model = routed(&place, 6).unwrap();
+    let dir = test_dir("started_again");
+    let model = routed(&dir, 6).unwrap();
     let name = format!("llama-server-{}", std::process::id());
     let with_model = ["-m", model.file.to_str().unwrap()];
     let server = || Server::start_called(&name, &with_model).unwrap();
     let first = server();
-    let recording = Recording::start(&place, &[&name]);
-    let mut terminal = Terminal::start(&place, &[PROGRAM, "attach", &name]);
-    wait("the screen", || terminal.shown().on_other_screen());
+    let recording = Recording::start(&dir, &[&name]);
+    let mut terminal = Terminal::start(&dir, &[PROGRAM, "attach", &name]);
+    wait_until("the screen", || terminal.contents().is_alternate_screen());
     assert!(first.complete(&[1, 2, 3], PASSES).unwrap());
-    terminal.wait_for(&format!("pass {PASSES}"));
+    terminal.wait_for_text(&format!("pass {PASSES}"));
     drop(first);
-    terminal.wait_for(&format!(
+    terminal.wait_for_text(&format!(
         "The engine exited after {PASSES} passes. Waiting for the next one."
     ));
-    let (status, _) = recording.ended();
+    let (status, _) = recording.wait_for_exit();
     assert_eq!(status.code(), Some(0));
 
     let second = server();
-    wait("the second engine", || {
+    wait_until("the second engine", || {
         assert!(second.complete(&[1, 2, 3], 20).unwrap());
-        terminal.shown().text().contains("LIVE")
+        terminal.contents().text().contains("LIVE")
     });
     let third = server();
     for server in [&third, &second] {
-        server.busy_during(|| terminal.wait_for(&server.pid().to_string()));
+        server.busy_during(|| terminal.wait_for_text(&server.pid().to_string()));
     }
     terminal.press("q");
-    assert_eq!(terminal.ended().status, "0");
+    assert_eq!(terminal.wait_for_exit().status, "0");
 }
 
 /// Number of "leaking uprobe" messages in the kernel log. The kernel prints one when it can't
 /// remove a probe.
-fn probes_left_behind() -> usize {
+fn leaked_probe_count() -> usize {
     let log = Command::new("dmesg").output().unwrap();
     assert!(log.status.success());
     let log = String::from_utf8_lossy(&log.stdout).into_owned();
@@ -576,31 +592,31 @@ impl Random {
 
 /// Waits until the process has disappeared from /proc. An exiting process has no executable any
 /// more while its probes are still being removed, so checking /proc/PID/exe would be too early.
-fn wait_for_exit(pid: &str) {
-    wait("the end of the program", || {
+fn wait_until_gone(pid: &str) {
+    wait_until("the end of the program", || {
         !Path::new("/proc").join(pid).exists()
     });
 }
 
 /// If the program is killed while it detaches its probes, the kernel can leave one in the engine,
-/// which slows it down until it exits. This test ends the program at random times: before, during and
-/// after attaching, and a second time while it is detaching. The last case happens with `sudo` when
-/// a terminal is closed.
+/// which slows it down until it exits. This test ends the program at random times: before, during
+/// and after attaching, and a second time while it is detaching. The last case happens with `sudo`
+/// when a terminal is closed.
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_no_probes_remain_after_exit() {
-    let place = place("leave");
-    let (_, server) = engine(&place);
+    let dir = test_dir("leave");
+    let (_, server) = engine(&dir);
     let pid = server.pid().to_string();
-    let before = probes_left_behind();
+    let before = leaked_probe_count();
     let mut random = Random::new();
     let mut wrong = Vec::new();
     server.busy_during(|| {
         // Three rounds for each combination of method and signal.
         for round in 0..54 {
-            let place = self::place("leave_once");
+            let dir = self::test_dir("leave_once");
             let name = ["HUP", "TERM", "INT"][round % 3];
-            let what = match round / 3 % 6 {
+            let context = match round / 3 % 6 {
                 way @ (0 | 1) => {
                     // Without a terminal. `show` also ends on its own.
                     let command: &[&str] = match way {
@@ -608,7 +624,7 @@ fn root_no_probes_remain_after_exit() {
                         _ => &["show", &pid],
                     };
                     let mut program = Command::new(PROGRAM)
-                        .current_dir(&place)
+                        .current_dir(&dir)
                         .args(command)
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
@@ -625,10 +641,10 @@ fn root_no_probes_remain_after_exit() {
                     format!("{}, {name} after {first}, TERM {second} later", command[0])
                 }
                 way => {
-                    let mut terminal = Terminal::start(&place, &[PROGRAM, "attach", &pid]);
+                    let mut terminal = Terminal::start(&dir, &[PROGRAM, "attach", &pid]);
                     let own = terminal.pid();
                     let first = random.wait_up_to(900);
-                    let what = match way {
+                    let context = match way {
                         2 => {
                             terminal.signal(name);
                             format!("{name} after {first}")
@@ -650,20 +666,20 @@ fn root_no_probes_remain_after_exit() {
                             format!("its terminal closed after {first}")
                         }
                     };
-                    wait_for_exit(&own);
-                    format!("attach, {what}")
+                    wait_until_gone(&own);
+                    format!("attach, {context}")
                 }
             };
-            let changed = server.changed_code().unwrap();
+            let changed = server.modified_code().unwrap();
             if !changed.is_empty() {
-                wrong.push(format!("round {round}, {what}: {}", changed.join(", ")));
+                wrong.push(format!("round {round}, {context}: {}", changed.join(", ")));
                 break;
             }
         }
     });
     assert_eq!(wrong, [""; 0]);
     assert_eq!(
-        probes_left_behind(),
+        leaked_probe_count(),
         before,
         "the kernel log has new uprobe leaks"
     );
@@ -674,35 +690,31 @@ fn root_no_probes_remain_after_exit() {
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_write_errors_of_the_recording_are_shown_on_the_map() {
-    let place = place("attach_limit");
-    let (_, server) = engine(&place);
+    let dir = test_dir("attach_limit");
+    let (_, server) = engine(&dir);
     let pid = server.pid().to_string();
     // `ulimit -f` counts blocks of 512 bytes. Without the trap, SIGXFSZ would kill the program.
     let limited = r#"trap "" XFSZ; ulimit -f 4; exec "$@""#;
     let command = ["sh", "-c", limited, "sh", PROGRAM, "attach", &pid];
-    let mut terminal =
-        Terminal::start(&place, &[&command[..], &["--record", "recording"]].concat());
-    wait("the screen", || terminal.shown().on_other_screen());
+    let mut terminal = Terminal::start(&dir, &[&command[..], &["--record", "recording"]].concat());
+    wait_until("the screen", || terminal.contents().is_alternate_screen());
     assert!(server.complete(&[1, 2, 3], 200).unwrap());
-    terminal.wait_for("The recording has stopped: File too large. The map continues.");
-    terminal.wait_for("pass 200");
+    terminal.wait_for_text("The recording has stopped: File too large. The map continues.");
+    terminal.wait_for_text("pass 200");
     terminal.press("q");
-    let ended = terminal.ended();
+    let ended = terminal.wait_for_exit();
     assert_eq!(ended.status, "1");
-    let left = terminal.left().text();
+    let left = terminal.final_contents().text();
     assert!(
         left.contains("The recording has stopped: File too large."),
         "{left}"
     );
-    assert_eq!(
-        fs::metadata(place.join("recording")).unwrap().len(),
-        4 * 512
-    );
+    assert_eq!(fs::metadata(dir.join("recording")).unwrap().len(), 4 * 512);
 }
 
 /// Returns the output of `tensortop show` with single spaces between the columns, and its messages.
 /// Also checks that the probes are already detached while it prints.
-fn shown(server: &Server) -> (Vec<String>, String) {
+fn show_output(server: &Server) -> (Vec<String>, String) {
     let mut program = Command::new(PROGRAM)
         .args(["show", &server.pid().to_string()])
         .stdin(Stdio::null())
@@ -715,16 +727,16 @@ fn shown(server: &Server) -> (Vec<String>, String) {
     fcntl_setpipe_size(&out, 4096).unwrap();
     let mut printed = String::new();
     out.by_ref().take(1).read_to_string(&mut printed).unwrap();
-    let changed = server.changed_code().unwrap();
+    let changed = server.modified_code().unwrap();
     let still_prints = program.try_wait().unwrap().is_none();
     out.read_to_string(&mut printed).unwrap();
-    let mut said = String::new();
+    let mut output_text = String::new();
     let mut error = program.stderr.take().unwrap();
-    error.read_to_string(&mut said).unwrap();
-    assert!(program.wait().unwrap().success(), "{said}");
+    error.read_to_string(&mut output_text).unwrap();
+    assert!(program.wait().unwrap().success(), "{output_text}");
     assert_eq!((changed.as_slice(), still_prints), (&[][..], true));
-    let words = |line: &str| line.split_whitespace().collect::<Vec<_>>().join(" ");
-    (printed.lines().map(words).collect(), said)
+    let normalize = |line: &str| line.split_whitespace().collect::<Vec<_>>().join(" ");
+    (printed.lines().map(normalize).collect(), output_text)
 }
 
 const TITLES: &str = "name type bytes in RAM read from";
@@ -733,26 +745,26 @@ const TITLES: &str = "name type bytes in RAM read from";
 #[ignore = "needs root and the engine"]
 fn root_show_prints_the_same_table_for_idle_and_busy_engines() {
     // Load options, and the resulting location of the expert tensors and of the other tensors.
-    let ways = [
+    let cases = [
         (&[][..], "repacked", "file"),
         (&["--no-repack"], "file", "file"),
         (&["--load-mode", "none"], "repacked", "copied"),
     ];
-    for (options, of_experts, of_others) in ways {
-        let place = place("show");
-        let model = routed(&place, 6).unwrap();
+    for (options, expert_location, other_location) in cases {
+        let dir = test_dir("show");
+        let model = routed(&dir, 6).unwrap();
         let server = Server::start(&model.file, options, &[]).unwrap();
         if options.contains(&"none") {
             // The engine only uses its copies now, so the page cache of the file must not matter.
             evict_from_page_cache(&model.file);
         }
         let begin = Instant::now();
-        let idle = shown(&server);
-        let took = begin.elapsed();
-        assert!(took < Duration::from_secs(2), "{took:?}");
-        let (printed, said) = server.busy_during(|| shown(&server));
-        assert_eq!(said, "");
-        assert_eq!(idle, (printed.clone(), said));
+        let idle = show_output(&server);
+        let duration = begin.elapsed();
+        assert!(duration < Duration::from_secs(2), "{duration:?}");
+        let (printed, output_text) = server.busy_during(|| show_output(&server));
+        assert_eq!(output_text, "");
+        assert_eq!(idle, (printed.clone(), output_text));
 
         let file = tt_model::open(&model.file).unwrap();
         let tensors: Vec<&Tensor> = file.tensors().map(|(_, tensor)| tensor).collect();
@@ -762,19 +774,21 @@ fn root_show_prints_the_same_table_for_idle_and_busy_engines() {
         let end = tensors[0].range.start + filled.sum::<u64>();
         assert_eq!(end, fs::metadata(&model.file).unwrap().len());
 
-        let home = |tensor: &&Tensor| match tensor.name.contains("_exps.") {
-            true => of_experts,
-            false => of_others,
+        let location_of = |tensor: &&Tensor| match tensor.name.contains("_exps.") {
+            true => expert_location,
+            false => other_location,
         };
         let read_from = |wanted: &str| -> u64 {
-            let there = tensors.iter().filter(|tensor| home(tensor) == wanted);
-            there.map(bytes).sum()
+            let matching = tensors
+                .iter()
+                .filter(|tensor| location_of(tensor) == wanted);
+            matching.map(bytes).sum()
         };
-        let mut homes = vec![of_others, of_experts];
-        homes.dedup();
-        let homes = homes
+        let mut parts = vec![other_location, expert_location];
+        parts.dedup();
+        let parts = parts
             .iter()
-            .map(|home| format!("{home} {}", read_from(home)));
+            .map(|name| format!("{name} {}", read_from(name)));
         // Everything is in RAM, because the engine has just loaded the model and it is small.
         let line = |tensor: &&Tensor| {
             let bytes = bytes(tensor);
@@ -782,14 +796,14 @@ fn root_show_prints_the_same_table_for_idle_and_busy_engines() {
                 "{} {} {bytes} {bytes} {}",
                 tensor.name,
                 tensor.ty,
-                home(tensor)
+                location_of(tensor)
             )
         };
         let all: u64 = tensors.iter().map(bytes).sum();
-        let homes = homes.collect::<Vec<_>>().join(", ");
+        let parts = parts.collect::<Vec<_>>().join(", ");
         let mut expected = vec![TITLES.to_owned()];
         expected.extend(tensors.iter().map(line));
-        expected.push(format!("75 tensors {all} {all} {homes}"));
+        expected.push(format!("75 tensors {all} {all} {parts}"));
         assert_eq!(printed, expected, "{options:?}");
     }
 }
@@ -805,7 +819,7 @@ fn evict_from_page_cache(file: &Path) {
         "count=0",
     ];
     let count = ["--bytes", "--noheadings", "--output", "RES"];
-    wait("the file to be evicted", || {
+    wait_until("the file to be evicted", || {
         let dropped = Command::new("dd").args(drop).output().unwrap();
         assert!(dropped.status.success());
         let left = Command::new("fincore").args(count).arg(file).output();
@@ -818,39 +832,39 @@ fn evict_from_page_cache(file: &Path) {
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_model_file_can_be_passed_if_not_detected() {
-    let place = place("unnamed");
-    let model = routed(&place, 6).unwrap();
+    let dir = test_dir("unnamed");
+    let model = routed(&dir, 6).unwrap();
     let server = Server::start_unnamed(&model.file, &["--load-mode", "none"]).unwrap();
     let pid = server.pid().to_string();
     let missing = "The model file was not found. Pass its path with --model.\n";
 
-    let recording = Recording::start(&place, &["--passes", "5", &pid]);
+    let recording = Recording::start(&dir, &["--passes", "5", &pid]);
     assert!(server.complete(&[1, 2, 3], 80).unwrap());
-    let (status, said) = recording.ended();
+    let (status, output_text) = recording.wait_for_exit();
     let none = "No model is loaded yet. It will be recorded as soon as it is.\n";
     let expected = format!("{none}Recorded 0 passes to recording.\n{missing}");
-    assert_eq!((said, status.code()), (expected, Some(1)));
-    fs::remove_file(place.join("recording")).unwrap();
+    assert_eq!((output_text, status.code()), (expected, Some(1)));
+    fs::remove_file(dir.join("recording")).unwrap();
 
     let mut show = Command::new(PROGRAM);
     let output = show.args(["show", &pid]).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
-    let said = str::from_utf8(&output.stderr).unwrap();
+    let output_text = str::from_utf8(&output.stderr).unwrap();
     let none = "No model was found in the engine. If it has one, pass its path with --model.";
-    assert!(said.starts_with(none), "{said}");
+    assert!(output_text.starts_with(none), "{output_text}");
 
     let named = ["--model", model.file.to_str().unwrap()];
-    let recording = Recording::start(&place, &[&["--passes", "60", &pid], &named[..]].concat());
+    let recording = Recording::start(&dir, &[&["--passes", "60", &pid], &named[..]].concat());
     assert!(server.complete(&[1, 2, 3], 80).unwrap());
-    let (status, said) = recording.ended();
+    let (status, output_text) = recording.wait_for_exit();
     assert_eq!(
-        (&*said, status.code()),
+        (&*output_text, status.code()),
         ("Recorded 60 passes to recording.\n", Some(0))
     );
 }
 
 /// Returns the list of engines that the program prints, without the help below it.
-fn listed(command: &mut Command) -> String {
+fn engine_list(command: &mut Command) -> String {
     let output = command.output().unwrap();
     assert_eq!(str::from_utf8(&output.stderr).unwrap(), "");
     assert!(output.status.success());
@@ -863,51 +877,51 @@ fn listed(command: &mut Command) -> String {
 /// Whether the list contains this engine with its model. Other engines may be running on the
 /// machine, and the column widths depend on them.
 fn lists_engine(list: &str, pid: u32) -> bool {
-    line_of(list, pid, "3.0 MiB routed-6.gguf").is_some()
+    engine_line(list, pid, "3.0 MiB routed-6.gguf").is_some()
 }
 
 /// Finds the line of an engine with this description.
-fn line_of(list: &str, pid: u32, about: &str) -> Option<usize> {
-    let line = format!("{pid} llama-server {about}");
+fn engine_line(list: &str, pid: u32, description: &str) -> Option<usize> {
+    let line = format!("{pid} llama-server {description}");
     let mut lines = list.lines();
-    lines.position(|words| words.split_whitespace().eq(line.split(' ')))
+    lines.position(|text| text.split_whitespace().eq(line.split(' ')))
 }
 
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_multiple_engines_are_listed() {
-    let place = place("several");
-    let model = routed(&place, 6).unwrap();
+    let dir = test_dir("several");
+    let model = routed(&dir, 6).unwrap();
     // Has the lowest PID, but must be listed last because it has no model.
     let unnamed = Server::start_unnamed(&model.file, &["--load-mode", "none"]).unwrap();
-    let (_, one) = engine(&place);
-    let (_, two) = engine(&place);
+    let (_, one) = engine(&dir);
+    let (_, two) = engine(&dir);
     let output = Command::new(PROGRAM)
         .args(["record", "--out", "none"])
-        .current_dir(&place)
+        .current_dir(&dir)
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
-    let said = String::from_utf8(output.stderr).unwrap();
-    let list = listed(&mut Command::new(PROGRAM));
-    for list in [&said, &list] {
-        let last = line_of(list, unnamed.pid(), "no model");
+    let output_text = String::from_utf8(output.stderr).unwrap();
+    let list = engine_list(&mut Command::new(PROGRAM));
+    for list in [&output_text, &list] {
+        let last = engine_line(list, unnamed.pid(), "no model");
         for server in [&one, &two] {
-            let place = line_of(list, server.pid(), "3.0 MiB routed-6.gguf");
-            assert!(place.is_some() && place < last, "{list}");
+            let index = engine_line(list, server.pid(), "3.0 MiB routed-6.gguf");
+            assert!(index.is_some() && index < last, "{list}");
         }
     }
     let last = "Several engines are running. Select one of them by its PID.\n";
-    assert!(said.ends_with(last), "{said}");
+    assert!(output_text.ends_with(last), "{output_text}");
     assert!(
-        !place.join("none").exists(),
+        !dir.join("none").exists(),
         "a failed command must not create a file"
     );
     assert!(list.ends_with("to trace the first one.\n"), "{list}");
 
     // Without capabilities, as in a container.
     let without_rights = ["--inh-caps=-all", "--bounding-set=-all", PROGRAM];
-    let list = listed(Command::new("setpriv").args(without_rights));
+    let list = engine_list(Command::new("setpriv").args(without_rights));
     assert!(list.contains("can't be inspected, even as root"), "{list}");
 }
 
@@ -916,13 +930,13 @@ fn root_multiple_engines_are_listed() {
 fn engine_of_the_same_user_is_listed_without_root() {
     let is_root = fs::metadata("/proc/self").unwrap().uid() == 0;
     assert!(!is_root, "run this test as a normal user");
-    let place = place("own");
-    let (model, server) = engine(&place);
+    let dir = test_dir("own");
+    let (model, server) = engine(&dir);
     let unnamed = Server::start_unnamed(&model.file, &["--load-mode", "none"]).unwrap();
     let pid = server.pid().to_string();
-    let list = listed(&mut Command::new(PROGRAM));
+    let list = engine_list(&mut Command::new(PROGRAM));
     assert!(lists_engine(&list, server.pid()), "{list}");
-    let has_none = line_of(&list, unnamed.pid(), "no model");
+    let has_none = engine_line(&list, unnamed.pid(), "no model");
     assert!(has_none.is_some(), "{list}");
     assert!(
         list.contains("to include the engines of other users"),
@@ -931,16 +945,16 @@ fn engine_of_the_same_user_is_listed_without_root() {
 
     let output = Command::new(PROGRAM)
         .args(["record", "--out", "none", &pid])
-        .current_dir(&place)
+        .current_dir(&dir)
         .output()
         .unwrap();
-    let why =
+    let reason =
         format!("Cannot attach to process {pid}: root is required, run tensortop with sudo.\n");
-    assert_eq!(str::from_utf8(&output.stderr).unwrap(), why);
+    assert_eq!(str::from_utf8(&output.stderr).unwrap(), reason);
 }
 
 /// Returns the lines about the data sources that `tensortop doctor` prints.
-fn diagnosis(command: &mut Command) -> Vec<String> {
+fn source_lines(command: &mut Command) -> Vec<String> {
     let output = command.output().unwrap();
     assert_eq!(str::from_utf8(&output.stderr).unwrap(), "");
     assert!(output.status.success());
@@ -952,7 +966,7 @@ fn diagnosis(command: &mut Command) -> Vec<String> {
 #[test]
 #[ignore = "needs root"]
 fn root_doctor_reports_missing_sources() {
-    let lines = diagnosis(Command::new(PROGRAM).arg("doctor"));
+    let lines = source_lines(Command::new(PROGRAM).arg("doctor"));
     let works = [
         "  used tensors  works",
         "  used experts  works",
@@ -967,7 +981,7 @@ fn root_doctor_reports_missing_sources() {
     let hide = "for place in /sys/kernel/tracing /sys/kernel/debug; do \
                 [ ! -d $place ] || mount -t tmpfs none $place || exit; done; exec \"$0\" doctor";
     let hidden = ["--mount", "sh", "-c", hide, PROGRAM];
-    let lines = diagnosis(Command::new("unshare").args(hidden));
+    let lines = source_lines(Command::new("unshare").args(hidden));
     assert_eq!(lines[..2], works[..2], "the other sources must still work");
     let ram = "  in RAM        unavailable: the kernel rejected a page cache probe:";
     assert!(lines[2].starts_with(ram), "{lines:?}");
@@ -977,7 +991,7 @@ fn root_doctor_reports_missing_sources() {
 
     // Without capabilities, as in a container.
     let without_rights = ["--inh-caps=-all", "--bounding-set=-all", PROGRAM, "doctor"];
-    let lines = diagnosis(Command::new("setpriv").args(without_rights));
+    let lines = source_lines(Command::new("setpriv").args(without_rights));
     let first = "  used tensors  unavailable: root lacks the required capabilities.";
     assert_eq!(lines[0], first);
 }

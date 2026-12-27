@@ -12,16 +12,18 @@ mod common;
 use std::{cell::RefCell, hint::black_box};
 
 use common::attach;
-use tt_probe::{Counts, Event, Fields, Numbers, Program, Text, What, with};
+use tt_probe::{
+    Event, EventCounts, EventKind, Probe, RowIds, TensorOffsets, TokenIds, with_programs,
+};
 
 /// Different from the real offsets, to catch hard-coded ones.
-const FIELDS: Fields = Fields {
+const FIELDS: TensorOffsets = TensorOffsets {
     sources: 40,
     sizes: 8,
     strides: 72,
     data: 104,
 };
-const ROOM_BYTES: u32 = 1 << 20;
+const BUFFER_BYTES: u32 = 1 << 20;
 
 /// A `ggml_tensor` of 128 bytes with the layout above.
 #[repr(C)]
@@ -29,10 +31,10 @@ struct Tensor([u64; 16]);
 
 impl Tensor {
     fn new(sizes: [u64; 2], stride: u64, data: u64) -> Tensor {
-        let mut words = [0; 16];
-        (words[1], words[2]) = (sizes[0], sizes[1]);
-        (words[10], words[13]) = (stride, data);
-        Tensor(words)
+        let mut tokens = [0; 16];
+        (tokens[1], tokens[2]) = (sizes[0], sizes[1]);
+        (tokens[10], tokens[13]) = (stride, data);
+        Tensor(tokens)
     }
 
     /// Sets the distance between the values of a row, in bytes.
@@ -69,53 +71,50 @@ extern "C" fn reset(scheduler: u64) -> u64 {
 }
 
 /// The `GET_ROWS` operations of a pass, with the thread that runs them.
-struct LookUps<'a>(&'a [(Parameters, &'a Tensor)]);
+struct Lookups<'a>(&'a [(Parameters, &'a Tensor)]);
 
 #[inline(never)]
-extern "C" fn compute(scheduler: u64, list: u64, look_ups: &LookUps<'_>) -> i32 {
+extern "C" fn compute(scheduler: u64, graph: u64, look_ups: &Lookups<'_>) -> i32 {
     for (parameters, result) in look_ups.0 {
         look_up_rows(parameters, result);
     }
-    black_box(scheduler + list);
+    black_box(scheduler + graph);
     -3
 }
 
 /// Calls the compute function from the same place in every pass, like an engine.
 #[inline(never)]
 fn pass(look_ups: &[(Parameters, &Tensor)]) {
-    black_box(compute(5, 6, &LookUps(look_ups)));
+    black_box(compute(5, 6, &Lookups(look_ups)));
 }
 
 /// Formats an event, including the experts of each token.
 fn describe(event: &Event<'_>) -> String {
-    match event.what {
-        What::LookUp(e) => {
-            let numbers: Vec<Vec<i32>> = e.of_tokens().map(Iterator::collect).collect();
-            let shape = (e.used, e.tokens, e.first);
-            format!(
-                "call {} look-up {} {shape:?} {numbers:?}",
-                event.call, e.look_up
-            )
+    match event.kind {
+        EventKind::RowLookup(e) => {
+            let ids: Vec<Vec<i32>> = e.by_token().map(Iterator::collect).collect();
+            let shape = (e.ids_per_token, e.tokens, e.first_token);
+            format!("call {} look-up {} {shape:?} {ids:?}", event.call, e.lookup)
         }
-        What::Back { status, .. } => format!("call {} back {status}", event.call),
-        What::Begin {
+        EventKind::Return { status, .. } => format!("call {} return {status}", event.call),
+        EventKind::Begin {
             scheduler,
-            list,
+            graph,
             resets,
             ..
         } => {
             format!(
-                "call {} {scheduler} {list} after {resets} resets",
+                "call {} {scheduler} {graph} after {resets} resets",
                 event.call
             )
         }
-        What::Reset { scheduler } => format!("reset {scheduler}"),
+        EventKind::Reset { scheduler } => format!("reset {scheduler}"),
     }
 }
 
 /// Row indices for `tokens` tokens with two experts each. The rows are four values apart, like in
 /// an engine that has sorted all four experts of each token.
-fn chosen(tokens: i32) -> Vec<i32> {
+fn row_ids(tokens: i32) -> Vec<i32> {
     (0..tokens)
         .flat_map(|t| [t % 4, (t + 1) % 4, 80, 90])
         .collect()
@@ -133,37 +132,32 @@ const SECOND: Parameters = Parameters {
 #[test]
 #[ignore = "needs root"]
 fn root_passes_and_their_experts_are_reported() {
-    let (few, many) = (chosen(1), chosen(300));
+    let (few, many) = (row_ids(1), row_ids(300));
     let gates = Tensor::new([1, 4], 4, 0);
-    let words = Tensor::new([64, 1000], 256, 0);
+    let tokens = Tensor::new([64, 1000], 256, 0);
     let one = Tensor::new([2, 1], 16, few.as_ptr() as u64);
     let prompt = Tensor::new([2, 300], 16, many.as_ptr() as u64);
-    let result =
-        |from: &Tensor, numbers: &Tensor| Tensor::new([1, 1], 4, 0).with_sources([from, numbers]);
+    let result = |from: &Tensor, ids: &Tensor| Tensor::new([1, 1], 4, 0).with_sources([from, ids]);
     let (word, one, prompt) = (
-        result(&words, &one),
+        result(&tokens, &one),
         result(&gates, &one),
         result(&gates, &prompt),
     );
 
-    let (seen, back) = (RefCell::new(Vec::new()), RefCell::new(0));
-    let counts = with(FIELDS, Text::Unread, ROOM_BYTES, |programs| {
+    let (log, passes_back) = (RefCell::new(Vec::new()), RefCell::new(0));
+    let counts = with_programs(FIELDS, TokenIds::Ignore, BUFFER_BYTES, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|event| {
-            if let What::Begin { returns_to, .. } = event.what {
-                *back.borrow_mut() = returns_to;
+            if let EventKind::Begin { returns_to, .. } = event.kind {
+                *passes_back.borrow_mut() = returns_to;
             }
-            seen.borrow_mut().push(describe(&event));
+            log.borrow_mut().push(describe(&event));
         });
         let reader = reader.unwrap();
         let mut attached = vec![
-            attach(
-                programs,
-                Program::RowLookUp,
-                look_up_rows as *const () as u64,
-            ),
-            attach(programs, Program::Reset, reset as *const () as u64),
-            attach(programs, Program::Compute, compute as *const () as u64),
+            attach(programs, Probe::RowLookup, look_up_rows as *const () as u64),
+            attach(programs, Probe::Reset, reset as *const () as u64),
+            attach(programs, Probe::Compute, compute as *const () as u64),
         ];
         pass(&[
             (FIRST, &word),
@@ -173,11 +167,11 @@ fn root_passes_and_their_experts_are_reported() {
         ]);
         reader.read().unwrap();
         // Now the return address of the compute call is known.
-        attached.push(attach(programs, Program::Return, *back.borrow()));
+        attached.push(attach(programs, Probe::Return, *passes_back.borrow()));
         let resets = programs.resets().unwrap();
-        assert!(resets.still(0));
+        assert!(resets.is_unchanged_since(0));
         black_box(reset(5));
-        assert!(resets.still(1) && !resets.still(0));
+        assert!(resets.is_unchanged_since(1) && !resets.is_unchanged_since(0));
         pass(&[(FIRST, &prompt)]);
         drop(attached);
         pass(&[(FIRST, &one)]);
@@ -185,7 +179,7 @@ fn root_passes_and_their_experts_are_reported() {
         programs.counts()
     });
 
-    let seen = seen.into_inner();
+    let log = log.into_inner();
     let one = "call 1 look-up 2 (2, 1, 0) [[0, 1]]";
     let begin = [
         "call 1 5 6 after 0 resets",
@@ -193,9 +187,9 @@ fn root_passes_and_their_experts_are_reported() {
         "reset 5",
         "call 2 5 6 after 1 resets",
     ];
-    assert_eq!(seen[..4], begin);
+    assert_eq!(log[..4], begin);
     // 300 tokens are split into three events. Together they contain all of the engine's indices.
-    let pieces: Vec<&str> = seen[4..7]
+    let pieces: Vec<&str> = log[4..7]
         .iter()
         .map(|s| s.split(") ").next().unwrap())
         .collect();
@@ -203,19 +197,19 @@ fn root_passes_and_their_experts_are_reported() {
         pieces,
         [0, 128, 256].map(|first| format!("call 2 look-up 1 (2, 300, {first}"))
     );
-    let arrived: Vec<&str> = seen[4..7]
+    let received: Vec<&str> = log[4..7]
         .iter()
         .map(|s| s.split(") ").nth(1).unwrap())
         .collect();
-    let arrived = arrived.join("").replace("]][[", "], [");
+    let received = received.join("").replace("]][[", "], [");
     let known: Vec<[i32; 2]> = many.chunks(4).map(|t| [t[0], t[1]]).collect();
-    assert_eq!(arrived, format!("{known:?}"));
-    assert_eq!(seen[7..], ["call 2 back -3"]);
-    let known = Counts {
+    assert_eq!(received, format!("{known:?}"));
+    assert_eq!(log[7..], ["call 2 return -3"]);
+    let known = EventCounts {
         compute_calls: 2,
-        look_ups: 3,
-        other_look_ups: 1,
-        ..Counts::default()
+        lookups: 3,
+        other_lookups: 1,
+        ..EventCounts::default()
     };
     assert_eq!(counts.unwrap(), known);
 }
@@ -224,59 +218,55 @@ fn root_passes_and_their_experts_are_reported() {
 #[test]
 #[ignore = "needs root"]
 fn root_token_ids_are_only_sent_with_text_enabled() {
-    let words: Vec<i32> = (1000..1300).collect();
+    let tokens: Vec<i32> = (1000..1300).collect();
     let table = Tensor::new([64, 32000], 4, 0);
-    let ids = Tensor::new([300, 1], 1200, words.as_ptr() as u64).with_stride(4);
+    let ids = Tensor::new([300, 1], 1200, tokens.as_ptr() as u64).with_stride(4);
     let look_up = Tensor::new([64, 300], 4, 0).with_sources([&table, &ids]);
-    let arrived = |text| {
-        let arrived = RefCell::new(Vec::new());
-        with(FIELDS, text, ROOM_BYTES, |programs| {
+    let received = |text| {
+        let received = RefCell::new(Vec::new());
+        with_programs(FIELDS, text, BUFFER_BYTES, |programs| {
             let events = programs.events().unwrap();
             let reader = events.reader(|event| {
-                if let What::LookUp(numbers) = event.what {
-                    assert_eq!((numbers.record, numbers.tokens), (ids.address(), 300));
-                    arrived.borrow_mut().extend(numbers.of_tokens().flatten());
+                if let EventKind::RowLookup(row_ids) = event.kind {
+                    assert_eq!((row_ids.tensor, row_ids.tokens), (ids.address(), 300));
+                    received.borrow_mut().extend(row_ids.by_token().flatten());
                 }
             });
             let rows = look_up_rows as *const () as u64;
-            let rows = attach(programs, Program::RowLookUp, rows);
+            let rows = attach(programs, Probe::RowLookup, rows);
             pass(&[(SECOND, &look_up), (FIRST, &look_up)]);
             reader.unwrap().read().unwrap();
             drop(rows);
         })
         .unwrap();
-        arrived.into_inner()
+        received.into_inner()
     };
-    assert_eq!(arrived(Text::Unread), []);
-    assert_eq!(arrived(Text::Read), words);
+    assert_eq!(received(TokenIds::Ignore), []);
+    assert_eq!(received(TokenIds::Read), tokens);
 }
 
 #[test]
 #[ignore = "needs root"]
 fn root_events_dropped_from_a_full_buffer_are_counted() {
-    let numbers = chosen(1);
+    let ids = row_ids(1);
     let gates = Tensor::new([1, 4], 4, 0);
-    let one = Tensor::new([2, 1], 16, numbers.as_ptr() as u64);
+    let one = Tensor::new([2, 1], 16, ids.as_ptr() as u64);
     let one = Tensor::new([1, 1], 4, 0).with_sources([&gates, &one]);
-    let arrived = RefCell::new((0, 0, 0));
+    let received = RefCell::new((0, 0, 0));
     // The smallest possible ring buffer: one page.
-    let counts = with(FIELDS, Text::Unread, 4096, |programs| {
+    let counts = with_programs(FIELDS, TokenIds::Ignore, 4096, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|event| {
-            let mut arrived = arrived.borrow_mut();
-            match event.what {
-                What::LookUp(_) => arrived.0 += 1,
-                _ => arrived.1 += 1,
+            let mut received = received.borrow_mut();
+            match event.kind {
+                EventKind::RowLookup(_) => received.0 += 1,
+                _ => received.1 += 1,
             }
-            arrived.2 = event.lost;
+            received.2 = event.lost_events;
         });
         let reader = reader.unwrap();
-        let rows = attach(
-            programs,
-            Program::RowLookUp,
-            look_up_rows as *const () as u64,
-        );
-        let calls = attach(programs, Program::Compute, compute as *const () as u64);
+        let rows = attach(programs, Probe::RowLookup, look_up_rows as *const () as u64);
+        let calls = attach(programs, Probe::Compute, compute as *const () as u64);
         for _ in 0..100 {
             pass(&[(FIRST, &one)]);
         }
@@ -287,11 +277,14 @@ fn root_events_dropped_from_a_full_buffer_are_counted() {
         drop((rows, calls));
         programs.counts()
     });
-    let (counts, (experts, begun, lost)) = (counts.unwrap(), arrived.into_inner());
-    assert!(counts.lost > 0 && counts.lost_look_ups > 0, "{counts:?}");
-    assert_eq!((counts.compute_calls, counts.look_ups), (101, 100));
-    assert_eq!(counts.lost_look_ups, 100 - experts);
-    assert_eq!((counts.lost, u64::from(lost)), (101 - begun, 101 - begun));
+    let (counts, (experts, started, lost)) = (counts.unwrap(), received.into_inner());
+    assert!(counts.lost > 0 && counts.lost_lookups > 0, "{counts:?}");
+    assert_eq!((counts.compute_calls, counts.lookups), (101, 100));
+    assert_eq!(counts.lost_lookups, 100 - experts);
+    assert_eq!(
+        (counts.lost, u64::from(lost)),
+        (101 - started, 101 - started)
+    );
 }
 
 #[test]
@@ -299,25 +292,25 @@ fn root_events_dropped_from_a_full_buffer_are_counted() {
 fn root_expert_events_leave_room_for_call_events() {
     const PASSES: u64 = 40;
     const LAYERS: u64 = 8;
-    let numbers = chosen(1);
+    let id_lists = row_ids(1);
     let gates = Tensor::new([1, 4], 4, 0);
-    let ids = Tensor::new([2, 1], 16, numbers.as_ptr() as u64);
+    let ids = Tensor::new([2, 1], 16, id_lists.as_ptr() as u64);
     let layer = Tensor::new([1, 1], 4, 0).with_sources([&gates, &ids]);
-    let arrived = RefCell::new((0, 0));
+    let received = RefCell::new((0, 0));
     // The buffer is too small for the experts of all these passes, and it isn't read until the end.
-    let counts = with(FIELDS, Text::Unread, 1 << 16, |programs| {
+    let counts = with_programs(FIELDS, TokenIds::Ignore, 1 << 16, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|event| {
-            let mut arrived = arrived.borrow_mut();
-            match event.what {
-                What::LookUp(_) => arrived.0 += 1,
-                _ => arrived.1 += 1,
+            let mut received = received.borrow_mut();
+            match event.kind {
+                EventKind::RowLookup(_) => received.0 += 1,
+                _ => received.1 += 1,
             }
         });
         let reader = reader.unwrap();
         let rows = look_up_rows as *const () as u64;
-        let rows = attach(programs, Program::RowLookUp, rows);
-        let calls = attach(programs, Program::Compute, compute as *const () as u64);
+        let rows = attach(programs, Probe::RowLookup, rows);
+        let calls = attach(programs, Probe::Compute, compute as *const () as u64);
         let layers: Vec<_> = (0..LAYERS).map(|_| (FIRST, &layer)).collect();
         for _ in 0..PASSES {
             pass(&layers);
@@ -326,17 +319,17 @@ fn root_expert_events_leave_room_for_call_events() {
         drop((rows, calls));
         programs.counts()
     });
-    let (counts, (experts, begun)) = (counts.unwrap(), arrived.into_inner());
-    assert_eq!((begun, counts.lost), (PASSES, 0));
-    assert!(counts.lost_look_ups > 0, "{counts:?}");
-    assert_eq!(experts + counts.lost_look_ups, PASSES * LAYERS);
+    let (counts, (experts, started)) = (counts.unwrap(), received.into_inner());
+    assert_eq!((started, counts.lost), (PASSES, 0));
+    assert!(counts.lost_lookups > 0, "{counts:?}");
+    assert_eq!(experts + counts.lost_lookups, PASSES * LAYERS);
 }
 
 #[test]
 fn loading_without_root_returns_not_allowed() {
     // As root, the programs load successfully, which is fine too.
-    if let Err(why) = with(FIELDS, Text::Unread, ROOM_BYTES, |_| ()) {
-        assert_eq!(why, tt_probe::Error::NotAllowed);
+    if let Err(error) = with_programs(FIELDS, TokenIds::Ignore, BUFFER_BYTES, |_| ()) {
+        assert_eq!(error, tt_probe::Error::PermissionDenied);
     }
-    assert_eq!(Numbers::MOST_USED, 16);
+    assert_eq!(RowIds::MAX_EXPERTS_PER_TOKEN, 16);
 }

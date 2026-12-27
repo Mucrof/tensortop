@@ -1,0 +1,275 @@
+//! Types returned by the queries of a [`Session`](crate::Session).
+
+use crate::{CallId, Location, ModelId, Reason, Time};
+
+/// Number of a pass, counted from 1 for each scheduler of a model.
+///
+/// Only the passes of a model's main scheduler count. All other schedulers are assumed to help it
+/// by proposing tokens, as a multi-token prediction head does. If the engine creates a new context
+/// for the same model and abandons the old one, the new scheduler becomes the main one. From then
+/// on, all of its passes count and those of the old one don't. This happens
+///
+/// - with its first pass since the main scheduler's last one if it reads more of the model,
+/// - with its second one if it reads the same amount, because two contexts can also take turns,
+/// - with its 65th one if it reads less, because no helper has that many passes in a row.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct PassNumber(pub u64);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PassKind {
+    /// Every token requests logits, as in text generation.
+    Generating,
+    /// Processes a prompt.
+    Prompt,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PassEnd {
+    /// Still running, as far as we know.
+    Running,
+    Completed {
+        ns: u64,
+    },
+    /// Over, but its end was never reported: either the pass failed or the event was lost. A pass
+    /// is known to be over once the next one begins, its model is unloaded or loaded again, or the
+    /// engine exits or is inactive for a few seconds.
+    Missing,
+}
+
+/// General information about a pass.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Pass {
+    pub number: PassNumber,
+    pub call: CallId,
+    pub model: ModelId,
+    pub kind: PassKind,
+    pub began: Time,
+    pub end: PassEnd,
+    pub tokens: u32,
+    pub outputs: u32,
+    /// Number of helper passes that began since the previous pass, which is the last one on the
+    /// same scheduler or on the main scheduler at that time. 0 for a pass of a draft model.
+    pub draft_passes: u32,
+    /// Other passes that ran in the same interval, so their disk reads can't be told apart from
+    /// those of this pass. Doesn't include helper passes.
+    pub disk_shared_with: Vec<PassNumber>,
+    pub text: Option<String>,
+}
+
+/// An amount that is either exact or a lower bound.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Amount {
+    Exactly(u64),
+    AtLeast(u64),
+}
+
+impl Amount {
+    /// Returns a lower bound if `may_be_more` is set, and an exact amount otherwise.
+    pub(crate) fn new(bytes: u64, may_be_more: bool) -> Amount {
+        match may_be_more {
+            true => Amount::AtLeast(bytes),
+            false => Amount::Exactly(bytes),
+        }
+    }
+
+    pub fn bytes(self) -> u64 {
+        match self {
+            Amount::Exactly(bytes) | Amount::AtLeast(bytes) => bytes,
+        }
+    }
+}
+
+impl Default for Amount {
+    fn default() -> Amount {
+        Amount::Exactly(0)
+    }
+}
+
+/// Bytes that the engine reads from one location, by whether they are in RAM. GPU buffers count as
+/// in RAM. If the location is unknown, so is the answer.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Residency {
+    pub in_ram_bytes: u64,
+    pub not_in_ram_bytes: u64,
+    pub unknown_bytes: u64,
+}
+
+impl Residency {
+    pub fn bytes(&self) -> u64 {
+        self.in_ram_bytes + self.not_in_ram_bytes + self.unknown_bytes
+    }
+}
+
+/// Bytes per location. A tensor that the engine reads from two locations counts in both.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct BytesByLocation {
+    pub file: Residency,
+    pub repacked: Residency,
+    pub copied: Residency,
+    pub gpu: Residency,
+    pub unknown: Residency,
+    /// Bytes that only count under `file` because the location of their tensors is still unknown.
+    pub assumed_file_bytes: u64,
+    /// Bytes of tensors whose location is only known from a memory search. No graph has named them
+    /// yet, so it's unknown whether the engine reads them at all.
+    pub scan_only_bytes: u64,
+}
+
+impl BytesByLocation {
+    pub fn all(&self) -> [(Location, Residency); 5] {
+        [
+            (Location::File, self.file),
+            (Location::Repacked, self.repacked),
+            (Location::Copied, self.copied),
+            (Location::Gpu, self.gpu),
+            (Location::Unknown, self.unknown),
+        ]
+    }
+}
+
+/// Whether a pass used something, that is, whether the engine ran an operation that reads it. This
+/// follows from the compute graph and the end event of the pass. Without an end event, the pass may
+/// have used anything in its graph.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Usage {
+    No,
+    /// Contains the number of bytes read, each counted once. Rows of an embedding table are
+    /// included, although it isn't reported which rows they were. The size can be known even if the
+    /// expert numbers aren't: a pass over a single token uses a fixed number of experts, and all of
+    /// them have the same size.
+    Yes(Amount),
+    Unknown(Reason),
+}
+
+/// Bytes of the model file that were read from disk or evicted.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct DiskActivity {
+    /// Bytes that were read in two intervals count twice, but bytes that were read twice within one
+    /// interval count once. The total that a pass read of the model is therefore the sum over all
+    /// pieces, plus the `reread_bytes` of [`UnattributedReads`].
+    pub read_bytes: u64,
+    /// How many of these bytes were used from the file by the pass or by another one that shares
+    /// its intervals. For an embedding table, this is at most the size of the rows that were looked
+    /// up. It's a lower bound if one of the passes has no end event, or if the experts or rows that
+    /// it used aren't all known.
+    pub used: Amount,
+    pub evicted_bytes: u64,
+    /// Some of the data may have been read for something else: by another process, or by a pass
+    /// that is unknown because its events were lost or its graph doesn't match any model.
+    pub uncertain: bool,
+    /// The numbers can still grow, because a pass is running or its last interval hasn't been
+    /// reported yet. A long pass spans several intervals, and the last one is reported after the
+    /// pass has ended. Never set for a pass whose end was missed, or for the time between two
+    /// passes.
+    pub is_partial: bool,
+}
+
+/// Disk reads that can't be assigned to a piece of the model. They belong to a pass and those that
+/// share its intervals, or to the time between two passes.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct UnattributedReads {
+    /// Size of the model's pages that were evicted and read again within one interval. Every read
+    /// after the first one counts here. It's unknown which pages these were.
+    pub reread_bytes: u64,
+    /// Bytes that the engine itself read from other places, such as swap or another file.
+    pub other_bytes: u64,
+    /// The numbers can still grow, as in [`DiskActivity`].
+    pub is_partial: bool,
+}
+
+/// Everything about a set of pieces of the model, as of one pass.
+///
+/// For an embedding table, it's never reported which rows were used, are in RAM or were read from
+/// disk. A query for some of its rows returns "unknown", unless the answer is the same for all
+/// rows.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Stats {
+    pub size_bytes: u64,
+    pub locations: BytesByLocation,
+    /// Bytes of the file that are in RAM although the engine reads a copy instead. A lower bound if
+    /// it's unknown for some of them whether they are in RAM or where the engine reads them.
+    pub unused_cache: Amount,
+    /// Whether this pass used any of the pieces. `No` if there hasn't been a pass yet.
+    pub used: Usage,
+    /// What this pass read from disk, summed over all of its reported intervals. `None` if no
+    /// interval was reported, because then the disk reads are unknown.
+    pub disk: Option<DiskActivity>,
+    /// The latest pass, up to and including this one, that is known to have used any of the pieces.
+    /// Passes that are no longer kept don't count.
+    pub last_use: Option<PassNumber>,
+}
+
+/// How well the compute graph of a pass matches the model file.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct GraphMatch {
+    /// Number of distinct tensors that the pass reads.
+    pub tensors: u32,
+    /// How many of them the model file contains with the same name, type and size.
+    pub matched: u32,
+}
+
+/// How many passes of a run used any of the queried pieces.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct UseCount {
+    pub used: u32,
+    /// Number of further passes that may have used them.
+    pub unknown: u32,
+}
+
+/// The bytes used by at least one pass of a run.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WorkingSet {
+    /// Rows of an embedding table are counted as if no row was looked up twice.
+    pub used: Amount,
+    /// RAM needed to keep all of these bytes resident: the total size of the folios that contain
+    /// used bytes of the file, plus the used bytes at other locations. A page counts with the folio
+    /// size that was last seen for it, and never twice. For embedding tables, and for tensors whose
+    /// pages aren't listed yet, the folio sizes are unknown, so only the used bytes count. `None`
+    /// if no folio size is known at all. A lower bound if `used` is one.
+    pub need_bytes: Option<u64>,
+}
+
+/// Whether a model is loaded.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum LoadState {
+    /// The engine is loading the model.
+    Loading,
+    Loaded,
+    /// The engine has unloaded the model. What was observed about it can still be queried.
+    Unloaded,
+}
+
+/// What the engine is doing.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum EngineState {
+    /// A model is loaded, but no pass has begun since.
+    Waiting,
+    /// A pass began within the last few seconds.
+    Live,
+    /// A pass has been running for more than a few seconds, and the process uses the CPU, the disk
+    /// or a GPU.
+    Working,
+    /// The last pass is over, and no new one has begun for a few seconds. If its end was missed,
+    /// the pass counts as over once the process has been inactive for a few seconds.
+    Idle,
+    /// The process has been using the CPU for a few seconds without starting a pass.
+    NoPasses,
+    /// No model is loaded as far as we know, and the process is inactive.
+    NoModel,
+    /// A model is being loaded, and no pass of another model is running.
+    Loading,
+    Ended,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Engine {
+    pub state: EngineState,
+    /// When this state began. It takes a few seconds to detect that an engine is idle, but this is
+    /// the end of its last pass.
+    pub since: Time,
+    /// Time of the latest observation.
+    pub now: Time,
+    /// How much of the process is swapped out according to its latest counters. `None` before the
+    /// first sample.
+    pub swap_bytes: Option<u64>,
+}

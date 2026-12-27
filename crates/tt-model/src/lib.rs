@@ -8,29 +8,29 @@
 
 #![forbid(unsafe_code)]
 
-mod convert;
 mod error;
 mod header;
 mod input;
 mod kind;
+mod metadata;
 mod model;
 mod pages;
 mod read;
-mod settings;
+mod repack;
 mod table;
 mod tensor;
 mod tensor_type;
 mod title;
 mod types;
-mod words;
+mod vocabulary;
 
 pub use error::Error;
-pub use kind::{AttentionPart, Kind, Reading};
-pub use model::{ExpertSet, Layer, Model, OneToken, Piece};
+pub use kind::{AttentionPart, ReadPattern, TensorKind};
+pub use model::{ExpertSet, Layer, Model, OneTokenReads, Piece};
 pub use pages::{PageRange, PageSize};
-pub use read::{Part, join, open};
-pub use table::{ModelFile, Table, TableEntry};
+pub use read::{Part, join_parts, open};
+pub use table::{ModelFile, TableEntry, TensorTable};
 pub use tensor::Tensor;
 pub use tensor_type::{Block, TensorType};
-pub use types::{ByteRange, FileNo, SetNo, TensorNo};
-pub use words::Words;
+pub use types::{ByteRange, FileIndex, SetId, TensorId};
+pub use vocabulary::Vocabulary;

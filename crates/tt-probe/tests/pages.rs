@@ -27,10 +27,11 @@ use std::{
 
 use common::attach;
 use tt_probe::{
-    Fields, InFile, Loaded, MappedFile, Pages, Program, Reader, Taken, Text, What, Word, with,
+    EventKind, EventReader, FileEvents, MappedFile, PageInterval, PageProbes, PageWord, Probe,
+    Programs, TensorOffsets, TokenIds, with_programs,
 };
 
-const FIELDS: Fields = Fields {
+const FIELDS: TensorOffsets = TensorOffsets {
     sources: 0,
     sizes: 0,
     strides: 0,
@@ -39,13 +40,13 @@ const FIELDS: Fields = Fields {
 const PAGE: u64 = 4096;
 
 /// A sparse file with read-ahead turned off. None of its pages is cached at the start.
-struct Holes {
+struct SparseFile {
     file: File,
-    mapped: MappedFile,
+    mapping: MappedFile,
 }
 
-impl Holes {
-    fn new(name: &str, pages: u64) -> Holes {
+impl SparseFile {
+    fn new(name: &str, pages: u64) -> SparseFile {
         let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
         File::create(&path)
             .and_then(|f| f.set_len(pages * PAGE))
@@ -53,15 +54,23 @@ impl Holes {
         let file = File::open(&path).unwrap();
         fs::remove_file(&path).unwrap();
         let bytes = usize::try_from(pages * PAGE).unwrap();
-        let (none, rights) = (std::ptr::null_mut(), libc::PROT_NONE);
+        let (any_address, mode) = (std::ptr::null_mut(), libc::PROT_NONE);
         // SAFETY: the kernel chooses the address, and the mapping can't be read or written.
-        let start =
-            unsafe { libc::mmap(none, bytes, rights, libc::MAP_SHARED, file.as_raw_fd(), 0) };
+        let start = unsafe {
+            libc::mmap(
+                any_address,
+                bytes,
+                mode,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
         assert_ne!(start, libc::MAP_FAILED);
         let address = start.addr() as u64;
-        let holes = Holes {
+        let holes = SparseFile {
             file,
-            mapped: MappedFile { address, pages },
+            mapping: MappedFile { address, pages },
         };
         holes.advise(0, pages, libc::POSIX_FADV_RANDOM);
         holes.drop(0, pages);
@@ -71,10 +80,10 @@ impl Holes {
     fn advise(&self, page: u64, pages: u64, advice: i32) {
         let bytes = |pages: u64| i64::try_from(pages * PAGE).unwrap();
         // SAFETY: the file is open, and all other arguments are numbers.
-        let failed = unsafe {
+        let error_code = unsafe {
             libc::posix_fadvise(self.file.as_raw_fd(), bytes(page), bytes(pages), advice)
         };
-        assert_eq!(failed, 0);
+        assert_eq!(error_code, 0);
     }
 
     fn drop(&self, page: u64, pages: u64) {
@@ -84,31 +93,32 @@ impl Holes {
     /// Evicts all pages the way the kernel does it when memory is low. This leaves shadow entries
     /// in the page cache tree.
     fn evict(&self) {
-        let bytes = usize::try_from(self.mapped.pages * PAGE).unwrap();
-        let (none, rights) = (std::ptr::null_mut(), libc::PROT_READ);
+        let bytes = usize::try_from(self.mapping.pages * PAGE).unwrap();
+        let (any_address, mode) = (std::ptr::null_mut(), libc::PROT_READ);
         let (shared, fd) = (libc::MAP_SHARED, self.file.as_raw_fd());
         // SAFETY: the kernel chooses the address, and the file isn't modified.
-        let start = unsafe { libc::mmap(none, bytes, rights, shared, fd, 0) };
+        let start = unsafe { libc::mmap(any_address, bytes, mode, shared, fd, 0) };
         assert_ne!(start, libc::MAP_FAILED);
         // `MADV_PAGEOUT` only evicts mapped pages.
         for advice in [libc::MADV_POPULATE_READ, libc::MADV_PAGEOUT] {
             // SAFETY: this is the mapping from above, and its contents don't change.
-            let failed = unsafe { libc::madvise(start, bytes, advice) };
-            assert_eq!(failed, 0);
+            let error_code = unsafe { libc::madvise(start, bytes, advice) };
+            assert_eq!(error_code, 0);
         }
         // SAFETY: there are no pointers into the mapping.
-        let failed = unsafe { libc::munmap(start, bytes) };
-        assert_eq!(failed, 0);
+        let error_code = unsafe { libc::munmap(start, bytes) };
+        assert_eq!(error_code, 0);
     }
 
     /// Returns which pages are in RAM according to `mincore`, 64 per word.
     fn in_ram(&self) -> Vec<u64> {
-        let mut pages = vec![0_u8; usize::try_from(self.mapped.pages).unwrap()];
-        let start = std::ptr::without_provenance_mut(usize::try_from(self.mapped.address).unwrap());
+        let mut pages = vec![0_u8; usize::try_from(self.mapping.pages).unwrap()];
+        let start =
+            std::ptr::without_provenance_mut(usize::try_from(self.mapping.address).unwrap());
         let bytes = pages.len() * usize::try_from(PAGE).unwrap();
         // SAFETY: the kernel writes one byte per page, and the vector has room for them.
-        let failed = unsafe { libc::mincore(start, bytes, pages.as_mut_ptr()) };
-        assert_eq!(failed, 0);
+        let error_code = unsafe { libc::mincore(start, bytes, pages.as_mut_ptr()) };
+        assert_eq!(error_code, 0);
         let word = |pages: &[u8]| {
             pages
                 .iter()
@@ -125,9 +135,9 @@ impl Holes {
 }
 
 #[inline(never)]
-extern "C" fn compute(scheduler: u64, list: u64, work: &&dyn Fn()) -> i32 {
+extern "C" fn compute(scheduler: u64, graph: u64, work: &&dyn Fn()) -> i32 {
     work();
-    black_box(scheduler + list);
+    black_box(scheduler + graph);
     0
 }
 
@@ -138,74 +148,77 @@ fn pass(work: &dyn Fn()) {
 }
 
 /// A word for pages 0 to 63 of a file, all of them single-page folios.
-fn low(read: u64, gone: u64) -> Word {
-    Word {
-        at: 0,
+fn first_word(read: u64, evicted: u64) -> PageWord {
+    PageWord {
+        index: 0,
         read,
-        gone,
-        first: read,
+        evicted,
+        folio_starts: read,
     }
 }
 
-fn in_file(words: Vec<Word>, added: u64, added_by_others: u64) -> InFile {
-    InFile {
+fn in_file(words: Vec<PageWord>, added: u64, added_by_others: u64) -> FileEvents {
+    FileEvents {
         words,
         added,
         added_by_others,
     }
 }
 
-fn follow(programs: &Loaded<'_>, pid: i32, files: &[MappedFile]) -> Pages {
-    let pages = programs.pages(pid).unwrap();
-    pages.follow(files).unwrap();
+fn trace(programs: &Programs<'_>, pid: i32, files: &[MappedFile]) -> PageProbes {
+    let pages = programs.page_probes(pid).unwrap();
+    pages.add_files(files).unwrap();
     pages
 }
 
-fn own() -> i32 {
+fn own_pid() -> i32 {
     i32::try_from(process::id()).unwrap()
 }
 
-fn take(reader: &Reader<'_>, pages: &Pages) -> Option<Taken> {
-    reader.take_period(pages).unwrap()
+fn take(reader: &EventReader<'_>, pages: &PageProbes) -> Option<PageInterval> {
+    reader.take_interval(pages).unwrap()
 }
 
 #[test]
 #[ignore = "needs root"]
 fn root_pages_are_recorded_in_the_interval_of_their_call() {
-    let (small, large) = (Holes::new("small", 100), Holes::new("large", 5000));
-    let foreign = Holes::new("foreign", 100);
+    let (small, large) = (
+        SparseFile::new("small", 100),
+        SparseFile::new("large", 5000),
+    );
+    let foreign = SparseFile::new("foreign", 100);
     // This page is cached before tracing starts.
     small.read(9, 1);
     let calls = RefCell::new(Vec::new());
-    let back = RefCell::new(0);
-    let done = with(FIELDS, Text::Unread, 1 << 16, |programs| {
+    let passes_back = RefCell::new(0);
+    let result = with_programs(FIELDS, TokenIds::Ignore, 1 << 16, |programs| {
         let events = programs.events().unwrap();
-        let reader = events.reader(|event| match event.what {
-            What::Begin {
+        let reader = events.reader(|event| match event.kind {
+            EventKind::Begin {
                 returns_to,
-                period,
-                switched,
+                interval,
+                ended_interval,
                 ..
             } => {
-                *back.borrow_mut() = returns_to;
+                *passes_back.borrow_mut() = returns_to;
                 calls
                     .borrow_mut()
-                    .push(format!("{} from {period} {switched}", event.call));
+                    .push(format!("{} from {interval} {ended_interval}", event.call));
             }
-            What::Back { period, .. } => calls
+            EventKind::Return { interval, .. } => calls
                 .borrow_mut()
-                .push(format!("{} to {period}", event.call)),
+                .push(format!("{} to {interval}", event.call)),
             _ => {}
         });
         let reader = reader.unwrap();
-        let _compute = attach(programs, Program::Compute, compute as *const () as u64);
+        let _compute = attach(programs, Probe::Compute, compute as *const () as u64);
         // Page tracing hasn't started, so no call ends an interval.
         pass(&|| {});
         reader.read().unwrap();
-        let _back = attach(programs, Program::Return, *back.borrow());
+        let _back = attach(programs, Probe::Return, *passes_back.borrow());
 
-        let files = [small.mapped, large.mapped];
-        let pages = follow(programs, own(), &files);
+        let files = [small.mapping, large.mapping];
+        let pages = trace(programs, own_pid(), &files);
         assert_eq!(take(&reader, &pages), None);
         pass(&|| {
             small.read(3, 2);
@@ -213,8 +226,8 @@ fn root_pages_are_recorded_in_the_interval_of_their_call() {
             foreign.read(0, 50);
         });
         let before = take(&reader, &pages).unwrap();
-        assert_eq!(before.period, 0);
-        assert_eq!(before.files, [InFile::default(), InFile::default()]);
+        assert_eq!(before.number, 0);
+        assert_eq!(before.files, [FileEvents::default(), FileEvents::default()]);
         assert_eq!(take(&reader, &pages), None);
 
         // Page 5 is read and evicted, page 3 is evicted and read again, and page 9 was cached at
@@ -229,19 +242,19 @@ fn root_pages_are_recorded_in_the_interval_of_their_call() {
         // The interval of the previous pass has ended but wasn't collected, so both passes share
         // one.
         pass(&|| small.read(6, 1));
-        pages.end_period(1);
+        pages.end_interval(1);
         let first = take(&reader, &pages).unwrap();
-        let far = Word {
-            at: 64,
+        let far = PageWord {
+            index: 64,
             read: 2,
-            gone: 0,
-            first: 2,
+            evicted: 0,
+            folio_starts: 2,
         };
-        assert_eq!(first.period, 1);
+        assert_eq!(first.number, 1);
         assert_eq!(
             first.files,
             [
-                in_file(vec![low(0b1_1000, 0)], 2, 0),
+                in_file(vec![first_word(0b1_1000, 0)], 2, 0),
                 in_file(vec![far], 1, 0)
             ]
         );
@@ -250,24 +263,30 @@ fn root_pages_are_recorded_in_the_interval_of_their_call() {
         // Pages of the interval that hasn't been collected yet.
         assert_eq!(pages.added_by_target(), 3);
 
-        pages.end_period(77);
+        pages.end_interval(77);
         let second = take(&reader, &pages).unwrap();
-        assert_eq!((second.period, second.ended_ns), (2, 77));
-        let of_small = vec![low(0b0110_1000, 0b10_0010_0000)];
-        assert_eq!(second.files, [in_file(of_small, 3, 0), InFile::default()]);
+        assert_eq!((second.number, second.ended_ns), (2, 77));
+        let of_small = vec![first_word(0b0110_1000, 0b10_0010_0000)];
+        assert_eq!(
+            second.files,
+            [in_file(of_small, 3, 0), FileEvents::default()]
+        );
         assert_eq!(pages.added_by_target(), 0);
 
         // Now cached: pages 3, 4 and 6 of the first file, and one page in the second block of the
         // other.
-        let (one, other) = (pages.table(0, 0).unwrap(), pages.table(1, 1).unwrap());
-        for table in [&one.present, &one.ready, &one.first] {
+        let (one, other) = (
+            pages.cached_pages(0, 0).unwrap(),
+            pages.cached_pages(1, 1).unwrap(),
+        );
+        for table in [&one.present, &one.uptodate, &one.folio_starts] {
             assert_eq!((table[0], table[1]), (0b0101_1000, 0));
         }
         assert_eq!((other.present[0], other.present[1]), (2, 0));
-        assert_eq!(pages.table(1, 0).unwrap().present, [0; 64]);
-        assert_eq!(pages.missed().unwrap(), 0);
+        assert_eq!(pages.cached_pages(1, 0).unwrap().present, [0; 64]);
+        assert_eq!(pages.lost_events().unwrap(), 0);
     });
-    done.unwrap();
+    result.unwrap();
     let known = [
         "1 from 0 false",
         "2 from 1 true",
@@ -284,50 +303,54 @@ fn root_pages_are_recorded_in_the_interval_of_their_call() {
 #[test]
 #[ignore = "needs root"]
 fn root_files_added_later_are_traced() {
-    let [one, two, three] = ["one", "two", "three"].map(|name| Holes::new(name, 5000));
-    let done = with(FIELDS, Text::Unread, 1 << 16, |programs| {
+    let [one, two, three] = ["one", "two", "three"].map(|name| SparseFile::new(name, 5000));
+    let result = with_programs(FIELDS, TokenIds::Ignore, 1 << 16, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|_| {}).unwrap();
-        let pages = programs.pages(own()).unwrap();
-        pages.end_period(1);
+        let pages = programs.page_probes(own_pid()).unwrap();
+        pages.end_interval(1);
         assert_eq!(take(&reader, &pages), None, "nothing is traced yet");
-        assert!(pages.table(0, 0).is_err());
+        assert!(pages.cached_pages(0, 0).is_err());
 
-        assert_eq!(pages.follow(&[one.mapped]).unwrap(), 0..1);
+        assert_eq!(pages.add_files(&[one.mapping]).unwrap(), 0..1);
         one.read(1, 1);
         two.read(0, 1);
-        let further = [two.mapped, three.mapped];
-        assert_eq!(pages.follow(&further).unwrap(), 1..3);
+        let further = [two.mapping, three.mapping];
+        assert_eq!(pages.add_files(&further).unwrap(), 1..3);
         one.read(2, 1);
         two.read(6, 1);
         three.read(4096, 1);
         assert_eq!(pages.added_by_target(), 4);
-        pages.end_period(2);
-        let taken = take(&reader, &pages).unwrap();
-        let far = Word {
-            at: 64,
+        pages.end_interval(2);
+        let interval = take(&reader, &pages).unwrap();
+        let far = PageWord {
+            index: 64,
             read: 1,
-            gone: 0,
-            first: 1,
+            evicted: 0,
+            folio_starts: 1,
         };
-        let expected = [vec![low(0b110, 0)], vec![low(1 << 6, 0)], vec![far]];
+        let expected = [
+            vec![first_word(0b110, 0)],
+            vec![first_word(1 << 6, 0)],
+            vec![far],
+        ];
         let expected = expected.map(|words| {
             let added = words[0].read.count_ones();
             in_file(words, added.into(), 0)
         });
-        assert_eq!(taken.files, expected);
+        assert_eq!(interval.files, expected);
 
         // Every file number leads to the page cache of its own file.
-        let present = |file, block| pages.table(file, block).unwrap().present[0];
+        let present = |file, block| pages.cached_pages(file, block).unwrap().present[0];
         assert_eq!([present(0, 0), present(1, 0)], [0b110, 1 << 6 | 1]);
         assert_eq!([present(2, 0), present(2, 1)], [0, 1]);
-        assert!(pages.table(3, 0).is_err());
-        let mapped = [0, 1, 2, 3].map(|file| pages.mapped(file));
-        let all = [one.mapped, two.mapped, three.mapped].map(Some);
+        assert!(pages.cached_pages(3, 0).is_err());
+        let mapped = [0, 1, 2, 3].map(|file| pages.mapping(file));
+        let all = [one.mapping, two.mapping, three.mapping].map(Some);
         assert_eq!((&mapped[..3], mapped[3]), (&all[..], None));
-        assert_eq!(pages.missed().unwrap(), 0);
+        assert_eq!(pages.lost_events().unwrap(), 0);
     });
-    done.unwrap();
+    result.unwrap();
 }
 
 /// One thread reads pages, one adds files, and one collects intervals, all at the same time.
@@ -337,16 +360,16 @@ fn root_adding_files_during_reads_loses_no_events() {
     // One file is added each time another 1,000 pages of every file have been read. Adding a file
     // takes about 0.1 s, so the second half of these pages is read slowly.
     const TURN: u64 = 1000;
-    let files: Vec<Holes> = (0..6)
-        .map(|no| Holes::new(&format!("added-{no}"), 6 * TURN))
+    let files: Vec<SparseFile> = (0..6)
+        .map(|number| SparseFile::new(&format!("added-{number}"), 6 * TURN))
         .collect();
     let (read, added) = (AtomicU64::new(0), AtomicU64::new(0));
     let pause = || thread::sleep(Duration::from_micros(300));
-    let done = with(FIELDS, Text::Unread, 1 << 16, |programs| {
+    let result = with_programs(FIELDS, TokenIds::Ignore, 1 << 16, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|_| {}).unwrap();
-        let pages = programs.pages(own()).unwrap();
-        let mut taken: Vec<Vec<InFile>> = Vec::new();
+        let pages = programs.page_probes(own_pid()).unwrap();
+        let mut taken: Vec<Vec<FileEvents>> = Vec::new();
         let since = thread::scope(|scope| {
             scope.spawn(|| {
                 for page in 0..6 * TURN {
@@ -362,71 +385,72 @@ fn root_adding_files_during_reads_loses_no_events() {
                 }
             });
             let adding = scope.spawn(|| {
-                let add = |(no, file): (u64, &Holes)| {
-                    while read.load(SeqCst) < no * TURN + TURN / 2 {
+                let add = |(number, file): (u64, &SparseFile)| {
+                    while read.load(SeqCst) < number * TURN + TURN / 2 {
                         pause();
                     }
-                    pages.follow(&[file.mapped]).unwrap();
-                    added.store(no + 1, SeqCst);
+                    pages.add_files(&[file.mapping]).unwrap();
+                    added.store(number + 1, SeqCst);
                     // The page that is being read right now may have been too early.
                     read.load(SeqCst) + 1
                 };
                 (0..).zip(&files).map(add).collect::<Vec<u64>>()
             });
             while read.load(SeqCst) < 6 * TURN {
-                pages.end_period(1);
-                taken.extend(take(&reader, &pages).map(|taken| taken.files));
+                pages.end_interval(1);
+                taken.extend(take(&reader, &pages).map(|interval| interval.files));
             }
             adding.join().unwrap()
         });
-        pages.end_period(1);
-        taken.extend(take(&reader, &pages).map(|taken| taken.files));
-        assert_eq!(pages.missed().unwrap(), 0);
+        pages.end_interval(1);
+        taken.extend(take(&reader, &pages).map(|interval| interval.files));
+        assert_eq!(pages.lost_events().unwrap(), 0);
         println!("{} intervals, files added at pages {since:?}", taken.len());
-        for (no, since) in since.into_iter().enumerate() {
-            let of_file: Vec<&InFile> = taken.iter().filter_map(|files| files.get(no)).collect();
+        for (index, since) in since.into_iter().enumerate() {
+            let of_file: Vec<&FileEvents> =
+                taken.iter().filter_map(|files| files.get(index)).collect();
             let mut seen = [0_u64; (6 * TURN).div_ceil(64) as usize];
             let mut next = 0;
             for word in of_file.iter().flat_map(|file| &file.words) {
                 let (first, last) = (word.read.trailing_zeros(), word.read.ilog2());
-                let page = |bit: u32| word.at as u64 * 64 + u64::from(bit);
+                let page = |bit: u32| word.index as u64 * 64 + u64::from(bit);
                 assert!(page(first) >= next, "duplicate or late event for a page");
                 next = page(last) + 1;
-                seen[word.at] |= word.read;
+                seen[word.index] |= word.read;
             }
             let is_missing = |page: &u64| seen[(page / 64) as usize] >> (page % 64) & 1 == 0;
             let missing: Vec<u64> = (since..6 * TURN).filter(is_missing).collect();
-            assert_eq!(missing, [], "file {no}");
+            assert_eq!(missing, [], "file {index}");
             let bits: u32 = seen.iter().map(|word| word.count_ones()).sum();
             let added: u64 = of_file.iter().map(|file| file.added).sum();
             assert_eq!(added, u64::from(bits));
         }
     });
-    done.unwrap();
+    result.unwrap();
 }
 
 #[test]
 #[ignore = "needs root"]
 fn root_folios_match_the_page_cache() {
-    let file = Holes::new("units", 3000);
+    let file = SparseFile::new("units", 3000);
     file.advise(0, 3000, libc::POSIX_FADV_SEQUENTIAL);
-    let done = with(FIELDS, Text::Unread, 1 << 16, |programs| {
+    let result = with_programs(FIELDS, TokenIds::Ignore, 1 << 16, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|_| {}).unwrap();
         // PID 1 as the target, as if another process read the file.
-        let pages = follow(programs, 1, &[file.mapped]);
+        let pages = trace(programs, 1, &[file.mapping]);
         let read = |_| {
             (0..3000).for_each(|page| file.read(page, 1));
             assert_eq!(pages.added_by_target(), 0);
-            pages.end_period(1);
+            pages.end_interval(1);
             let all = take(&reader, &pages).unwrap();
-            if all.files[0].words.iter().all(|word| word.gone == 0) {
+            if all.files[0].words.iter().all(|word| word.evicted == 0) {
                 return Some(all);
             }
             // Memory is low right now, and the kernel evicts pages that it has read ahead. Try
             // again.
             file.drop(0, 3000);
-            pages.end_period(1);
+            pages.end_interval(1);
             take(&reader, &pages).unwrap();
             None
         };
@@ -435,25 +459,33 @@ fn root_folios_match_the_page_cache() {
             .expect("memory was low in every attempt");
         let (added, by_others) = (all.files[0].added, all.files[0].added_by_others);
         assert_eq!((added, by_others), (3000, 3000));
-        let table = pages.table(0, 0).unwrap();
-        let known = |word: &Word| (table.present[word.at], 0, table.first[word.at]);
+        let table = pages.cached_pages(0, 0).unwrap();
+        let known =
+            |word: &PageWord| (table.present[word.index], 0, table.folio_starts[word.index]);
         let words = &all.files[0].words;
         assert_eq!(words.len(), 3000_usize.div_ceil(64));
         for word in words {
-            assert_eq!((word.read, word.gone, word.first), known(word), "{word:?}");
+            assert_eq!(
+                (word.read, word.evicted, word.folio_starts),
+                known(word),
+                "{word:?}"
+            );
         }
-        let units: u32 = words.iter().map(|w| w.first.count_ones()).sum();
+        let folios: u32 = words.iter().map(|w| w.folio_starts.count_ones()).sum();
         // Read-ahead uses large folios if the file system supports them.
-        println!("{units} folios");
+        println!("{folios} folios");
         file.drop(0, 3000);
-        pages.end_period(2);
-        let gone = take(&reader, &pages).unwrap();
-        let gone = gone.files[0].words.iter().map(|w| w.gone.count_ones());
-        let gone: u32 = gone.sum();
-        assert_eq!(gone, 3000);
-        assert_eq!(pages.missed().unwrap(), 0);
+        pages.end_interval(2);
+        let evicted = take(&reader, &pages).unwrap();
+        let evicted = evicted.files[0]
+            .words
+            .iter()
+            .map(|w| w.evicted.count_ones());
+        let evicted: u32 = evicted.sum();
+        assert_eq!(evicted, 3000);
+        assert_eq!(pages.lost_events().unwrap(), 0);
     });
-    done.unwrap();
+    result.unwrap();
 }
 
 /// Runs a shell script.
@@ -477,32 +509,32 @@ fn root_btrfs_files_with_the_same_inode_are_distinguished() {
          mount -o loop btrfs.image btrfs
          btrfs -q subvolume create btrfs/one; btrfs -q subvolume create btrfs/two"
     )));
-    let files = ["btrfs/one/file", "btrfs/two/file"].map(|name| Holes::new(name, 5000));
+    let files = ["btrfs/one/file", "btrfs/two/file"].map(|name| SparseFile::new(name, 5000));
     // The lazy unmount completes when the last file is closed.
     assert!(shell(&format!(
         "cd {dir}; umount -l btrfs; rm btrfs.image; rmdir btrfs"
     )));
     let [one, two] = &files;
-    let number = |of: &Holes| of.file.metadata().unwrap().ino();
+    let number = |file: &SparseFile| file.file.metadata().unwrap().ino();
     assert_eq!(number(one), number(two));
 
-    let done = with(FIELDS, Text::Unread, 1 << 16, |programs| {
+    let result = with_programs(FIELDS, TokenIds::Ignore, 1 << 16, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|_| {}).unwrap();
-        let pages = follow(programs, 1, &[one.mapped]);
+        let pages = trace(programs, 1, &[one.mapping]);
         two.read(0, 100);
         one.read(3, 1);
         two.drop(0, 100);
-        pages.end_period(1);
-        let taken = take(&reader, &pages).unwrap();
-        assert_eq!(taken.files, [in_file(vec![low(0b1000, 0)], 1, 1)]);
-        assert_eq!(pages.table(0, 0).unwrap().present[0], 0b1000);
-        assert_eq!(pages.missed().unwrap(), 0);
+        pages.end_interval(1);
+        let interval = take(&reader, &pages).unwrap();
+        assert_eq!(interval.files, [in_file(vec![first_word(0b1000, 0)], 1, 1)]);
+        assert_eq!(pages.cached_pages(0, 0).unwrap().present[0], 0b1000);
+        assert_eq!(pages.lost_events().unwrap(), 0);
 
         // The programs can't tell them apart by inode number either.
-        assert!(pages.follow(&[one.mapped, two.mapped]).is_err());
+        assert!(pages.add_files(&[one.mapping, two.mapping]).is_err());
     });
-    done.unwrap();
+    result.unwrap();
 }
 
 /// A process in a PID namespace, such as a container, has a different PID outside of it. Its own
@@ -517,19 +549,19 @@ fn root_target_in_a_pid_namespace_is_recognized() {
         .args(["--ignored", "--exact", again])
         .output()
         .unwrap();
-    let said = String::from_utf8_lossy(&output.stdout);
-    assert!(said.contains("1 passed"), "{said}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("1 passed"), "{stdout}");
 }
 
 /// Returns the read-ahead setting of the file's disk in bytes, as reported by sysfs. `None` for
 /// file systems without a disk of their own.
-fn set_for_its_disk(file: &File) -> Option<u64> {
+fn disk_read_ahead(file: &File) -> Option<u64> {
     let device = file.metadata().unwrap().dev();
     let numbers = (libc::major(device), libc::minor(device));
     // A partition has no queue directory. The one of its disk is one level up.
     let set = ["queue", "../queue"].map(|queue| {
-        let place = format!("/sys/dev/block/{}:{}", numbers.0, numbers.1);
-        fs::read_to_string(format!("{place}/{queue}/read_ahead_kb")).ok()
+        let sysfs_path = format!("/sys/dev/block/{}:{}", numbers.0, numbers.1);
+        fs::read_to_string(format!("{sysfs_path}/{queue}/read_ahead_kb")).ok()
     });
     let set = set.into_iter().flatten().next()?;
     Some(set.trim().parse::<u64>().unwrap() * 1024)
@@ -539,51 +571,51 @@ fn set_for_its_disk(file: &File) -> Option<u64> {
 #[test]
 #[ignore = "needs root"]
 fn root_read_ahead_window_is_reported() {
-    let [plain, advised] = ["plain", "advised"].map(|name| Holes::new(name, 8));
+    let [plain, advised] = ["plain", "advised"].map(|name| SparseFile::new(name, 8));
     advised.advise(0, 8, libc::POSIX_FADV_SEQUENTIAL);
-    let done = with(FIELDS, Text::Unread, 1 << 16, |programs| {
-        let files = [plain.mapped, advised.mapped];
-        let pages = follow(programs, 1, &files);
+    let result = with_programs(FIELDS, TokenIds::Ignore, 1 << 16, |programs| {
+        let files = [plain.mapping, advised.mapping];
+        let pages = trace(programs, 1, &files);
         let set = pages.read_ahead_pages(0).unwrap();
         assert_eq!(pages.read_ahead_pages(1), Some(2 * set));
         assert_eq!(pages.read_ahead_pages(2), None);
-        let for_the_disk = set_for_its_disk(&plain.file);
+        let for_the_disk = disk_read_ahead(&plain.file);
         println!("window of {set} pages, disk setting: {for_the_disk:?} bytes");
         assert!(for_the_disk.is_none_or(|bytes| bytes == set * PAGE));
     });
-    done.unwrap();
+    result.unwrap();
 }
 
 /// Evicted folios leave shadow entries in the page cache tree. They must not be mistaken for pages.
 #[test]
 #[ignore = "needs root"]
 fn root_evicted_folios_are_not_reported_as_present() {
-    let file = Holes::new("evicted", 3000);
+    let file = SparseFile::new("evicted", 3000);
     file.advise(0, 3000, libc::POSIX_FADV_SEQUENTIAL);
-    let done = with(FIELDS, Text::Unread, 1 << 16, |programs| {
+    let result = with_programs(FIELDS, TokenIds::Ignore, 1 << 16, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|_| {}).unwrap();
-        let pages = follow(programs, 1, &[file.mapped]);
+        let pages = trace(programs, 1, &[file.mapping]);
         (0..3000).for_each(|page| file.read(page, 1));
         let words = 3000_usize.div_ceil(64);
-        let units = |first: &[u64]| first.iter().map(|word| word.count_ones()).sum::<u32>();
-        let before = pages.table(0, 0).unwrap();
-        println!("{} folios", units(&before.first));
+        let folios = |first: &[u64]| first.iter().map(|word| word.count_ones()).sum::<u32>();
+        let before = pages.cached_pages(0, 0).unwrap();
+        println!("{} folios", folios(&before.folio_starts));
         file.evict();
         // One page of each quarter is read again, but not the rest of its folio.
         (0..4).for_each(|quarter| file.read(quarter * 750, 1));
-        let after = pages.table(0, 0).unwrap();
-        let there = file.in_ram();
-        assert_eq!(after.present[..words], there);
-        assert_eq!(after.ready[..words], there);
-        pages.end_period(1);
-        let taken = take(&reader, &pages).unwrap();
-        let mut told = vec![0; words];
-        for word in &taken.files[0].words {
-            told[word.at] = word.read & !word.gone;
+        let after = pages.cached_pages(0, 0).unwrap();
+        let in_ram = file.in_ram();
+        assert_eq!(after.present[..words], in_ram);
+        assert_eq!(after.uptodate[..words], in_ram);
+        pages.end_interval(1);
+        let interval = take(&reader, &pages).unwrap();
+        let mut bitmap = vec![0; words];
+        for word in &interval.files[0].words {
+            bitmap[word.index] = word.read & !word.evicted;
         }
-        assert_eq!(told, there);
-        assert!(units(&there) < 1000, "most pages should be evicted");
+        assert_eq!(bitmap, in_ram);
+        assert!(folios(&in_ram) < 1000, "most pages should be evicted");
     });
-    done.unwrap();
+    result.unwrap();
 }

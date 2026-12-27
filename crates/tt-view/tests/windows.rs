@@ -6,27 +6,27 @@
 
 // Each test binary only uses part of this module.
 #[allow(dead_code)]
-mod made_up;
+mod synthetic;
 
 use std::path::Path;
 
-use made_up::{ONE_TOKEN, Scene, models, scenes};
 use ratatui::buffer::Buffer;
-use tt_fixtures::{Made, Place, Row};
+use synthetic::{ONE_TOKEN, Scene, models, scenes};
+use tt_fixtures::{GeneratedModel, MapPosition, Row};
 use tt_model::{Model, PageSize};
-use tt_session::{ModelNo, Observation, Session, Start, Time};
-use tt_view::{Colours, FileScreen, Key, Look, Origin, Page, Screen, picture};
+use tt_session::{ModelId, Observation, Session, Start, Time};
+use tt_view::{ColorSupport, FileScreen, Key, Origin, Page, Screen, ViewSettings, draw};
 
 /// Returns every model of the generator, together with the result of reading its file.
-fn generated(test: &str) -> Vec<(Made, Model)> {
+fn generated(test: &str) -> Vec<(GeneratedModel, Model)> {
     let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
     // Left over from an earlier run.
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).unwrap();
-    let made = tt_fixtures::models(&directory).unwrap();
-    let opened = made.into_iter().map(|made| {
-        let model = tt_model::open(&made.files[0]).unwrap();
-        (made, model)
+    let models = tt_fixtures::models(&directory).unwrap();
+    let opened = models.into_iter().map(|generated| {
+        let model = tt_model::open(&generated.files[0]).unwrap();
+        (generated, model)
     });
     opened.collect()
 }
@@ -44,8 +44,8 @@ fn rows(buffer: &Buffer) -> Vec<String> {
 }
 
 /// Returns every page and mode that the user can select.
-fn looks() -> Vec<(Look, Colours)> {
-    let mut looks = Vec::new();
+fn all_settings() -> Vec<(ViewSettings, ColorSupport)> {
+    let mut variants = Vec::new();
     let pages = [
         Page::Map,
         Page::Layer,
@@ -55,49 +55,52 @@ fn looks() -> Vec<(Look, Colours)> {
         Page::Help,
     ];
     for page in pages {
-        let mut look = Look::default();
-        look.page = page;
-        looks.push((look, Colours::None));
+        let mut settings = ViewSettings::default();
+        settings.page = page;
+        variants.push((settings, ColorSupport::None));
     }
     // With full colors, the help page explains one more key.
-    let mut help = Look::default();
+    let mut help = ViewSettings::default();
     help.page = Page::Help;
-    looks.push((help, Colours::Full));
-    let mut text = Look::default();
-    text.text = Some(true);
-    looks.push((text, Colours::Of16));
-    let mut window = Look::default();
+    variants.push((help, ColorSupport::Full));
+    let mut text = ViewSettings::default();
+    text.show_text = Some(true);
+    variants.push((text, ColorSupport::Ansi16));
+    let mut window = ViewSettings::default();
     window.window = true;
-    looks.push((window.clone(), Colours::Of16));
-    for (mut look, colours) in [(window, Colours::Full), (Look::default(), Colours::Of256)] {
-        look.halves = true;
-        looks.push((look, colours));
+    variants.push((window.clone(), ColorSupport::Ansi16));
+    for (mut settings, colors) in [
+        (window, ColorSupport::Full),
+        (ViewSettings::default(), ColorSupport::Ansi256),
+    ] {
+        settings.half_rows = true;
+        variants.push((settings, colors));
     }
-    looks
+    variants
 }
 
 /// Checks for `#`, which is drawn where two texts would overlap.
-fn assert_no_overlap(what: &str, rows: &[String]) {
+fn assert_no_overlap(context: &str, rows: &[String]) {
     let covered = rows.iter().any(|row| row.contains('#'));
-    assert!(!covered, "{what}: {rows:#?}");
+    assert!(!covered, "{context}: {rows:#?}");
 }
 
-fn check(what: &str, rows: &[String], (width, height): (u16, u16)) {
-    assert_no_overlap(what, rows);
+fn check(context: &str, rows: &[String], (width, height): (u16, u16)) {
+    assert_no_overlap(context, rows);
     if width < 80 || height < 24 {
-        let words = format!("The window is too small ({width}x{height}). The map needs 80x24.");
+        let text = format!("The window is too small ({width}x{height}). The map needs 80x24.");
         let all = rows.join(" ");
         // A narrow window only shows the beginning.
-        let first = words.split(' ').next().unwrap();
+        let first = text.split(' ').next().unwrap();
         let first = &first[..first.len().min(width.into())];
-        assert!(all.trim_start().starts_with(first), "{what}: {all}");
+        assert!(all.trim_start().starts_with(first), "{context}: {all}");
         if width >= 60 {
-            assert_eq!(rows[0], words, "{what}");
+            assert_eq!(rows[0], text, "{context}");
         }
     } else {
-        assert!(rows[0].starts_with(" tensortop"), "{what}: {}", rows[0]);
+        assert!(rows[0].starts_with(" tensortop"), "{context}: {}", rows[0]);
         let last = rows.last().unwrap();
-        assert!(last.ends_with("q quit"), "{what}: {last}");
+        assert!(last.ends_with("q quit"), "{context}: {last}");
     }
 }
 
@@ -107,34 +110,34 @@ fn every_window_size_shows_the_map_or_a_size_message() {
     let too_low = [(80, 1), (300, 23)];
     let large = [(80, 24), (81, 25), (120, 100), (300, 24), (300, 100)];
     let sizes = [too_small.as_flattened(), &too_low, &large].concat();
-    for (made, model) in generated("sizes") {
+    for (generated, model) in generated("sizes") {
         let scene = Scene::new(model, 1 << 20).with_text().run(2, ONE_TOKEN);
-        let mut file = FileScreen::new(Colours::None);
+        let mut file = FileScreen::new(ColorSupport::None);
         for (width, height) in sizes.iter().copied() {
-            let what = format!("{} at {width} by {height}", made.label);
-            for (mut look, colours) in looks() {
+            let context = format!("{} at {width} by {height}", generated.label);
+            for (mut settings, colors) in all_settings() {
                 // The user scrolled to the end and then made the window larger.
-                look.top = 1000;
-                look.chosen = Some(1000);
-                look.tensor = 1000;
-                let drawn = picture(&scene.moment(), &mut look, colours, width, height);
-                assert_eq!((drawn.area.width, drawn.area.height), (width, height));
-                check(&what, &rows(&drawn), (width, height));
+                settings.first_layer = 1000;
+                settings.selected_layer = Some(1000);
+                settings.selected_tensor = 1000;
+                let previous = draw(&scene.frame_data(), &mut settings, colors, width, height);
+                assert_eq!((previous.area.width, previous.area.height), (width, height));
+                check(&context, &rows(&previous), (width, height));
             }
             for key in [Key::Enter, Key::Enter, Key::Escape, Key::Escape] {
                 check(
-                    &what,
-                    &rows(&file.picture(&scene.model, width, height)),
+                    &context,
+                    &rows(&file.draw_frame(&scene.model, width, height)),
                     (width, height),
                 );
-                file.press(key, &scene.model);
+                file.handle_key(key, &scene.model);
             }
         }
-        file.press(Key::Character('?'), &scene.model);
+        file.handle_key(Key::Character('?'), &scene.model);
         for (width, height) in sizes.iter().copied() {
             check(
                 "help",
-                &rows(&file.picture(&scene.model, width, height)),
+                &rows(&file.draw_frame(&scene.model, width, height)),
                 (width, height),
             );
         }
@@ -145,10 +148,10 @@ fn every_window_size_shows_the_map_or_a_size_message() {
 #[test]
 fn number_of_layers_with_experts_is_worded_correctly() {
     let mut single = 0;
-    for (made, model) in generated("one_token") {
-        let mut screen = FileScreen::new(Colours::None);
-        let head = rows(&screen.picture(&model, 120, 40))[1..3].join(" ");
-        assert!(!head.contains(" 1 layers"), "{}: {head}", made.label);
+    for (generated, model) in generated("one_token") {
+        let mut screen = FileScreen::new(ColorSupport::None);
+        let head = rows(&screen.draw_frame(&model, 120, 40))[1..3].join(" ");
+        assert!(!head.contains(" 1 layers"), "{}: {head}", generated.label);
         single += usize::from(head.contains(" experts in one layer"));
     }
     assert!(single > 0);
@@ -159,13 +162,13 @@ fn number_of_layers_with_experts_is_worded_correctly() {
 fn texts_do_not_overlap_in_the_smallest_window() {
     // Two passes share their disk reads, and the file is cached in addition to the copies. That
     // makes for a very long line.
-    let mut zero = scenes::copies();
+    let mut zero = scenes::repacked();
     zero.share_disk_reads(2);
     for scene in scenes::ALL.iter().map(|scene| scene()).chain([zero]) {
-        for (mut look, colours) in looks() {
-            for chosen in [None, Some(1)] {
-                look.chosen = chosen;
-                let drawn = rows(&picture(&scene.moment(), &mut look, colours, 80, 24));
+        for (mut settings, colors) in all_settings() {
+            for selected in [None, Some(1)] {
+                settings.selected_layer = selected;
+                let drawn = rows(&draw(&scene.frame_data(), &mut settings, colors, 80, 24));
                 assert_no_overlap("the smallest window", &drawn);
             }
         }
@@ -175,11 +178,11 @@ fn texts_do_not_overlap_in_the_smallest_window() {
 /// The help page has a fixed layout, so each text has to fit into its half of the page.
 #[test]
 fn help_texts_are_complete() {
-    let mut look = Look::default();
-    look.page = Page::Help;
+    let mut settings = ViewSettings::default();
+    settings.page = Page::Help;
     let scene = scenes::low_memory();
-    for colours in [Colours::None, Colours::Of16, Colours::Full] {
-        let mut page = |width| rows(&picture(&scene.moment(), &mut look, colours, width, 24));
+    for colors in [ColorSupport::None, ColorSupport::Ansi16, ColorSupport::Full] {
+        let mut page = |width| rows(&draw(&scene.frame_data(), &mut settings, colors, width, 24));
         let small = page(80);
         assert_eq!(small, page(200));
         let lists = small.iter().skip(1);
@@ -204,9 +207,9 @@ fn layers(rows: &[String]) -> Vec<u32> {
 }
 
 /// Returns the label of the selected row.
-fn chosen(rows: &[String]) -> Option<String> {
-    let chosen = rows.iter().find_map(|row| row.strip_prefix('>'))?;
-    chosen.split_whitespace().next().map(str::to_owned)
+fn selected_row(rows: &[String]) -> Option<String> {
+    let selected = rows.iter().find_map(|row| row.strip_prefix('>'))?;
+    selected.split_whitespace().next().map(str::to_owned)
 }
 
 /// Forty layers don't fit into a small window.
@@ -214,22 +217,22 @@ fn chosen(rows: &[String]) -> Option<String> {
 fn map_scrolls_with_the_selected_layer() {
     let (_, model) = generated("forty")
         .into_iter()
-        .find(|(made, _)| made.label == "many-layers")
+        .find(|(generated, _)| generated.label == "many-layers")
         .unwrap();
-    let mut screen = FileScreen::new(Colours::None);
+    let mut screen = FileScreen::new(ColorSupport::None);
     let mut drawn = |key: Option<Key>| {
         if let Some(key) = key {
-            screen.press(key, &model);
+            screen.handle_key(key, &model);
         }
-        rows(&screen.picture(&model, 80, 24))
+        rows(&screen.draw_frame(&model, 80, 24))
     };
     let at_first = drawn(None);
-    assert_eq!(chosen(&at_first), None);
+    assert_eq!(selected_row(&at_first), None);
     let in_window = u32::try_from(layers(&at_first).len()).unwrap();
     assert!((5..30).contains(&in_window), "{at_first:#?}");
     for layer in 0..40_u32 {
         let rows = drawn(Some(Key::Down));
-        assert_eq!(chosen(&rows), Some(layer.to_string()));
+        assert_eq!(selected_row(&rows), Some(layer.to_string()));
         let first = (layer + 1).saturating_sub(in_window);
         assert_eq!(
             layers(&rows),
@@ -238,28 +241,31 @@ fn map_scrolls_with_the_selected_layer() {
     }
     // The last row is for tensors that don't belong to a layer. It can't be left with the down key.
     for _ in 0..3 {
-        assert_eq!(chosen(&drawn(Some(Key::Down))), Some("end".to_owned()));
+        assert_eq!(
+            selected_row(&drawn(Some(Key::Down))),
+            Some("end".to_owned())
+        );
     }
     for layer in (0..40).rev() {
         let rows = drawn(Some(Key::Up));
-        assert_eq!(chosen(&rows), Some(layer.to_string()));
+        assert_eq!(selected_row(&rows), Some(layer.to_string()));
         assert_eq!(layers(&rows)[0], layer.min(40 - in_window));
     }
-    assert_eq!(chosen(&drawn(Some(Key::Escape))), None);
+    assert_eq!(selected_row(&drawn(Some(Key::Escape))), None);
 }
 
 #[test]
 fn cells_represent_several_experts_in_a_narrow_window() {
     let (_, model) = generated("many")
         .into_iter()
-        .find(|(made, _)| made.label == "many-experts")
+        .find(|(generated, _)| generated.label == "many-experts")
         .unwrap();
     let scene = Scene::new(model, 1 << 30).run(2, ONE_TOKEN);
     let text = |width| {
-        rows(&picture(
-            &scene.moment(),
-            &mut Look::default(),
-            Colours::None,
+        rows(&draw(
+            &scene.frame_data(),
+            &mut ViewSettings::default(),
+            ColorSupport::None,
             width,
             30,
         ))
@@ -273,60 +279,60 @@ fn cells_represent_several_experts_in_a_narrow_window() {
 }
 
 /// Creates a session with this model, but without any passes.
-fn loaded(model: &Model) -> Session {
+fn session_with(model: &Model) -> Session {
     let start = Start {
         version: "0".to_owned(),
         date: None,
-        made_up: true,
+        is_synthetic: true,
         page: PageSize::new(4096).unwrap(),
         machine: None,
         target: None,
         engine: None,
         sources: Vec::new(),
     };
-    let loaded = Observation::ModelFound {
-        model: ModelNo(1),
+    let observation = Observation::ModelFound {
+        model: ModelId(1),
         at: Time(0),
         table: model.table().clone(),
         read_ahead_bytes: None,
     };
     let mut session = Session::new(1 << 20);
     session.observe(Observation::Start(start)).unwrap();
-    session.observe(loaded).unwrap();
+    session.observe(observation).unwrap();
     session
 }
 
 /// A printed map isn't limited to a window, so it has all layers and no line with keys.
 #[test]
 fn printed_map_has_a_row_for_every_layer() {
-    for (made, model) in generated("printed") {
-        let of_the_file = rows(&FileScreen::new(Colours::None).printed(&model, 80));
-        let mut screen = Screen::new(Colours::None, Origin::Recording);
-        let of_the_session = rows(&screen.printed(&loaded(&model), 80));
-        let mut written: Vec<u32> = made
+    for (generated, model) in generated("printed") {
+        let of_the_file = rows(&FileScreen::new(ColorSupport::None).draw_full(&model, 80));
+        let mut screen = Screen::new(ColorSupport::None, Origin::Recording);
+        let of_the_session = rows(&screen.draw_full(&session_with(&model), 80));
+        let mut written: Vec<u32> = generated
             .tensors
             .iter()
             .filter_map(|tensor| match tensor.row {
                 Row::Layer(number) => Some(number),
-                Row::End => None,
+                Row::NonLayer => None,
             })
             .collect();
         written.sort_unstable();
         written.dedup();
         for rows in [&of_the_file, &of_the_session] {
-            assert_eq!(layers(rows), written, "{}: {rows:#?}", made.label);
-            assert!(!rows.join("\n").contains("quit"), "{}", made.label);
+            assert_eq!(layers(rows), written, "{}: {rows:#?}", generated.label);
+            assert!(!rows.join("\n").contains("quit"), "{}", generated.label);
         }
-        assert_ne!(of_the_session.last().unwrap(), "", "{}", made.label);
-        let has_table = made
+        assert_ne!(of_the_session.last().unwrap(), "", "{}", generated.label);
+        let has_table = generated
             .tensors
             .iter()
-            .any(|tensor| tensor.place == Place::Table);
+            .any(|tensor| tensor.position == MapPosition::Table);
         assert_eq!(
             of_the_file.iter().any(|row| row.contains("token_embd")),
             has_table,
             "{}",
-            made.label
+            generated.label
         );
     }
 }

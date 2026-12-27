@@ -6,70 +6,73 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail};
 use tt_session::{Observation, Session};
-use tt_target::Stop;
-use tt_view::show::{Known, known, left_open, models, no_model, table};
-use tt_view::terminal::End;
+use tt_target::StopSignal;
+use tt_view::show::{
+    Completeness, completeness, explain_unknown_values, models, no_model_message, table,
+};
+use tt_view::terminal::ExitReason;
 
-use crate::attach::leaving;
-use crate::engines::{cannot_follow, the_one};
-use crate::options::Which;
-use crate::replay::KEEP_BYTES;
-use crate::say;
+use crate::attach::detach_before_exit;
+use crate::engines::{select_engine, tracing_error};
+use crate::message;
+use crate::options::EngineArgs;
+use crate::replay::MAX_HISTORY_BYTES;
 
 /// How long to wait for tensor locations, which come from a pass or a memory search.
 const LOCATIONS_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long to wait for the page cache query. It can take a second for a large model.
 const RAM_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub fn show(which: &Which) -> anyhow::Result<End> {
-    let (pid, engine) = the_one(which)?;
-    let stop = Arc::new(Stop::new().map_err(|why| anyhow!("{why}"))?);
-    let (leaving, gone) = leaving(&stop)?;
-    let mut session = Session::new(KEEP_BYTES);
+pub fn show(which: &EngineArgs) -> anyhow::Result<ExitReason> {
+    let (pid, engine) = select_engine(which)?;
+    let stop = Arc::new(StopSignal::new().map_err(|error| anyhow!("{error}"))?);
+    let (cancelled, detached) = detach_before_exit(&stop)?;
+    let mut session = Session::new(MAX_HISTORY_BYTES);
     let (mut since, mut wrong, mut has_ended) = (Instant::now(), None, false);
     // The table has no expert usage, and tracing the experts slows down the engine.
-    let end = engine.without_experts().follow(&stop, |observation| {
+    let end = engine.without_experts().trace(&stop, |observation| {
         match observation {
             Observation::Start(_) => since = Instant::now(),
-            Observation::TargetGone { .. } => has_ended = true,
+            Observation::TargetExited { .. } => has_ended = true,
             _ => {}
         }
-        // Only these observations can complete the table. `Alive` arrives once a second, which
+        // Only these observations can complete the table. `Counters` arrives once a second, which
         // guarantees that the timeouts are checked.
-        let can_be_enough = matches!(
+        let may_stop_early = matches!(
             observation,
-            Observation::Placed(_) | Observation::InRam(_) | Observation::Alive(_)
+            Observation::LocationsFound(_) | Observation::Ram(_) | Observation::Counters(_)
         );
-        let taken = session.observe(observation);
-        wrong = wrong.take().or(taken.err());
-        match can_be_enough && is_enough(known(&session), since.elapsed()) {
+        let result = session.observe(observation);
+        wrong = wrong.take().or(result.err());
+        match may_stop_early && is_enough(completeness(&session), since.elapsed()) {
             true => ControlFlow::Break(()),
             false => ControlFlow::Continue(()),
         }
     });
-    drop(gone);
-    if let Some(signal) = leaving.signal() {
-        return Ok(End::Signal(signal));
+    drop(detached);
+    if let Some(signal) = cancelled.signal() {
+        return Ok(ExitReason::Signal(signal));
     }
-    end.map_err(|why| cannot_follow(pid, &why))?;
+    end.map_err(|error| tracing_error(pid, &error))?;
     if has_ended {
         bail!("The engine exited before its tensors were located");
     }
     let models = models(&session);
     if models.is_empty() {
-        bail!(no_model(&session));
+        bail!(no_model_message(&session));
     }
     let printed = crate::print(&table(&models))?;
-    for sentence in left_open(&session) {
-        say::say(&sentence);
+    for message in explain_unknown_values(&session) {
+        message::print_message(&message);
     }
     if let Some(wrong) = wrong {
-        say::say(&format!("Internal error, the table may be wrong: {wrong}."));
+        message::print_message(&format!("Internal error, the table may be wrong: {wrong}."));
     }
     Ok(printed)
 }
 
 /// Whether the table is complete or the timeouts have expired.
-fn is_enough(known: Known, waited: Duration) -> bool {
-    (known.homes || waited >= LOCATIONS_TIMEOUT) && (known.in_ram || waited >= RAM_TIMEOUT)
+fn is_enough(completeness: Completeness, elapsed: Duration) -> bool {
+    (completeness.locations || elapsed >= LOCATIONS_TIMEOUT)
+        && (completeness.in_ram || elapsed >= RAM_TIMEOUT)
 }

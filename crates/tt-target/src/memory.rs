@@ -60,12 +60,12 @@ pub struct Mapping {
 }
 
 impl Mapping {
-    pub fn holds(&self, address: Address) -> bool {
+    pub fn contains(&self, address: Address) -> bool {
         (self.start..self.end).contains(&address)
     }
 
     /// Converts an address in this mapping to a file offset.
-    pub fn in_file(&self, address: Address) -> u64 {
+    pub fn file_offset(&self, address: Address) -> u64 {
         address
             .0
             .wrapping_sub(self.start.0)
@@ -79,8 +79,8 @@ pub struct Mappings(Vec<Mapping>);
 
 impl Mappings {
     /// Reads a `maps` file. Paths can contain arbitrary bytes, so invalid UTF-8 is replaced.
-    pub fn read(list: &Path) -> io::Result<Mappings> {
-        fs::read(list).map(|bytes| Mappings::parse(&String::from_utf8_lossy(&bytes)))
+    pub fn read(path: &Path) -> io::Result<Mappings> {
+        fs::read(path).map(|bytes| Mappings::parse(&String::from_utf8_lossy(&bytes)))
     }
 
     pub fn parse(text: &str) -> Mappings {
@@ -89,13 +89,13 @@ impl Mappings {
             // The path is the rest of the line and can contain spaces.
             let mut parts = line.splitn(6, ' ');
             let (start, end) = parts.next()?.split_once('-')?;
-            let (rights, offset) = (parts.next()?, parts.next()?);
+            let (mode, offset) = (parts.next()?, parts.next()?);
             let (device, inode) = (parts.next()?.to_string(), parts.next()?.parse().ok()?);
             Some(Mapping {
                 start: Address(hex(start)?),
                 end: Address(hex(end)?),
-                writable: rights.contains('w'),
-                executable: rights.contains('x'),
+                writable: mode.contains('w'),
+                executable: mode.contains('x'),
                 offset_bytes: hex(offset)?,
                 file: (inode != 0).then_some(FileId { device, inode }),
                 path: parts.next().unwrap_or("").trim_start().to_string(),
@@ -113,8 +113,10 @@ impl Mappings {
     }
 
     pub fn at(&self, address: Address) -> Option<&Mapping> {
-        let after = self.0.partition_point(|m| m.start <= address);
-        self.0[..after].last().filter(|m| m.holds(address))
+        let after = self.0.partition_point(|mapping| mapping.start <= address);
+        self.0[..after]
+            .last()
+            .filter(|mapping| mapping.contains(address))
     }
 
     /// Returns the mappings from this index on.
@@ -128,7 +130,7 @@ impl Mappings {
 pub struct Process(pub i32);
 
 /// A range of the process's memory: start address and length in bytes.
-pub type Piece = (Address, usize);
+pub type MemoryRange = (Address, usize);
 
 /// Fields of `/proc/PID/stat`. Times are in clock ticks.
 pub struct Stat {
@@ -136,7 +138,7 @@ pub struct Stat {
     pub program: String,
     pub parent: u32,
     /// The process has exited and is a zombie until its parent waits for it.
-    pub is_over: bool,
+    pub has_exited: bool,
     /// CPU time of all threads.
     pub used_ticks: u64,
     /// Start time, relative to system boot.
@@ -147,7 +149,7 @@ impl Stat {
     /// Time since the process was started.
     pub fn age(&self) -> Duration {
         let now = Duration::from_nanos(system::boot_ns());
-        now.saturating_sub(system::time_of(self.started_ticks))
+        now.saturating_sub(system::ticks_to_duration(self.started_ticks))
     }
 
     /// Whether the process was started within the last two seconds, which suggests that it's about
@@ -164,13 +166,13 @@ impl Process {
         let line = fs::read(self.file("stat")).ok()?;
         let line = String::from_utf8_lossy(&line);
         // The program name is in parentheses, and can contain parentheses itself.
-        let (front, behind) = line.rsplit_once(')')?;
-        let fields: Vec<&str> = behind.split_whitespace().collect();
-        let number = |no: usize| fields.get(no)?.parse::<u64>().ok();
+        let (first_part, rest) = line.rsplit_once(')')?;
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let number = |index: usize| fields.get(index)?.parse::<u64>().ok();
         Some(Stat {
-            program: front.split_once('(')?.1.to_owned(),
+            program: first_part.split_once('(')?.1.to_owned(),
             parent: fields.get(1)?.parse().ok()?,
-            is_over: matches!(*fields.first()?, "Z" | "X"),
+            has_exited: matches!(*fields.first()?, "Z" | "X"),
             // utime and stime
             used_ticks: number(11)?.checked_add(number(12)?)?,
             started_ticks: number(19)?,
@@ -179,7 +181,7 @@ impl Process {
 
     /// The test process itself.
     #[cfg(test)]
-    pub fn own() -> Process {
+    pub fn current() -> Process {
         Process(i32::try_from(std::process::id()).unwrap())
     }
 
@@ -200,9 +202,9 @@ impl Process {
         Mappings::read(&self.file("maps"))
     }
 
-    pub fn read_pieces(self, pieces: &[Piece], into: &mut [u8]) -> io::Result<()> {
+    pub fn read_pieces(self, pieces: &[MemoryRange], buffer: &mut [u8]) -> io::Result<()> {
         let pieces: Vec<(u64, usize)> = pieces.iter().map(|(at, bytes)| (at.0, *bytes)).collect();
-        system::read_memory(self.0, &pieces, into)
+        system::read_memory(self.0, &pieces, buffer)
     }
 
     pub fn read<const N: usize>(self, at: Address) -> io::Result<[u8; N]> {
@@ -223,9 +225,9 @@ impl Process {
         self.u64(at).map(Address)
     }
 
-    /// Reads up to `most` bytes. Returns fewer if the mapped memory ends before that.
-    pub fn read_up_to(self, at: Address, most: usize) -> io::Result<Vec<u8>> {
-        let mut bytes = vec![0; most];
+    /// Reads up to `max` bytes. Returns fewer if the mapped memory ends before that.
+    pub fn read_up_to(self, at: Address, max: usize) -> io::Result<Vec<u8>> {
+        let mut bytes = vec![0; max];
         let count = system::read_up_to(self.0, at.0, &mut bytes)?;
         bytes.truncate(count);
         Ok(bytes)
@@ -257,8 +259,8 @@ mod tests {
         let stat = shell.process().stat().unwrap();
         assert_eq!(stat.program, ") Z 1 \u{fffd}(");
         assert_eq!(stat.parent, std::process::id());
-        assert!(stat.used_ticks > 0 && !stat.is_over);
-        let own = Process::own().stat().unwrap();
+        assert!(stat.used_ticks > 0 && !stat.has_exited);
+        let own = Process::current().stat().unwrap();
         assert!(own.started_ticks > 0 && own.started_ticks <= stat.started_ticks);
     }
 
@@ -273,16 +275,21 @@ mod tests {
         assert_eq!((lines.len(), lines[0].path.as_str()), (3, "/a b/lib x.so"));
         assert!(lines[0].executable && lines[1].path.is_empty() && lines[2].path == "[heap]");
         assert_eq!(
-            lines.iter().map(|m| m.writable).collect::<Vec<_>>(),
+            lines
+                .iter()
+                .map(|mapping| mapping.writable)
+                .collect::<Vec<_>>(),
             [false, true, true]
         );
         assert_eq!(lines[1].file, None);
-        let (last, behind) = (Address(0x7f00_0000_0fff), Address(0x7f00_0000_1000));
+        let (last, after_end) = (Address(0x7f00_0000_0fff), Address(0x7f00_0000_1000));
         assert_eq!(
-            maps.at(last).and_then(|m| m.file.as_ref()).map(|f| f.inode),
+            maps.at(last)
+                .and_then(|mapping| mapping.file.as_ref())
+                .map(|f| f.inode),
             Some(1234)
         );
-        assert_eq!(lines[0].in_file(last), 0x2fff);
-        assert_eq!(maps.at(behind), None);
+        assert_eq!(lines[0].file_offset(last), 0x2fff);
+        assert_eq!(maps.at(after_end), None);
     }
 }

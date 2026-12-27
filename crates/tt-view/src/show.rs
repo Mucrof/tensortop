@@ -3,95 +3,96 @@
 //! as for people, so the columns are aligned, all amounts are in bytes, and the values of a tensor
 //! contain no spaces.
 
-use tt_model::{Piece, TensorNo};
+use tt_model::{Piece, TensorId};
 use tt_session::{
-    After, Amount, EngineState, Facts, Home, Homes, Presence, Session, Source, SourceState,
+    Amount, BytesByLocation, EngineState, LoadState, Location, ModelView, Session, Source,
+    SourceState, Stats,
 };
 
-use crate::beside::{home_word, in_ram};
-use crate::state::{name, why};
-use crate::words::{plain, several};
+use crate::format::{escape, plural};
+use crate::map_text::{in_ram, location_word};
+use crate::state::{model_name, reason_text};
 
 /// Printed for unknown values. It isn't a number, because 0 would be a valid value.
 const UNKNOWN: &str = "unknown";
 /// Maximum width of the name column. A longer name only shifts the rest of its own line.
-const LONGEST_NAME: usize = 64;
+const MAX_NAME_WIDTH: usize = 64;
 
 type Row = [String; 5];
 
 /// Lists all tensors of these models in file order. If there are several models, each table has the
 /// name of its model as the title.
-pub fn table(models: &[After<'_>]) -> String {
+pub fn table(models: &[ModelView<'_>]) -> String {
     let tables = models.iter().map(|model| {
         let title = match models.len() {
             1 => String::new(),
-            _ => format!("{}\n", name(model.model())),
+            _ => format!("{}\n", model_name(model.model())),
         };
-        title + &in_columns(&rows(model))
+        title + &align_columns(&rows(model))
     });
     tables.collect::<Vec<String>>().join("\n")
 }
 
-fn rows(model: &After) -> Vec<Row> {
+fn rows(model: &ModelView) -> Vec<Row> {
     let mut rows = vec![["name", "type", "bytes", "in RAM", "read from"].map(str::to_owned)];
-    let mut at_homes: Vec<(&str, u64)> = Vec::new();
+    let mut by_location: Vec<(&str, u64)> = Vec::new();
     let mut all = Vec::new();
-    for (no, tensor) in model.model().tensors() {
-        let facts = of(model, no);
-        let homes = homes(&facts);
-        for (home, bytes) in &homes {
-            match at_homes.iter_mut().find(|(known, _)| known == home) {
+    for (id, tensor) in model.model().tensors() {
+        let stats = tensor_stats(model, id);
+        let parts = locations(&stats);
+        for (name, bytes) in &parts {
+            match by_location.iter_mut().find(|(known, _)| known == name) {
                 Some((_, sum)) => *sum += bytes,
-                None => at_homes.push((home, *bytes)),
+                None => by_location.push((name, *bytes)),
             }
         }
-        let homes: Vec<&str> = homes.into_iter().map(|(home, _)| home).collect();
+        let parts: Vec<&str> = parts.into_iter().map(|(name, _)| name).collect();
         rows.push([
-            one_word(&plain(&tensor.name)),
+            one_word(&escape(&tensor.name)),
             one_word(&tensor.ty.to_string()),
-            facts.size_bytes.to_string(),
-            bytes_in_ram(&facts),
-            homes.join("+"),
+            stats.size_bytes.to_string(),
+            bytes_in_ram(&stats),
+            parts.join("+"),
         ]);
-        all.push(Piece::Tensor(no));
+        all.push(Piece::Tensor(id));
     }
-    let facts = model.facts(&all);
-    let at_homes = at_homes
+    let stats = model.stats(&all);
+    let by_location = by_location
         .iter()
-        .map(|(home, bytes)| format!("{home} {bytes}"));
+        .map(|(name, bytes)| format!("{name} {bytes}"));
     rows.push([
         format!("{} tensors", all.len()),
         String::new(),
-        facts.size_bytes.to_string(),
-        bytes_in_ram(&facts),
-        at_homes.collect::<Vec<String>>().join(", "),
+        stats.size_bytes.to_string(),
+        bytes_in_ram(&stats),
+        by_location.collect::<Vec<String>>().join(", "),
     ]);
     rows
 }
 
-fn of(model: &After, tensor: TensorNo) -> Facts {
-    model.facts(&[Piece::Tensor(tensor)])
+fn tensor_stats(model: &ModelView, tensor: TensorId) -> Stats {
+    model.stats(&[Piece::Tensor(tensor)])
 }
 
 /// Returns the locations from which the engine reads a tensor, each with the number of bytes there.
 /// A tensor that it reads from two locations counts fully in both.
-fn homes(facts: &Facts) -> Vec<(&'static str, u64)> {
+fn locations(stats: &Stats) -> Vec<(&'static str, u64)> {
     // A tensor whose location is unknown is counted at the file.
-    if facts.homes.unnamed_bytes > 0 {
-        return vec![(UNKNOWN, facts.size_bytes)];
+    if stats.locations.assumed_file_bytes > 0 {
+        return vec![(UNKNOWN, stats.size_bytes)];
     }
-    let homes = facts.homes.all().into_iter();
-    let homes = homes.filter(|(_, at)| at.bytes() > 0);
-    homes
-        .map(|(home, at)| match home {
-            Home::Unknown => (UNKNOWN, at.bytes()),
-            home => (home_word(home), at.bytes()),
+    let locations = stats.locations.all().into_iter();
+    let locations = locations.filter(|(_, at)| at.bytes() > 0);
+    locations
+        .map(|(location, at)| match location {
+            Location::Unknown => (UNKNOWN, at.bytes()),
+            location => (location_word(location), at.bytes()),
         })
         .collect()
 }
 
-fn bytes_in_ram(facts: &Facts) -> String {
-    match in_ram(&facts.homes) {
+fn bytes_in_ram(stats: &Stats) -> String {
+    match in_ram(&stats.locations) {
         Some(Amount::Exactly(bytes)) => bytes.to_string(),
         Some(Amount::AtLeast(bytes)) => format!(">={bytes}"),
         None => UNKNOWN.to_owned(),
@@ -103,7 +104,7 @@ fn one_word(text: &str) -> String {
 }
 
 /// Numbers are right-aligned and text is left-aligned.
-fn in_columns(rows: &[Row]) -> String {
+fn align_columns(rows: &[Row]) -> String {
     let mut widths = [0; 5];
     for row in rows {
         for (width, text) in widths.iter_mut().zip(row) {
@@ -111,7 +112,7 @@ fn in_columns(rows: &[Row]) -> String {
         }
     }
     let [names, types, sizes, in_ram, _] = widths;
-    let names = names.min(LONGEST_NAME);
+    let names = names.min(MAX_NAME_WIDTH);
     let lines = rows.iter().map(|[name, ty, size, ram, from]| {
         format!("{name:names$}  {ty:types$}  {size:>sizes$}  {ram:>in_ram$}  {from}\n")
     });
@@ -120,61 +121,61 @@ fn in_columns(rows: &[Row]) -> String {
 
 /// Which columns of the table are complete.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Known {
+pub struct Completeness {
     /// The location of every loaded tensor is known, or can't be determined.
-    pub homes: bool,
+    pub locations: bool,
     /// The same for the number of bytes in RAM.
     pub in_ram: bool,
 }
 
-pub fn known(session: &Session) -> Known {
-    let mut known = Known {
-        homes: true,
+pub fn completeness(session: &Session) -> Completeness {
+    let mut completeness = Completeness {
+        locations: true,
         in_ram: true,
     };
     for model in models(session) {
-        for (no, tensor) in model.model().tensors() {
-            let facts = of(&model, no);
-            known.homes &= facts.homes.unnamed_bytes == 0 || tensor.skipped;
-            let Homes {
+        for (id, tensor) in model.model().tensors() {
+            let stats = tensor_stats(&model, id);
+            completeness.locations &= stats.locations.assumed_file_bytes == 0 || tensor.skipped;
+            let BytesByLocation {
                 file,
-                converted,
+                repacked,
                 copied,
                 ..
-            } = facts.homes;
-            let there = [file, converted, copied];
-            known.in_ram &= there.iter().all(|at| at.unknown_bytes == 0);
+            } = stats.locations;
+            let residencies = [file, repacked, copied];
+            completeness.in_ram &= residencies.iter().all(|at| at.unknown_bytes == 0);
         }
     }
-    known.homes |= why_not(session, Source::Tensors).is_some();
-    known.in_ram |= why_not(session, Source::Ram).is_some();
-    known
+    completeness.locations |= unavailable_reason(session, Source::Tensors).is_some();
+    completeness.in_ram |= unavailable_reason(session, Source::Ram).is_some();
+    completeness
 }
 
 /// Returns all models that are loaded or loading, in their current state.
-pub fn models(session: &Session) -> Vec<After<'_>> {
+pub fn models(session: &Session) -> Vec<ModelView<'_>> {
     let models = session.models().into_iter();
-    let models = models.filter(|no| session.presence(*no) != Some(Presence::Gone));
-    models.filter_map(|no| session.now(no)).collect()
+    let models = models.filter(|id| session.load_state(*id) != Some(LoadState::Unloaded));
+    models.filter_map(|id| session.current(id)).collect()
 }
 
-fn why_not(session: &Session, source: Source) -> Option<String> {
+fn unavailable_reason(session: &Session, source: Source) -> Option<String> {
     match session.sources().get(&source) {
-        Some(SourceState::Missing(reason)) => Some(why(reason)),
+        Some(SourceState::Unavailable(reason)) => Some(reason_text(reason)),
         _ => None,
     }
 }
 
 /// Whether the location of every tensor is unknown.
-fn no_location_known(model: &After) -> bool {
+fn no_location_known(model: &ModelView) -> bool {
     let tensors = model.model().tensors();
-    let all: Vec<Piece> = tensors.map(|(no, _)| Piece::Tensor(no)).collect();
-    let facts = model.facts(&all);
-    facts.homes.unnamed_bytes == facts.size_bytes
+    let all: Vec<Piece> = tensors.map(|(id, _)| Piece::Tensor(id)).collect();
+    let stats = model.stats(&all);
+    stats.locations.assumed_file_bytes == stats.size_bytes
 }
 
 /// Explains why there is no table if no loaded model was found.
-pub fn no_model(session: &Session) -> String {
+pub fn no_model_message(session: &Session) -> String {
     let what = match session.models().is_empty() {
         true => "No model was found in the engine. If it has one, pass its path with --model.",
         false => "The engine has no model loaded.",
@@ -186,15 +187,15 @@ pub fn no_model(session: &Session) -> String {
 }
 
 /// Explains the unknown values in the table, one sentence for each reason.
-pub fn left_open(session: &Session) -> Vec<String> {
+pub fn explain_unknown_values(session: &Session) -> Vec<String> {
     const OF_THE_FILE: &str = "\"in RAM\" counts the page cache of the file";
-    let known = known(session);
+    let completeness = completeness(session);
     let models = models(session);
-    let mut said = Vec::new();
-    if let Some(why) = why_not(session, Source::Tensors) {
-        said.push(format!("Tensor locations are unknown: {why}."));
-    } else if !known.homes {
-        said.push(match session.engine().state {
+    let mut messages = Vec::new();
+    if let Some(reason) = unavailable_reason(session, Source::Tensors) {
+        messages.push(format!("Tensor locations are unknown: {reason}."));
+    } else if !completeness.locations {
+        messages.push(match session.engine().state {
             _ if !models.iter().all(no_location_known) => format!(
                 "Tensors with the location \"{UNKNOWN}\" were not used by any pass and not found in \
                  the engine's memory. For these, {OF_THE_FILE}."
@@ -215,19 +216,19 @@ pub fn left_open(session: &Session) -> Vec<String> {
     }
     let not_loaded = models.iter().flat_map(|model| {
         let skipped = model.model().tensors().filter(|(_, tensor)| tensor.skipped);
-        skipped.filter(|(no, _)| of(model, *no).homes.unnamed_bytes > 0)
+        skipped.filter(|(id, _)| tensor_stats(model, *id).locations.assumed_file_bytes > 0)
     });
     match not_loaded.count() {
         0 => {}
-        count => said.push(format!(
+        count => messages.push(format!(
             "{} not loaded by default, for example because of an MTP layer.",
-            several(count as u64, "tensor is", "tensors are")
+            plural(count as u64, "tensor is", "tensors are")
         )),
     }
-    if let Some(why) = why_not(session, Source::Ram) {
-        said.push(format!("RAM usage is unknown: {why}."));
-    } else if !known.in_ram {
-        said.push("RAM usage is incomplete because the query took too long.".to_owned());
+    if let Some(reason) = unavailable_reason(session, Source::Ram) {
+        messages.push(format!("RAM usage is unknown: {reason}."));
+    } else if !completeness.in_ram {
+        messages.push("RAM usage is incomplete because the query took too long.".to_owned());
     }
-    said
+    messages
 }

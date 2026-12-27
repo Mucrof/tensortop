@@ -1,9 +1,9 @@
 //! An engine shortly before and after its first pass. In "waiting", pages 0 and 9 to 12 are listed
 //! as being in RAM, and pages 13 to 15 as evicted.
 
-use tt_fixtures::{Answer, Part, Used};
+use tt_fixtures::{ExpectedStats, ExpectedUsage, Part};
 
-use crate::{NO_PASSES, NOWHERE, after, at_the_end, expert, in_ram, recording, tensor, unknown};
+use crate::{EMPTY_RANGE, NO_BYTES, at_end, at_pass, expert, in_ram, recording, tensor, unknown};
 
 const STACK: &str = "blk.0.ffn_down_exps.weight";
 const ATTENTION: &str = "blk.0.attn_output.weight";
@@ -18,28 +18,28 @@ fn before_first_pass_only_residency_is_known() {
     // other half of page 9, and pages 10 to 12. The norm was on page 15.
     let in_ram_bytes = 4096 + 10240 + 14336;
     assert_eq!(
-        at_the_end("waiting", 1, 0, &Part::Everything),
-        Answer {
+        at_end("waiting", 1, 0, &Part::WholeModel),
+        ExpectedStats {
             model: 1,
             pass: 0,
-            part: Part::Everything,
+            part: Part::WholeModel,
             size_bytes: 59648,
-            homes: [
+            locations: [
                 in_ram(in_ram_bytes, 59648 - in_ram_bytes),
-                NOWHERE,
-                NOWHERE,
-                NOWHERE,
-                NOWHERE
+                NO_BYTES,
+                NO_BYTES,
+                NO_BYTES,
+                NO_BYTES
             ],
-            unnamed_bytes: 59648,
-            only_placed_bytes: 0,
-            beside_copy_bytes: 0,
-            beside_at_least: false,
-            used: Used::No,
+            assumed_file_bytes: 59648,
+            scan_only_bytes: 0,
+            unused_cache_bytes: 0,
+            unused_cache_at_least: false,
+            usage: ExpectedUsage::No,
             traffic: None,
             last_use: None,
-            window: NO_PASSES,
-            prompt: NO_PASSES,
+            window: EMPTY_RANGE,
+            prompt: EMPTY_RANGE,
         }
     );
 }
@@ -58,27 +58,29 @@ fn first_rows() -> Part {
 /// total.
 #[test]
 fn resident_experts_are_known_before_first_graph() {
-    let homes = |part: &Part| at_the_end("waiting", 1, 0, part).homes[0];
-    assert_eq!(homes(&expert(&[STACK], 0)), in_ram(6144, 0));
-    assert_eq!(homes(&expert(&[STACK], 3)), in_ram(0, 6144));
-    assert_eq!(homes(&tensor(ATTENTION)), in_ram(10240, 8192));
-    assert_eq!(homes(&first_rows()), unknown(1024));
+    let locations = |part: &Part| at_end("waiting", 1, 0, part).locations[0];
+    assert_eq!(locations(&expert(&[STACK], 0)), in_ram(6144, 0));
+    assert_eq!(locations(&expert(&[STACK], 3)), in_ram(0, 6144));
+    assert_eq!(locations(&tensor(ATTENTION)), in_ram(10240, 8192));
+    assert_eq!(locations(&first_rows()), unknown(1024));
 }
 
 /// The graph contains the attention matrix, but the last snapshot was taken before the graph was
 /// known. Since then, two pages of the matrix were read and two were evicted.
 #[test]
 fn tensor_is_only_known_as_total_until_next_snapshot() {
-    let homes = |part: &Part| after("attached", 1, 1, part).homes[0];
+    let locations = |part: &Part| at_pass("attached", 1, 1, part).locations[0];
     // Two of pages 5 to 8, and half of page 9.
-    assert_eq!(homes(&tensor(ATTENTION)), in_ram(8192 + 2048, 8192));
-    assert_eq!(homes(&first_rows()), unknown(1024));
+    assert_eq!(locations(&tensor(ATTENTION)), in_ram(8192 + 2048, 8192));
+    assert_eq!(locations(&first_rows()), unknown(1024));
     // Pages 12 and 13 were evicted.
     let in_ram_bytes = 2048 + 3 * 4096 + 2048;
-    assert_eq!(homes(&tensor(STACK)), in_ram(in_ram_bytes, 2 * 4096));
+    assert_eq!(locations(&tensor(STACK)), in_ram(in_ram_bytes, 2 * 4096));
     // The folios of the row, the attention matrix and the norm are unknown. The two experts are on
     // pages 9, 10, 14 and 15.
-    let need = after("attached", 1, 1, &Part::Everything).window.need_bytes;
+    let need = at_pass("attached", 1, 1, &Part::WholeModel)
+        .window
+        .need_bytes;
     assert_eq!(need, Some(256 + 18432 + 256 + 4 * 4096));
 }
 
@@ -86,12 +88,12 @@ fn tensor_is_only_known_as_total_until_next_snapshot() {
 /// reads two rows of that matrix.
 #[test]
 fn next_snapshot_lists_individual_pages_of_tensor() {
-    let of = |part: &Part| after("attached", 1, 2, part);
-    let attention = of(&tensor(ATTENTION));
-    assert_eq!(attention.homes[0], in_ram(2 * 4096 + 2048, 2 * 4096));
-    assert_eq!(of(&first_rows()).homes[0], in_ram(1024, 0));
+    let stats_of = |part: &Part| at_pass("attached", 1, 2, part);
+    let attention = stats_of(&tensor(ATTENTION));
+    assert_eq!(attention.locations[0], in_ram(2 * 4096 + 2048, 2 * 4096));
+    assert_eq!(stats_of(&first_rows()).locations[0], in_ram(1024, 0));
     // Page 11 was already in RAM, and pass 2 read page 12.
-    assert_eq!(of(&expert(&[STACK], 1)).homes[0], in_ram(6144, 0));
+    assert_eq!(stats_of(&expert(&[STACK], 1)).locations[0], in_ram(6144, 0));
     assert_eq!(attention.prompt.need_bytes, Some(2 * 128));
     // Pass 1 used all of it: pages 5 to 9.
     assert_eq!(attention.window.need_bytes, Some(5 * 4096));

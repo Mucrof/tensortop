@@ -5,7 +5,7 @@
 
 /// Role of a tensor in the model.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Kind {
+pub enum TensorKind {
     /// Attention matrix.
     Attention(AttentionPart),
     /// Matrix of a feed-forward block without experts.
@@ -38,7 +38,7 @@ pub enum AttentionPart {
 
 /// Which part of a tensor a pass reads.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Reading {
+pub enum ReadPattern {
     /// All of it.
     Whole,
     /// The slices of the selected experts. `experts` is the number of slices in the tensor.
@@ -53,7 +53,7 @@ pub enum Reading {
 /// Stacked tensors in the same family are indexed by the same expert IDs. A layer can have several
 /// families, each with its own number of experts.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) enum Family {
+pub(crate) enum ExpertFamily {
     FeedForward,
     /// Chunk experts (`_chexps`). Several of the router's experts share one of them.
     Grouped,
@@ -65,7 +65,7 @@ pub(crate) enum Family {
 ///
 /// The base can contain dots, and some names have no suffix, so only known suffixes are split off.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Name<'a> {
+pub(crate) struct TensorName<'a> {
     pub layer: Option<u32>,
     pub base: &'a str,
     pub suffix: &'a str,
@@ -73,8 +73,8 @@ pub(crate) struct Name<'a> {
 
 const SUFFIXES: [&str; 4] = ["weight", "bias", "scale", "input_scale"];
 
-impl<'a> Name<'a> {
-    pub(crate) fn parse(name: &'a str) -> Name<'a> {
+impl<'a> TensorName<'a> {
+    pub(crate) fn parse(name: &'a str) -> TensorName<'a> {
         let (layer, rest) = match split_layer(name) {
             Some((layer, rest)) => (Some(layer), rest),
             None => (None, name),
@@ -83,7 +83,7 @@ impl<'a> Name<'a> {
             .into_iter()
             .find_map(|suffix| Some((rest.strip_suffix(suffix)?.strip_suffix('.')?, suffix)))
             .unwrap_or((rest, ""));
-        Name {
+        TensorName {
             layer,
             base,
             suffix,
@@ -150,15 +150,15 @@ const NEVER_LOADED: [&str; 3] = [
 ///
 /// All architectures use the same name endings. `ffn_norm_exps` has one of them too, but it is a
 /// single norm for all experts.
-pub(crate) fn family(base: &str) -> Option<Family> {
+pub(crate) fn family(base: &str) -> Option<ExpertFamily> {
     if base.ends_with("_chexps") {
-        Some(Family::Grouped)
+        Some(ExpertFamily::Grouped)
     } else if !base.ends_with("_exps") || base.contains("norm") {
         None
     } else if base.starts_with("attn_") {
-        Some(Family::AttentionValue)
+        Some(ExpertFamily::AttentionValue)
     } else {
-        Some(Family::FeedForward)
+        Some(ExpertFamily::FeedForward)
     }
 }
 
@@ -169,7 +169,7 @@ pub(crate) fn never_loaded(base: &str) -> bool {
 /// Returns whether a tensor belongs to an MTP (multi-token prediction) layer. These layers are
 /// recognized by name, because the metadata key for their number is optional.
 // ENGINE(llama.cpp b13710): src/llama-model.cpp llama_model_base::nextn_flags
-pub(crate) fn guesses_ahead(name: Name) -> bool {
+pub(crate) fn is_mtp_tensor(name: TensorName) -> bool {
     name.layer.is_some() && name.base.starts_with("nextn.")
 }
 
@@ -177,7 +177,7 @@ pub(crate) fn guesses_ahead(name: Name) -> bool {
 /// prompt instead of computing logits. These models read `output.weight` by row.
 // ENGINE(llama.cpp b13710): src/models/clef.cpp llama_clef_head::load_tensors
 // ENGINE(llama.cpp b13710): src/llama-arch.cpp LLM_ARCH_NAMES
-fn chooses_an_answer(architecture: &str) -> bool {
+fn has_decision_head(architecture: &str) -> bool {
     ["clef", "clef-omni", "clef2"].contains(&architecture)
 }
 
@@ -185,25 +185,25 @@ fn chooses_an_answer(architecture: &str) -> bool {
 /// has no output matrix. Embedding models (BERT and its variants) and models with a decision head
 /// don't compute logits at all.
 // ENGINE(llama.cpp b13710): src/models/bert.cpp load_arch_tensors
-pub(crate) fn scores_with_token_table(architecture: &str) -> bool {
-    !architecture.contains("bert") && !chooses_an_answer(architecture)
+pub(crate) fn has_tied_output(architecture: &str) -> bool {
+    !architecture.contains("bert") && !has_decision_head(architecture)
 }
 
 /// Returns the role of a tensor. `shape` must not have trailing dimensions of length 1.
-pub(crate) fn kind(name: Name, shape: &[u64], architecture: &str) -> Kind {
+pub(crate) fn kind(name: TensorName, shape: &[u64], architecture: &str) -> TensorKind {
     let weight = name.suffix == "weight";
     let matrix = weight && shape.len() >= 2;
     match name.base {
         // A single number is a scale for all experts together, not one per expert.
-        base if family(base).is_some() && shape != [1] => Kind::Experts,
-        base if TABLES.contains(&base) && weight => Kind::Table,
-        base if ROUTERS.contains(&base) => Kind::Router,
-        base if base.contains("norm") => Kind::Norm,
-        "output" if matrix && chooses_an_answer(architecture) => Kind::Table,
-        "output" if matrix => Kind::Output,
-        base if base.ends_with("_shexp") && matrix => Kind::SharedExperts,
+        base if family(base).is_some() && shape != [1] => TensorKind::Experts,
+        base if TABLES.contains(&base) && weight => TensorKind::Table,
+        base if ROUTERS.contains(&base) => TensorKind::Router,
+        base if base.contains("norm") => TensorKind::Norm,
+        "output" if matrix && has_decision_head(architecture) => TensorKind::Table,
+        "output" if matrix => TensorKind::Output,
+        base if base.ends_with("_shexp") && matrix => TensorKind::SharedExperts,
         base if matrix && (base.starts_with("attn_") || base.starts_with("cross_attn_")) => {
-            Kind::Attention(match base {
+            TensorKind::Attention(match base {
                 "attn_q" => AttentionPart::Query,
                 "attn_k" => AttentionPart::Key,
                 "attn_v" => AttentionPart::Value,
@@ -211,8 +211,8 @@ pub(crate) fn kind(name: Name, shape: &[u64], architecture: &str) -> Kind {
                 _ => AttentionPart::Other,
             })
         }
-        "ffn_gate" | "ffn_down" | "ffn_up" if matrix => Kind::FeedForward,
-        _ => Kind::Other,
+        "ffn_gate" | "ffn_down" | "ffn_up" if matrix => TensorKind::FeedForward,
+        _ => TensorKind::Other,
     }
 }
 
@@ -221,7 +221,7 @@ mod tests {
     use super::*;
 
     fn parts(name: &str) -> (Option<u32>, &str, &str) {
-        let name = Name::parse(name);
+        let name = TensorName::parse(name);
         (name.layer, name.base, name.suffix)
     }
 
@@ -263,42 +263,58 @@ mod tests {
         use AttentionPart::{Key, Output, Value};
         let row: &[u64] = &[64];
         let matrix: &[u64] = &[64, 32];
-        let stack: &[u64] = &[64, 32, 8];
+        let stack_shape: &[u64] = &[64, 32, 8];
         let table = [
-            ("blk.0.attn_k.weight", matrix, Kind::Attention(Key)),
-            ("blk.0.attn_v.weight", matrix, Kind::Attention(Value)),
-            ("enc.blk.0.attn_o.weight", matrix, Kind::Attention(Output)),
+            ("blk.0.attn_k.weight", matrix, TensorKind::Attention(Key)),
+            ("blk.0.attn_v.weight", matrix, TensorKind::Attention(Value)),
+            (
+                "enc.blk.0.attn_o.weight",
+                matrix,
+                TensorKind::Attention(Output),
+            ),
             (
                 "blk.0.attn_qkv.weight",
                 matrix,
-                Kind::Attention(AttentionPart::Other),
+                TensorKind::Attention(AttentionPart::Other),
             ),
-            ("blk.0.attn_k.bias", row, Kind::Other),
-            ("blk.0.attn_k_norm.weight", row, Kind::Norm),
-            ("blk.0.attn_q.weight.lora_a", matrix, Kind::Other),
-            ("blk.0.attn_v_exps.weight", stack, Kind::Experts),
-            ("blk.0.attn_v_gate.weight", matrix, Kind::Router),
-            ("blk.0.ffn_up.weight", matrix, Kind::FeedForward),
-            ("blk.0.ffn_up_shexp.weight", matrix, Kind::SharedExperts),
-            ("blk.0.ffn_up_exps.weight", stack, Kind::Experts),
-            ("blk.0.ffn_up_exps.bias", matrix, Kind::Experts),
-            ("blk.0.ffn_up_exps.scale", row, Kind::Experts),
-            ("blk.0.ffn_up_exps.scale", &[1], Kind::Other),
-            ("blk.0.ffn_gate_up_exps.weight", stack, Kind::Experts),
-            ("blk.0.ffn_down_chexps.weight", stack, Kind::Experts),
-            ("blk.0.ffn_norm_exps.weight", row, Kind::Norm),
-            ("blk.0.ffn_gate_inp.weight", matrix, Kind::Router),
-            ("blk.0.ffn_gate_inp_shexp.weight", row, Kind::Router),
-            ("blk.0.exp_probs_b.bias", row, Kind::Router),
-            ("token_embd.weight", matrix, Kind::Table),
-            ("per_layer_token_embd.scale", row, Kind::Other),
-            ("output.weight", matrix, Kind::Output),
-            ("output.bias", row, Kind::Other),
-            ("rope_freqs.weight", row, Kind::Other),
-            ("something.new", matrix, Kind::Other),
+            ("blk.0.attn_k.bias", row, TensorKind::Other),
+            ("blk.0.attn_k_norm.weight", row, TensorKind::Norm),
+            ("blk.0.attn_q.weight.lora_a", matrix, TensorKind::Other),
+            ("blk.0.attn_v_exps.weight", stack_shape, TensorKind::Experts),
+            ("blk.0.attn_v_gate.weight", matrix, TensorKind::Router),
+            ("blk.0.ffn_up.weight", matrix, TensorKind::FeedForward),
+            (
+                "blk.0.ffn_up_shexp.weight",
+                matrix,
+                TensorKind::SharedExperts,
+            ),
+            ("blk.0.ffn_up_exps.weight", stack_shape, TensorKind::Experts),
+            ("blk.0.ffn_up_exps.bias", matrix, TensorKind::Experts),
+            ("blk.0.ffn_up_exps.scale", row, TensorKind::Experts),
+            ("blk.0.ffn_up_exps.scale", &[1], TensorKind::Other),
+            (
+                "blk.0.ffn_gate_up_exps.weight",
+                stack_shape,
+                TensorKind::Experts,
+            ),
+            (
+                "blk.0.ffn_down_chexps.weight",
+                stack_shape,
+                TensorKind::Experts,
+            ),
+            ("blk.0.ffn_norm_exps.weight", row, TensorKind::Norm),
+            ("blk.0.ffn_gate_inp.weight", matrix, TensorKind::Router),
+            ("blk.0.ffn_gate_inp_shexp.weight", row, TensorKind::Router),
+            ("blk.0.exp_probs_b.bias", row, TensorKind::Router),
+            ("token_embd.weight", matrix, TensorKind::Table),
+            ("per_layer_token_embd.scale", row, TensorKind::Other),
+            ("output.weight", matrix, TensorKind::Output),
+            ("output.bias", row, TensorKind::Other),
+            ("rope_freqs.weight", row, TensorKind::Other),
+            ("something.new", matrix, TensorKind::Other),
         ];
         for (name, shape, expected) in table {
-            let found = kind(Name::parse(name), shape, "llama");
+            let found = kind(TensorName::parse(name), shape, "llama");
             assert_eq!(found, expected, "{name}");
         }
     }

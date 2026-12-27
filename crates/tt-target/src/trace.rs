@@ -1,0 +1,635 @@
+//! Attaches the eBPF programs to an engine and reports what they observe.
+//!
+//! Four threads share the work:
+//!
+//! - The reader receives the events, copies compute graphs out of the engine and collects page
+//!   cache activity. It must copy a graph before the pass ends, even if the engine keeps all CPUs
+//!   busy, so it runs with real-time priority and does nothing that can wait.
+//! - The query thread checks which pages are resident. That can take a second for a large model.
+//! - The search thread scans the engine's memory for tensors while the engine is idle.
+//! - The caller of [`Engine::trace`] does the rest: it attaches a probe to every new return
+//!   address of the compute function, looks up tensors in the model file, polls the counters once a
+//!   second, and passes the observations on.
+
+use std::{
+    cell::{Cell, RefCell},
+    fs::{self, File},
+    iter,
+    ops::ControlFlow,
+    os::fd::AsFd,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use tt_probe::{
+    AttachedProbe, EventBuffer, MappedFile, PageProbes, Probe, Programs, ResetCounter,
+    TensorOffsets, TokenIds, detach_all,
+};
+use tt_session::{Observation, Reason, Source, SourceState};
+
+use crate::{
+    Error, IdleReason,
+    calls::{self, Calls, Message},
+    counters::{OtherReads, process_counters},
+    engine::Engine,
+    expert_probe::{ExpertProbe, ExpertStatus},
+    files::ModelOnDisk,
+    ggml::tensor,
+    graph::{Graph, GraphReader, WeightChanges},
+    memory::{Address, Process},
+    probe_location::{self, ProbeLocation},
+    query::{QueryRunner, RamResult},
+    ram::RamTracker,
+    reporter::{Reporter, disk_state},
+    search::Searcher,
+    system::{self, EventFd, now_ns, wait},
+};
+
+/// Size of the ring buffer. A pass over 2,048 tokens of a model with 48 MoE layers produces 6 MB of
+/// events, but the reader empties the buffer during the pass.
+const BUFFER_BYTES: u32 = 4 << 20;
+const SECOND: Duration = Duration::from_secs(1);
+
+/// Stops [`Engine::trace`] from another thread or from a signal handler.
+pub struct StopSignal(EventFd);
+
+impl StopSignal {
+    pub fn new() -> Result<StopSignal, Error> {
+        EventFd::new()
+            .map(StopSignal)
+            .map_err(|error| Error::System(format!("cannot create an eventfd: {error}")))
+    }
+
+    pub fn trigger(&self) {
+        self.0.signal();
+    }
+
+    /// Waits up to `longest` for a stop request. Returns whether there was one.
+    pub fn wait(&self, longest: Duration) -> bool {
+        // If waiting fails, we'd never notice a stop request, so stop right away.
+        wait([self.0.as_fd()], Some(longest)).map_or(true, |[stopped]| stopped)
+    }
+}
+
+/// Reads compute graphs out of the running engine.
+struct LiveGraphs<'a> {
+    reader: GraphReader,
+    resets: Option<ResetCounter<'a>>,
+}
+
+impl calls::GraphSource for LiveGraphs<'_> {
+    fn read(&mut self, at: Address, resets: u32) -> (Option<Graph>, WeightChanges) {
+        // The probe counts a reset before the engine starts to overwrite the graph. If the counter
+        // hasn't changed after copying the graph, the copy is intact.
+        let whole = || {
+            self.resets
+                .is_some_and(|counter| counter.is_unchanged_since(resets))
+        };
+        let (graph, changes) = self.reader.read(at, whole);
+        (graph.ok(), changes)
+    }
+}
+
+/// Rings the bell on drop, so that the waiting thread also notices an early return or a panic.
+struct SignalOnDrop<'a>(&'a EventFd);
+
+impl Drop for SignalOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.signal();
+    }
+}
+
+/// Sets the flag on drop.
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Engine {
+    /// Traces the engine until it exits, `stop` is triggered or `report` returns `Break`. `report`
+    /// is called for every observation. The first one is `Start`, once the probes are attached.
+    /// Events from before the end are still reported afterwards, so `report` can be called again
+    /// after it has returned `Break`.
+    pub fn trace(
+        self,
+        stop: &StopSignal,
+        report: impl FnMut(Observation) -> ControlFlow<()>,
+    ) -> Result<(), Error> {
+        self.trace_or_leave(stop, report, |_| ControlFlow::Continue(SECOND))
+    }
+
+    /// Like [`Engine::trace`], but the caller can also leave an idle engine, for example to trace
+    /// another one. `leave` is called while the engine is idle or has no model. It either ends the
+    /// trace or returns the delay until the next call. It may block for a while, because there is
+    /// nothing else to do meanwhile.
+    pub fn trace_or_leave(
+        self,
+        stop: &StopSignal,
+        mut report: impl FnMut(Observation) -> ControlFlow<()>,
+        leave: impl FnMut(IdleReason) -> ControlFlow<(), Duration>,
+    ) -> Result<(), Error> {
+        let wants_break = Cell::new(false);
+        let report = |observation| {
+            if report(observation).is_break() {
+                wants_break.set(true);
+            }
+        };
+        let offset = |bytes: usize| {
+            u32::try_from(bytes)
+                .map_err(|_| Error::UnknownLayout("field offset out of range".to_owned()))
+        };
+        let fields = TensorOffsets {
+            sources: offset(tensor::SOURCES)?,
+            sizes: offset(tensor::SIZES)?,
+            strides: offset(tensor::STRIDES)?,
+            data: offset(tensor::DATA)?,
+        };
+        let text = match self.files.needs_vocabulary {
+            true => TokenIds::Read,
+            false => TokenIds::Ignore,
+        };
+        tt_probe::with_programs(fields, text, BUFFER_BYTES, |programs| {
+            self.watch(programs, stop, &wants_break, report, leave)
+        })?
+    }
+
+    fn watch(
+        self,
+        programs: &Programs<'_>,
+        stop: &StopSignal,
+        wants_break: &Cell<bool>,
+        report: impl FnMut(Observation),
+        mut leave: impl FnMut(IdleReason) -> ControlFlow<(), Duration>,
+    ) -> Result<(), Error> {
+        let mut start = self.session_start()?;
+        let (experts, text) = (self.traces_experts, self.files.needs_vocabulary);
+        let expert_status = ExpertStatus::new((!experts).then_some(Reason::Disabled));
+        // The same probe provides the experts and the text.
+        let rows_state = |is_wanted: bool| match expert_status.reason() {
+            _ if !is_wanted => SourceState::Off,
+            None => SourceState::Working,
+            Some(reason) => SourceState::Unavailable(reason),
+        };
+        let Engine {
+            process,
+            pidfd: end,
+            layout,
+            probe_locations,
+            mut files,
+            ..
+        } = self;
+        let page_bytes = start.page.bytes();
+        let pages = programs.page_probes(process.0).and_then(|pages| {
+            trace_page_cache(&pages, &mut files.models, page_bytes)?;
+            // Page events can't be trusted without the number of lost ones.
+            pages.lost_events()?;
+            Ok(pages)
+        });
+        let (ram, disk) = match &pages {
+            Err(error) => {
+                let missing = SourceState::Unavailable(probe_error_reason(error));
+                (missing.clone(), missing)
+            }
+            Ok(_) => (SourceState::Working, disk_state(&files.models)),
+        };
+        let pages = pages.ok();
+
+        let create_eventfd = || {
+            EventFd::new()
+                .map_err(|error| Error::System(format!("cannot create an eventfd: {error}")))
+        };
+        let (wakeup, stop_event, answered) =
+            (create_eventfd()?, create_eventfd()?, create_eventfd()?);
+        let (message_sender, messages) = mpsc::channel();
+        let (queries, query_receiver) = mpsc::channel();
+        let (search, searches) = mpsc::channel();
+        let cancelled = AtomicBool::new(false);
+        let (events, resets) = (programs.events()?, programs.resets());
+        let trace_later = pages.as_ref().map(|pages| {
+            move |models: &mut [ModelOnDisk]| {
+                trace_page_cache(pages, models, page_bytes)
+                    .map_err(|error| probe_error_reason(&error))
+            }
+        });
+
+        thread::scope(|scope| {
+            // The reporter owns the senders for the query and search threads. It has to be dropped
+            // when this closure returns, even if that's early, or the scope would wait for these
+            // threads forever.
+            let mut reporter = Reporter::new(process, files, now_ns(), report).with_search(search);
+            if let Some(trace_pages) = &trace_later {
+                reporter = reporter.with_ram(RamTracker::new(start.page, queries), trace_pages);
+            }
+            let live = LiveGraphs {
+                reader: GraphReader::new(process, layout.clone()),
+                resets,
+            };
+            let send = {
+                let wakeup = &wakeup;
+                move |message| {
+                    // Sending only fails during shutdown, when the receiver is gone.
+                    let _ = message_sender.send(message);
+                    wakeup.signal();
+                }
+            };
+            let runner = pages.as_ref().map(|pages| {
+                let (answered, send) = (&answered, send.clone());
+                let runner = QueryRunner {
+                    process,
+                    pages,
+                    page_bytes,
+                    cancelled: &cancelled,
+                };
+                scope.spawn(move || {
+                    for query in query_receiver {
+                        let Some(result) = runner.run(&query) else {
+                            continue;
+                        };
+                        let is_about_pages = matches!(result, RamResult::Pages(_));
+                        send(Message::RamResult(result));
+                        if is_about_pages {
+                            answered.signal();
+                        }
+                    }
+                })
+            });
+            let searcher = scope.spawn({
+                let send = send.clone();
+                let searcher = Searcher {
+                    process,
+                    layout,
+                    page_bytes,
+                    cancelled: &cancelled,
+                };
+                move || {
+                    for request in searches {
+                        if let Some(found) = searcher.search(request) {
+                            send(Message::SearchResult(found));
+                        }
+                    }
+                }
+            });
+            let reader = scope.spawn({
+                let (wakeup, eventfds, pages) = (&wakeup, [&stop_event, &answered], pages.as_ref());
+                let expert_status = &expert_status;
+                let other_reads = OtherReads::new(process, page_bytes);
+                move || {
+                    let _signal_on_drop = SignalOnDrop(wakeup);
+                    let calls = Calls::new(live, expert_status, send);
+                    read_events(&events, pages, eventfds, calls, other_reads)
+                }
+            });
+            let drop_signals = (SignalOnDrop(&stop_event), SetOnDrop(&cancelled));
+
+            let started_as = auxiliary_vector(process);
+            let attach = |program, location: &ProbeLocation| {
+                let attached = programs.attach(program, process.0, &location.file, location.offset);
+                attached.map_err(|error| match has_exited(process, &end) {
+                    true => Error::ProcessExited,
+                    false => error.into(),
+                })
+            };
+            // Attach the reset probe first, because no reset may be missed after the first compute
+            // call. The row lookup probe comes next, so that we see the experts of every call that
+            // we trace.
+            let on_reset = attach(Probe::Reset, &probe_locations.reset)?;
+            // This probe is optional. Passes can be traced without it.
+            let attach_rows = |location: &ProbeLocation| {
+                let probe =
+                    programs.attach(Probe::RowLookup, process.0, &location.file, location.offset);
+                probe.map_err(|error| probe_error_reason(&error))
+            };
+            let mut rows = experts.then(|| ExpertProbe::new(process, &expert_status));
+            if let Some(rows) = &mut rows {
+                rows.update(&process.mappings().unwrap_or_default(), attach_rows);
+            }
+            let on_compute = attach(Probe::Compute, &probe_locations.compute)?;
+            start.sources = vec![
+                (Source::Tensors, SourceState::Working),
+                (Source::Experts, rows_state(experts)),
+                (Source::Ram, ram),
+                (Source::Disk, disk),
+                (Source::Text, rows_state(text)),
+            ];
+            // The first compute call tells us its return address, and we have to attach a probe
+            // there before the call returns. Without real-time priority we may miss the end of this
+            // one call.
+            let _ = system::set_realtime(true);
+            reporter.start(start, now_ns());
+
+            let mut returns: Vec<AttachedProbe> = Vec::new();
+            let mut next = Instant::now();
+            let (mut next_counters, mut next_query) = (next, next);
+            let ended = 'following: loop {
+                if wants_break.get() {
+                    break false;
+                }
+                let files = [end.as_fd(), stop.0.as_fd(), wakeup.as_fd()];
+                let first = next.min(next_counters).min(next_query);
+                let longest = first.saturating_duration_since(Instant::now());
+                let [ended, stopped, was_woken] = wait(files, Some(longest))
+                    .map_err(|error| Error::System(format!("poll failed: {error}")))?;
+                // Messages that are still queued are handled after the probes are detached.
+                if ended || stopped || reader.is_finished() {
+                    break ended;
+                }
+                if was_woken {
+                    wakeup.clear();
+                    for message in messages.try_iter() {
+                        let Message::ReturnAddress(address) = message else {
+                            reporter.handle(message, now_ns());
+                            continue;
+                        };
+                        let found = return_probe(process, address);
+                        match found.and_then(|location| attach(Probe::Return, &location)) {
+                            Ok(probe) => returns.push(probe),
+                            Err(_) if has_exited(process, &end) => break 'following true,
+                            Err(error) => return Err(error),
+                        }
+                        let _ = system::set_realtime(false);
+                    }
+                }
+                // This check can take a while if it finds a new model, so the queued messages are
+                // handled first.
+                if Instant::now() >= next_counters {
+                    let pause = reporter.poll(now_ns);
+                    next_counters = Instant::now() + pause;
+                    let rows = rows.as_mut();
+                    if rows.is_some_and(|rows| rows.update(reporter.maps(), attach_rows)) {
+                        let at = reporter.time(now_ns());
+                        let sources = [(Source::Experts, experts), (Source::Text, text)];
+                        for (source, _) in sources.into_iter().filter(|(_, wanted)| *wanted) {
+                            let state = rows_state(true);
+                            reporter.report(Observation::SourceChanged { source, state, at });
+                        }
+                    }
+                }
+                if Instant::now() >= next_query {
+                    let pause = match reporter.idle_reason(now_ns()).map(&mut leave) {
+                        Some(ControlFlow::Break(())) => break false,
+                        Some(ControlFlow::Continue(pause)) => pause,
+                        None => SECOND / 4,
+                    };
+                    next_query = Instant::now() + pause;
+                }
+                if Instant::now() >= next {
+                    next += SECOND;
+                    if has_called_exec(started_as.as_deref(), process) {
+                        break true;
+                    }
+                    let now = now_ns();
+                    if let Some(counters) = process_counters(process, reporter.time(now)) {
+                        let swap_bytes = counters.swap_bytes;
+                        reporter.report(Observation::Counters(counters));
+                        let lost_events = pages.as_ref().and_then(|pages| pages.lost_events().ok());
+                        reporter.tick(lost_events.unwrap_or(0), swap_bytes, now);
+                    }
+                }
+            };
+
+            let on_rows = rows.and_then(ExpertProbe::into_probe);
+            let starts = iter::once(on_compute).chain(on_rows);
+            let others = iter::once(on_reset).chain(returns);
+            if ended {
+                // The engine is gone, so all probes can be detached at the same time.
+                let pages = pages.as_ref().map(PageProbes::take_probes);
+                detach_all(starts.chain(others).chain(pages.unwrap_or_default()));
+            } else {
+                // Detach the probes at function entries first. Otherwise a call could start whose
+                // end we'd miss.
+                detach_all(starts);
+                detach_all(others);
+            }
+            drop(drop_signals);
+            reporter.close_channels();
+            let _ = system::set_realtime(false);
+            let read = reader
+                .join()
+                .map_err(|_| Error::System("the event reader crashed".to_owned()));
+            let query_result = runner.map_or(Ok(()), |runner| runner.join());
+            query_result.map_err(|_| Error::System("the page query thread crashed".to_owned()))?;
+            let search_result = searcher.join();
+            search_result
+                .map_err(|_| Error::System("the memory search thread crashed".to_owned()))?;
+            for message in messages.try_iter() {
+                reporter.handle(message, now_ns());
+            }
+            if let Some(Ok(lost_events)) = pages.as_ref().map(PageProbes::lost_events) {
+                reporter.report_lost_pages(lost_events, now_ns());
+            }
+            // Events can also be lost after the last one that we received, so check the total.
+            let reported = read??;
+            let count = programs.counts().lost.saturating_sub(u64::from(reported));
+            if count > 0 {
+                let at = reporter.time(now_ns());
+                reporter.report(Observation::Lost {
+                    source: Source::Tensors,
+                    count,
+                    at,
+                });
+            }
+            if ended {
+                let at = reporter.time(now_ns());
+                reporter.report(Observation::TargetExited { at });
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Starts tracing the page cache events of these models and sets their read-ahead size. Returns the
+/// time from which on no event is missed. If `models` is empty, this does nothing, so success
+/// doesn't show that tracing works.
+fn trace_page_cache(
+    pages: &PageProbes,
+    models: &mut [ModelOnDisk],
+    page_bytes: u64,
+) -> Result<u64, tt_probe::Error> {
+    if models.is_empty() {
+        return Ok(now_ns());
+    }
+    let mapped = models.iter().flat_map(|model| model.mappings(page_bytes));
+    let mapped: Vec<MappedFile> = mapped.collect();
+    let mut numbers = pages.add_files(&mapped)?;
+    let since_ns = now_ns();
+    for model in models {
+        let own = numbers.by_ref().take(model.mappings(page_bytes).count());
+        let most_pages = own.filter_map(|file| pages.read_ahead_pages(file)).max();
+        model.read_ahead_bytes = most_pages.map(|pages| pages * page_bytes);
+    }
+    Ok(since_ns)
+}
+
+/// Returns whether the engine has exited or is exiting. Attaching a probe can fail shortly before
+/// the kernel reports the exit.
+fn has_exited(process: Process, end: &File) -> bool {
+    let exited = wait([end.as_fd()], Some(SECOND)).is_ok_and(|[exited]| exited);
+    // The kernel frees the memory before it reports the exit, which takes a while for a large
+    // engine.
+    exited || process.mappings().map_or(true, |maps| maps.is_empty())
+}
+
+/// Converts a probe error to the reason why a source is unavailable.
+fn probe_error_reason(error: &tt_probe::Error) -> Reason {
+    match error {
+        tt_probe::Error::PermissionDenied => Reason::NeedsRoot,
+        tt_probe::Error::Rejected {
+            subject, reason, ..
+        } => Reason::KernelRejected(format!("{subject}: {reason}")),
+        timeout @ tt_probe::Error::Timeout(_) => {
+            Reason::KernelRejected(format!("a query of the page cache: {timeout}"))
+        }
+    }
+}
+
+/// Returns the auxiliary vector that the kernel passed to the program at startup. It contains
+/// randomized addresses, so it changes with every `exec`.
+/// KERNEL(7.0, 7.4): fs/binfmt_elf.c create_elf_tables
+fn auxiliary_vector(process: Process) -> Option<Vec<u8>> {
+    fs::read(process.file("auxv")).ok()
+}
+
+/// Returns whether the process has called `exec` since `before` was read. The PID stays the same,
+/// so no exit is reported, but the engine is gone.
+fn has_called_exec(before: Option<&[u8]>, process: Process) -> bool {
+    // The auxiliary vector of an exiting process is empty.
+    let now = auxiliary_vector(process).filter(|now| !now.is_empty());
+    now.is_some_and(|now| before.is_some_and(|before| before != now))
+}
+
+fn return_probe(process: Process, address: Address) -> Result<ProbeLocation, Error> {
+    let maps = process
+        .mappings()
+        .map_err(|error| Error::System(format!("cannot read its memory map: {error}")))?;
+    probe_location::return_address(process, &maps, address).map_err(Error::NoProbeLocation)
+}
+
+/// Reads events until `stop_event` rings, and once more after that. `answered` rings when a page
+/// query has finished, and then all intervals that have begun must be collected. Returns the number
+/// of lost events that have been reported.
+fn read_events<L: calls::GraphSource>(
+    events: &EventBuffer,
+    pages: Option<&PageProbes>,
+    [stop_event, answered]: [&EventFd; 2],
+    calls: Calls<'_, L, impl FnMut(Message)>,
+    mut other_reads: OtherReads,
+) -> Result<u32, Error> {
+    // Without real-time priority, some graphs are overwritten before we can copy them. They are
+    // counted as lost.
+    let _ = system::set_realtime(true);
+    let calls = RefCell::new(calls);
+    let reader = events.reader(|event| calls.borrow_mut().handle_event(&event))?;
+    // Read the events first, because the engine overwrites its graphs. Intervals wait until they
+    // are collected.
+    let mut take_interval = || -> Result<bool, Error> {
+        reader.read()?;
+        let Some(pages) = pages else {
+            return Ok(false);
+        };
+        let interval = reader.take_interval(pages)?;
+        let is_over = interval.is_some();
+        if let Some(interval) = interval {
+            let other_bytes = other_reads.update(&interval, pages);
+            calls.borrow_mut().end_interval(interval, other_bytes);
+        }
+        Ok(is_over)
+    };
+    let mut last = Instant::now();
+    loop {
+        // A new compute call ends the current interval. If there is none for a second, we end it
+        // here.
+        let longest = pages.map(|_| SECOND.saturating_sub(last.elapsed()));
+        let files = [events.as_fd(), stop_event.as_fd(), answered.as_fd()];
+        let [_, stopped, wanted] = wait(files, longest).unwrap_or([false, true, false]);
+        if take_interval()? {
+            last = Instant::now();
+        }
+        if let Some(pages) = pages
+            && (stopped || wanted || last.elapsed() >= SECOND)
+        {
+            pages.end_interval(now_ns());
+            take_interval()?;
+            last = Instant::now();
+        }
+        if wanted {
+            answered.clear();
+            calls.borrow_mut().flush_intervals();
+        }
+        if stopped {
+            break;
+        }
+    }
+    drop(reader);
+    Ok(calls.into_inner().lost_events)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{Read, Write},
+        process::{Command, Stdio},
+    };
+
+    use super::*;
+
+    #[test]
+    fn reason_contains_the_kernel_error() {
+        let refused = tt_probe::Error::Rejected {
+            subject: "the page cache programs",
+            reason: "Permission denied (os error 13)".to_owned(),
+            log: "many lines".to_owned(),
+        };
+        let whole = "the page cache programs: Permission denied (os error 13)";
+        assert_eq!(
+            probe_error_reason(&refused),
+            Reason::KernelRejected(whole.to_owned())
+        );
+        assert_eq!(
+            probe_error_reason(&tt_probe::Error::PermissionDenied),
+            Reason::NeedsRoot
+        );
+    }
+
+    #[test]
+    fn exec_in_the_traced_process_is_detected() {
+        let mut child = Command::new("sh")
+            .args(["-c", "echo; read line; exec sleep 60"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let process = Process(i32::try_from(child.id()).unwrap());
+        // Once there is output, the `exec` that started the shell is over.
+        let mut buffer = [0];
+        child
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut buffer)
+            .unwrap();
+        let before = auxiliary_vector(process);
+        assert!(!has_called_exec(before.as_deref(), process));
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        while !has_called_exec(before.as_deref(), process) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        // An exit isn't reported as an `exec`.
+        child.kill().unwrap();
+        while !fs::read(process.file("auxv"))
+            .unwrap_or_default()
+            .is_empty()
+        {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!has_called_exec(before.as_deref(), process));
+        child.wait().unwrap();
+        assert!(!has_called_exec(before.as_deref(), process));
+    }
+}

@@ -19,46 +19,45 @@ use std::{
 };
 
 use tt_fixtures::{Routed, Server, routed};
-use tt_model::{Kind, Model};
+use tt_model::{Model, TensorKind};
 use tt_session::{
-    ChosenExperts, How, Observation, PassBegan, PassEnded, Reason, Session, WorkList,
+    Access, ComputeGraph, Observation, PassBegan, PassEnded, Reason, Session, UsedExperts,
     recording::{Reader, Writer},
 };
-use tt_target::{Engine, Error, Stop};
+use tt_target::{Engine, Error, StopSignal};
 
 fn engine(server: &Server) -> Engine {
     Engine::open(server.pid(), &[]).unwrap()
 }
 
 /// The observations of one trace.
-struct Seen {
+struct Trace {
     all: Vec<Observation>,
     /// Number of observations before the test's own work started.
-    before: usize,
+    warm_up: usize,
 }
 
 /// Stops tracing on drop, even if the test panics. Otherwise the test would wait for its threads
 /// forever and never print the panic message.
-struct EndOfWork<'a>(&'a Stop);
+struct StopOnDrop<'a>(&'a StopSignal);
 
-impl Drop for EndOfWork<'_> {
+impl Drop for StopOnDrop<'_> {
     fn drop(&mut self) {
-        self.0.now();
+        self.0.trigger();
     }
 }
 
 /// Waits until each trace has reported a pass and then nothing more for 100 ms. If the engine loads
 /// its model during the first request, the passes are reported late, because the page cache probes
 /// are set up first. Returns the number of observations in each trace.
-fn wait_until_quiet(seen: &[Mutex<Vec<Observation>>]) -> Vec<usize> {
+fn wait_until_quiet(logs: &[Mutex<Vec<Observation>>]) -> Vec<usize> {
     let started = Instant::now();
-    let is_pass = |o: &Observation| matches!(o, Observation::PassBegan(_));
+    let is_pass = |observation: &Observation| matches!(observation, Observation::PassBegan(_));
     let mut before = Vec::new();
     loop {
-        let seen = seen.iter().map(|seen| seen.lock().unwrap());
-        let (count, has_pass): (Vec<usize>, Vec<bool>) = seen
-            .map(|seen| (seen.len(), seen.iter().any(is_pass)))
-            .unzip();
+        let logs = logs.iter().map(|log| log.lock().unwrap());
+        let (count, has_pass): (Vec<usize>, Vec<bool>) =
+            logs.map(|log| (log.len(), log.iter().any(is_pass))).unzip();
         if count == before && !has_pass.contains(&false) {
             return count;
         }
@@ -71,82 +70,88 @@ fn wait_until_quiet(seen: &[Mutex<Vec<Observation>>]) -> Vec<usize> {
     }
 }
 
-/// Traces the engine with all of `engines` at the same time while `work` runs. A short request
+/// Traces the engine with all of `engines` at the same time while `callback` runs. A short request
 /// comes first, because a pass of these small models takes less than a millisecond, which is too
 /// short to read the first compute graph or to catch the end of the first pass.
-fn follow(server: &Server, engines: Vec<Engine>, work: impl FnOnce()) -> Vec<Seen> {
-    let stop = Stop::new().unwrap();
-    let seen: Vec<Mutex<Vec<Observation>>> = engines.iter().map(|_| Mutex::default()).collect();
+fn trace(server: &Server, engines: Vec<Engine>, callback: impl FnOnce()) -> Vec<Trace> {
+    let stop = StopSignal::new().unwrap();
+    let logs: Vec<Mutex<Vec<Observation>>> = engines.iter().map(|_| Mutex::default()).collect();
     let before = thread::scope(|scope| {
-        let end = EndOfWork(&stop);
-        let followers: Vec<_> = engines
+        let end = StopOnDrop(&stop);
+        let handles: Vec<_> = engines
             .into_iter()
-            .zip(&seen)
-            .map(|(engine, seen)| {
+            .zip(&logs)
+            .map(|(engine, log)| {
                 let stop = &stop;
-                let push = |o| {
-                    seen.lock().unwrap().push(o);
+                let push = |observation| {
+                    log.lock().unwrap().push(observation);
                     ControlFlow::Continue(())
                 };
-                scope.spawn(move || engine.follow(stop, push))
+                scope.spawn(move || engine.trace(stop, push))
             })
             .collect();
         // The start is reported once all probes are attached.
-        while seen.iter().any(|seen| seen.lock().unwrap().is_empty()) {
+        while logs.iter().any(|log| log.lock().unwrap().is_empty()) {
             assert!(
-                !followers.iter().any(|f| f.is_finished()),
+                !handles.iter().any(|handle| handle.is_finished()),
                 "a trace ended early"
             );
             thread::sleep(Duration::from_millis(5));
         }
         assert!(server.complete(&[1, 2, 3], 20).unwrap());
-        let before = wait_until_quiet(&seen);
-        work();
+        let before = wait_until_quiet(&logs);
+        callback();
         // The end of the last pass may still be on its way.
         thread::sleep(Duration::from_millis(200));
         drop(end);
-        for follower in followers {
-            follower.join().unwrap().unwrap();
+        for handle in handles {
+            handle.join().unwrap().unwrap();
         }
         before
     });
-    let all = seen.into_iter().map(|seen| seen.into_inner().unwrap());
+    let all = logs.into_iter().map(|log| log.into_inner().unwrap());
     all.zip(before)
-        .map(|(all, before)| Seen { all, before })
+        .map(|(all, before)| Trace {
+            all,
+            warm_up: before,
+        })
         .collect()
 }
 
-impl Seen {
+impl Trace {
     fn work(&self) -> &[Observation] {
-        &self.all[self.before..]
+        &self.all[self.warm_up..]
     }
 
-    /// The compute graph, the begin and the end of each pass during `work`.
-    fn passes(&self) -> Vec<(&WorkList, &PassBegan, Option<&PassEnded>)> {
-        let list = |begin: &PassBegan| {
-            self.all.iter().find_map(|o| match o {
-                Observation::List(list) if list.list == begin.list => Some(list),
+    /// The compute graph, the begin and the end of each pass after the warm-up.
+    fn passes(&self) -> Vec<(&ComputeGraph, &PassBegan, Option<&PassEnded>)> {
+        let graph = |begin: &PassBegan| {
+            self.all.iter().find_map(|observation| match observation {
+                Observation::Graph(graph) if graph.graph == begin.graph => Some(graph),
                 _ => None,
             })
         };
         let end = |begin: &PassBegan| {
-            self.all.iter().find_map(|o| match o {
+            self.all.iter().find_map(|observation| match observation {
                 Observation::PassEnded(end) if end.call == begin.call => Some(end),
                 _ => None,
             })
         };
-        let begins = self.work().iter().filter_map(|o| match o {
-            Observation::PassBegan(begin) => Some(begin),
-            _ => None,
-        });
+        let begins = self
+            .work()
+            .iter()
+            .filter_map(|observation| match observation {
+                Observation::PassBegan(begin) => Some(begin),
+                _ => None,
+            });
         begins
-            .map(|begin| (list(begin).unwrap(), begin, end(begin)))
+            .map(|begin| (graph(begin).unwrap(), begin, end(begin)))
             .collect()
     }
 }
 
 /// Creates a model with six layers in a directory with this name.
-fn made(name: &str) -> Routed {
+fn model(name: &str) -> Routed {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("routed-{name}"));
     fs::create_dir_all(&dir).unwrap();
     routed(&dir, 6).unwrap()
@@ -154,8 +159,8 @@ fn made(name: &str) -> Routed {
 
 /// Starts the engine with a preloaded library that does something in the middle of every pass,
 /// depending on this environment variable.
-fn start_with(made: &Routed, variable: (&str, &str)) -> Server {
-    let library = made.file.with_file_name("in_a_pass.so");
+fn start_with_library(routed: &Routed, variable: (&str, &str)) -> Server {
+    let library = routed.file.with_file_name("in_a_pass.so");
     let built = Command::new("c++")
         .args(["-shared", "-fPIC", "-o"])
         .arg(&library)
@@ -163,12 +168,12 @@ fn start_with(made: &Routed, variable: (&str, &str)) -> Server {
         .status();
     assert!(built.unwrap().success());
     let variables = [("LD_PRELOAD", library.to_str().unwrap()), variable];
-    Server::start(&made.file, &[], &variables).unwrap()
+    Server::start(&routed.file, &[], &variables).unwrap()
 }
 
 /// Returns the experts that a pass over these tokens uses in each layer. The last layer is only
 /// computed for tokens with logits, which is the last one.
-fn expected_experts(model: &Routed, tokens: &[u32]) -> Vec<ChosenExperts> {
+fn expected_experts(model: &Routed, tokens: &[u32]) -> Vec<UsedExperts> {
     let layer = |layer: u32| {
         let last = layer + 1 == model.layers;
         let tokens = if last {
@@ -176,15 +181,15 @@ fn expected_experts(model: &Routed, tokens: &[u32]) -> Vec<ChosenExperts> {
         } else {
             tokens
         };
-        let mut seen: Vec<u32> = tokens
+        let mut experts: Vec<u32> = tokens
             .iter()
             .flat_map(|t| model.experts(*t, layer))
             .collect();
-        seen.sort_unstable();
-        seen.dedup();
-        ChosenExperts {
-            seen,
-            missing: None,
+        experts.sort_unstable();
+        experts.dedup();
+        UsedExperts {
+            experts,
+            incomplete: None,
         }
     };
     (0..model.layers).map(layer).collect()
@@ -193,31 +198,31 @@ fn expected_experts(model: &Routed, tokens: &[u32]) -> Vec<ChosenExperts> {
 /// Lets the engine process a prompt and generate `written` tokens, and compares the observations
 /// with what the model must have done.
 fn trace_a_known_model(options: &[&str], prompt: usize, written: usize) {
-    let made = made(&format!("{prompt}-{}", options.len()));
-    let server = Server::start(&made.file, options, &[]).unwrap();
+    let routed = model(&format!("{prompt}-{}", options.len()));
+    let server = Server::start(&routed.file, options, &[]).unwrap();
     let prompt: Vec<u32> = (0..prompt)
         .map(|i| u32::try_from(i * 7 % 128).unwrap())
         .collect();
-    let mut seen = follow(&server, vec![engine(&server)], || {
+    let mut traces = trace(&server, vec![engine(&server)], || {
         assert!(server.complete(&prompt, written).unwrap());
     });
-    let seen = seen.remove(0);
+    let trace = traces.remove(0);
 
-    let strange = |o: &&Observation| {
+    let is_problem = |observation: &&Observation| {
         matches!(
-            o,
+            observation,
             Observation::Lost { .. } | Observation::SourceChanged { .. }
         )
     };
-    assert_eq!(seen.work().iter().find(strange), None);
-    let passes = seen.passes();
+    assert_eq!(trace.work().iter().find(is_problem), None);
+    let passes = trace.passes();
     assert_eq!(
         passes.len(),
         written,
         "one pass for the prompt, and one per token except the last"
     );
     let mut token = *prompt.last().unwrap();
-    for (i, (list, begin, end)) in passes.iter().enumerate() {
+    for (i, (graph, begin, end)) in passes.iter().enumerate() {
         let tokens = if i == 0 { prompt.clone() } else { vec![token] };
         assert_eq!(
             (begin.tokens as usize, begin.outputs),
@@ -225,33 +230,33 @@ fn trace_a_known_model(options: &[&str], prompt: usize, written: usize) {
             "pass {i}"
         );
         let end = end.unwrap();
-        assert_eq!(end.experts, expected_experts(&made, &tokens), "pass {i}");
+        assert_eq!(end.experts, expected_experts(&routed, &tokens), "pass {i}");
         assert_eq!(end.text, None, "text wasn't requested");
         assert_eq!(end.rows.len(), 1, "pass {i}");
         assert_eq!(end.rows[0].rows, u64::from(begin.tokens), "pass {i}");
         assert_eq!(
-            list.matched,
+            graph.matched,
             3 + 6 * 12,
             "the graph contains every tensor of the file"
         );
-        token = made.next(token);
+        token = routed.next(token);
     }
 
     // The session accepts all observations, and exactly the expert tensors are read by expert.
     let mut session = Session::new(64 << 20);
-    for observation in &seen.all {
+    for observation in &trace.all {
         session.observe(observation.clone()).unwrap();
     }
-    let table = seen.all.iter().find_map(|o| match o {
+    let table = trace.all.iter().find_map(|observation| match observation {
         Observation::ModelFound { table, .. } => Some(table.clone()),
         _ => None,
     });
     let model = Model::new(table.unwrap()).unwrap();
-    for read in passes.iter().flat_map(|(list, ..)| &list.reads) {
+    for read in passes.iter().flat_map(|(graph, ..)| &graph.reads) {
         let tensor = model.tensor(read.tensor).unwrap();
         assert_eq!(
-            read.how == How::Experts,
-            tensor.kind == Kind::Experts,
+            read.access == Access::Experts,
+            tensor.kind == TensorKind::Experts,
             "{}",
             tensor.name
         );
@@ -259,13 +264,13 @@ fn trace_a_known_model(options: &[&str], prompt: usize, written: usize) {
 
     // Writing the observations to a recording and reading them back doesn't change them.
     let mut recording = Writer::new(Vec::new()).unwrap();
-    for observation in &seen.all {
+    for observation in &trace.all {
         recording.write(observation).unwrap();
     }
     let recording = recording.finish().unwrap();
     let read = Reader::new(&recording[..]).unwrap();
     let read: Vec<Observation> = read.map(Result::unwrap).collect();
-    assert!(read == seen.all, "{read:#?}");
+    assert!(read == trace.all, "{read:#?}");
 }
 
 #[test]
@@ -285,12 +290,12 @@ fn root_experts_are_reported_without_repacking() {
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_text_of_each_pass_is_reported() {
-    let made = made("words");
-    let server = Server::start(&made.file, &["-ub", "300"], &[]).unwrap();
+    let routed = model("words");
+    let server = Server::start(&routed.file, &["-ub", "300"], &[]).unwrap();
     let prompt: Vec<u32> = (0..700).map(|i| i * 7 % 128).collect();
     let mut engine = engine(&server);
-    engine.read_text().unwrap();
-    let seen = follow(&server, vec![engine], || {
+    engine.enable_text().unwrap();
+    let trace = trace(&server, vec![engine], || {
         assert!(server.complete(&prompt, 40).unwrap());
     })
     .remove(0);
@@ -298,20 +303,20 @@ fn root_text_of_each_pass_is_reported() {
     passes.push(prompt[600..].to_vec());
     let mut token = *prompt.last().unwrap();
     for _ in 1..40 {
-        token = made.next(token);
+        token = routed.next(token);
         passes.push(vec![token]);
     }
     let text = |tokens: &Vec<u32>| tokens.iter().map(|t| format!("tok_{t}")).collect();
     let expected: Vec<Option<String>> = passes.iter().map(|pass| Some(text(pass))).collect();
-    let came = seen.passes();
-    let came: Vec<_> = came.iter().map(|(.., end)| end.unwrap()).collect();
-    let texts: Vec<_> = came.iter().map(|end| end.text.clone()).collect();
+    let reported = trace.passes();
+    let reported: Vec<_> = reported.iter().map(|(.., end)| end.unwrap()).collect();
+    let texts: Vec<_> = reported.iter().map(|end| end.text.clone()).collect();
     assert_eq!(texts, expected);
     // Experts are reported as usual. Logits are only needed at the end of the prompt, so the last
     // layer isn't computed in the passes before that.
-    for (no, (end, tokens)) in came.iter().zip(&passes).enumerate() {
-        let layers = if no < 2 { 5 } else { 6 };
-        assert_eq!(end.experts, expected_experts(&made, tokens)[..layers]);
+    for (index, (end, tokens)) in reported.iter().zip(&passes).enumerate() {
+        let layers = if index < 2 { 5 } else { 6 };
+        assert_eq!(end.experts, expected_experts(&routed, tokens)[..layers]);
     }
 }
 
@@ -321,15 +326,15 @@ fn root_text_of_each_pass_is_reported() {
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_two_simultaneous_traces_report_the_same_passes() {
-    let made = made("two");
-    let server = Server::start(&made.file, &[], &[]).unwrap();
+    let routed = model("two");
+    let server = Server::start(&routed.file, &[], &[]).unwrap();
     let engines = vec![engine(&server), engine(&server).without_experts()];
-    let seen = follow(&server, engines, || {
+    let traces = trace(&server, engines, || {
         assert!(server.complete(&[4, 5, 6], 50).unwrap())
     });
-    let passes: Vec<_> = seen.iter().map(Seen::passes).collect();
-    for (seen, passes) in seen.iter().zip(&passes) {
-        let lost = seen.work().iter().map(|o| match o {
+    let passes: Vec<_> = traces.iter().map(Trace::passes).collect();
+    for (trace, passes) in traces.iter().zip(&passes) {
+        let lost = trace.work().iter().map(|observation| match observation {
             Observation::Lost { count, .. } => usize::try_from(*count).unwrap(),
             _ => 0,
         });
@@ -337,9 +342,9 @@ fn root_two_simultaneous_traces_report_the_same_passes() {
         assert_eq!(passes.len() + lost, 50);
         assert!(lost <= 5, "{lost} of 50 passes were lost");
     }
-    let nothing = ChosenExperts {
-        seen: Vec::new(),
-        missing: Some(Reason::NotAsked),
+    let nothing = UsedExperts {
+        experts: Vec::new(),
+        incomplete: Some(Reason::Disabled),
     };
     for (_, first, first_end) in &passes[0] {
         // Both count the calls from the same starting point.
@@ -358,7 +363,7 @@ fn root_two_simultaneous_traces_report_the_same_passes() {
                 .unwrap()
                 .experts
                 .iter()
-                .all(|e| e.seen.len() >= 2 && e.missing.is_none())
+                .all(|e| e.experts.len() >= 2 && e.incomplete.is_none())
         );
         assert_eq!(second_end.unwrap().experts, vec![nothing.clone(); 6]);
     }
@@ -369,11 +374,12 @@ fn root_two_simultaneous_traces_report_the_same_passes() {
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_engine_exit_during_attach_is_reported() {
-    let model = made("ending");
+    let model = model("ending");
     for wait in (0..12).map(|step| Duration::from_millis(step * 20)) {
         let server = Server::start(&model.file, &[], &[]).unwrap();
-        let (engine, stop, mut told) = (engine(&server), Stop::new().unwrap(), Vec::new());
-        let followed = thread::scope(|scope| {
+        let (engine, stop, mut observations) =
+            (engine(&server), StopSignal::new().unwrap(), Vec::new());
+        let result = thread::scope(|scope| {
             // It computes until it is killed.
             scope.spawn(|| server.complete(&[1, 2, 3], 4000));
             scope.spawn(|| {
@@ -381,18 +387,22 @@ fn root_engine_exit_during_attach_is_reported() {
                 let pid = server.pid().to_string();
                 Command::new("kill").args(["-KILL", &pid]).status().unwrap()
             });
-            engine.follow(&stop, |observation| {
-                told.push(observation);
+            engine.trace(&stop, |observation| {
+                observations.push(observation);
                 ControlFlow::Continue(())
             })
         });
-        let last = told.last();
-        match followed {
+        let last = observations.last();
+        match result {
             Ok(()) => assert!(
-                matches!(last, Some(Observation::TargetGone { .. })),
+                matches!(last, Some(Observation::TargetExited { .. })),
                 "after {wait:?}: {last:?}"
             ),
-            Err(why) => assert_eq!((why, last), (Error::Ended, None), "after {wait:?}"),
+            Err(error) => assert_eq!(
+                (error, last),
+                (Error::ProcessExited, None),
+                "after {wait:?}"
+            ),
         }
     }
 }
@@ -402,11 +412,11 @@ fn root_engine_exit_during_attach_is_reported() {
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_engine_survives_an_exception_while_traced() {
-    let made = made("error");
+    let routed = model("error");
     // Pass 40 is after its two warm-up passes and the request before `work`.
-    let server = start_with(&made, ("THROW_AT", "40"));
+    let server = start_with_library(&routed, ("THROW_AT", "40"));
     let mut answers = Vec::new();
-    let seen = follow(&server, vec![engine(&server)], || {
+    let traces = trace(&server, vec![engine(&server)], || {
         answers = (0..5)
             .map(|_| server.complete(&[4, 5, 6], 10).unwrap())
             .collect();
@@ -416,7 +426,7 @@ fn root_engine_survives_an_exception_while_traced() {
         1,
         "{answers:?}"
     );
-    let passes = seen[0].passes();
+    let passes = traces[0].passes();
     assert!((41..=50).contains(&passes.len()), "{} passes", passes.len());
     assert_eq!(passes.iter().filter(|(.., end)| end.is_none()).count(), 1);
 }
@@ -424,19 +434,19 @@ fn root_engine_survives_an_exception_while_traced() {
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_code_is_unchanged_after_100_attachments() {
-    let made = made("hundred");
-    let server = Server::start(&made.file, &[], &[]).unwrap();
+    let routed = model("hundred");
+    let server = Server::start(&routed.file, &[], &[]).unwrap();
     let maps = || fs::read_to_string(format!("/proc/{}/maps", server.pid())).unwrap();
     let before = maps();
     server.busy_during(|| {
         for _ in 0..100 {
             // Detach right after the start was reported.
-            let tell = |_| ControlFlow::Break(());
-            let stop = Stop::new().unwrap();
-            engine(&server).follow(&stop, tell).unwrap();
+            let report = |_| ControlFlow::Break(());
+            let stop = StopSignal::new().unwrap();
+            engine(&server).trace(&stop, report).unwrap();
         }
     });
-    assert_eq!(server.changed_code().unwrap(), [""; 0]);
+    assert_eq!(server.modified_code().unwrap(), [""; 0]);
     // The kernel keeps one page for out-of-line execution of the probed instructions.
     let after = maps();
     let new: Vec<&str> = after

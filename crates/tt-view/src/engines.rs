@@ -1,22 +1,22 @@
 //! Text output for the list of running engines.
 
-use crate::paper::{columns, wrap};
-use crate::words::{bytes, plain};
+use crate::canvas::{display_width, wrap};
+use crate::format::{bytes, escape};
 
 /// A running engine.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Running {
+pub struct RunningEngine {
     pub pid: u32,
     pub program: String,
     /// Names and sizes in bytes.
     pub models: Vec<(String, u64)>,
     /// Why tensortop can't attach to it, worded as the end of a sentence.
-    pub why_not: Option<String>,
+    pub problem: Option<String>,
 }
 
 /// Which processes tensortop was able to inspect.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Seen {
+pub enum Visibility {
     All,
     /// Only those of the current user, because tensortop doesn't run as root.
     Own,
@@ -26,46 +26,46 @@ pub enum Seen {
 
 /// Returns one line per model with the PID, the program, and the model's size and name. An engine
 /// can have no model at the moment, or one whose file can't be found.
-pub fn list(engines: &[Running]) -> Vec<String> {
+pub fn list(engines: &[RunningEngine]) -> Vec<String> {
     let models = engines.iter().flat_map(|engine| &engine.models);
-    let pids = widest(engines.iter().map(|engine| engine.pid.to_string()));
-    let programs = widest(engines.iter().map(|engine| plain(&engine.program)));
-    let sizes = widest(models.map(|(_, size)| bytes(*size)));
+    let pids = max_width(engines.iter().map(|engine| engine.pid.to_string()));
+    let programs = max_width(engines.iter().map(|engine| escape(&engine.program)));
+    let sizes = max_width(models.map(|(_, size)| bytes(*size)));
     let mut lines = Vec::new();
     for engine in engines {
-        let program = plain(&engine.program);
-        let mut front = format!("  {:>pids$}  {program:programs$}", engine.pid);
+        let program = escape(&engine.program);
+        let mut first_part = format!("  {:>pids$}  {program:programs$}", engine.pid);
         if engine.models.is_empty() {
-            lines.push(format!("{front}  no model"));
+            lines.push(format!("{first_part}  no model"));
         }
         for (name, size) in &engine.models {
             let size = bytes(*size);
-            lines.push(format!("{front}  {size:>sizes$}  {}", plain(name)));
+            lines.push(format!("{first_part}  {size:>sizes$}  {}", escape(name)));
             // The process is only shown in front of its first model.
-            front = " ".repeat(front.chars().count());
+            first_part = " ".repeat(first_part.chars().count());
         }
-        if let Some(why) = &engine.why_not {
+        if let Some(reason) = &engine.problem {
             let indent = " ".repeat(2 + pids + 2);
-            let why = format!("can't attach: {}.", plain(why));
-            let why = wrap(&why, 80_u16.saturating_sub(columns(&indent)));
-            lines.extend(why.iter().map(|line| format!("{indent}{line}")));
+            let reason = format!("can't attach: {}.", escape(reason));
+            let wrapped = wrap(&reason, 80_u16.saturating_sub(display_width(&indent)));
+            lines.extend(wrapped.iter().map(|line| format!("{indent}{line}")));
         }
     }
     lines
 }
 
-fn widest(texts: impl Iterator<Item = String>) -> usize {
+fn max_width(texts: impl Iterator<Item = String>) -> usize {
     texts.map(|text| text.chars().count()).max().unwrap_or(0)
 }
 
 /// Returns the list of engines, followed by what the user can do next.
-pub fn page(engines: &[Running], seen: Seen) -> String {
+pub fn page(engines: &[RunningEngine], visibility: Visibility) -> String {
     let mut lines = Vec::new();
     if engines.is_empty() {
-        let nothing = match seen {
-            Seen::All => "No supported engine is running.",
-            Seen::Own => "None of your processes is a supported engine.",
-            Seen::Some => "No engine was found.",
+        let nothing = match visibility {
+            Visibility::All => "No supported engine is running.",
+            Visibility::Own => "None of your processes is a supported engine.",
+            Visibility::Some => "No engine was found.",
         };
         lines.push(nothing.to_owned());
         let known = "tensortop supports llama.cpp and programs that use it.";
@@ -76,19 +76,19 @@ pub fn page(engines: &[Running], seen: Seen) -> String {
         lines.extend(list(engines));
         lines.push(String::new());
     }
-    let mut can_be_followed = engines.iter().filter(|engine| engine.why_not.is_none());
-    if let Some(engine) = can_be_followed.next() {
-        let others = can_be_followed.next().is_some();
+    let mut traceable = engines.iter().filter(|engine| engine.problem.is_none());
+    if let Some(engine) = traceable.next() {
+        let others = traceable.next().is_some();
         let which = if others { "the first one" } else { "it" };
         lines.push(format!(
             "Run \"sudo tensortop attach {}\" to trace {which}.",
             engine.pid
         ));
     }
-    let missing: &[&str] = match seen {
-        Seen::All => &[],
-        Seen::Own => &["Run \"sudo tensortop\" to include the engines of other users."],
-        Seen::Some => &[
+    let missing: &[&str] = match visibility {
+        Visibility::All => &[],
+        Visibility::Own => &["Run \"sudo tensortop\" to include the engines of other users."],
+        Visibility::Some => &[
             "Some processes can't be inspected, even as root. This is normal",
             "in a container.",
         ],
@@ -102,21 +102,21 @@ pub fn page(engines: &[Running], seen: Seen) -> String {
 mod tests {
     use super::*;
 
-    fn engine(pid: u32, program: &str, models: &[(&str, u64)]) -> Running {
+    fn engine(pid: u32, program: &str, models: &[(&str, u64)]) -> RunningEngine {
         let models = models
             .iter()
             .map(|(name, size)| ((*name).to_owned(), *size));
-        Running {
+        RunningEngine {
             pid,
             program: program.to_owned(),
             models: models.collect(),
-            why_not: None,
+            problem: None,
         }
     }
 
-    fn cannot(engine: Running, why: &str) -> Running {
-        Running {
-            why_not: Some(why.to_owned()),
+    fn with_problem(engine: RunningEngine, reason: &str) -> RunningEngine {
+        RunningEngine {
+            problem: Some(reason.to_owned()),
             ..engine
         }
     }
@@ -128,7 +128,7 @@ mod tests {
         let engines = [
             engine(9417, "llama-server", &[large, small]),
             engine(1_417_100, "koboldcpp", &[small]),
-            cannot(
+            with_problem(
                 engine(1_417_200, "llama\u{1b}[2J", &[large]),
                 "its ggml version is not supported: the compute graph has no \u{1b}[31mtensors",
             ),
@@ -147,44 +147,50 @@ Running engines:
 
 Run "sudo tensortop attach 9417" to trace the first one.
 "#;
-        assert_eq!(page(&engines, Seen::All), expected.trim_start());
+        assert_eq!(page(&engines, Visibility::All), expected.trim_start());
     }
 
     #[test]
     fn footer_shows_next_steps_and_missing_permissions() {
         let one = engine(9417, "llama-server", &[("a.gguf", 1 << 30)]);
-        let of_no_use = cannot(one.clone(), "it has loaded ggml 2 times");
-        let below = |engines: &[&Running], seen| {
-            let engines: Vec<Running> = engines.iter().copied().cloned().collect();
-            let page = page(&engines, seen);
+        let with_two_ggml = with_problem(one.clone(), "it has loaded ggml 2 times");
+        let hints = |engines: &[&RunningEngine], visibility| {
+            let engines: Vec<RunningEngine> = engines.iter().copied().cloned().collect();
+            let page = page(&engines, visibility);
             page.rsplit("\n\n").next().unwrap().to_owned()
         };
         let attach = "Run \"sudo tensortop attach 9417\" to trace it.\n";
         let own = "Run \"sudo tensortop\" to include the engines of other users.\n";
         let some =
             "Some processes can't be inspected, even as root. This is normal\nin a container.\n";
-        let knows = "tensortop supports llama.cpp and programs that use it.\n";
-        assert_eq!(below(&[&one, &of_no_use], Seen::All), attach);
-        assert_eq!(below(&[&one], Seen::Own), [attach, own].concat());
-        assert_eq!(below(&[&of_no_use], Seen::Some), some);
+        let supported = "tensortop supports llama.cpp and programs that use it.\n";
+        assert_eq!(hints(&[&one, &with_two_ggml], Visibility::All), attach);
+        assert_eq!(hints(&[&one], Visibility::Own), [attach, own].concat());
+        assert_eq!(hints(&[&with_two_ggml], Visibility::Some), some);
         let nothing = "No supported engine is running.\n";
-        assert_eq!(below(&[], Seen::All), [nothing, knows].concat());
+        assert_eq!(hints(&[], Visibility::All), [nothing, supported].concat());
         let nothing = "None of your processes is a supported engine.\n";
-        assert_eq!(below(&[], Seen::Own), [nothing, knows, own].concat());
+        assert_eq!(
+            hints(&[], Visibility::Own),
+            [nothing, supported, own].concat()
+        );
         let nothing = "No engine was found.\n";
-        assert_eq!(below(&[], Seen::Some), [nothing, knows, some].concat());
-        let page = page(&[of_no_use], Seen::All);
+        assert_eq!(
+            hints(&[], Visibility::Some),
+            [nothing, supported, some].concat()
+        );
+        let page = page(&[with_two_ggml], Visibility::All);
         assert!(page.ends_with("can't attach: it has loaded ggml 2 times.\n"));
     }
 
     #[test]
     fn lines_fit_into_80_columns() {
-        let why = "its ggml version is not supported: the compute graph is empty ".repeat(3);
-        let engine = cannot(engine(4_194_304, "llama-server", &[]), why.trim_end());
+        let reason = "its ggml version is not supported: the compute graph is empty ".repeat(3);
+        let engine = with_problem(engine(4_194_304, "llama-server", &[]), reason.trim_end());
         for engines in [vec![], vec![engine]] {
-            for seen in [Seen::All, Seen::Own, Seen::Some] {
-                for line in page(&engines, seen).lines() {
-                    assert!(columns(line) <= 80, "{line}");
+            for visibility in [Visibility::All, Visibility::Own, Visibility::Some] {
+                for line in page(&engines, visibility).lines() {
+                    assert!(display_width(line) <= 80, "{line}");
                 }
             }
         }

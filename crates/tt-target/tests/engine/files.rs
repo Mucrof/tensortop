@@ -16,8 +16,9 @@ use tt_fixtures::{Server, routed};
 use tt_session::Observation;
 
 use crate::{
-    engine, follow, made,
-    pages::{assert_same_as_kernel, read_for_an_answer, reported_read_bytes, session},
+    engine, model,
+    pages::{assert_same_as_kernel, reported_read_bytes, request_after_eviction, session},
+    trace,
 };
 
 /// Replaces the file at this path with a new copy of itself.
@@ -31,13 +32,13 @@ fn replace(path: &Path) {
 /// reads must match what the kernel says about them.
 fn assert_it_has(server: &Server, files: &[File]) {
     let mut read = 0;
-    let mut seen = follow(server, vec![engine(server)], || {
-        read = read_for_an_answer(server, files, &[1, 2, 3], 5);
+    let mut traces = trace(server, vec![engine(server)], || {
+        read = request_after_eviction(server, files, &[1, 2, 3], 5);
     });
-    let seen = seen.remove(0);
+    let trace = traces.remove(0);
     assert!(read > 0);
-    assert_eq!(reported_read_bytes(&seen), read);
-    assert_same_as_kernel(&session(&seen), files);
+    assert_eq!(reported_read_bytes(&trace), read);
+    assert_same_as_kernel(&session(&trace), files);
 }
 
 /// Creates a model in three files with the standard names, in a new directory with this name.
@@ -48,25 +49,25 @@ fn split(name: &str) -> Vec<PathBuf> {
     tt_fixtures::model(&dir, "split").unwrap().files
 }
 
-/// Splits a model into two files. Tensors whose names start with `beginning` go to the second one,
+/// Splits a model into two files. Tensors whose names start with `prefix` go to the second one,
 /// which has no metadata.
-fn cut(model: &Path, beginning: &str, into: [&Path; 2]) {
+fn cut(model: &Path, prefix: &str, outputs: [&Path; 2]) {
     let bytes = fs::read(model).unwrap();
     let known = tt_model::open(model).unwrap();
     let count = |count: usize| u64::try_from(count).unwrap().to_le_bytes();
     let text = |text: &str| [&count(text.len())[..], text.as_bytes()].concat();
-    let place = |place: u64| usize::try_from(place).unwrap();
+    let index_of = |entry: u64| usize::try_from(entry).unwrap();
     // The metadata ends where the first tensor info starts.
     let entries = &known.table().entries;
     let first = text(&entries[0].name);
     let end = bytes.windows(first.len()).position(|part| part == first);
-    let settings = &bytes[16..end.unwrap()];
+    let metadata = &bytes[16..end.unwrap()];
     // The first file keeps the alignment from the metadata. Without metadata it is 32.
-    let gaps = [(into[0], settings, 4096), (into[1], &[0; 8], 32)];
+    let gaps = [(outputs[0], metadata, 4096), (outputs[1], &[0; 8], 32)];
     let (second, first): (Vec<_>, Vec<_>) =
-        (entries.iter()).partition(|entry| entry.name.starts_with(beginning));
-    for ((path, settings, align), entries) in gaps.into_iter().zip([first, second]) {
-        let mut file = [b"GGUF\x03\0\0\0", &count(entries.len())[..], settings].concat();
+        (entries.iter()).partition(|entry| entry.name.starts_with(prefix));
+    for ((path, metadata, align), entries) in gaps.into_iter().zip([first, second]) {
+        let mut file = [b"GGUF\x03\0\0\0", &count(entries.len())[..], metadata].concat();
         let mut data = Vec::new();
         for entry in entries {
             file.extend(text(&entry.name));
@@ -74,8 +75,8 @@ fn cut(model: &Path, beginning: &str, into: [&Path; 2]) {
             file.extend(entry.shape.iter().flat_map(|size| size.to_le_bytes()));
             file.extend(entry.ty.0.to_le_bytes());
             file.extend(count(data.len()));
-            let start = place(entry.offset_bytes);
-            data.extend(&bytes[start..start + place(entry.size_bytes)]);
+            let start = index_of(entry.offset_bytes);
+            data.extend(&bytes[start..start + index_of(entry.size_bytes)]);
             data.resize(data.len().next_multiple_of(align), 0);
         }
         file.resize(file.len().next_multiple_of(align), 0);
@@ -87,7 +88,7 @@ fn cut(model: &Path, beginning: &str, into: [&Path; 2]) {
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_shard_option_adds_tensors_to_the_model() {
-    let whole = made("added").file;
+    let whole = model("added").file;
     let paths = ["model.gguf", "last-layer.gguf"].map(|name| whole.with_file_name(name));
     cut(&whole, "blk.5.", [&paths[0], &paths[1]]);
     let files = paths.each_ref().map(|path| File::open(path).unwrap());
@@ -110,7 +111,7 @@ fn root_shard_option_adds_tensors_to_the_model() {
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_model_is_traced_after_its_files_were_replaced() {
-    for paths in [vec![made("replaced").file], split("replaced")] {
+    for paths in [vec![model("replaced").file], split("replaced")] {
         let files: Vec<File> = paths.iter().map(|p| File::open(p).unwrap()).collect();
         let server = Server::start(&paths[0], &["--no-repack"], &[]).unwrap();
         paths.iter().for_each(|path| replace(path));
@@ -158,25 +159,26 @@ fn root_parts_are_found_through_links_and_deleted_names() {
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_newer_file_loaded_from_the_same_path_is_a_new_model() {
-    let made = made("newer");
+    let routed = model("newer");
     let options = ["--no-repack", "--sleep-idle-seconds", "2"];
-    let server = Server::start(&made.file, &options, &[]).unwrap();
+    let server = Server::start(&routed.file, &options, &[]).unwrap();
     let (mut read, mut newer) = (0, Vec::new());
-    let mut seen = follow(&server, vec![engine(&server)], || {
+    let mut traces = trace(&server, vec![engine(&server)], || {
         thread::sleep(Duration::from_millis(3500));
-        replace(&made.file);
-        newer.push(File::open(&made.file).unwrap());
+        replace(&routed.file);
+        newer.push(File::open(&routed.file).unwrap());
         assert!(server.complete(&[1, 2, 3], 5).unwrap());
         // Its first pass leads to the file, and it takes a moment until its pages are traced.
         thread::sleep(Duration::from_millis(700));
-        read = read_for_an_answer(&server, &newer, &[1, 2, 3], 5);
+        read = request_after_eviction(&server, &newer, &[1, 2, 3], 5);
     });
-    let seen = seen.remove(0);
-    let is_model = |o: &&Observation| matches!(o, Observation::ModelFound { .. });
-    assert_eq!(seen.all.iter().filter(is_model).count(), 2);
+    let trace = traces.remove(0);
+    let is_model =
+        |observation: &&Observation| matches!(observation, Observation::ModelFound { .. });
+    assert_eq!(trace.all.iter().filter(is_model).count(), 2);
     assert!(read > 0);
-    assert_eq!(reported_read_bytes(&seen), read);
-    assert_same_as_kernel(&session(&seen), &newer);
+    assert_eq!(reported_read_bytes(&trace), read);
+    assert_same_as_kernel(&session(&trace), &newer);
 }
 
 /// Runs a command and checks that it succeeds.
@@ -196,12 +198,12 @@ fn root_paths_are_resolved_inside_the_engines_container() {
     for dir in [&data, &inside, &jail] {
         fs::create_dir_all(dir).unwrap();
     }
-    let place = |layers, dir: &Path| {
+    let create_model = |layers, dir: &Path| {
         let made = routed(dir, layers).unwrap().file;
         fs::rename(made, dir.join("model.gguf")).unwrap();
     };
-    place(1, &data);
-    place(6, &inside);
+    create_model(1, &data);
+    create_model(6, &inside);
     symlink(data.join("model.gguf"), dir.join("current.gguf")).unwrap();
     // A thread can have its own root directory and mounts, and its child processes inherit them.
     let server = thread::scope(|scope| {

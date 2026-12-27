@@ -3,67 +3,69 @@
 
 use std::borrow::Cow;
 
-use tt_session::{Facts, Machine, Matched, Source, SourceState, Start};
+use tt_session::{GraphMatch, Machine, Source, SourceState, Start, Stats};
 
 use crate::Origin;
-use crate::below::{Hint, always, end_of_page};
-use crate::beside::{named_bytes, read_at_the_file};
-use crate::head::title;
-use crate::moment::{Loaded, Moment, everything};
-use crate::paper::{FAINT, PLAIN, Paper, STRONG, wrap};
-use crate::state::{notes, read_ahead, why};
-use crate::words::{bytes, count, like, list, plain};
+use crate::canvas::{BOLD, Canvas, DIM, PLAIN, wrap};
+use crate::footer::{Hint, common_hints, draw_footer};
+use crate::format::{bytes, bytes_in_unit_of, count, enumerate, escape};
+use crate::frame_data::{FrameData, ShownModel, all_tensors};
+use crate::header::draw_title;
+use crate::map_text::{bytes_read_from_file, located_bytes};
+use crate::state::{common_messages, read_ahead_text, reason_text};
 
 /// Columns of a source's state and of its description.
-const STATE: u16 = 16;
-const MORE: u16 = 21;
+const STATE_COLUMN: u16 = 16;
+const TEXT_COLUMN: u16 = 21;
 
 pub(crate) const SOURCES: [(Source, &str); 6] = [
     (Source::Tensors, "used tensors"),
     (Source::Experts, "used experts"),
     (Source::Ram, "in RAM"),
     (Source::Disk, "from disk"),
-    (Source::Touched, "accessed"),
+    (Source::Accessed, "accessed"),
     (Source::Text, "text"),
 ];
 
-pub(crate) fn page(paper: &mut Paper, moment: &Moment) {
-    let width = paper.width().min(100);
-    title(paper, moment, width);
+pub(crate) fn draw_page(canvas: &mut Canvas, frame: &FrameData) {
+    let width = canvas.width().min(100);
+    draw_title(canvas, frame, width);
     let hint = Hint {
         key: "s",
         short: Cow::Borrowed("back"),
         rank: 0,
     };
-    let hints: Vec<Hint> = [hint].into_iter().chain(always()).collect();
-    let end = end_of_page(paper, &notes(moment), width, &hints);
-    paper.text(1, 2, "Data sources", STRONG);
-    let mut page = Page {
-        paper,
+    let hints: Vec<Hint> = [hint].into_iter().chain(common_hints()).collect();
+    let end = draw_footer(canvas, &common_messages(frame), width, &hints);
+    canvas.text(1, 2, "Data sources", BOLD);
+    let mut page = PageWriter {
+        canvas,
         row: 3,
         end: end.saturating_sub(1),
         width,
     };
-    if moment.start.is_some_and(|start| start.made_up) {
+    if frame.start.is_some_and(|start| start.is_synthetic) {
         page.line("synthetic", "", "Demo data, not a measurement.");
         page.row += 1;
     }
-    let whole = moment
+    let total = frame
         .model
         .as_ref()
-        .map(|loaded| (loaded.facts)(&everything(loaded.model)));
+        .map(|shown| (shown.stats)(&all_tensors(shown.model)));
     for (source, name) in SOURCES {
-        let Some(state) = moment.sources.get(&source) else {
+        let Some(state) = frame.sources.get(&source) else {
             continue;
         };
         let (state, more) = match state {
-            SourceState::Working => ("yes", works(source, moment, whole.as_ref())),
+            SourceState::Working => ("yes", source_text(source, frame, total.as_ref())),
             SourceState::Off => ("off", "Not enabled.".to_owned()),
-            SourceState::Missing(reason) => ("no", format!("{}.", capital(&why(reason)))),
+            SourceState::Unavailable(reason) => {
+                ("no", format!("{}.", capitalize(&reason_text(reason))))
+            }
         };
         page.line(name, state, &more);
     }
-    let lost = moment.losses.iter().filter(|(_, lost)| **lost > 0);
+    let lost = frame.losses.iter().filter(|(_, lost)| **lost > 0);
     let lost: Vec<String> = lost
         .map(|(source, lost)| {
             let name = SOURCES.iter().find(|(other, _)| other == source);
@@ -74,34 +76,38 @@ pub(crate) fn page(paper: &mut Paper, moment: &Moment) {
     page.line(
         "lost",
         if lost.is_empty() { "0" } else { "some" },
-        &list(&lost),
+        &enumerate(&lost),
     );
     page.row += 1;
-    if let Some(start) = moment.start {
-        about(&mut page, start, moment.origin);
+    if let Some(start) = frame.start {
+        draw_engine(&mut page, start, frame.origin);
     }
 }
 
 /// Writes lines from top to bottom.
-struct Page<'a> {
-    paper: &'a mut Paper,
+struct PageWriter<'a> {
+    canvas: &'a mut Canvas,
     row: u16,
     /// The first row that isn't available.
     end: u16,
     width: u16,
 }
 
-impl Page<'_> {
+impl PageWriter<'_> {
     /// If `state` is empty, the text starts in its column.
     fn line(&mut self, name: &str, state: &str, more: &str) {
-        let column = if state.is_empty() { STATE } else { MORE };
+        let column = if state.is_empty() {
+            STATE_COLUMN
+        } else {
+            TEXT_COLUMN
+        };
         if self.row < self.end {
-            self.paper.text(1, self.row, name, FAINT);
-            self.paper.text(STATE, self.row, state, PLAIN);
+            self.canvas.text(1, self.row, name, DIM);
+            self.canvas.text(STATE_COLUMN, self.row, state, PLAIN);
         }
         for line in wrap(more, self.width.saturating_sub(column + 1)) {
             if self.row < self.end {
-                self.paper.text(column, self.row, &line, PLAIN);
+                self.canvas.text(column, self.row, &line, PLAIN);
             }
             self.row = self.row.saturating_add(1);
         }
@@ -109,57 +115,60 @@ impl Page<'_> {
 }
 
 /// Describes where a working source gets its data.
-fn works(source: Source, moment: &Moment, whole: Option<&Facts>) -> String {
+fn source_text(source: Source, frame: &FrameData, stats: Option<&Stats>) -> String {
     match source {
         Source::Tensors => {
-            let engine = moment.start.and_then(|start| start.engine.as_ref());
-            let of = engine.map(|engine| format!(" of {}", plain(&engine.name)));
-            let of = of.unwrap_or_default();
-            let matched = moment.model.as_ref().and_then(|loaded| loaded.matched);
+            let engine = frame.start.and_then(|start| start.engine.as_ref());
+            let name = engine.map(|engine| format!(" of {}", escape(&engine.name)));
+            let name = name.unwrap_or_default();
+            let matched = frame.model.as_ref().and_then(|shown| shown.graph_match);
             match matched {
-                Some(Matched { tensors, matched }) => format!(
-                    "From the compute graph{of}. {matched} of {tensors} tensors match the model file."
+                Some(GraphMatch { tensors, matched }) => format!(
+                    "From the compute graph{name}. {matched} of {tensors} tensors match the model file."
                 ),
-                None if whole.is_some_and(|whole| whole.homes.only_placed_bytes > 0) => {
+                None if stats.is_some_and(|total| total.locations.scan_only_bytes > 0) => {
                     "Found by searching the engine's memory, because no pass has run yet."
                         .to_owned()
                 }
-                None => format!("From the compute graph{of}."),
+                None => format!("From the compute graph{name}."),
             }
         }
-        Source::Experts => match moment.model.as_ref().and_then(unseen_experts) {
-            Some(why) => why,
+        Source::Experts => match frame.model.as_ref().and_then(no_experts_text) {
+            Some(reason) => reason,
             None => "Read from the engine while it computes each layer.".to_owned(),
         },
-        Source::Ram => match whole.and_then(locations) {
+        Source::Ram => match stats.and_then(locations) {
             Some(locations) => locations,
             None => "From the page cache of the kernel.".to_owned(),
         },
-        Source::Disk => match whole.map(|whole| read_at_the_file(&whole.homes)) {
-            Some(0) if whole.is_some_and(|whole| whole.homes.unnamed_bytes == 0) => {
+        Source::Disk => match stats.map(|total| bytes_read_from_file(&total.locations)) {
+            Some(0) if stats.is_some_and(|total| total.locations.assumed_file_bytes == 0) => {
                 "The engine no longer reads from the file.".to_owned()
             }
             Some(file @ 1..) => {
-                let ahead = moment
+                let read_ahead_bytes = frame
                     .model
                     .as_ref()
-                    .and_then(|loaded| loaded.read_ahead_bytes);
+                    .and_then(|shown| shown.read_ahead_bytes);
                 format!(
                     "For the {} mapped from the file.{}",
-                    like(file, whole.map_or(file, |whole| whole.size_bytes)),
-                    ahead.map_or(String::new(), |ahead| format!(" {}", read_ahead(ahead)))
+                    bytes_in_unit_of(file, stats.map_or(file, |total| total.size_bytes)),
+                    read_ahead_bytes.map_or(String::new(), |read_ahead_bytes| format!(
+                        " {}",
+                        read_ahead_text(read_ahead_bytes)
+                    ))
                 )
             }
             _ => "From the page cache events of the kernel.".to_owned(),
         },
-        Source::Touched => "From the accessed bits of the CPU.".to_owned(),
+        Source::Accessed => "From the accessed bits of the CPU.".to_owned(),
         Source::Text => "The input tokens of each pass.".to_owned(),
     }
 }
 
 /// Returns a message if the model has no experts.
-fn unseen_experts(loaded: &Loaded) -> Option<String> {
-    let sets = loaded.model.expert_sets().iter();
+fn no_experts_text(shown: &ShownModel) -> Option<String> {
+    let sets = shown.model.expert_sets().iter();
     let tensors: Vec<_> = sets.flat_map(|set| &set.tensors).copied().collect();
     if tensors.is_empty() {
         return Some("The model has no experts.".to_owned());
@@ -168,42 +177,42 @@ fn unseen_experts(loaded: &Loaded) -> Option<String> {
 }
 
 /// `0.98 GiB mapped from the file, 2.94 GiB repacked.` Returns `None` if no location is known.
-fn locations(whole: &Facts) -> Option<String> {
-    let homes = &whole.homes;
-    let of_all = |bytes| like(bytes, whole.size_bytes);
+fn locations(total: &Stats) -> Option<String> {
+    let locations = &total.locations;
+    let format_bytes = |bytes| bytes_in_unit_of(bytes, total.size_bytes);
     let parts: Vec<String> = [
-        (read_at_the_file(homes), "mapped from the file"),
-        (homes.converted.bytes(), "repacked"),
-        (homes.copied.bytes(), "copied to RAM"),
-        (homes.gpu.bytes(), "on the GPU"),
-        (homes.unknown.bytes(), "at an unknown location"),
+        (bytes_read_from_file(locations), "mapped from the file"),
+        (locations.repacked.bytes(), "repacked"),
+        (locations.copied.bytes(), "copied to RAM"),
+        (locations.gpu.bytes(), "on the GPU"),
+        (locations.unknown.bytes(), "at an unknown location"),
     ]
     .into_iter()
     .filter(|(bytes, _)| *bytes > 0)
-    .map(|(bytes, location)| format!("{} {location}", of_all(bytes)))
+    .map(|(bytes, location)| format!("{} {location}", format_bytes(bytes)))
     .collect();
-    let more = match (named_bytes(whole), homes.unnamed_bytes) {
-        (1.., unnamed) => match unnamed + homes.only_placed_bytes {
+    let more = match (located_bytes(total), locations.assumed_file_bytes) {
+        (1.., unnamed) => match unnamed + locations.scan_only_bytes {
             0 => String::new(),
             unused => format!(
                 " No pass has used {} since the model was loaded.",
-                of_all(unused)
+                format_bytes(unused)
             ),
         },
         (0, 0) => String::new(),
-        (0, unnamed) => format!(" The location of {} is unknown.", of_all(unnamed)),
+        (0, unnamed) => format!(" The location of {} is unknown.", format_bytes(unnamed)),
     };
     (!parts.is_empty()).then(|| format!("{}.{more}", parts.join(", ")))
 }
 
 /// Shows the engine and the machine. For a recording, also when and by which version it was made.
-fn about(page: &mut Page, start: &Start, origin: Origin) {
+fn draw_engine(page: &mut PageWriter, start: &Start, origin: Origin) {
     if let Some(engine) = &start.engine {
-        let version = plain(&engine.version);
-        page.line("engine", "", &format!("{} {version}", plain(&engine.name)));
+        let version = escape(&engine.version);
+        page.line("engine", "", &format!("{} {version}", escape(&engine.name)));
         let options = engine.options.iter().map(|(option, value)| match value {
-            Some(value) => format!("{} {}", plain(option), plain(value)),
-            None => plain(option),
+            Some(value) => format!("{} {}", escape(option), escape(value)),
+            None => escape(option),
         });
         let options: Vec<String> = options.collect();
         let options = match options.as_slice() {
@@ -213,24 +222,24 @@ fn about(page: &mut Page, start: &Start, origin: Origin) {
         page.line("options", "", &options);
     }
     if let Some(machine) = &start.machine {
-        let kernel = plain(&machine.kernel);
-        let processor = plain(&machine.processor);
+        let kernel = escape(&machine.kernel);
+        let processor = escape(&machine.processor);
         page.line("machine", "", &format!("{processor}, Linux {kernel}"));
-        page.line("memory", "", &memory(machine));
+        page.line("memory", "", &memory_text(machine));
     }
     if origin == Origin::Recording {
         let date = start
             .date
             .as_deref()
-            .map(|date| format!("{}, ", plain(date)));
-        let version = plain(&start.version);
+            .map(|date| format!("{}, ", escape(date)));
+        let version = escape(&start.version);
         let date = date.unwrap_or_default();
         page.line("recorded", "", &format!("{date}by tensortop {version}"));
     }
 }
 
 /// `128 GiB installed, 64 GiB of it only for the GPU`
-pub(crate) fn memory(machine: &Machine) -> String {
+pub(crate) fn memory_text(machine: &Machine) -> String {
     let installed = format!("{} installed", bytes(machine.memory_bytes));
     match machine.gpu_bytes {
         0 => installed,
@@ -239,8 +248,8 @@ pub(crate) fn memory(machine: &Machine) -> String {
 }
 
 /// Capitalizes the first letter.
-fn capital(words: &str) -> String {
-    let mut characters = words.chars();
+fn capitalize(text: &str) -> String {
+    let mut characters = text.chars();
     let first = characters.next().map(char::to_uppercase);
     first.into_iter().flatten().chain(characters).collect()
 }

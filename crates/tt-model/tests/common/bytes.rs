@@ -17,17 +17,17 @@ pub fn write_sparse(path: &Path, header: &[u8], data_bytes: u64) {
 }
 
 /// A tensor info: name, shape, type number and offset.
-pub type Listed<'a> = (&'a str, &'a [u64], u32, u64);
+pub type TensorInfo<'a> = (&'a str, &'a [u64], u32, u64);
 
 /// Returns a GGUF header, including the padding before the tensor data.
-pub fn header(settings: &[Vec<u8>], tensors: &[Listed]) -> Vec<u8> {
+pub fn header(metadata: &[Vec<u8>], tensors: &[TensorInfo]) -> Vec<u8> {
     let mut bytes = b"GGUF".to_vec();
     bytes.extend(3u32.to_le_bytes());
     bytes.extend(count(tensors.len()));
-    bytes.extend(count(settings.len()));
-    bytes.extend(settings.concat());
+    bytes.extend(count(metadata.len()));
+    bytes.extend(metadata.concat());
     for (name, shape, ty, offset) in tensors {
-        bytes.extend(text(name));
+        bytes.extend(string(name));
         bytes.extend(u32::try_from(shape.len()).unwrap().to_le_bytes());
         bytes.extend(shape.iter().flat_map(|length| length.to_le_bytes()));
         bytes.extend(ty.to_le_bytes());
@@ -38,26 +38,26 @@ pub fn header(settings: &[Vec<u8>], tensors: &[Listed]) -> Vec<u8> {
 }
 
 /// Returns a key-value pair with a string.
-pub fn text_setting(key: &str, value: &str) -> Vec<u8> {
-    setting(key, 8, &text(value))
+pub fn string_entry(key: &str, value: &str) -> Vec<u8> {
+    entry(key, 8, &string(value))
 }
 
 /// Returns a key-value pair with an unsigned 32-bit integer.
-pub fn number_setting(key: &str, value: u32) -> Vec<u8> {
-    setting(key, 4, &value.to_le_bytes())
+pub fn u32_entry(key: &str, value: u32) -> Vec<u8> {
+    entry(key, 4, &value.to_le_bytes())
 }
 
 /// Returns a key-value pair. `kind` is the number of the GGUF value type.
-pub fn setting(key: &str, kind: u32, value: &[u8]) -> Vec<u8> {
-    [text(key).as_slice(), &kind.to_le_bytes(), value].concat()
+pub fn entry(key: &str, kind: u32, value: &[u8]) -> Vec<u8> {
+    [string(key).as_slice(), &kind.to_le_bytes(), value].concat()
 }
 
 /// Returns an array value: element type, number of elements and the elements.
-pub fn list(kind: u32, count: u64, values: &[u8]) -> Vec<u8> {
+pub fn array(kind: u32, count: u64, values: &[u8]) -> Vec<u8> {
     [kind.to_le_bytes().as_slice(), &count.to_le_bytes(), values].concat()
 }
 
-fn text(text: &str) -> Vec<u8> {
+fn string(text: &str) -> Vec<u8> {
     [count(text.len()).as_slice(), text.as_bytes()].concat()
 }
 

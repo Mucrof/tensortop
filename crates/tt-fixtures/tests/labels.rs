@@ -8,8 +8,10 @@ fn labels_are_unique() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("labels");
     std::fs::create_dir_all(&dir).unwrap();
     let models = tt_fixtures::models(&dir).unwrap();
-    let models = models.into_iter().map(|made| made.label);
-    let broken = tt_fixtures::broken().into_iter().map(|file| file.label);
+    let models = models.into_iter().map(|generated| generated.label);
+    let broken = tt_fixtures::malformed_files()
+        .into_iter()
+        .map(|file| file.label);
     let recordings = tt_fixtures::recordings()
         .into_iter()
         .map(|recording| recording.label);

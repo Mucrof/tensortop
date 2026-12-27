@@ -13,17 +13,17 @@ use rustix::termios::{Winsize, tcsetwinsize};
 
 /// How long a test waits before it fails. Normally this takes a moment, but the machine may be
 /// busy.
-pub const PATIENCE: Duration = Duration::from_secs(30);
+pub const TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct Terminal {
     script: Child,
     keys: ChildStdin,
     output: Arc<Mutex<Vec<u8>>>,
-    place: PathBuf,
+    dir: PathBuf,
 }
 
 /// How the command has ended.
-pub struct Ended {
+pub struct ExitInfo {
     /// Exit status as reported by the shell: 128 plus the signal number after a signal.
     pub status: String,
     /// The output of `stty -g` before and after the command.
@@ -31,9 +31,9 @@ pub struct Ended {
 }
 
 impl Terminal {
-    /// Runs a command in a terminal of 80 by 24 characters. Its working directory is `place`, which
+    /// Runs a command in a terminal of 80 by 24 characters. Its working directory is `dir`, which
     /// must not be shared with other tests.
-    pub fn start(place: &Path, command: &[&str]) -> Terminal {
+    pub fn start(dir: &Path, command: &[&str]) -> Terminal {
         let quoted: Vec<String> = command
             .iter()
             .map(|word| format!("'{}'", word.replace('\'', r"'\''")))
@@ -44,7 +44,7 @@ impl Terminal {
              echo $? > status; stty -g > after; echo the end\n",
             quoted.join(" ")
         );
-        fs::write(place.join("commands"), shell).unwrap();
+        fs::write(dir.join("commands"), shell).unwrap();
         let mut script = Command::new("script")
             .args([
                 "--quiet",
@@ -53,7 +53,7 @@ impl Terminal {
                 "sh commands",
                 "/dev/null",
             ])
-            .current_dir(place)
+            .current_dir(dir)
             .env("SHELL", "/bin/sh")
             .env("TERM", "xterm-256color")
             .env_remove("COLORTERM")
@@ -65,18 +65,18 @@ impl Terminal {
         let keys = script.stdin.take().unwrap();
         let mut from = script.stdout.take().unwrap();
         let output = Arc::new(Mutex::new(Vec::new()));
-        let into = Arc::clone(&output);
+        let buffer = Arc::clone(&output);
         thread::spawn(move || {
             let mut bytes = [0; 4096];
             while let Ok(count @ 1..) = from.read(&mut bytes) {
-                into.lock().unwrap().extend(&bytes[..count]);
+                buffer.lock().unwrap().extend(&bytes[..count]);
             }
         });
         Terminal {
             script,
             keys,
             output,
-            place: place.to_owned(),
+            dir: dir.to_owned(),
         }
     }
 
@@ -96,13 +96,13 @@ impl Terminal {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        let terminal = File::open(self.told("name")).unwrap();
+        let terminal = File::open(self.line_from("name")).unwrap();
         tcsetwinsize(terminal, size).unwrap();
     }
 
     /// The PID of the command.
     pub fn pid(&self) -> String {
-        self.told("pid")
+        self.line_from("pid")
     }
 
     /// Sends a signal to the command, unless it has exited already.
@@ -129,11 +129,11 @@ impl Terminal {
             if self.written_bytes() == before {
                 return;
             }
-            assert!(start.elapsed() < PATIENCE, "the command never blocks");
+            assert!(start.elapsed() < TIMEOUT, "the command never blocks");
         }
     }
 
-    pub fn read_on(&self) {
+    pub fn resume_reading(&self) {
         run(&format!("kill -s CONT {}", self.script.id()));
     }
 
@@ -145,7 +145,7 @@ impl Terminal {
     /// Number of bytes that the command has written to any file, or `None` if it has exited. A
     /// blocked write is not included.
     pub fn written_bytes(&self) -> Option<u64> {
-        let counters = fs::read_to_string(self.process().join("io")).ok()?;
+        let counters = fs::read_to_string(self.proc_dir().join("io")).ok()?;
         let line = counters
             .lines()
             .find_map(|line| line.strip_prefix("wchar: "));
@@ -154,34 +154,34 @@ impl Terminal {
 
     /// Whether the command has this file open.
     pub fn has_open(&self, name: &str) -> bool {
-        let files = fs::read_dir(self.process().join("fd")).unwrap();
+        let files = fs::read_dir(self.proc_dir().join("fd")).unwrap();
         let mut paths = files.filter_map(|file| fs::read_link(file.ok()?.path()).ok());
         paths.any(|path| path.ends_with(name))
     }
 
     /// Whether the command is still running. A zombie process has no executable.
-    pub fn runs(&self) -> bool {
-        fs::read_link(self.process().join("exe")).is_ok()
+    pub fn is_running(&self) -> bool {
+        fs::read_link(self.proc_dir().join("exe")).is_ok()
     }
 
-    fn process(&self) -> PathBuf {
+    fn proc_dir(&self) -> PathBuf {
         Path::new("/proc").join(self.pid())
     }
 
-    pub fn shown(&self) -> Shown {
-        show(&self.output.lock().unwrap())
+    pub fn contents(&self) -> TerminalContents {
+        interpret(&self.output.lock().unwrap())
     }
 
     /// Waits until this text is on the terminal.
-    pub fn wait_for(&self, text: &str) {
+    pub fn wait_for_text(&self, text: &str) {
         let start = Instant::now();
         loop {
-            let shown = self.shown().text();
+            let shown = self.contents().text();
             if shown.contains(text) {
                 return;
             }
             assert!(
-                start.elapsed() < PATIENCE,
+                start.elapsed() < TIMEOUT,
                 "timed out waiting for {text:?} on this terminal:\n{shown}"
             );
             thread::sleep(Duration::from_millis(5));
@@ -189,24 +189,24 @@ impl Terminal {
     }
 
     /// Waits until the command has exited.
-    pub fn ended(&self) -> Ended {
-        Ended {
-            status: self.told("status"),
-            settings: [self.told("before"), self.told("after")],
+    pub fn wait_for_exit(&self) -> ExitInfo {
+        ExitInfo {
+            status: self.line_from("status"),
+            settings: [self.line_from("before"), self.line_from("after")],
         }
     }
 
     /// Waits until the command has exited, and returns what is left on the terminal.
-    pub fn left(self) -> Shown {
+    pub fn final_contents(self) -> TerminalContents {
         // The shell prints this last, so everything before it has arrived as well.
-        self.wait_for("the end");
-        self.shown()
+        self.wait_for_text("the end");
+        self.contents()
     }
 
     /// Waits for the shell to write a line to this file, and returns it.
-    fn told(&self, file: &str) -> String {
-        let read = || fs::read_to_string(self.place.join(file)).unwrap_or_default();
-        wait(&format!("a line in the file {file}"), || {
+    fn line_from(&self, file: &str) -> String {
+        let read = || fs::read_to_string(self.dir.join(file)).unwrap_or_default();
+        wait_until(&format!("a line in the file {file}"), || {
             read().ends_with('\n')
         });
         read().trim().to_owned()
@@ -222,17 +222,17 @@ impl Drop for Terminal {
 }
 
 /// Creates an empty directory for one test.
-pub fn place(test: &str) -> PathBuf {
-    let place = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
-    let _ = fs::remove_dir_all(&place);
-    fs::create_dir_all(&place).unwrap();
-    place
+pub fn test_dir(test: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
 }
 
-pub fn wait(what: &str, mut reached: impl FnMut() -> bool) {
+pub fn wait_until(context: &str, mut reached: impl FnMut() -> bool) {
     let start = Instant::now();
     while !reached() {
-        assert!(start.elapsed() < PATIENCE, "timed out waiting for {what}");
+        assert!(start.elapsed() < TIMEOUT, "timed out waiting for {context}");
         thread::sleep(Duration::from_millis(5));
     }
 }
@@ -244,21 +244,21 @@ fn run(command: &str) {
 
 /// The state of a terminal.
 #[derive(Default)]
-pub struct Shown {
+pub struct TerminalContents {
     /// The normal and the alternate screen.
     screens: [Vec<Vec<char>>; 2],
-    other: usize,
+    active: usize,
     pub cursor_hidden: bool,
 }
 
-impl Shown {
-    pub fn on_other_screen(&self) -> bool {
-        self.other == 1
+impl TerminalContents {
+    pub fn is_alternate_screen(&self) -> bool {
+        self.active == 1
     }
 
     pub fn lines(&self) -> Vec<String> {
         let line = |line: &Vec<char>| line.iter().collect::<String>().trim_end().to_owned();
-        self.screens[self.other].iter().map(line).collect()
+        self.screens[self.active].iter().map(line).collect()
     }
 
     pub fn text(&self) -> String {
@@ -266,7 +266,7 @@ impl Shown {
     }
 
     fn put(&mut self, row: usize, column: usize, c: char) {
-        let screen = &mut self.screens[self.other];
+        let screen = &mut self.screens[self.active];
         screen.resize(screen.len().max(row + 1), Vec::new());
         let line = &mut screen[row];
         line.resize(line.len().max(column + 1), ' ');
@@ -276,9 +276,9 @@ impl Shown {
 
 /// Interprets the output of a command. Only the escape sequences that the program is supposed to
 /// write are allowed, so a file name can't smuggle in others.
-fn show(output: &[u8]) -> Shown {
+fn interpret(output: &[u8]) -> TerminalContents {
     let text = String::from_utf8_lossy(output);
-    let mut shown = Shown::default();
+    let mut shown = TerminalContents::default();
     let (mut row, mut column) = (0, 0);
     let mut rest = text.as_ref();
     while let Some(c) = rest.chars().next() {
@@ -292,16 +292,16 @@ fn show(output: &[u8]) -> Shown {
                 let sequence = &rest[..=end];
                 rest = &rest[end + 1..];
                 match sequence {
-                    "[?1049h" => (shown.other, shown.screens[1]) = (1, Vec::new()),
-                    "[?1049l" => shown.other = 0,
+                    "[?1049h" => (shown.active, shown.screens[1]) = (1, Vec::new()),
+                    "[?1049l" => shown.active = 0,
                     "[?25l" => shown.cursor_hidden = true,
                     "[?25h" => shown.cursor_hidden = false,
-                    "[2J" => shown.screens[shown.other].clear(),
+                    "[2J" => shown.screens[shown.active].clear(),
                     _ if sequence.ends_with('m') => {}
                     _ => {
-                        let place = sequence.strip_prefix('[').and_then(|s| s.strip_suffix('H'));
-                        let place = place.and_then(|place| place.split_once(';'));
-                        let (r, c) = place
+                        let position = sequence.strip_prefix('[').and_then(|s| s.strip_suffix('H'));
+                        let position = position.and_then(|position| position.split_once(';'));
+                        let (r, c) = position
                             .unwrap_or_else(|| panic!("unexpected escape sequence {sequence:?}"));
                         (row, column) = (
                             r.parse::<usize>().unwrap() - 1,

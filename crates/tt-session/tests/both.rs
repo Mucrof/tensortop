@@ -3,39 +3,39 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-mod made;
-mod slow;
+mod generator;
+mod reference;
 
-use made::{Maker, Numbers};
-use slow::Slow;
+use generator::{Generator, Random};
+use reference::ReferenceSession;
 use tt_model::Piece;
 use tt_session::recording::Reader;
 use tt_session::{
-    After, CallNo, ListNo, ModelNo, Observation, Pass, PassBegan, PassNo, SchedulerNo, Session,
-    Time, WorkList,
+    CallId, ComputeGraph, GraphId, ModelId, ModelView, Observation, Pass, PassBegan, PassNumber,
+    SchedulerId, Session, Time,
 };
 
 /// Both implementations, and the random numbers that select the queries.
-struct Both {
+struct Pair {
     fast: Session,
-    slow: Slow,
-    numbers: Numbers,
+    model: ReferenceSession,
+    random: Random,
     label: String,
 }
 
-impl Both {
-    fn new(keep_bytes: usize, seed: u64, label: String) -> Both {
-        Both {
+impl Pair {
+    fn new(keep_bytes: usize, seed: u64, label: String) -> Pair {
+        Pair {
             fast: Session::new(keep_bytes),
-            slow: Slow::default(),
-            numbers: Numbers(seed),
+            model: ReferenceSession::default(),
+            random: Random(seed),
             label,
         }
     }
 
     /// Passes an observation to both. Returns whether they accepted it.
     fn observe(&mut self, observation: &Observation) -> bool {
-        let slow = self.slow.observe(observation.clone());
+        let slow = self.model.observe(observation.clone());
         let fast = self.fast.observe(observation.clone());
         assert_eq!(
             fast.is_ok(),
@@ -43,9 +43,9 @@ impl Both {
             "{}: {fast:?}, {slow:?}: {observation:?}",
             self.label
         );
-        for model in self.slow.model_numbers().collect::<Vec<_>>() {
-            let oldest = self.fast.passes(model).next().map(|pass| pass.no);
-            self.slow.keep_from(model, oldest.unwrap_or(PassNo(1)));
+        for model in self.model.model_numbers().collect::<Vec<_>>() {
+            let oldest = self.fast.passes(model).next().map(|pass| pass.number);
+            self.model.keep_from(model, oldest.unwrap_or(PassNumber(1)));
         }
         fast.is_ok()
     }
@@ -53,60 +53,67 @@ impl Both {
     /// Compares everything that isn't about specific pieces of a model.
     fn compare_all(&self) {
         let label = &self.label;
-        assert_eq!(self.fast.start(), self.slow.start(), "{label}");
-        assert_eq!(self.fast.engine(), self.slow.engine(), "{label}");
-        assert_eq!(self.fast.models(), self.slow.models(), "{label}");
-        for model in self.slow.model_numbers() {
-            let presence = self.fast.presence(model);
-            assert_eq!(presence, self.slow.presence(model), "{label}");
+        assert_eq!(self.fast.start(), self.model.start(), "{label}");
+        assert_eq!(self.fast.engine(), self.model.engine(), "{label}");
+        assert_eq!(self.fast.models(), self.model.models(), "{label}");
+        for model in self.model.model_numbers() {
+            let load_state = self.fast.load_state(model);
+            assert_eq!(load_state, self.model.load_state(model), "{label}");
             let passes: Vec<Pass> = self.fast.passes(model).cloned().collect();
-            assert_eq!(passes, self.slow.passes(model), "{label}");
-            let backwards: Vec<PassNo> =
-                self.fast.passes(model).rev().map(|pass| pass.no).collect();
+            assert_eq!(passes, self.model.passes(model), "{label}");
+            let backwards: Vec<PassNumber> = self
+                .fast
+                .passes(model)
+                .rev()
+                .map(|pass| pass.number)
+                .collect();
             assert!(
                 backwards
                     .iter()
                     .rev()
-                    .eq(passes.iter().map(|pass| &pass.no))
+                    .eq(passes.iter().map(|pass| &pass.number))
             );
         }
     }
 
     /// Compares all answers about some pieces, as of a pass or for the current state.
-    fn compare(&self, model: ModelNo, pass: Option<PassNo>, pieces: &[Piece]) {
+    fn compare(&self, model: ModelId, pass: Option<PassNumber>, pieces: &[Piece]) {
         let label = format!("{}, {model:?}, {pass:?}, {pieces:?}", self.label);
         let (fast, slow) = match pass {
-            Some(pass) => (self.fast.after(model, pass), self.slow.after(model, pass)),
-            None => (self.fast.now(model), self.slow.now(model)),
+            Some(pass) => (
+                self.fast.at_pass(model, pass),
+                self.model.at_pass(model, pass),
+            ),
+            None => (self.fast.current(model), self.model.current(model)),
         };
-        let (fast, slow): (After, _) = (fast.expect(&label), slow.expect(&label));
-        let all = &self.slow;
+        let (fast, slow): (ModelView, _) = (fast.expect(&label), slow.expect(&label));
+        let all = &self.model;
         assert_eq!(
-            fast.pass().map(|pass| pass.no),
-            all.pass_no(slow),
+            fast.pass().map(|pass| pass.number),
+            all.number_of_pass(slow),
             "{label}"
         );
-        let list = all.list(slow);
+        let graph = all.graph(slow);
         assert_eq!(
             fast.cache_bytes(),
-            list.and_then(|list| list.cache_bytes),
+            graph.and_then(|graph| graph.cache_bytes),
             "{label}"
         );
-        assert_eq!(fast.matched(), all.matched(slow), "{label}");
-        let facts = fast.facts(pieces);
-        assert_eq!(facts, all.facts(slow, pieces), "{label}");
-        assert_eq!(fast.used(pieces), facts.used, "{label}");
-        assert_eq!(fast.disk(pieces), facts.disk, "{label}");
+        assert_eq!(fast.graph_match(), all.graph_match(slow), "{label}");
+        let stats = fast.stats(pieces);
+        assert_eq!(stats, all.stats(slow, pieces), "{label}");
+        assert_eq!(fast.usage(pieces), stats.used, "{label}");
+        assert_eq!(fast.disk(pieces), stats.disk, "{label}");
         assert_eq!(
-            fast.read_of_no_piece(),
-            all.read_of_no_piece(slow),
+            fast.unattributed_reads(),
+            all.unattributed_reads(slow),
             "{label}"
         );
-        let afterwards = fast.read_afterwards(pieces);
-        assert_eq!(afterwards, all.read_afterwards(slow, pieces), "{label}");
+        let afterwards = fast.reads_after_pass(pieces);
+        assert_eq!(afterwards, all.reads_after_pass(slow, pieces), "{label}");
         assert_eq!(
-            fast.read_of_no_piece_afterwards(),
-            all.read_of_no_piece_afterwards(slow),
+            fast.unattributed_reads_after_pass(),
+            all.unattributed_reads_after_pass(slow),
             "{label}"
         );
         let runs = [
@@ -114,40 +121,40 @@ impl Both {
             (fast.window(64), all.window(slow, 64)),
             (fast.prompt(), all.prompt(slow)),
         ];
-        for (fast, places) in runs {
-            assert_eq!(usize::try_from(fast.passes()), Ok(places.len()), "{label}");
+        for (fast, indices) in runs {
+            assert_eq!(usize::try_from(fast.passes()), Ok(indices.len()), "{label}");
             assert_eq!(
-                fast.uses(pieces),
-                all.uses(slow, &places, pieces),
+                fast.use_count(pieces),
+                all.use_count(slow, &indices, pieces),
                 "{label}"
             );
             assert_eq!(
                 fast.disk(pieces),
-                all.run_disk(slow, &places, pieces),
+                all.range_disk_activity(slow, &indices, pieces),
                 "{label}"
             );
-            let set = all.working_set(slow, &places, pieces);
+            let set = all.working_set(slow, &indices, pieces);
             assert_eq!(fast.working_set(pieces), set, "{label}");
         }
     }
 
     /// Compares the answers about random pieces of a random model, as of a random pass.
-    fn ask(&mut self) {
-        let models: Vec<ModelNo> = self.slow.model_numbers().collect();
+    fn compare_random(&mut self) {
+        let models: Vec<ModelId> = self.model.model_numbers().collect();
         if models.is_empty() {
             return;
         }
-        let model = *self.numbers.pick(&models);
-        let of = self.fast.model(model).unwrap().clone();
-        let pieces = match self.numbers.once_in(4) {
-            true => of.tensors().map(|(no, _)| Piece::Tensor(no)).collect(),
-            false => Maker::random_pieces(&mut self.numbers, &of),
+        let model = *self.random.pick(&models);
+        let info = self.fast.model(model).unwrap().clone();
+        let pieces = match self.random.one_in(4) {
+            true => info.tensors().map(|(id, _)| Piece::Tensor(id)).collect(),
+            false => Generator::random_pieces(&mut self.random, &info),
         };
-        let passes: Vec<PassNo> = self.fast.passes(model).map(|pass| pass.no).collect();
-        let pass = match self.numbers.below(3) {
+        let passes: Vec<PassNumber> = self.fast.passes(model).map(|pass| pass.number).collect();
+        let pass = match self.random.below(3) {
             _ if passes.is_empty() => None,
             0 => None,
-            1 => Some(*self.numbers.pick(&passes)),
+            1 => Some(*self.random.pick(&passes)),
             _ => passes.first().copied(),
         };
         self.compare(model, pass, &pieces);
@@ -159,12 +166,12 @@ fn fast_and_slow_agree_on_all_recordings() {
     for recording in tt_fixtures::recordings() {
         for keep_bytes in [usize::MAX, 30_000] {
             let label = format!("{} with keep_bytes {keep_bytes}", recording.label);
-            let mut both = Both::new(keep_bytes, 1, label);
+            let mut both = Pair::new(keep_bytes, 1, label);
             for line in Reader::new(recording.text.as_bytes()).unwrap() {
                 assert!(both.observe(&line.unwrap()));
                 both.compare_all();
-                both.ask();
-                both.ask();
+                both.compare_random();
+                both.compare_random();
             }
         }
     }
@@ -173,26 +180,26 @@ fn fast_and_slow_agree_on_all_recordings() {
 /// Passes random observations to both and compares them after each one. Returns the largest number
 /// of passes that were dropped for a single model.
 fn play(seed: u64, lines: usize, keep_bytes: usize) -> u64 {
-    let mut maker = Maker::new(seed);
-    let mut both = Both::new(keep_bytes, seed, String::new());
+    let mut maker = Generator::new(seed);
+    let mut both = Pair::new(keep_bytes, seed, String::new());
     assert!(both.observe(&maker.start()));
     for line in 0..lines {
         both.label = format!("seed {seed}, line {line}");
         let observation = maker.next();
         if both.observe(&observation) {
-            maker.accepted(&observation);
+            maker.apply(&observation);
         }
         if line % 3 == 0 {
             both.compare_all();
         }
-        both.ask();
+        both.compare_random();
     }
     for _ in 0..20 {
-        both.ask();
+        both.compare_random();
     }
-    let models = both.slow.model_numbers();
+    let models = both.model.model_numbers();
     let first = models.filter_map(|model| both.fast.passes(model).next());
-    first.map(|pass| pass.no.0 - 1).max().unwrap_or(0)
+    first.map(|pass| pass.number.0 - 1).max().unwrap_or(0)
 }
 
 #[test]
@@ -208,15 +215,15 @@ fn fast_and_slow_agree_on_random_observations() {
 fn fast_and_slow_agree_on_main_scheduler() {
     let mut changes = 0;
     for seed in 300..305 {
-        let mut numbers = Numbers(seed);
-        let mut maker = Maker::new(seed);
-        let mut both = Both::new(usize::MAX, seed, String::new());
+        let mut random = Random(seed);
+        let mut maker = Generator::new(seed);
+        let mut both = Pair::new(usize::MAX, seed, String::new());
         assert!(both.observe(&maker.start()));
-        let loaded = maker.next();
-        assert!(both.observe(&loaded));
-        maker.accepted(&loaded);
+        let observation = maker.next();
+        assert!(both.observe(&observation));
+        maker.apply(&observation);
         let first = loop {
-            if let Observation::List(first) = maker.next() {
+            if let Observation::Graph(first) = maker.next() {
                 break first;
             }
         };
@@ -224,33 +231,33 @@ fn fast_and_slow_agree_on_main_scheduler() {
         few.truncate(1);
         let all_reads = [&first.reads, &first.reads, &few, &few];
         for (number, reads) in (1..).zip(all_reads) {
-            let list = WorkList {
-                list: ListNo(number),
-                scheduler: SchedulerNo(number),
+            let graph = ComputeGraph {
+                graph: GraphId(number),
+                scheduler: SchedulerId(number),
                 reads: reads.clone(),
                 matched: 0,
                 ..first.clone()
             };
-            assert!(both.observe(&Observation::List(list)));
+            assert!(both.observe(&Observation::Graph(graph)));
         }
-        let (mut list, mut left, mut counted) = (1, 0, None);
+        let (mut graph, mut left, mut counted) = (1, 0, None);
         for call in 1..=300 {
             if left == 0 {
-                list = numbers.small(4) + 1;
-                left = *numbers.pick(&[1, 1, 1, 2, 3, 20, 70]);
+                graph = random.below_u32(4) + 1;
+                left = *random.pick(&[1, 1, 1, 2, 3, 20, 70]);
             }
             left -= 1;
             both.label = format!("seed {seed}, call {call}");
             let began = PassBegan {
-                call: CallNo(call),
+                call: CallId(call),
                 at: Time(call * 1000),
-                list: ListNo(list),
+                graph: GraphId(graph),
                 tokens: 1,
                 outputs: 1,
             };
             assert!(both.observe(&Observation::PassBegan(began)));
             let passes: Vec<Pass> = both.fast.passes(first.model).cloned().collect();
-            assert_eq!(passes, both.slow.passes(first.model), "{}", both.label);
+            assert_eq!(passes, both.model.passes(first.model), "{}", both.label);
             let first_call = passes.first().map(|pass| pass.call);
             changes += u32::from(first_call != counted);
             counted = first_call;
@@ -274,9 +281,9 @@ fn fast_and_slow_agree_when_passes_are_dropped() {
 #[test]
 fn current_state_is_correct_without_history() {
     for seed in 200..210 {
-        let mut maker = Maker::new(seed);
-        let (mut fast, mut slow) = (Session::new(0), Slow::default());
-        let mut numbers = Numbers(seed);
+        let mut maker = Generator::new(seed);
+        let (mut fast, mut slow) = (Session::new(0), ReferenceSession::default());
+        let mut random = Random(seed);
         let start = maker.start();
         assert!(slow.observe(start.clone()).is_ok() && fast.observe(start).is_ok());
         for line in 0..150 {
@@ -284,7 +291,7 @@ fn current_state_is_correct_without_history() {
             if slow.observe(observation.clone()).is_err() {
                 continue;
             }
-            maker.accepted(&observation);
+            maker.apply(&observation);
             assert_eq!(
                 fast.observe(observation),
                 Ok(()),
@@ -295,13 +302,13 @@ fn current_state_is_correct_without_history() {
                     fast.passes(model).count() <= 16,
                     "too many passes were kept"
                 );
-                let oldest = fast.passes(model).next().map(|pass| pass.no);
-                slow.keep_from(model, oldest.unwrap_or(PassNo(1)));
-                let pieces = Maker::random_pieces(&mut numbers, fast.model(model).unwrap());
-                let facts = fast.now(model).unwrap().facts(&pieces);
-                let mut wanted = slow.facts(slow.now(model).unwrap(), &pieces);
-                wanted.disk = facts.disk.and(wanted.disk);
-                assert_eq!(facts, wanted, "seed {seed}, line {line}");
+                let oldest = fast.passes(model).next().map(|pass| pass.number);
+                slow.keep_from(model, oldest.unwrap_or(PassNumber(1)));
+                let pieces = Generator::random_pieces(&mut random, fast.model(model).unwrap());
+                let stats = fast.current(model).unwrap().stats(&pieces);
+                let mut wanted = slow.stats(slow.current(model).unwrap(), &pieces);
+                wanted.disk = stats.disk.and(wanted.disk);
+                assert_eq!(stats, wanted, "seed {seed}, line {line}");
             }
         }
     }

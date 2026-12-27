@@ -2,12 +2,13 @@
 
 use std::fmt::{Display, Write};
 
-use tt_model::Table;
+use tt_model::TensorTable;
 
 use super::VERSION;
 use crate::{
-    About, Alive, ChosenExperts, DiskPeriod, Home, How, InRam, Machine, Observation, PageRun,
-    PassBegan, PassEnded, Placed, Reason, Source, SourceState, Start, Target, WorkList,
+    Access, ComputeGraph, DiskInterval, EngineInfo, FoundLocations, Location, Machine, Observation,
+    PageRun, PassBegan, PassEnded, ProcessCounters, RamSnapshot, Reason, Source, SourceState,
+    Start, Target, UsedExperts,
 };
 
 /// Returns the line for an observation, without a line break.
@@ -36,17 +37,17 @@ pub fn to_line(observation: &Observation) -> String {
             line.number("model_loaded", model.0);
             line.number("at", at.0);
         }
-        Observation::ModelGone { model, at } => {
+        Observation::ModelUnloaded { model, at } => {
             line.number("model_gone", model.0);
             line.number("at", at.0);
         }
-        Observation::List(list) => write_list(&mut line, list),
-        Observation::Placed(placed) => write_placed(&mut line, placed),
-        Observation::InRam(ram) => write_ram(&mut line, ram),
+        Observation::Graph(graph) => write_graph(&mut line, graph),
+        Observation::LocationsFound(found) => write_found_locations(&mut line, found),
+        Observation::Ram(ram) => write_ram_snapshot(&mut line, ram),
         Observation::PassBegan(pass) => write_begin(&mut line, pass),
         Observation::PassEnded(pass) => write_end(&mut line, pass),
-        Observation::Disk(period) => write_period(&mut line, period),
-        Observation::Alive(alive) => write_alive(&mut line, alive),
+        Observation::Disk(interval) => write_interval(&mut line, interval),
+        Observation::Counters(counters) => write_counters(&mut line, counters),
         Observation::Lost { source, count, at } => {
             line.word("lost", source_word(*source));
             line.number("count", count);
@@ -57,7 +58,7 @@ pub fn to_line(observation: &Observation) -> String {
             write_state(&mut line, "state", state);
             line.number("at", at.0);
         }
-        Observation::TargetGone { at } => line.number("ended", at.0),
+        Observation::TargetExited { at } => line.number("ended", at.0),
     }
     line.end()
 }
@@ -68,7 +69,7 @@ fn write_start(line: &mut Object, start: &Start) {
     if let Some(date) = &start.date {
         line.string("date", date);
     }
-    if start.made_up {
+    if start.is_synthetic {
         line.word_value("made_up", "true");
     }
     line.number("page", start.page.bytes());
@@ -100,7 +101,7 @@ fn write_target(object: &mut Object, target: &Target) {
     object.number("pid", target.pid);
 }
 
-fn write_engine(object: &mut Object, engine: &About) {
+fn write_engine(object: &mut Object, engine: &EngineInfo) {
     object.string("name", &engine.name);
     object.string("version", &engine.version);
     object.list("options", &engine.options, |text, (name, value)| {
@@ -114,7 +115,7 @@ fn write_engine(object: &mut Object, engine: &About) {
     });
 }
 
-fn write_table(line: &mut Object, table: &Table) {
+fn write_table(line: &mut Object, table: &TensorTable) {
     line.string("name", &table.name);
     line.string("architecture", &table.architecture);
     line.numbers("experts_used", &table.experts_used);
@@ -134,37 +135,37 @@ fn write_table(line: &mut Object, table: &Table) {
     });
 }
 
-fn write_list(line: &mut Object, list: &WorkList) {
-    line.number("list", list.list.0);
-    line.number("model", list.model.0);
-    line.number("scheduler", list.scheduler.0);
-    line.list("reads", &list.reads, |text, read| {
-        let (how, home) = (how_word(read.how), home_word(read.home));
+fn write_graph(line: &mut Object, graph: &ComputeGraph) {
+    line.number("list", graph.graph.0);
+    line.number("model", graph.model.0);
+    line.number("scheduler", graph.scheduler.0);
+    line.list("reads", &graph.reads, |text, read| {
+        let (access, name) = (access_word(read.access), location_word(read.location));
         push(
             text,
-            format_args!("[{},\"{how}\",\"{home}\"]", read.tensor.0),
+            format_args!("[{},\"{access}\",\"{name}\"]", read.tensor.0),
         );
     });
-    line.list("experts", &list.experts, |text, product| {
+    line.list("experts", &graph.selections, |text, product| {
         let (tensor, used) = (product.tensor.0, product.used_per_token);
         push(text, format_args!("[{tensor},{used}]"));
     });
-    line.number("matched", list.matched);
-    if let Some(bytes) = list.cache_bytes {
+    line.number("matched", graph.matched);
+    if let Some(bytes) = graph.cache_bytes {
         line.number("cache", bytes);
     }
 }
 
-fn write_placed(line: &mut Object, placed: &Placed) {
-    line.number("placed", placed.model.0);
-    line.number("at", placed.at.0);
-    line.list("tensors", &placed.tensors, |text, (tensor, home)| {
-        let home = home_word(*home);
-        push(text, format_args!("[{},\"{home}\"]", tensor.0));
+fn write_found_locations(line: &mut Object, found: &FoundLocations) {
+    line.number("placed", found.model.0);
+    line.number("at", found.at.0);
+    line.list("tensors", &found.tensors, |text, (tensor, location)| {
+        let name = location_word(*location);
+        push(text, format_args!("[{},\"{name}\"]", tensor.0));
     });
 }
 
-fn write_ram(line: &mut Object, ram: &InRam) {
+fn write_ram_snapshot(line: &mut Object, ram: &RamSnapshot) {
     line.number("ram", ram.model.0);
     line.number("at", ram.at.0);
     write_runs(line, "pages", &ram.pages);
@@ -180,68 +181,68 @@ fn write_ram(line: &mut Object, ram: &InRam) {
 fn write_begin(line: &mut Object, pass: &PassBegan) {
     line.number("begin", pass.call.0);
     line.number("at", pass.at.0);
-    line.number("list", pass.list.0);
+    line.number("list", pass.graph.0);
     line.number("tokens", pass.tokens);
     line.number("outputs", pass.outputs);
 }
 
 fn write_end(line: &mut Object, pass: &PassEnded) {
     line.number("pass", pass.call.0);
-    line.number("ns", pass.took_ns);
+    line.number("ns", pass.duration_ns);
     line.list("experts", &pass.experts, write_experts);
     line.list("rows", &pass.rows, |text, table| {
         push(text, format_args!("[{},{}]", table.tensor.0, table.rows));
     });
-    if let Some(words) = &pass.text {
-        line.string("text", words);
+    if let Some(text) = &pass.text {
+        line.string("text", text);
     }
 }
 
-fn write_experts(text: &mut String, experts: &ChosenExperts) {
-    match &experts.missing {
-        None => push_list(text, &experts.seen, |text, expert| push(text, expert)),
+fn write_experts(text: &mut String, experts: &UsedExperts) {
+    match &experts.incomplete {
+        None => push_list(text, &experts.experts, |text, expert| push(text, expert)),
         Some(reason) => {
             let mut object = Object::default();
-            object.numbers("seen", &experts.seen);
+            object.numbers("seen", &experts.experts);
             write_reason(&mut object, reason);
             text.push_str(&object.end());
         }
     }
 }
 
-fn write_period(line: &mut Object, period: &DiskPeriod) {
-    line.list("disk", &period.calls, |text, call| push(text, call.0));
-    line.number("at", period.at.0);
-    line.number("model", period.model.0);
-    write_runs(line, "read", &period.read);
-    write_runs(line, "gone", &period.gone);
-    line.list("tables", &period.tables, |text, table| {
-        let (tensor, read, gone) = (table.tensor.0, table.read_bytes, table.gone_bytes);
-        push(text, format_args!("[{tensor},{read},{gone}]"));
+fn write_interval(line: &mut Object, interval: &DiskInterval) {
+    line.list("disk", &interval.calls, |text, call| push(text, call.0));
+    line.number("at", interval.end.0);
+    line.number("model", interval.model.0);
+    write_runs(line, "read", &interval.read);
+    write_runs(line, "gone", &interval.evicted);
+    line.list("tables", &interval.tables, |text, table| {
+        let (tensor, read, evicted) = (table.tensor.0, table.read_bytes, table.evicted_bytes);
+        push(text, format_args!("[{tensor},{read},{evicted}]"));
     });
-    if period.again_bytes > 0 {
-        line.number("again", period.again_bytes);
+    if interval.reread_bytes > 0 {
+        line.number("again", interval.reread_bytes);
     }
-    if period.other_bytes > 0 {
-        line.number("other", period.other_bytes);
+    if interval.other_bytes > 0 {
+        line.number("other", interval.other_bytes);
     }
-    if period.uncertain {
+    if interval.uncertain {
         line.word_value("uncertain", "true");
     }
 }
 
-fn write_alive(line: &mut Object, alive: &Alive) {
-    line.number("alive", alive.at.0);
-    line.number("cpu", alive.cpu_ns);
-    line.number("read", alive.read_bytes);
-    line.number("swap", alive.swap_bytes);
+fn write_counters(line: &mut Object, counters: &ProcessCounters) {
+    line.number("alive", counters.at.0);
+    line.number("cpu", counters.cpu_ns);
+    line.number("read", counters.read_bytes);
+    line.number("swap", counters.swap_bytes);
 }
 
 fn write_runs(line: &mut Object, key: &str, runs: &[PageRun]) {
     line.list(key, runs, |text, run| {
         let pages = run.pages.end.saturating_sub(run.pages.start);
-        let (file, start, unit) = (run.file.0, run.pages.start, run.unit);
-        push(text, format_args!("[{file},{start},{pages},{unit}]"));
+        let (file, start, order) = (run.file.0, run.pages.start, run.folio_order);
+        push(text, format_args!("[{file},{start},{pages},{order}]"));
     });
 }
 
@@ -249,7 +250,9 @@ fn write_state(object: &mut Object, key: &str, state: &SourceState) {
     match state {
         SourceState::Working => object.word(key, "working"),
         SourceState::Off => object.word(key, "off"),
-        SourceState::Missing(reason) => object.object(key, |object| write_reason(object, reason)),
+        SourceState::Unavailable(reason) => {
+            object.object(key, |object| write_reason(object, reason))
+        }
     }
 }
 
@@ -257,7 +260,7 @@ fn write_reason(object: &mut Object, reason: &Reason) {
     let word = match reason {
         Reason::NeedsRoot => "needs_root",
         Reason::KernelLacks(_) => "kernel_lacks",
-        Reason::KernelRefused(_) => "kernel_refused",
+        Reason::KernelRejected(_) => "kernel_refused",
         Reason::EngineLacks(_) => "engine_lacks",
         Reason::UnknownLayout(_) => "unknown_layout",
         Reason::OtherFile(_) => "other_file",
@@ -267,25 +270,25 @@ fn write_reason(object: &mut Object, reason: &Reason) {
         Reason::LongPass { .. } => "long_pass",
         Reason::Lost { .. } => "lost",
         Reason::NotEnded => "not_ended",
-        Reason::RowsAreText => "rows_are_text",
-        Reason::NotAsked => "not_asked",
+        Reason::RowsRevealText => "rows_are_text",
+        Reason::Disabled => "not_asked",
     };
     object.word("why", word);
     match reason {
-        Reason::KernelLacks(what)
-        | Reason::KernelRefused(what)
-        | Reason::EngineLacks(what)
-        | Reason::UnknownLayout(what)
-        | Reason::OtherFile(what)
-        | Reason::BadFile(what) => object.string("what", what),
-        Reason::LongPass { followed } => object.number("followed", followed),
-        Reason::Lost { records } => object.number("records", records),
+        Reason::KernelLacks(detail)
+        | Reason::KernelRejected(detail)
+        | Reason::EngineLacks(detail)
+        | Reason::UnknownLayout(detail)
+        | Reason::OtherFile(detail)
+        | Reason::BadFile(detail) => object.string("what", detail),
+        Reason::LongPass { traced } => object.number("followed", traced),
+        Reason::Lost { events: records } => object.number("records", records),
         Reason::NeedsRoot
         | Reason::NoFile
         | Reason::ComputedOnGpu
         | Reason::NotEnded
-        | Reason::RowsAreText
-        | Reason::NotAsked => {}
+        | Reason::RowsRevealText
+        | Reason::Disabled => {}
     }
 }
 
@@ -295,26 +298,26 @@ pub(super) fn source_word(source: Source) -> &'static str {
         Source::Experts => "experts",
         Source::Ram => "ram",
         Source::Disk => "disk",
-        Source::Touched => "touched",
+        Source::Accessed => "touched",
         Source::Text => "text",
     }
 }
 
-fn how_word(how: How) -> &'static str {
-    match how {
-        How::Whole => "whole",
-        How::Rows => "rows",
-        How::Experts => "experts",
+fn access_word(access: Access) -> &'static str {
+    match access {
+        Access::Whole => "whole",
+        Access::Rows => "rows",
+        Access::Experts => "experts",
     }
 }
 
-fn home_word(home: Home) -> &'static str {
-    match home {
-        Home::File => "file",
-        Home::Converted => "converted",
-        Home::Copied => "copied",
-        Home::Gpu => "gpu",
-        Home::Unknown => "unknown",
+fn location_word(location: Location) -> &'static str {
+    match location {
+        Location::File => "file",
+        Location::Repacked => "converted",
+        Location::Copied => "copied",
+        Location::Gpu => "gpu",
+        Location::Unknown => "unknown",
     }
 }
 
@@ -380,8 +383,8 @@ fn push(text: &mut String, value: impl Display) {
 
 fn push_list<T>(text: &mut String, entries: &[T], entry: impl Fn(&mut String, &T)) {
     text.push('[');
-    for (place, one) in entries.iter().enumerate() {
-        if place > 0 {
+    for (index, one) in entries.iter().enumerate() {
+        if index > 0 {
             text.push(',');
         }
         entry(text, one);

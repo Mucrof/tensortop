@@ -3,177 +3,189 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use crate::list::{EXPERTS, List, ROWS, WHOLE, at};
-use crate::loaded::Loaded;
-use crate::passes::{End, Record};
-use crate::periods::{PassOf, Period};
-use crate::places::{Asked, OfTensor, all_ones, seen_bytes, seen_parts};
-use crate::ram::Listed;
-use crate::used::{row_bytes, rows_of};
-use crate::{Amount, FromDisk, Home, OfNoPiece, PassEnd, Time};
+use crate::graph::{EXPERTS, Graph, ROWS, WHOLE, location_bits};
+use crate::intervals::{Interval, PassId};
+use crate::layout::{Query, TensorQuery, expert_bytes, for_each_expert_range, total_ones};
+use crate::model_state::ModelState;
+use crate::passes::{PassRecord, PassResult};
+use crate::ram::RangeLookup;
+use crate::usage::{row_bytes, rows_of};
+use crate::{Amount, DiskActivity, Location, PassEnd, Time, UnattributedReads};
 
 /// For each embedding table and pass: the size of the looked-up rows for which no bytes read from
 /// disk have been counted yet. A long pass can read in several intervals, but each of its rows must
 /// only count once.
-type Rows = BTreeMap<(usize, PassOf), u64>;
+type Rows = BTreeMap<(usize, PassId), u64>;
 
 /// The bytes of a tensor that were read from disk in one interval.
-struct Came<'a, 'b> {
+struct TensorReads<'a, 'b> {
     all: u64,
     /// How many of them are in unlisted pages.
-    counted: u64,
-    listed: &'a mut Listed<'b>,
+    unlisted: u64,
+    lookup: &'a mut RangeLookup<'b>,
 }
 
 /// Adds up the reads that can't be assigned to a piece of the model.
-fn of_no_piece<'a>(periods: impl Iterator<Item = &'a Period>) -> OfNoPiece {
-    let mut sum = OfNoPiece::default();
-    for period in periods {
-        sum.again_bytes = sum.again_bytes.saturating_add(period.again_bytes);
-        sum.other_bytes = sum.other_bytes.saturating_add(period.other_bytes);
+fn sum_unattributed<'a>(intervals: impl Iterator<Item = &'a Interval>) -> UnattributedReads {
+    let mut sum = UnattributedReads::default();
+    for interval in intervals {
+        sum.reread_bytes = sum.reread_bytes.saturating_add(interval.reread_bytes);
+        sum.other_bytes = sum.other_bytes.saturating_add(interval.other_bytes);
     }
     sum
 }
 
-impl Loaded {
+impl ModelState {
     /// Returns what some passes read from disk. An interval that several of them share counts once.
     /// `None` if any of them has no intervals or if some have been dropped.
-    pub(crate) fn disk(&self, run: &[u64], asked: &Asked) -> Option<FromDisk> {
-        let moved = if let [pass] = run {
-            self.moved(self.periods_of(*pass)?.map(|(_, period)| period), asked)
+    pub(crate) fn disk(&self, run: &[u64], query: &Query) -> Option<DiskActivity> {
+        let activity = if let [pass] = run {
+            self.sum_activity(
+                self.intervals_of(*pass)?.map(|(_, interval)| interval),
+                query,
+            )
         } else {
-            let mut periods: BTreeMap<u64, &Period> = BTreeMap::new();
+            let mut intervals: BTreeMap<u64, &Interval> = BTreeMap::new();
             for pass in run {
-                periods.extend(self.periods_of(*pass)?);
+                intervals.extend(self.intervals_of(*pass)?);
             }
-            self.moved(periods.into_values(), asked)
+            self.sum_activity(intervals.into_values(), query)
         };
-        let mut passes = run.iter().filter_map(|no| self.passes()?.get(*no));
-        Some(FromDisk {
-            so_far: passes.any(|pass| self.is_told_so_far(pass)),
-            ..moved?
+        let mut passes = run.iter().filter_map(|number| self.passes()?.get(*number));
+        Some(DiskActivity {
+            is_partial: passes.any(|pass| self.is_partial(pass)),
+            ..activity?
         })
     }
 
     /// Returns what a pass read from disk that can't be assigned to a piece of the model. `None` if
     /// it has no intervals or if some have been dropped.
-    pub(crate) fn read_of_no_piece(&self, no: u64) -> Option<OfNoPiece> {
-        Some(OfNoPiece {
-            so_far: self.is_told_so_far(self.passes()?.get(no)?),
-            ..of_no_piece(self.periods_of(no)?.map(|(_, period)| period))
+    pub(crate) fn unattributed_reads(&self, number: u64) -> Option<UnattributedReads> {
+        Some(UnattributedReads {
+            is_partial: self.is_partial(self.passes()?.get(number)?),
+            ..sum_unattributed(self.intervals_of(number)?.map(|(_, interval)| interval))
         })
     }
 
     /// Returns the intervals of a pass with their numbers. `None` if there are none or if some have
     /// been dropped.
-    fn periods_of(&self, no: u64) -> Option<impl Iterator<Item = (u64, &Period)>> {
-        let pass = PassOf {
-            stream: self.main,
-            no,
+    fn intervals_of(&self, number: u64) -> Option<impl Iterator<Item = (u64, &Interval)>> {
+        let pass = PassId {
+            scheduler: self.main,
+            index: number,
         };
-        let (first, last) = self.passes()?.get(no)?.periods?;
-        let all = self.periods.between(first, last)?;
-        Some(all.filter(move |(_, period)| period.passes.contains(&pass)))
+        let (first, last) = self.passes()?.get(number)?.intervals?;
+        let all = self.intervals.between(first, last)?;
+        Some(all.filter(move |(_, interval)| interval.passes.contains(&pass)))
     }
 
     /// Whether more intervals of a pass may follow, because it's still running or because the last
     /// interval ended before the pass did.
-    fn is_told_so_far(&self, pass: &Record) -> bool {
-        let ended = match pass.pass.end {
+    fn is_partial(&self, pass: &PassRecord) -> bool {
+        let ended_at = match pass.pass.end {
             PassEnd::Running => return true,
             // It's unknown when such a pass ended. The start of the next pass can't be used
             // instead, because the last interval may end slightly before that.
-            PassEnd::BrokenOff => return false,
-            PassEnd::Took { ns } => pass.pass.began.0.saturating_add(ns),
+            PassEnd::Missing => return false,
+            PassEnd::Completed { ns } => pass.pass.began.0.saturating_add(ns),
         };
-        let last = pass.periods.and_then(|(_, last)| self.periods.get(last));
-        last.is_none_or(|last| last.at.0 < ended)
+        let last = pass
+            .intervals
+            .and_then(|(_, last)| self.intervals.get(last));
+        last.is_none_or(|last| last.end.0 < ended_at)
     }
 
     /// Returns what was read between a pass and the next one, or before the first pass.
-    pub(crate) fn read_afterwards(&self, pass: Option<u64>, asked: &Asked) -> Option<FromDisk> {
-        self.moved(self.periods_behind(pass)?, asked)
+    pub(crate) fn reads_after_pass(
+        &self,
+        pass: Option<u64>,
+        query: &Query,
+    ) -> Option<DiskActivity> {
+        self.sum_activity(self.intervals_after(pass)?, query)
     }
 
     /// Returns what was read in the same time that can't be assigned to a piece of the model.
-    pub(crate) fn read_of_no_piece_afterwards(&self, pass: Option<u64>) -> Option<OfNoPiece> {
-        self.periods_behind(pass).map(of_no_piece)
+    pub(crate) fn unattributed_reads_after_pass(
+        &self,
+        pass: Option<u64>,
+    ) -> Option<UnattributedReads> {
+        self.intervals_after(pass).map(sum_unattributed)
     }
 
     /// Returns the intervals between a pass and the next one, or before the first pass. `None` if
     /// there are none or if some have been dropped.
-    fn periods_behind(&self, pass: Option<u64>) -> Option<impl Iterator<Item = &Period>> {
+    fn intervals_after(&self, pass: Option<u64>) -> Option<impl Iterator<Item = &Interval>> {
         let passes = self.passes();
-        let get = |no: u64| passes.and_then(|passes| passes.get(no));
+        let get = |number: u64| passes.and_then(|passes| passes.get(number));
         let next = match pass {
-            Some(no) => get(no + 1),
+            Some(number) => get(number + 1),
             None => passes.and_then(|passes| passes.first()),
         };
         let pass = pass.and_then(get);
         let line = pass.map_or(0, |pass| pass.line);
-        if line < self.forgotten {
+        if line < self.history_start {
             return None;
         }
-        let began = |pass: &Record| -> Time { pass.pass.began };
-        let between = self.periods.ended(pass.map(began), next.map(began));
-        let is_between = move |period: &&Period| {
-            let of_main = |of: &PassOf| of.stream == self.main;
-            period.line > line && !period.passes.iter().any(of_main)
+        let began = |pass: &PassRecord| -> Time { pass.pass.began };
+        let between = self.intervals.ended(pass.map(began), next.map(began));
+        let is_between = move |interval: &&Interval| {
+            let is_main_pass = |pass: &PassId| pass.scheduler == self.main;
+            interval.line > line && !interval.passes.iter().any(is_main_pass)
         };
-        let mut periods = between.filter(is_between).peekable();
-        periods.peek()?;
-        Some(periods)
+        let mut intervals = between.filter(is_between).peekable();
+        intervals.peek()?;
+        Some(intervals)
     }
 
     /// Adds up what was read and evicted in some intervals. `None` if the query is about a part of
     /// a tensor for which only the total is known.
-    fn moved<'a>(
+    fn sum_activity<'a>(
         &'a self,
-        periods: impl Iterator<Item = &'a Period>,
-        asked: &Asked,
-    ) -> Option<FromDisk> {
-        let mut sum = FromDisk::default();
+        intervals: impl Iterator<Item = &'a Interval>,
+        query: &Query,
+    ) -> Option<DiskActivity> {
+        let mut sum = DiskActivity::default();
         let (mut used_bytes, mut may_be_more) = (0u64, false);
         let mut rows = Rows::new();
-        for period in periods.filter(|period| !period.is_quiet()) {
+        for interval in intervals.filter(|interval| !interval.is_quiet()) {
             let mut has_moved = false;
-            let mut all_read = Listed::new(&period.read, self.places.page_bytes);
-            let mut all_gone = Listed::new(&period.gone, self.places.page_bytes);
-            for tensor in asked.tensors(&self.places) {
-                let from = tensor.place.start;
-                let (mut read, mut gone, mut counted) = (0, 0, 0);
+            let mut all_read = RangeLookup::new(&interval.read, self.layout.page_bytes);
+            let mut all_gone = RangeLookup::new(&interval.evicted, self.layout.page_bytes);
+            for tensor in query.tensors(&self.layout) {
+                let from = tensor.layout.start;
+                let (mut read, mut evicted, mut unlisted) = (0, 0, 0);
                 for part in tensor.parts {
                     read += all_read.bytes(from + part.start, from + part.end);
-                    gone += all_gone.bytes(from + part.start, from + part.end);
+                    evicted += all_gone.bytes(from + part.start, from + part.end);
                 }
-                let table = period
+                let table = interval
                     .tables
-                    .binary_search_by_key(&tensor.no, |table| table.tensor);
-                if let Some(table) = table.ok().and_then(|table| period.tables.get(table)) {
+                    .binary_search_by_key(&tensor.index, |table| table.tensor);
+                if let Some(table) = table.ok().and_then(|table| interval.tables.get(table)) {
                     if !tensor.is_whole() {
                         return None;
                     }
-                    counted = table.read_bytes;
-                    read += counted;
-                    gone += table.gone_bytes;
+                    unlisted = table.read_bytes;
+                    read += unlisted;
+                    evicted += table.evicted_bytes;
                 }
-                has_moved |= read > 0 || gone > 0;
+                has_moved |= read > 0 || evicted > 0;
                 if read > 0 {
-                    let read = Came {
+                    let read = TensorReads {
                         all: read,
-                        counted,
-                        listed: &mut all_read,
+                        unlisted,
+                        lookup: &mut all_read,
                     };
-                    let used = self.used_of_read(period, &tensor, read, &mut rows);
+                    let used = self.used_of_read(interval, &tensor, read, &mut rows);
                     used_bytes = used_bytes.saturating_add(used.bytes());
                     may_be_more |= matches!(used, Amount::AtLeast(_));
                 }
                 sum.read_bytes = sum.read_bytes.saturating_add(read);
-                sum.dropped_bytes = sum.dropped_bytes.saturating_add(gone);
+                sum.evicted_bytes = sum.evicted_bytes.saturating_add(evicted);
             }
-            sum.uncertain |= period.uncertain && has_moved;
+            sum.uncertain |= interval.uncertain && has_moved;
         }
-        sum.used = Amount::known(used_bytes, may_be_more);
+        sum.used = Amount::new(used_bytes, may_be_more);
         Some(sum)
     }
 
@@ -181,69 +193,72 @@ impl Loaded {
     /// If there are several, it's unknown which of them caused a read.
     fn used_of_read(
         &self,
-        period: &Period,
-        tensor: &OfTensor,
-        read: Came,
+        interval: &Interval,
+        tensor: &TensorQuery,
+        read: TensorReads,
         rows: &mut Rows,
     ) -> Amount {
         // There is almost always just one pass, so don't copy its bits unless necessary.
-        let mut seen: Cow<[u64]> = Cow::Borrowed(&[]);
+        let mut experts: Cow<[u64]> = Cow::Borrowed(&[]);
         let mut may_be_more = false;
-        for (_, list, end) in self.passes_in(period) {
-            let ways = list.ways(tensor.no) & at(Home::File);
+        for (_, graph, end) in self.passes_in(interval) {
+            let access = graph.access(tensor.index) & location_bits(Location::File);
             let Some(end) = end else {
-                may_be_more |= ways != 0;
+                may_be_more |= access != 0;
                 continue;
             };
-            if ways & WHOLE != 0 {
+            if access & WHOLE != 0 {
                 return Amount::Exactly(read.all);
             }
-            if ways & ROWS != 0 {
-                may_be_more |= !tensor.is_whole() && rows_of(list, end, tensor.no) > 0;
+            if access & ROWS != 0 {
+                may_be_more |= !tensor.is_whole() && rows_of(graph, end, tensor.index) > 0;
             }
-            if ways & EXPERTS != 0 {
-                may_be_more |= end.reason(tensor.place.set).is_some();
-                let of_pass = self.places.of_set(tensor.place, &end.seen);
-                if seen.is_empty() {
-                    seen = Cow::Borrowed(of_pass);
+            if access & EXPERTS != 0 {
+                may_be_more |= end.reason(tensor.layout.set).is_some();
+                let pass_experts = self.layout.set_bits(tensor.layout, &end.experts);
+                if experts.is_empty() {
+                    experts = Cow::Borrowed(pass_experts);
                     continue;
                 }
-                for (all, seen) in seen.to_mut().iter_mut().zip(of_pass) {
-                    *all |= seen;
+                for (all, experts) in experts.to_mut().iter_mut().zip(pass_experts) {
+                    *all |= experts;
                 }
             }
         }
-        if !seen.is_empty() && seen_bytes(tensor, &seen) == tensor.bytes {
+        if !experts.is_empty() && expert_bytes(tensor, &experts) == tensor.bytes {
             return Amount::Exactly(read.all);
         }
         // It's unknown which experts the bytes in unlisted pages belong to.
-        may_be_more |= read.counted > 0 && all_ones(&seen) > 0;
-        let from = tensor.place.start;
+        may_be_more |= read.unlisted > 0 && total_ones(&experts) > 0;
+        let from = tensor.layout.start;
         let mut used = 0;
-        seen_parts(tensor, &seen, |start, end| {
-            used += read.listed.bytes(from + start, from + end);
+        for_each_expert_range(tensor, &experts, |start, end| {
+            used += read.lookup.bytes(from + start, from + end);
         });
-        for (pass, list, end) in self.passes_in(period) {
-            let by_row = list.ways(tensor.no) & at(Home::File) & ROWS != 0;
+        for (pass, graph, end) in self.passes_in(interval) {
+            let by_row = graph.access(tensor.index) & location_bits(Location::File) & ROWS != 0;
             let Some(end) = end.filter(|_| by_row && tensor.is_whole()) else {
                 continue;
             };
-            let left = rows
-                .entry((tensor.no, pass))
-                .or_insert_with(|| row_bytes(tensor, rows_of(list, end, tensor.no)));
-            let bytes = (*left).min(read.all - used);
-            *left -= bytes;
+            let remaining = rows
+                .entry((tensor.index, pass))
+                .or_insert_with(|| row_bytes(tensor, rows_of(graph, end, tensor.index)));
+            let bytes = (*remaining).min(read.all - used);
+            *remaining -= bytes;
             used += bytes;
         }
-        Amount::known(used, may_be_more && used < read.all)
+        Amount::new(used, may_be_more && used < read.all)
     }
 
     /// Returns the passes of an interval, each with its graph and the data from its end event. The
     /// latter is `None` if there was no such event.
-    fn passes_in(&self, period: &Period) -> impl Iterator<Item = (PassOf, &List, Option<&End>)> {
-        period.passes.iter().filter_map(|of| {
-            let pass = self.streams.get(of.stream)?.passes.get(of.no)?;
-            Some((*of, self.lists.get(pass.list)?, pass.end.as_ref()))
+    fn passes_in(
+        &self,
+        interval: &Interval,
+    ) -> impl Iterator<Item = (PassId, &Graph, Option<&PassResult>)> {
+        interval.passes.iter().filter_map(|id| {
+            let pass = self.schedulers.get(id.scheduler)?.passes.get(id.index)?;
+            Some((*id, self.graphs.get(pass.graph)?, pass.end.as_ref()))
         })
     }
 }

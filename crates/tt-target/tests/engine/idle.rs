@@ -8,114 +8,114 @@ use std::{
 };
 
 use tt_fixtures::Server;
-use tt_model::{Piece, TensorNo};
-use tt_session::{Home, Observation, Session};
-use tt_target::Stop;
+use tt_model::{Piece, TensorId};
+use tt_session::{Location, Observation, Session};
+use tt_target::StopSignal;
 
-use crate::{engine, follow, made, pages::assert_same_as_kernel};
+use crate::{engine, model, pages::assert_same_as_kernel, trace};
 
-/// Load options that lead to different tensor locations: file and repacked copies, only the file, and
-/// only copies.
-const WAYS: [&[&str]; 3] = [&[], &["--no-repack"], &["--load-mode", "none"]];
+/// Load options that lead to different tensor locations: file and repacked copies, only the file,
+/// and only copies.
+const LOAD_OPTIONS: [&[&str]; 3] = [&[], &["--no-repack"], &["--load-mode", "none"]];
 
 /// Traces an idle engine until `is_enough` returns true, or for `longest`.
-fn follow_idle(
+fn trace_until(
     server: &Server,
-    longest: Duration,
-    mut is_enough: impl FnMut(&Observation) -> bool,
+    timeout: Duration,
+    mut has_enough: impl FnMut(&Observation) -> bool,
 ) -> Vec<Observation> {
-    let stop = Stop::new().unwrap();
-    let mut told = Vec::new();
+    let stop = StopSignal::new().unwrap();
+    let mut observations = Vec::new();
     thread::scope(|scope| {
         scope.spawn(|| {
-            stop.wait(longest);
-            stop.now();
+            stop.wait(timeout);
+            stop.trigger();
         });
-        let followed = engine(server).follow(&stop, |observation| {
-            let enough = is_enough(&observation);
-            told.push(observation);
-            if enough {
+        let result = engine(server).trace(&stop, |observation| {
+            let is_done = has_enough(&observation);
+            observations.push(observation);
+            if is_done {
                 return ControlFlow::Break(());
             }
             ControlFlow::Continue(())
         });
-        stop.now();
-        followed.unwrap();
+        stop.trigger();
+        result.unwrap();
     });
-    told
+    observations
 }
 
-fn placed(told: &[Observation]) -> Vec<(TensorNo, Home)> {
-    let of = |o: &Observation| match o {
-        Observation::Placed(placed) => Some(placed.tensors.clone()),
+fn found_locations(observations: &[Observation]) -> Vec<(TensorId, Location)> {
+    let tensors = |observation: &Observation| match observation {
+        Observation::LocationsFound(found) => Some(found.tensors.clone()),
         _ => None,
     };
-    let mut placed: Vec<_> = told.iter().filter_map(of).flatten().collect();
-    placed.sort_unstable_by_key(|(tensor, _)| *tensor);
-    placed
+    let mut locations: Vec<_> = observations.iter().filter_map(tensors).flatten().collect();
+    locations.sort_unstable_by_key(|(tensor, _)| *tensor);
+    locations
 }
 
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_memory_search_finds_the_same_locations_as_the_compute_graph() {
-    for (no, options) in WAYS.iter().enumerate() {
-        let made = made(&format!("idle-{no}"));
-        let server = Server::start(&made.file, options, &[]).unwrap();
-        let began = Instant::now();
+    for (index, options) in LOAD_OPTIONS.iter().enumerate() {
+        let routed = model(&format!("idle-{index}"));
+        let server = Server::start(&routed.file, options, &[]).unwrap();
+        let start = Instant::now();
         let has_copies = !options.contains(&"--no-repack");
-        let (mut knows_places, mut knows_ram) = (false, false);
-        let told = follow_idle(&server, Duration::from_secs(10), |o| {
-            match o {
-                Observation::Placed(_) => knows_places = true,
-                Observation::InRam(ram) => knows_ram = !has_copies || !ram.copies.is_empty(),
+        let (mut has_locations, mut has_ram) = (false, false);
+        let observations = trace_until(&server, Duration::from_secs(10), |observation| {
+            match observation {
+                Observation::LocationsFound(_) => has_locations = true,
+                Observation::Ram(ram) => has_ram = !has_copies || !ram.copies.is_empty(),
                 _ => {}
             }
-            knows_places && knows_ram
+            has_locations && has_ram
         });
-        assert!(began.elapsed() < Duration::from_secs(2), "{options:?}");
+        assert!(start.elapsed() < Duration::from_secs(2), "{options:?}");
 
         let mut session = Session::new(1 << 20);
-        for observation in &told {
+        for observation in &observations {
             session.observe(observation.clone()).unwrap();
         }
-        let no = session.models()[0];
-        let tensors = session.model(no).unwrap().tensors();
-        let all: Vec<Piece> = tensors.map(|(no, _)| Piece::Tensor(no)).collect();
-        let facts = session.now(no).unwrap().facts(&all);
-        assert_eq!(facts.homes.only_placed_bytes, facts.size_bytes);
-        for copies in [facts.homes.converted, facts.homes.copied] {
+        let id = session.models()[0];
+        let tensors = session.model(id).unwrap().tensors();
+        let all: Vec<Piece> = tensors.map(|(id, _)| Piece::Tensor(id)).collect();
+        let stats = session.current(id).unwrap().stats(&all);
+        assert_eq!(stats.locations.scan_only_bytes, stats.size_bytes);
+        for copies in [stats.locations.repacked, stats.locations.copied] {
             assert_eq!((copies.not_in_ram_bytes, copies.unknown_bytes), (0, 0));
         }
-        assert_same_as_kernel(&session, &[File::open(&made.file).unwrap()]);
+        assert_same_as_kernel(&session, &[File::open(&routed.file).unwrap()]);
 
-        let seen = follow(&server, vec![engine(&server)], || {}).remove(0);
-        let mut named: Vec<(TensorNo, Home)> = Vec::new();
-        for observation in &seen.all {
-            if let Observation::List(list) = observation {
-                named.extend(list.reads.iter().map(|read| (read.tensor, read.home)));
+        let trace = trace(&server, vec![engine(&server)], || {}).remove(0);
+        let mut named: Vec<(TensorId, Location)> = Vec::new();
+        for observation in &trace.all {
+            if let Observation::Graph(graph) = observation {
+                named.extend(graph.reads.iter().map(|read| (read.tensor, read.location)));
             }
         }
         named.sort_unstable_by_key(|(tensor, _)| *tensor);
         named.dedup();
         assert_eq!(named.len(), all.len());
-        assert_eq!(placed(&told), named, "{options:?}");
+        assert_eq!(found_locations(&observations), named, "{options:?}");
     }
 }
 
-/// After the server unloads the model, stale tensor structs are still in its memory. They must not be
-/// reported.
+/// After the server unloads the model, stale tensor structs are still in its memory. They must not
+/// be reported.
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_memory_search_ignores_an_unloaded_model() {
-    for (no, options) in WAYS.iter().enumerate() {
-        let made = made(&format!("idle-asleep-{no}"));
+    for (index, options) in LOAD_OPTIONS.iter().enumerate() {
+        let routed = model(&format!("idle-asleep-{index}"));
         let options = [options, &["--sleep-idle-seconds", "1"][..]].concat();
-        let server = Server::start(&made.file, &options, &[]).unwrap();
+        let server = Server::start(&routed.file, &options, &[]).unwrap();
         for _ in 0..2 {
             assert!(server.complete(&[4, 5, 6], 5).unwrap());
-            server.falls_asleep().unwrap();
+            server.wait_until_asleep().unwrap();
         }
-        let told = follow_idle(&server, Duration::from_millis(1500), |_| false);
-        assert_eq!(placed(&told), [], "{options:?}");
+        let observations = trace_until(&server, Duration::from_millis(1500), |_| false);
+        assert_eq!(found_locations(&observations), [], "{options:?}");
     }
 }

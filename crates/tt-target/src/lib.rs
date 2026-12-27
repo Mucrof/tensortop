@@ -4,34 +4,34 @@
 //! This is the only crate that interprets the engine's memory. Results are emitted as
 //! [`Observation`](tt_session::Observation)s.
 
-mod about;
-mod ask;
-mod cache;
 mod calls;
 mod counters;
 mod doctor;
 mod engine;
+mod engine_search;
 mod error;
+mod expert_probe;
 mod files;
 mod find;
-mod follow;
 mod ggml;
+mod graph;
 mod image;
-mod list;
+mod info;
+mod load_state;
 mod memory;
-mod next;
-mod place;
-mod presence;
+mod page_cache;
+mod probe_location;
+mod query;
 mod ram;
-mod record;
-mod rows;
+mod raw_struct;
+mod reporter;
 mod search;
-mod story;
 mod system;
+mod trace;
 
-pub use doctor::{Running, Trials, engines, is_root, trials};
+pub use doctor::{RunningEngine, SourceTests, engines, is_root, test_sources};
 pub use engine::Engine;
+pub use engine_search::{EngineSearch, IdleReason};
 pub use error::Error;
-pub use find::{Found, find};
-pub use follow::Stop;
-pub use next::{Next, Rest};
+pub use find::{FoundProcess, find_engines};
+pub use trace::StopSignal;

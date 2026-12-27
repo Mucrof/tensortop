@@ -2,9 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::asked::{Asked, Page};
-use crate::InMemory;
-use crate::story::{Disk, Event, Home, How, List, Model, Placed, Ram, Run, Tensor};
+use super::query::{Page, TensorQuery};
+use crate::RamBytes;
+use crate::event::{
+    Access, DiskInterval, Event, FoundLocations, Graph, Location, Model, PageRun, RamSnapshot,
+    Tensor,
+};
 
 /// The parts of a model that are in RAM.
 pub(super) struct Memory {
@@ -14,13 +17,13 @@ pub(super) struct Memory {
     /// Tensors, and the byte ranges of their copies that are in RAM.
     copies: Vec<(usize, u64, u64)>,
     /// Tensors that were known to have a copy when the last snapshot was taken.
-    looked_for: BTreeSet<usize>,
+    expected_copies: BTreeSet<usize>,
     /// Tensors whose pages are only reported as a total, because the individual pages would reveal
     /// which rows of an embedding table were read. These are the embedding tables and everything
     /// that could be one: all tensors without experts that no graph contained when the last
     /// snapshot was taken. For a copy of such a tensor, the resident bytes are reported as if they
     /// were at its start.
-    counted: BTreeSet<usize>,
+    totals_only: BTreeSet<usize>,
 }
 
 impl Memory {
@@ -33,14 +36,14 @@ impl Memory {
                 }
                 Event::Disk(disk) if disk.model == model.number => {
                     if let Some(memory) = &mut memory {
-                        memory.change(disk);
+                        memory.apply(disk);
                     }
                 }
-                Event::ModelLoading { model: of, .. } | Event::ModelGone { model: of, .. }
-                    if *of == model.number =>
+                Event::ModelLoading { model: id, .. } | Event::ModelUnloaded { model: id, .. }
+                    if *id == model.number =>
                 {
                     if let Some(memory) = &mut memory {
-                        memory.forget_copies();
+                        memory.drop_copies();
                     }
                 }
                 _ => {}
@@ -50,14 +53,14 @@ impl Memory {
     }
 
     /// The copies are gone. Whether new ones are in RAM is unknown until the next snapshot.
-    fn forget_copies(&mut self) {
+    fn drop_copies(&mut self) {
         self.copies.clear();
-        self.looked_for.clear();
+        self.expected_copies.clear();
     }
 
-    fn from_snapshot(ram: &Ram, before: &[Event], model: &Model) -> Memory {
-        let reads = lists(before, ram.model).flat_map(|list| &list.reads);
-        let by_row = reads.clone().filter(|read| read.how == How::Rows);
+    fn from_snapshot(ram: &RamSnapshot, before: &[Event], model: &Model) -> Memory {
+        let reads = graphs(before, ram.model).flat_map(|graph| &graph.reads);
+        let by_row = reads.clone().filter(|read| read.access == Access::Rows);
         let mut tables: BTreeSet<usize> = by_row.map(|read| read.tensor).collect();
         let is_token_table = |tensor: &Tensor| tensor.name == "token_embd.weight";
         tables.extend(model.tensors.iter().position(is_token_table));
@@ -66,54 +69,56 @@ impl Memory {
         let tensors = model.tensors.iter().enumerate();
         known.extend(
             tensors
-                .filter(|(_, of)| of.experts.is_some())
-                .map(|(no, _)| no),
+                .filter(|(_, tensor)| tensor.experts.is_some())
+                .map(|(index, _)| index),
         );
         let is_counted = |tensor: &usize| tables.contains(tensor) || !known.contains(tensor);
         Memory {
-            counted: (0..model.tensors.len()).filter(is_counted).collect(),
-            pages: ram.pages.iter().flat_map(pages_in).collect(),
+            totals_only: (0..model.tensors.len()).filter(is_counted).collect(),
+            pages: ram.pages.iter().flat_map(pages_of).collect(),
             unlisted: ram.tables.iter().copied().collect(),
             copies: ram.copies.clone(),
-            looked_for: {
-                let (lists, placed) = since_last_load(before, ram.model);
-                let read = lists.iter().flat_map(|list| &list.reads);
-                let read = read.map(|read| (read.tensor, read.home));
-                let seen = placed.iter().flat_map(|placed| &placed.tensors);
-                read.chain(seen.copied())
-                    .filter(|(_, home)| matches!(home, Home::Converted | Home::Copied))
+            expected_copies: {
+                let (graphs, searches) = graphs_and_searches(before, ram.model);
+                let read = graphs.iter().flat_map(|graph| &graph.reads);
+                let read = read.map(|read| (read.tensor, read.location));
+                let found = searches.iter().flat_map(|searches| &searches.tensors);
+                read.chain(found.copied())
+                    .filter(|(_, location)| {
+                        matches!(location, Location::Repacked | Location::Copied)
+                    })
                     .map(|(tensor, _)| tensor)
                     .collect()
             },
         }
     }
 
-    fn change(&mut self, disk: &Disk) {
-        self.pages.extend(disk.read.iter().flat_map(pages_in));
-        for page in disk.gone.iter().flat_map(pages_in) {
+    fn apply(&mut self, disk: &DiskInterval) {
+        self.pages.extend(disk.read.iter().flat_map(pages_of));
+        for page in disk.evicted.iter().flat_map(pages_of) {
             self.pages.remove(&page);
         }
-        for (tensor, read_bytes, gone_bytes) in &disk.tables {
+        for (tensor, read_bytes, evicted_bytes) in &disk.tables {
             let bytes = self.unlisted.entry(*tensor).or_default();
-            *bytes = *bytes + read_bytes - gone_bytes;
+            *bytes = *bytes + read_bytes - evicted_bytes;
         }
     }
 
     /// Whether the pages that are entirely inside this tensor are only reported as a total.
-    pub(super) fn counts(&self, tensor: usize) -> bool {
-        self.counted.contains(&tensor)
+    pub(super) fn is_total_only(&self, tensor: usize) -> bool {
+        self.totals_only.contains(&tensor)
     }
 
-    pub(super) fn in_file(&self, asked: &Asked) -> InMemory {
-        let start = asked.tensor.offset_bytes;
-        let end = start + asked.tensor.size_bytes;
-        let is_counted = self.counts(asked.number);
+    pub(super) fn file_bytes(&self, query: &TensorQuery) -> RamBytes {
+        let start = query.tensor.offset_bytes;
+        let end = start + query.tensor.size_bytes;
+        let is_counted = self.is_total_only(query.index);
         let is_hidden = |page: u64| {
             is_counted && start <= page * super::PAGE && (page + 1) * super::PAGE <= end
         };
-        let mut found = InMemory::default();
+        let mut found = RamBytes::default();
         let mut hidden_bytes = 0;
-        for (page, bytes) in asked.pieces.iter().flat_map(|piece| asked.pages(piece)) {
+        for (page, bytes) in query.pieces.iter().flat_map(|piece| query.pages(piece)) {
             if is_hidden(page.1) {
                 hidden_bytes += bytes;
             } else if self.pages.contains(&page) {
@@ -127,7 +132,7 @@ impl Memory {
         let pages =
             (start / super::PAGE..end.div_ceil(super::PAGE)).filter(|page| is_hidden(*page));
         let all_bytes: u64 = pages.map(|_| super::PAGE).sum();
-        let in_ram_bytes = self.unlisted.get(&asked.number).copied().unwrap_or(0);
+        let in_ram_bytes = self.unlisted.get(&query.index).copied().unwrap_or(0);
         if hidden_bytes == all_bytes {
             found.in_ram_bytes += in_ram_bytes;
             found.not_in_ram_bytes += all_bytes - in_ram_bytes;
@@ -141,17 +146,17 @@ impl Memory {
         found
     }
 
-    pub(super) fn in_copy(&self, asked: &Asked) -> InMemory {
+    pub(super) fn copy_bytes(&self, query: &TensorQuery) -> RamBytes {
         let ranges = || {
             self.copies
                 .iter()
-                .filter(|(tensor, _, _)| *tensor == asked.number)
+                .filter(|(tensor, _, _)| *tensor == query.index)
         };
-        if ranges().next().is_none() && !self.looked_for.contains(&asked.number) {
-            return unknown(asked);
+        if ranges().next().is_none() && !self.expected_copies.contains(&query.index) {
+            return unknown(query);
         }
         let mut in_ram_bytes = 0;
-        for piece in &asked.pieces {
+        for piece in &query.pieces {
             for (_, start, end) in ranges() {
                 let first = piece.bytes.start.max(*start);
                 let last = piece.bytes.end.min(*end);
@@ -159,39 +164,39 @@ impl Memory {
             }
         }
         let told_bytes: u64 = ranges().map(|(_, start, end)| end - start).sum();
-        let is_mixed = 0 < told_bytes && told_bytes < asked.tensor.size_bytes;
-        if self.counts(asked.number) && is_mixed && !asked.is_whole() {
-            return unknown(asked);
+        let is_mixed = 0 < told_bytes && told_bytes < query.tensor.size_bytes;
+        if self.is_total_only(query.index) && is_mixed && !query.is_whole() {
+            return unknown(query);
         }
-        InMemory {
+        RamBytes {
             in_ram_bytes,
-            not_in_ram_bytes: asked.bytes() - in_ram_bytes,
+            not_in_ram_bytes: query.bytes() - in_ram_bytes,
             unknown_bytes: 0,
         }
     }
 }
 
-pub(super) fn unknown(asked: &Asked) -> InMemory {
-    InMemory {
-        unknown_bytes: asked.bytes(),
-        ..InMemory::default()
+pub(super) fn unknown(query: &TensorQuery) -> RamBytes {
+    RamBytes {
+        unknown_bytes: query.bytes(),
+        ..RamBytes::default()
     }
 }
 
-pub(super) fn all_in_ram(asked: &Asked) -> InMemory {
-    InMemory {
-        in_ram_bytes: asked.bytes(),
-        ..InMemory::default()
+pub(super) fn all_in_ram(query: &TensorQuery) -> RamBytes {
+    RamBytes {
+        in_ram_bytes: query.bytes(),
+        ..RamBytes::default()
     }
 }
 
 /// How the location of a tensor was determined.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum From {
+pub(super) enum LocationSource {
     /// From the compute graphs.
-    Lists,
+    Graphs,
     /// By a scan of the engine's memory.
-    Memory,
+    Search,
     Unknown,
 }
 
@@ -200,92 +205,96 @@ pub(super) enum From {
 /// graph: a pass that requests no logits doesn't read the output matrix, for example. If no graph
 /// contains the tensor, the latest memory scan that found it counts. Without either, the tensor is
 /// assumed to be read from the file.
-pub(super) fn homes_of(lines: &[Event], model: u32, tensor: usize) -> (From, Vec<Home>) {
-    let (since, placed) = since_last_load(lines, model);
-    let mut homes = Vec::new();
-    for how in [How::Whole, How::Rows, How::Experts] {
-        let named = |list: &List| -> Vec<Home> {
-            let reads = list.reads.iter();
+pub(super) fn locations_of(
+    lines: &[Event],
+    model: u32,
+    tensor: usize,
+) -> (LocationSource, Vec<Location>) {
+    let (graphs, searches) = graphs_and_searches(lines, model);
+    let mut locations = Vec::new();
+    for access in [Access::Whole, Access::Rows, Access::Experts] {
+        let named = |graph: &Graph| -> Vec<Location> {
+            let reads = graph.reads.iter();
             reads
-                .filter(|read| (read.tensor, read.how) == (tensor, how))
-                .map(|read| read.home)
+                .filter(|read| (read.tensor, read.access) == (tensor, access))
+                .map(|read| read.location)
                 .collect()
         };
-        let mut latest = since.iter().rev().map(|list| named(list));
-        let latest = latest.find(|homes| !homes.is_empty());
-        for home in latest.unwrap_or_default() {
-            if !homes.contains(&home) {
-                homes.push(home);
+        let mut latest = graphs.iter().rev().map(|graph| named(graph));
+        let latest = latest.find(|locations| !locations.is_empty());
+        for location in latest.unwrap_or_default() {
+            if !locations.contains(&location) {
+                locations.push(location);
             }
         }
     }
-    if !homes.is_empty() {
-        return (From::Lists, homes);
+    if !locations.is_empty() {
+        return (LocationSource::Graphs, locations);
     }
-    let seen = placed.iter().rev().map(|placed| -> Vec<Home> {
-        let of_it = placed.tensors.iter().filter(|(no, _)| *no == tensor);
-        of_it.map(|(_, home)| *home).collect()
+    let found = searches.iter().rev().map(|found| -> Vec<Location> {
+        let copies = found.tensors.iter().filter(|(index, _)| *index == tensor);
+        copies.map(|(_, location)| *location).collect()
     });
-    match seen.into_iter().find(|homes| !homes.is_empty()) {
-        Some(homes) => (From::Memory, homes),
-        None => (From::Unknown, vec![Home::File]),
+    match found.into_iter().find(|locations| !locations.is_empty()) {
+        Some(locations) => (LocationSource::Search, locations),
+        None => (LocationSource::Unknown, vec![Location::File]),
     }
 }
 
 /// Returns the graphs of a model that were reported or used since it was last loaded, and the
 /// memory scans since then, both in chronological order. Anything older is outdated, because the
 /// locations can change when a model is loaded again.
-fn since_last_load(lines: &[Event], model: u32) -> (Vec<&List>, Vec<&Placed>) {
-    let mut told = BTreeMap::new();
-    let mut since: Vec<&List> = Vec::new();
-    let mut placed = Vec::new();
+fn graphs_and_searches(lines: &[Event], model: u32) -> (Vec<&Graph>, Vec<&FoundLocations>) {
+    let mut graphs_by_number = BTreeMap::new();
+    let mut graphs: Vec<&Graph> = Vec::new();
+    let mut searches = Vec::new();
     for event in lines {
-        let list = match event {
-            Event::List(list) if list.model == model => {
-                told.insert(list.number, list);
-                Some(list)
+        let graph = match event {
+            Event::Graph(graph) if graph.model == model => {
+                graphs_by_number.insert(graph.number, graph);
+                Some(graph)
             }
-            Event::Begin(begin) => told.get(&begin.list).copied(),
-            Event::ModelLoading { model: of, .. } | Event::ModelGone { model: of, .. }
-                if *of == model =>
+            Event::Begin(begin) => graphs_by_number.get(&begin.graph).copied(),
+            Event::ModelLoading { model: id, .. } | Event::ModelUnloaded { model: id, .. }
+                if *id == model =>
             {
-                since.clear();
-                placed.clear();
+                graphs.clear();
+                searches.clear();
                 None
             }
-            Event::Placed(of) if of.model == model => {
-                placed.push(of);
+            Event::LocationsFound(found) if found.model == model => {
+                searches.push(found);
                 None
             }
             _ => None,
         };
-        let is_new = |list: &&List| since.last().is_none_or(|last| last.number != list.number);
-        since.extend(list.filter(is_new));
+        let is_new = |graph: &&Graph| graphs.last().is_none_or(|last| last.number != graph.number);
+        graphs.extend(graph.filter(is_new));
     }
-    (since, placed)
+    (graphs, searches)
 }
 
-fn lists(lines: &[Event], model: u32) -> impl Iterator<Item = &List> + Clone {
+fn graphs(lines: &[Event], model: u32) -> impl Iterator<Item = &Graph> + Clone {
     lines.iter().filter_map(move |event| match event {
-        Event::List(list) if list.model == model => Some(list),
+        Event::Graph(graph) if graph.model == model => Some(graph),
         _ => None,
     })
 }
 
-pub(super) fn pages_in(run: &Run) -> impl Iterator<Item = Page> + use<> {
+pub(super) fn pages_of(run: &PageRun) -> impl Iterator<Item = Page> + use<> {
     let file = run.file;
     (run.first..run.first + run.pages).map(move |page| (file, page))
 }
 
 /// The folio order that was last reported for each page.
-pub(super) struct Units(BTreeMap<Page, u32>);
+pub(super) struct FolioOrders(BTreeMap<Page, u32>);
 
-impl Units {
-    pub(super) fn after(lines: &[Event], model: u32) -> Units {
-        let mut units = BTreeMap::new();
-        let mut see = |runs: &[Run]| {
+impl FolioOrders {
+    pub(super) fn after(lines: &[Event], model: u32) -> FolioOrders {
+        let mut folios = BTreeMap::new();
+        let mut see = |runs: &[PageRun]| {
             for run in runs {
-                units.extend(pages_in(run).map(|page| (page, run.unit)));
+                folios.extend(pages_of(run).map(|page| (page, run.folio_order)));
             }
         };
         for event in lines {
@@ -293,12 +302,12 @@ impl Units {
                 Event::Ram(ram) if ram.model == model => see(&ram.pages),
                 Event::Disk(disk) if disk.model == model => {
                     see(&disk.read);
-                    see(&disk.gone);
+                    see(&disk.evicted);
                 }
                 _ => {}
             }
         }
-        Units(units)
+        FolioOrders(folios)
     }
 
     pub(super) fn any_known(&self) -> bool {
@@ -306,9 +315,9 @@ impl Units {
     }
 
     /// Returns the folio that contains this page, as its first page and its number of pages.
-    pub(super) fn around(&self, page: Page) -> (Page, u64) {
-        let unit = self.0.get(&page).copied().unwrap_or(0);
-        let pages = 1 << unit;
+    pub(super) fn folio_of(&self, page: Page) -> (Page, u64) {
+        let order = self.0.get(&page).copied().unwrap_or(0);
+        let pages = 1 << order;
         ((page.0, page.1 / pages * pages), pages)
     }
 }

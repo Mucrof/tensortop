@@ -2,57 +2,57 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::words::plain;
+use crate::format::escape;
 
 /// Shows messages on a screen, from any thread and while the screen is running. They are listed
 /// below the map before all other messages, and stay until the screen ends.
 #[derive(Clone, Default, Debug)]
-pub struct Notes(Arc<Mutex<Noted>>);
+pub struct Notes(Arc<Mutex<NotesState>>);
 
 #[derive(Clone, Default, Debug)]
-pub(crate) struct Noted {
+pub(crate) struct NotesState {
     /// Latest first.
-    pub sentences: Vec<String>,
+    pub messages: Vec<String>,
     /// No more observations will arrive.
-    pub over: bool,
+    pub is_finished: bool,
     /// Another engine may follow after this one has exited.
     pub awaits_next: bool,
 }
 
 impl Notes {
     /// Adds a message, which is shown from the next picture on.
-    pub fn say(&self, sentence: &str) {
-        self.lock().add(sentence);
+    pub fn add(&self, message: &str) {
+        self.lock().add_message(message);
     }
 
     /// Adds a message and marks the end of all observations. From then on, the screen no longer
     /// shows whether the engine is working or idle, because that's unknown.
-    pub fn say_last(&self, sentence: &str) {
-        let mut noted = self.lock();
-        noted.add(sentence);
-        noted.over = true;
+    pub fn add_last(&self, message: &str) {
+        let mut notes = self.lock();
+        notes.add_message(message);
+        notes.is_finished = true;
     }
 
     /// Sets whether another engine may follow after the current one has exited.
-    pub fn await_next(&self, awaits: bool) {
-        self.lock().awaits_next = awaits;
+    pub fn set_awaits_next(&self, awaits_next: bool) {
+        self.lock().awaits_next = awaits_next;
     }
 
-    pub(crate) fn noted(&self) -> Noted {
+    pub(crate) fn state(&self) -> NotesState {
         self.lock().clone()
     }
 
     /// Ignores poisoning, because a panic can't leave the data inconsistent.
-    fn lock(&self) -> MutexGuard<'_, Noted> {
+    fn lock(&self) -> MutexGuard<'_, NotesState> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-impl Noted {
+impl NotesState {
     /// Adds a message at the top, or moves it there. It can contain a file name, so it's escaped.
-    fn add(&mut self, sentence: &str) {
-        let sentence = plain(sentence);
-        self.sentences.retain(|other| *other != sentence);
-        self.sentences.insert(0, sentence);
+    fn add_message(&mut self, message: &str) {
+        let message = escape(message);
+        self.messages.retain(|other| *other != message);
+        self.messages.insert(0, message);
     }
 }

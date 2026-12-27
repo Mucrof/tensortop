@@ -7,24 +7,30 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use super::{Head, Story, Teller, known, pages_in_units, quiet, reads, stack, tensor};
+use super::{
+    Header, RecordingBuilder, Scenario, expert_tensor, idle_interval, known_experts,
+    pages_in_folios, reads, tensor,
+};
+use crate::event::{
+    Access, DiskInterval, ExpertSelection, Graph, Location, Model, PageRun, RamSnapshot, Tensor,
+    UsedExperts,
+};
 use crate::numbers::Numbers;
-use crate::story::{Chosen, Disk, Home, How, List, Model, Ram, Run, Set, Tensor};
-use crate::{MadeState, Part, Why};
+use crate::{ExpectedSourceState, Part, UnknownReason};
 
 const PAGE: u64 = 4096;
 /// Folio order: the page cache reads and evicts four pages at a time.
-const UNIT: u32 = 2;
-const UNIT_PAGES: u64 = 4;
+const FOLIO_ORDER: u32 = 2;
+const FOLIO_PAGES: u64 = 4;
 /// Number of folios that fit into RAM. The file has 69, and the passes read 29 of them.
-const ROOM: usize = 22;
+const MAX_CACHED_FOLIOS: usize = 22;
 
 const LAYERS: usize = 4;
 const EXPERTS: u32 = 8;
 const USED: usize = 2;
 
 /// The tensors of a layer, in the order of the file.
-const KINDS: [&str; 10] = [
+const TENSORS: [&str; 10] = [
     "attn_norm",
     "attn_q",
     "attn_k",
@@ -37,23 +43,23 @@ const KINDS: [&str; 10] = [
     "ffn_up_exps",
 ];
 const TABLE: usize = 0;
-const LAST_NORM: usize = 1 + LAYERS * KINDS.len();
+const LAST_NORM: usize = 1 + LAYERS * TENSORS.len();
 
 /// Index of a tensor in the model.
 fn tensor_index(layer: usize, kind: usize) -> usize {
-    1 + layer * KINDS.len() + kind
+    1 + layer * TENSORS.len() + kind
 }
 
 fn main_model() -> Model {
     let mut tensors = vec![tensor("token_embd.weight", &[64, 256], 0)];
     for layer in 0..LAYERS {
-        tensors.extend(KINDS.map(|kind| {
+        tensors.extend(TENSORS.map(|kind| {
             let name = format!("blk.{layer}.{kind}.weight");
             match kind {
                 "attn_norm" | "ffn_norm" => tensor(&name, &[64], 0),
                 "ffn_gate_inp" => tensor(&name, &[64, u64::from(EXPERTS)], 0),
-                "ffn_down_exps" => stack(&name, [32, 64], EXPERTS, 0),
-                "ffn_gate_exps" | "ffn_up_exps" => stack(&name, [64, 32], EXPERTS, 0),
+                "ffn_down_exps" => expert_tensor(&name, [32, 64], EXPERTS, 0),
+                "ffn_gate_exps" | "ffn_up_exps" => expert_tensor(&name, [64, 32], EXPERTS, 0),
                 _ => tensor(&name, &[64, 64], 0),
             }
         }));
@@ -66,7 +72,7 @@ fn main_model() -> Model {
     }
     Model {
         number: 1,
-        at: 0,
+        found_ns: 0,
         name: "Example",
         architecture: "llama",
         experts_used: vec![2],
@@ -75,8 +81,8 @@ fn main_model() -> Model {
         files: vec![("example.gguf", end)],
         tensors,
         scheduler: 1,
-        later: Vec::new(),
-        helps: false,
+        scheduler_changes: Vec::new(),
+        is_draft: false,
     }
 }
 
@@ -93,105 +99,105 @@ fn draft_model() -> Model {
             tensor("output.weight", &[4, 256], 3 * PAGE),
         ],
         scheduler: 2,
-        later: Vec::new(),
-        helps: true,
+        scheduler_changes: Vec::new(),
+        is_draft: true,
         ..main_model()
     }
 }
 
 /// Location of a tensor. The first layer is repacked as far as llama.cpp supports it, the second
 /// one is read from the file, the third one is copied, and the last one is on the GPU.
-fn home(layer: usize, kind: usize) -> Home {
-    match (layer, KINDS[kind]) {
-        (0, "attn_norm" | "ffn_norm" | "ffn_gate_inp" | "ffn_down_exps") | (1, _) => Home::File,
-        (0, _) => Home::Converted,
-        (2, "attn_k") => Home::Unknown,
-        (2, _) => Home::Copied,
-        _ => Home::Gpu,
+fn location(layer: usize, kind: usize) -> Location {
+    match (layer, TENSORS[kind]) {
+        (0, "attn_norm" | "ffn_norm" | "ffn_gate_inp" | "ffn_down_exps") | (1, _) => Location::File,
+        (0, _) => Location::Repacked,
+        (2, "attn_k") => Location::Unknown,
+        (2, _) => Location::Copied,
+        _ => Location::Gpu,
     }
 }
 
 /// A graph of the main model. The embedding table is also the output matrix. If no logits are
 /// requested, only rows of it are read, and the last layer has nothing to compute after its
 /// attention.
-fn list(number: u32, has_output: bool) -> List {
-    let mut ways = vec![(TABLE, How::Rows, Home::File)];
+fn graph(number: u32, has_output: bool) -> Graph {
+    let mut accesses = vec![(TABLE, Access::Rows, Location::File)];
     for layer in 0..LAYERS {
-        for (kind, name) in KINDS.iter().enumerate() {
-            let how = match name.ends_with("exps") {
-                true => How::Experts,
-                false => How::Whole,
+        for (kind, name) in TENSORS.iter().enumerate() {
+            let access = match name.ends_with("exps") {
+                true => Access::Experts,
+                false => Access::Whole,
             };
             let is_idle = !has_output && layer == LAYERS - 1 && name.starts_with("ffn");
-            if how == How::Experts || !is_idle {
-                ways.push((tensor_index(layer, kind), how, home(layer, kind)));
+            if access == Access::Experts || !is_idle {
+                accesses.push((tensor_index(layer, kind), access, location(layer, kind)));
             }
         }
     }
     if has_output {
-        ways.push((LAST_NORM, How::Whole, Home::File));
-        ways.push((TABLE, How::Whole, Home::Converted));
+        accesses.push((LAST_NORM, Access::Whole, Location::File));
+        accesses.push((TABLE, Access::Whole, Location::Repacked));
     }
-    let set = |layer| Set {
-        tensors: (0..KINDS.len())
-            .filter(|kind| KINDS[*kind].ends_with("exps"))
+    let set = |layer| ExpertSelection {
+        tensors: (0..TENSORS.len())
+            .filter(|kind| TENSORS[*kind].ends_with("exps"))
             .map(|kind| tensor_index(layer, kind))
             .collect(),
         used_per_token: 2,
     };
-    List {
+    Graph {
         number,
         model: 1,
         scheduler: 1,
-        reads: reads(&ways),
-        sets: (0..LAYERS).map(set).collect(),
+        reads: reads(&accesses),
+        selections: (0..LAYERS).map(set).collect(),
         cache_bytes: Some(262144),
     }
 }
 
 /// Simulates the engine and the page cache, and writes down what tensortop would see.
-struct Show {
-    tell: Teller,
+struct Simulation {
+    recording: RecordingBuilder,
     numbers: Numbers,
     model: Model,
     /// Folios in RAM, least recently used first.
     in_ram: Vec<u64>,
     /// Intervals that haven't been written yet.
-    waiting: Vec<Disk>,
+    pending_intervals: Vec<DiskInterval>,
     cpu_ns: u64,
     read_bytes: u64,
     swap_bytes: u64,
 }
 
-impl Show {
+impl Simulation {
     /// Advances the clock by this many milliseconds while `threads` threads compute. The process
     /// counters are sampled once a second.
-    fn time(&mut self, ms: u64, threads: u64) {
+    fn advance(&mut self, ms: u64, threads: u64) {
         for _ in 0..ms {
-            self.tell.at += 1_000_000;
+            self.recording.at += 1_000_000;
             self.cpu_ns += threads * 1_000_000;
-            if self.tell.at.is_multiple_of(1_000_000_000) {
-                self.tell
-                    .alive(self.cpu_ns, self.read_bytes, self.swap_bytes);
+            if self.recording.at.is_multiple_of(1_000_000_000) {
+                self.recording
+                    .counters(self.cpu_ns, self.read_bytes, self.swap_bytes);
             }
         }
     }
 
-    fn write_periods(&mut self) {
-        for disk in self.waiting.drain(..) {
-            self.tell.disk(disk);
+    fn write_intervals(&mut self) {
+        for disk in self.pending_intervals.drain(..) {
+            self.recording.disk(disk);
         }
     }
 
-    /// Takes a RAM snapshot. If `lists` is empty, the pages inside a tensor without experts are
+    /// Takes a RAM snapshot. If `graphs` is empty, the pages inside a tensor without experts are
     /// only reported as a total. `swapped` contains the copies that are partly swapped out, and how
     /// many bytes at their start are still in RAM.
-    fn snapshot(&mut self, lists: &[List], swapped: &[(usize, u64)]) {
-        let units = self.in_ram.iter().copied().collect();
-        let (pages, counted) = self.runs_and_totals(&units, lists.is_empty());
-        let all_reads = lists.iter().flat_map(|list| &list.reads);
+    fn snapshot(&mut self, graphs: &[Graph], swapped: &[(usize, u64)]) {
+        let folios = self.in_ram.iter().copied().collect();
+        let (pages, counted) = self.runs_and_totals(&folios, graphs.is_empty());
+        let all_reads = graphs.iter().flat_map(|graph| &graph.reads);
         let copies: BTreeSet<usize> = all_reads
-            .filter(|read| matches!(read.home, Home::Converted | Home::Copied))
+            .filter(|read| matches!(read.location, Location::Repacked | Location::Copied))
             .map(|read| read.tensor)
             .collect();
         let end = |tensor: usize| {
@@ -200,7 +206,7 @@ impl Show {
         };
         let copies = copies.into_iter().map(|tensor| (tensor, 0, end(tensor)));
         let copies = copies.filter(|(_, start, end)| start < end).collect();
-        self.tell.ram(Ram {
+        self.recording.ram(RamSnapshot {
             model: 1,
             at: 0,
             pages,
@@ -213,9 +219,9 @@ impl Show {
     /// are only reported as a total.
     fn runs_and_totals(
         &self,
-        units: &BTreeSet<u64>,
+        folios: &BTreeSet<u64>,
         without_list: bool,
-    ) -> (Vec<Run>, BTreeMap<usize, u64>) {
+    ) -> (Vec<PageRun>, BTreeMap<usize, u64>) {
         let hidden = |page: u64| {
             let mut tensors = self.model.tensors.iter().enumerate();
             let whole = |tensor: &Tensor| {
@@ -224,64 +230,71 @@ impl Show {
             };
             let found = tensors.find(|(_, tensor)| whole(tensor));
             // A tensor with experts can't be an embedding table.
-            let may_be_table = |of: &Tensor| without_list && of.experts.is_none();
-            found.filter(|(tensor, of)| *tensor == TABLE || may_be_table(of))
+            let may_be_table = |tensor: &Tensor| without_list && tensor.experts.is_none();
+            found.filter(|(tensor, info)| *tensor == TABLE || may_be_table(info))
         };
-        let mut runs: Vec<Run> = Vec::new();
+        let mut runs: Vec<PageRun> = Vec::new();
         let mut counted = BTreeMap::new();
-        for page in units
+        for page in folios
             .iter()
-            .flat_map(|unit| unit * UNIT_PAGES..(unit + 1) * UNIT_PAGES)
+            .flat_map(|folio| folio * FOLIO_PAGES..(folio + 1) * FOLIO_PAGES)
         {
             if let Some((tensor, _)) = hidden(page) {
                 *counted.entry(tensor).or_default() += PAGE;
             } else if let Some(run) = runs.last_mut().filter(|run| run.first + run.pages == page) {
                 run.pages += 1;
             } else {
-                runs.push(pages_in_units(page, 1, UNIT));
+                runs.push(pages_in_folios(page, 1, FOLIO_ORDER));
             }
         }
         (runs, counted)
     }
 
     /// The line for an interval of the main model in which these folios were read and evicted.
-    fn period(&self, calls: &[u64], read: &BTreeSet<u64>, gone: &BTreeSet<u64>) -> Disk {
-        let (read, came) = self.runs_and_totals(read, false);
-        let (gone, left) = self.runs_and_totals(gone, false);
+    fn interval(
+        &self,
+        calls: &[u64],
+        read: &BTreeSet<u64>,
+        evicted: &BTreeSet<u64>,
+    ) -> DiskInterval {
+        let (read, read_totals) = self.runs_and_totals(read, false);
+        let (evicted, left) = self.runs_and_totals(evicted, false);
         let of_table = |counted: &BTreeMap<usize, u64>| counted.get(&TABLE).copied().unwrap_or(0);
-        let mut tables = vec![(TABLE, of_table(&came), of_table(&left))];
-        tables.retain(|(_, came, left)| came + left > 0);
-        Disk {
+        let mut tables = vec![(TABLE, of_table(&read_totals), of_table(&left))];
+        tables.retain(|(_, read_totals, left)| read_totals + left > 0);
+        DiskInterval {
             read,
-            gone,
+            evicted,
             tables,
-            ..quiet(1, calls)
+            ..idle_interval(1, calls)
         }
     }
 
     /// Evicts the least recently used folios until only `room` of them are left.
     fn evict_until(&mut self, room: usize) -> BTreeSet<u64> {
-        let too_many = self.in_ram.len().saturating_sub(room);
-        self.in_ram.drain(..too_many).collect()
+        let limit_reached = self.in_ram.len().saturating_sub(room);
+        self.in_ram.drain(..limit_reached).collect()
     }
 
     /// Another program reads these folios while the last pass is running, so it's unknown which of
     /// the two caused the reads.
-    fn read_by_other_program(&mut self, units: Range<u64>) {
-        let new: BTreeSet<u64> = units.filter(|unit| !self.in_ram.contains(unit)).collect();
+    fn read_by_other_program(&mut self, folios: Range<u64>) {
+        let new: BTreeSet<u64> = folios
+            .filter(|folio| !self.in_ram.contains(folio))
+            .collect();
         self.in_ram.extend(&new);
         let (read, _) = self.runs_and_totals(&new, false);
-        if let Some(period) = self.waiting.first_mut() {
-            period.read.extend(read);
-            period.read.sort_by_key(|run| run.first);
-            period.uncertain = true;
+        if let Some(interval) = self.pending_intervals.first_mut() {
+            interval.read.extend(read);
+            interval.read.sort_by_key(|run| run.first);
+            interval.uncertain = true;
         }
     }
 
     /// Chooses the experts that a pass uses in every layer. Some experts are used more often than
     /// others, and these are different ones in every layer.
     fn choose(&mut self, tokens: u32) -> Vec<BTreeSet<u32>> {
-        let mut chosen = Vec::new();
+        let mut experts = Vec::new();
         for layer in (0..EXPERTS).take(LAYERS) {
             let mut of_layer = BTreeSet::new();
             for _ in 0..tokens {
@@ -293,219 +306,234 @@ impl Show {
                 }
                 of_layer.extend(of_token);
             }
-            chosen.push(of_layer);
+            experts.push(of_layer);
         }
-        chosen
+        experts
     }
 
     /// Folios of the file that a pass needs.
-    fn needed(&mut self, list: &List, tokens: u32, chosen: &[BTreeSet<u32>]) -> BTreeSet<u64> {
+    fn needed_folios(
+        &mut self,
+        graph: &Graph,
+        tokens: u32,
+        experts: &[BTreeSet<u32>],
+    ) -> BTreeSet<u64> {
         let mut needed = BTreeSet::new();
-        for read in list.reads.iter().filter(|read| read.home == Home::File) {
+        for read in graph
+            .reads
+            .iter()
+            .filter(|read| read.location == Location::File)
+        {
             let tensor = &self.model.tensors[read.tensor];
-            let pieces: Vec<(u64, u64)> = match read.how {
-                How::Whole => vec![(0, tensor.size_bytes)],
-                How::Rows => (0..tokens)
+            let pieces: Vec<(u64, u64)> = match read.access {
+                Access::Whole => vec![(0, tensor.size_bytes)],
+                Access::Rows => (0..tokens)
                     .map(|_| (u64::from(self.numbers.bytes()[0]), tensor.row_bytes()))
                     .collect(),
-                How::Experts => chosen[(read.tensor - 1) / KINDS.len()]
+                Access::Experts => experts[(read.tensor - 1) / TENSORS.len()]
                     .iter()
                     .map(|expert| (u64::from(*expert), tensor.slice_bytes()))
                     .collect(),
             };
             for (number, size_bytes) in pieces {
                 let start = tensor.offset_bytes + number * size_bytes;
-                let first = start / PAGE / UNIT_PAGES;
-                needed.extend(first..=(start + size_bytes - 1) / PAGE / UNIT_PAGES);
+                let first = start / PAGE / FOLIO_PAGES;
+                needed.extend(first..=(start + size_bytes - 1) / PAGE / FOLIO_PAGES);
             }
         }
         needed
     }
 
-    /// Adds a pass of the main model. With `together`, it begins before the interval of the
+    /// Adds a pass of the main model. With `sum`, it begins before the interval of the
     /// previous pass has been reported, so both share one. A pass that takes longer than a second
     /// has two intervals.
     fn pass(
         &mut self,
-        list: &List,
+        graph: &Graph,
         (tokens, outputs): (u32, u32),
         ms: u64,
         text: &'static str,
-        together: bool,
+        sum: bool,
     ) -> u64 {
-        let call = self.tell.begin(list.number, tokens, outputs);
+        let call = self.recording.begin(graph.number, tokens, outputs);
         let mut calls = vec![call];
-        if together {
+        if sum {
             calls.insert(0, call - 1);
-            self.waiting = vec![quiet(2, &calls)];
+            self.pending_intervals = vec![idle_interval(2, &calls)];
         } else {
-            self.write_periods();
+            self.write_intervals();
         }
-        let chosen = self.choose(tokens);
-        let needed = self.needed(list, tokens, &chosen);
+        let used_experts = self.choose(tokens);
+        let needed = self.needed_folios(graph, tokens, &used_experts);
         let read = needed
             .iter()
-            .filter(|unit| !self.in_ram.contains(unit))
+            .filter(|folio| !self.in_ram.contains(folio))
             .copied()
             .collect::<BTreeSet<u64>>();
-        self.read_bytes += read.iter().map(|_| UNIT_PAGES * PAGE).sum::<u64>();
-        self.in_ram.retain(|unit| !needed.contains(unit));
+        self.read_bytes += read.iter().map(|_| FOLIO_PAGES * PAGE).sum::<u64>();
+        self.in_ram.retain(|folio| !needed.contains(folio));
         self.in_ram.extend(&needed);
-        let gone = self.evict_until(ROOM);
+        let evicted = self.evict_until(MAX_CACHED_FOLIOS);
         if ms > 1000 {
-            let first = self.period(&calls, &read, &BTreeSet::new());
-            self.time(1000, 7);
-            self.tell.disk(first);
-            self.waiting
-                .push(self.period(&calls, &BTreeSet::new(), &gone));
-            self.time(ms - 1000, 7);
+            let first = self.interval(&calls, &read, &BTreeSet::new());
+            self.advance(1000, 7);
+            self.recording.disk(first);
+            self.pending_intervals
+                .push(self.interval(&calls, &BTreeSet::new(), &evicted));
+            self.advance(ms - 1000, 7);
         } else {
-            self.waiting.insert(0, self.period(&calls, &read, &gone));
-            self.time(ms, 7);
+            self.pending_intervals
+                .insert(0, self.interval(&calls, &read, &evicted));
+            self.advance(ms, 7);
         }
-        let mut experts: Vec<Chosen> = chosen
+        let mut experts: Vec<UsedExperts> = used_experts
             .iter()
-            .map(|experts| known(&experts.iter().copied().collect::<Vec<u32>>()))
+            .map(|experts| known_experts(&experts.iter().copied().collect::<Vec<u32>>()))
             .collect();
         // The last layer is computed on the GPU, so its experts are unknown. If no logits are
         // requested, there is nothing to compute.
-        experts[LAYERS - 1] = Chosen {
-            seen: Vec::new(),
-            missing: (outputs > 0).then_some(Why::OnGpu),
+        experts[LAYERS - 1] = UsedExperts {
+            experts: Vec::new(),
+            incomplete: (outputs > 0).then_some(UnknownReason::OnGpu),
         };
-        self.tell
+        self.recording
             .end(call, experts, vec![(TABLE, u64::from(tokens))]);
-        self.tell.text(text);
+        self.recording.text(text);
         call
     }
 
     /// Adds a pass of the draft model, whose file is always in RAM.
     fn draft_pass(&mut self, tokens: u32) {
-        let call = self.tell.begin(3, tokens, 1);
-        self.write_periods();
-        self.waiting.push(quiet(2, &[call]));
-        self.time(40, 7);
-        self.tell
+        let call = self.recording.begin(3, tokens, 1);
+        self.write_intervals();
+        self.pending_intervals.push(idle_interval(2, &[call]));
+        self.advance(40, 7);
+        self.recording
             .end(call, Vec::new(), vec![(TABLE, u64::from(tokens))]);
     }
 
     /// The draft model proposes two tokens, and the main model checks them together with the one
     /// that it has sampled itself.
-    fn answer(&mut self, list: &List, text: &'static str, together: bool) -> u64 {
+    fn generate_pass(&mut self, graph: &Graph, text: &'static str, sum: bool) -> u64 {
         self.draft_pass(1);
         self.draft_pass(1);
-        self.pass(list, (3, 3), 420, text, together)
+        self.pass(graph, (3, 3), 420, text, sum)
     }
 }
 
 /// A question, its answer, a pause, and a second question whose first attempt fails.
-pub(super) fn example() -> Story {
-    let mut show = Show {
-        tell: Teller::new(),
+pub(super) fn example() -> Scenario {
+    let mut show = Simulation {
+        recording: RecordingBuilder::new(),
         numbers: Numbers::new(),
         model: main_model(),
         // Loading has left the end of the file in RAM. The engine reads hardly anything from that
         // part of the file.
         in_ram: (40..69).collect(),
-        waiting: Vec::new(),
+        pending_intervals: Vec::new(),
         cpu_ns: 4_000_000_000,
         read_bytes: 1_146_880,
         swap_bytes: 0,
     };
-    let (reading, answering) = (list(1, false), list(2, true));
-    show.tell.model(main_model());
-    show.tell.model(draft_model());
+    let (read_pattern, answering) = (graph(1, false), graph(2, true));
+    show.recording.model(main_model());
+    show.recording.model(draft_model());
     show.snapshot(&[], &[]);
-    show.time(2300, 0);
+    show.advance(2300, 0);
 
-    show.tell.list(reading.clone());
-    show.snapshot(std::slice::from_ref(&reading), &[]);
-    show.pass(&reading, (4, 0), 650, "Why is the sky", false);
-    show.tell.list(answering.clone());
+    show.recording.graph(read_pattern.clone());
+    show.snapshot(std::slice::from_ref(&read_pattern), &[]);
+    show.pass(&read_pattern, (4, 0), 650, "Why is the sky", false);
+    show.recording.graph(answering.clone());
     show.pass(&answering, (2, 1), 1300, " blue?", false);
-    show.tell.list(List {
+    show.recording.graph(Graph {
         number: 3,
         model: 2,
         scheduler: 2,
         reads: reads(&[
-            (0, How::Rows, Home::File),
-            (1, How::Whole, Home::File),
-            (2, How::Whole, Home::File),
+            (0, Access::Rows, Location::File),
+            (1, Access::Whole, Location::File),
+            (2, Access::Whole, Location::File),
         ]),
-        sets: Vec::new(),
+        selections: Vec::new(),
         cache_bytes: Some(16384),
     });
-    show.tell.ram(Ram {
+    show.recording.ram(RamSnapshot {
         model: 2,
         at: 0,
-        pages: vec![pages_in_units(0, 1, UNIT), pages_in_units(2, 2, UNIT)],
+        pages: vec![
+            pages_in_folios(0, 1, FOLIO_ORDER),
+            pages_in_folios(2, 2, FOLIO_ORDER),
+        ],
         copies: Vec::new(),
         tables: vec![(0, PAGE)],
     });
     show.draft_pass(6);
-    show.answer(&answering, " The sky is", false);
-    show.answer(&answering, " blue because the", true);
-    show.answer(&answering, " air scatters blue", false);
+    show.generate_pass(&answering, " The sky is", false);
+    show.generate_pass(&answering, " blue because the", true);
+    show.generate_pass(&answering, " air scatters blue", false);
     // Another program reads the model file too.
-    show.answer(&answering, " light more than", false);
+    show.generate_pass(&answering, " light more than", false);
     show.read_by_other_program(50..54);
     // One event of the next pass is lost because the buffer is full. It contained an expert of the
     // second layer.
     let call = show.pass(&answering, (1, 1), 300, " red", false);
-    show.tell.miss(call, 1);
-    show.tell.lose("experts", 1);
+    show.recording.drop_expert(call, 1);
+    show.recording.lost("experts", 1);
     show.pass(&answering, (1, 1), 300, " light.", false);
 
     // The engine is idle. Other programs need memory, so more of the file is evicted, and some of
     // the copies are swapped out.
-    show.time(1000, 0);
-    show.write_periods();
-    show.time(500, 0);
-    let gone = show.evict_until(12);
-    let period = show.period(&[], &BTreeSet::new(), &gone);
-    show.tell.disk(period);
+    show.advance(1000, 0);
+    show.write_intervals();
+    show.advance(500, 0);
+    let evicted = show.evict_until(12);
+    let interval = show.interval(&[], &BTreeSet::new(), &evicted);
+    show.recording.disk(interval);
     show.swap_bytes = 16384 + 32768;
-    show.tell.source(
+    show.recording.source(
         "touched",
-        MadeState::Missing(Why::KernelLacks("idle page tracking".to_owned())),
+        ExpectedSourceState::Unavailable(UnknownReason::KernelLacks(
+            "idle page tracking".to_owned(),
+        )),
     );
-    show.time(1300, 0);
-    let lists = [reading, answering.clone()];
+    show.advance(1300, 0);
+    let graphs = [read_pattern, answering.clone()];
     show.snapshot(
-        &lists,
+        &graphs,
         &[(tensor_index(2, 3), 0), (tensor_index(2, 7), 32768)],
     );
 
     // The next question needs all of this again, including what was swapped out.
     show.pass(&answering, (4, 1), 600, " And at sunset?", false);
-    for period in &mut show.waiting {
-        period.other_bytes = show.swap_bytes;
+    for interval in &mut show.pending_intervals {
+        interval.other_bytes = show.swap_bytes;
     }
     show.read_bytes += show.swap_bytes;
     show.swap_bytes = 0;
     show.draft_pass(4);
-    show.snapshot(&lists, &[]);
+    show.snapshot(&graphs, &[]);
     // This pass fails, so its end is never reported.
-    show.answer(&answering, " Then the light", false);
-    show.tell.story.pop();
+    show.generate_pass(&answering, " Then the light", false);
+    show.recording.events.pop();
     show.pass(&answering, (5, 1), 700, " And at sunset, please?", false);
     show.draft_pass(5);
-    show.answer(&answering, " Then the light", false);
-    show.answer(&answering, " has a longer", false);
+    show.generate_pass(&answering, " Then the light", false);
+    show.generate_pass(&answering, " has a longer", false);
     show.pass(&answering, (1, 1), 300, " way.", false);
-    show.time(1000, 0);
-    show.write_periods();
-    show.time(1700, 0);
-    show.tell.ended();
+    show.advance(1000, 0);
+    show.write_intervals();
+    show.advance(1700, 0);
+    show.recording.exited();
 
-    Story {
+    Scenario {
         label: "example",
-        head: Head::with_text(),
-        events: show.tell.story,
-        engine: show.tell.engine,
-        parts: vec![(1, parts()), (2, vec![Part::Everything])],
+        header: Header::header_with_text(),
+        events: show.recording.events,
+        engine_states: show.recording.engine_states,
+        parts: vec![(1, parts()), (2, vec![Part::WholeModel])],
         after: vec![2, 7, 14],
-        odd_keys: false,
+        add_unknown_keys: false,
     }
 }
 
@@ -519,7 +547,7 @@ fn parts() -> Vec<Part> {
         expert,
     };
     vec![
-        Part::Everything,
+        Part::WholeModel,
         Part::Tensor("token_embd.weight".to_owned()),
         Part::Tensor(tensor(0, "attn_q")),
         Part::Tensor(tensor(1, "attn_q")),

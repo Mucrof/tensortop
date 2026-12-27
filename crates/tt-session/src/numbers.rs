@@ -2,8 +2,8 @@
 //! have to handle an error.
 
 /// Converts a number, such as that of a tensor or an expert, to an index.
-pub(crate) fn place(no: u32) -> usize {
-    usize::try_from(no).unwrap_or(usize::MAX)
+pub(crate) fn index(index: u32) -> usize {
+    usize::try_from(index).unwrap_or(usize::MAX)
 }
 
 /// Converts a length to a count.

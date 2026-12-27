@@ -4,17 +4,17 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use super::plan::{Plan, Tensor};
+use super::plan::{ModelPlan, Tensor};
 use crate::gguf::{self, Value};
 use crate::numbers::Numbers;
-use crate::{Made, MadeTensor, Read};
+use crate::{ExpectedRead, GeneratedModel, GeneratedTensor};
 
-impl Plan {
+impl ModelPlan {
     /// Writes the files of this model to `dir`.
-    pub(super) fn write(&self, dir: &Path) -> io::Result<Made> {
+    pub(super) fn write(&self, dir: &Path) -> io::Result<GeneratedModel> {
         let parts = self.parts();
         let count = parts.len();
-        let mut numbers = Numbers::new();
+        let mut random = Numbers::new();
         let mut files = Vec::new();
         let mut tensors = Vec::new();
         for (file, part) in (0_u16..).zip(parts) {
@@ -23,16 +23,16 @@ impl Plan {
                 // ENGINE(llama.cpp b13710): src/llama.cpp SPLIT_PATH_FORMAT
                 _ => format!("{}-{:05}-of-{count:05}.gguf", self.label, file + 1),
             };
-            let (bytes, made) = self.file(file, part, &mut numbers)?;
+            let (bytes, generated) = self.file(file, part, &mut random)?;
             fs::write(dir.join(&name), bytes)?;
             files.push(dir.join(name));
-            tensors.extend(made);
+            tensors.extend(generated);
         }
-        Ok(Made {
+        Ok(GeneratedModel {
             label: self.label.to_owned(),
             files,
             architecture: self.architecture.to_owned(),
-            engine_loads: self.engine_loads,
+            is_loadable: self.is_loadable,
             one_token_bytes: tensors.iter().map(one_token_bytes).sum(),
             tensors,
         })
@@ -42,7 +42,7 @@ impl Plan {
     fn parts(&self) -> Vec<&[Tensor]> {
         let mut rest = &self.tensors[..];
         let mut parts = Vec::new();
-        for &count in &self.split {
+        for &count in &self.split_after {
             let (part, behind) = rest.split_at(count);
             parts.push(part);
             rest = behind;
@@ -56,30 +56,30 @@ impl Plan {
         &self,
         file: u16,
         tensors: &[Tensor],
-        numbers: &mut Numbers,
-    ) -> io::Result<(Vec<u8>, Vec<MadeTensor>)> {
+        random: &mut Numbers,
+    ) -> io::Result<(Vec<u8>, Vec<GeneratedTensor>)> {
         let mut data = Vec::new();
         let mut records = Vec::new();
-        let mut made = Vec::new();
+        let mut generated = Vec::new();
         for tensor in tensors {
             if self.scattered {
                 data.resize(data.len() + 4096, 0);
             }
             let offset_bytes = in_file(data.len())?;
-            data.extend(tensor.contents(numbers));
+            data.extend(tensor.contents(random));
             gguf::pad(&mut data, self.alignment);
             let mut shape = tensor.shape.clone();
-            if self.four_lengths {
+            if self.pad_shapes {
                 shape.resize(4, 1);
             }
             let type_number = tensor.kind.number();
-            records.push(gguf::record(
+            records.push(gguf::tensor_info(
                 &tensor.name,
                 &shape,
                 type_number,
                 offset_bytes,
             ));
-            made.push(MadeTensor {
+            generated.push(GeneratedTensor {
                 name: tensor.name.clone(),
                 type_number,
                 size_bytes: tensor.kind.size_bytes(&shape),
@@ -87,9 +87,9 @@ impl Plan {
                 file: file.into(),
                 offset_bytes,
                 row: tensor.row,
-                place: tensor.place,
-                read: tensor.read,
-                loaded: tensor.loaded,
+                position: tensor.position,
+                read_pattern: tensor.read_pattern,
+                is_loaded: tensor.is_loaded,
             });
         }
         if self.scattered {
@@ -97,7 +97,7 @@ impl Plan {
         }
 
         let keys = self.keys_of_file(file)?;
-        let mut bytes = gguf::head(self.version, in_file(records.len())?, in_file(keys.len())?);
+        let mut bytes = gguf::header(self.version, in_file(records.len())?, in_file(keys.len())?);
         bytes.extend(keys.iter().flat_map(|(name, value)| gguf::key(name, value)));
         bytes.extend(records.concat());
         // A file without tensors ends here, without padding.
@@ -105,12 +105,12 @@ impl Plan {
             gguf::pad(&mut bytes, self.alignment);
         }
         let start_bytes = in_file(bytes.len())?;
-        for tensor in &mut made {
+        for tensor in &mut generated {
             tensor.offset_bytes += start_bytes;
         }
         bytes.extend(data);
         bytes.resize(bytes.len() + self.trailing_bytes, 0);
-        Ok((bytes, made))
+        Ok((bytes, generated))
     }
 
     /// Metadata of one file. Only the first file of a split model describes the model.
@@ -118,14 +118,14 @@ impl Plan {
     fn keys_of_file(&self, file: u16) -> io::Result<Vec<(String, Value)>> {
         let mut keys = Vec::new();
         if file == 0 {
-            keys.push(("general.name".to_owned(), Value::text(self.label)));
-            keys.extend(self.keys.iter().cloned());
+            keys.push(("general.name".to_owned(), Value::string(self.label)));
+            keys.extend(self.metadata.iter().cloned());
         }
-        if self.alignment != gguf::USUAL_ALIGNMENT {
+        if self.alignment != gguf::DEFAULT_ALIGNMENT {
             keys.push(("general.alignment".to_owned(), Value::u32(self.alignment)));
         }
-        if !self.split.is_empty() {
-            let files = u16::try_from(self.split.len() + 1).map_err(io::Error::other)?;
+        if !self.split_after.is_empty() {
+            let files = u16::try_from(self.split_after.len() + 1).map_err(io::Error::other)?;
             let tensors = i32::try_from(self.tensors.len()).map_err(io::Error::other)?;
             keys.push(("split.no".to_owned(), Value::u16(file)));
             keys.push(("split.count".to_owned(), Value::u16(files)));
@@ -138,28 +138,28 @@ impl Plan {
 impl Tensor {
     /// Contents of the tensor. All norms are 1, as in an untrained model, because random ones would
     /// make the activations grow from layer to layer.
-    fn contents(&self, numbers: &mut Numbers) -> Vec<u8> {
+    fn contents(&self, random: &mut Numbers) -> Vec<u8> {
         let blocks = 0..self.kind.blocks(&self.shape);
         if self.name.contains("norm") {
             return blocks.flat_map(|_| 1.0_f32.to_le_bytes()).collect();
         }
         blocks
-            .flat_map(|_| self.kind.random_block(numbers))
+            .flat_map(|_| self.kind.random_block(random))
             .collect()
     }
 }
 
 /// Number of bytes that a pass over one token reads from a tensor.
-fn one_token_bytes(tensor: &MadeTensor) -> u64 {
-    if !tensor.loaded {
+fn one_token_bytes(tensor: &GeneratedTensor) -> u64 {
+    if !tensor.is_loaded {
         return 0;
     }
-    match tensor.read {
-        Read::Whole | Read::ByRowAndWhole { .. } => tensor.size_bytes,
-        Read::ByExpert { experts, used } => {
+    match tensor.read_pattern {
+        ExpectedRead::Whole | ExpectedRead::ByRowAndWhole { .. } => tensor.size_bytes,
+        ExpectedRead::ByExpert { experts, used } => {
             tensor.size_bytes / u64::from(experts) * u64::from(used)
         }
-        Read::ByRow { rows } => tensor.size_bytes / rows,
+        ExpectedRead::ByRow { rows } => tensor.size_bytes / rows,
     }
 }
 

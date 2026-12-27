@@ -1,19 +1,21 @@
 //! Several models in one recording, and all kinds of lines that the other recordings don't have.
 
-use super::{Head, Story, Teller, pages, quiet, reads, tensor};
-use crate::story::{Disk, Event, Home, How, List, Model, Ram, Run, Tensor};
-use crate::{MadeState, Part, Why};
+use super::{Header, RecordingBuilder, Scenario, idle_interval, pages, reads, tensor};
+use crate::event::{
+    Access, DiskInterval, Event, Graph, Location, Model, PageRun, RamSnapshot, Tensor,
+};
+use crate::{ExpectedSourceState, Part, UnknownReason};
 
 /// The first model is split into two files and has a draft model. Both get unloaded. Then the
 /// engine loads a copy of the first one, which counts as another model. This time an MTP head
 /// proposes the tokens: a second scheduler that reads the same files.
-pub(super) fn models() -> Story {
-    let mut tell = Teller::new();
-    tell.alive(1_000_000, 0, 0);
-    tell.model(main_model(1, 1));
-    tell.model(Model {
+pub(super) fn models() -> Scenario {
+    let mut recording = RecordingBuilder::new();
+    recording.counters(1_000_000, 0, 0);
+    recording.model(main_model(1, 1));
+    recording.model(Model {
         number: 2,
-        at: 0,
+        found_ns: 0,
         name: "Helper",
         architecture: "llama",
         experts_used: Vec::new(),
@@ -27,20 +29,20 @@ pub(super) fn models() -> Story {
             tensor("output.weight", &[16, 64], 12288),
         ],
         scheduler: 2,
-        later: Vec::new(),
-        helps: true,
+        scheduler_changes: Vec::new(),
+        is_draft: true,
     });
-    tell.list(list(1, 1, 1, &[1, 2, 3]));
-    tell.list(list(2, 2, 2, &[1, 2]));
-    tell.ram(Ram {
+    recording.graph(graph(1, 1, 1, &[1, 2, 3]));
+    recording.graph(graph(2, 2, 2, &[1, 2]));
+    recording.ram(RamSnapshot {
         model: 1,
         at: 0,
-        pages: vec![pages(0, 1), pages(5, 4), second(0, 5)],
+        pages: vec![pages(0, 1), pages(5, 4), pages_of_second_file(0, 5)],
         copies: Vec::new(),
         // No pass reads the last tensor. One of its pages is in RAM.
         tables: vec![(0, 16384), (4, 4096)],
     });
-    tell.ram(Ram {
+    recording.ram(RamSnapshot {
         model: 2,
         at: 0,
         pages: vec![pages(0, 1), pages(2, 1)],
@@ -49,156 +51,158 @@ pub(super) fn models() -> Story {
     });
     // Both models process the prompt. Then the draft model proposes two tokens, and the main model
     // checks them together with the token that it has sampled itself.
-    let prompt = tell.begin(1, 3, 1);
-    tell.end(prompt, Vec::new(), vec![(0, 3)]);
-    let helper = tell.begin(2, 3, 1);
-    tell.disk(Disk {
-        read: vec![second(5, 4)],
-        ..quiet(1, &[prompt])
+    let prompt = recording.begin(1, 3, 1);
+    recording.end(prompt, Vec::new(), vec![(0, 3)]);
+    let helper = recording.begin(2, 3, 1);
+    recording.disk(DiskInterval {
+        read: vec![pages_of_second_file(5, 4)],
+        ..idle_interval(1, &[prompt])
     });
-    tell.end(helper, Vec::new(), vec![(0, 3)]);
-    let proposal = tell.begin(2, 1, 1);
-    tell.disk(Disk {
+    recording.end(helper, Vec::new(), vec![(0, 3)]);
+    let proposal = recording.begin(2, 1, 1);
+    recording.disk(DiskInterval {
         read: vec![pages(3, 1)],
-        ..quiet(2, &[helper])
+        ..idle_interval(2, &[helper])
     });
-    tell.end(proposal, Vec::new(), vec![(0, 1)]);
-    let next_proposal = tell.begin(2, 1, 1);
+    recording.end(proposal, Vec::new(), vec![(0, 1)]);
+    let next_proposal = recording.begin(2, 1, 1);
     // Page 5 of the main model is evicted to make room for the draft model.
-    tell.disk(Disk {
-        gone: vec![pages(5, 1)],
-        ..quiet(1, &[proposal])
+    recording.disk(DiskInterval {
+        evicted: vec![pages(5, 1)],
+        ..idle_interval(1, &[proposal])
     });
-    tell.disk(quiet(2, &[proposal]));
-    tell.end(next_proposal, Vec::new(), vec![(0, 1)]);
+    recording.disk(idle_interval(2, &[proposal]));
+    recording.end(next_proposal, Vec::new(), vec![(0, 1)]);
     // This pass shares an interval with the last draft pass.
-    let check = tell.begin(1, 3, 3);
-    tell.end(check, Vec::new(), vec![(0, 3)]);
-    tell.wait();
-    tell.disk(Disk {
+    let check = recording.begin(1, 3, 3);
+    recording.end(check, Vec::new(), vec![(0, 3)]);
+    recording.wait();
+    recording.disk(DiskInterval {
         read: vec![pages(5, 1)],
-        ..quiet(1, &[next_proposal, check])
+        ..idle_interval(1, &[next_proposal, check])
     });
-    tell.disk(quiet(2, &[next_proposal, check]));
-    tell.alive(9_000_000, 24576, 0);
+    recording.disk(idle_interval(2, &[next_proposal, check]));
+    recording.counters(9_000_000, 24576, 0);
 
     // There are no requests for a while, so the engine unloads both models.
-    tell.wait();
-    tell.gone(2);
-    tell.gone(1);
-    tell.alive(9_000_000, 24576, 4096);
-    tell.wait();
-    tell.model(main_model(3, 3));
-    tell.list(list(3, 3, 3, &[1, 2, 3]));
+    recording.wait();
+    recording.unloaded(2);
+    recording.unloaded(1);
+    recording.counters(9_000_000, 24576, 4096);
+    recording.wait();
+    recording.model(main_model(3, 3));
+    recording.graph(graph(3, 3, 3, &[1, 2, 3]));
     // The graph of the MTP head is also known before the snapshot, so the pages of its tensor are
     // listed instead of being reported as a total.
-    tell.list(list(4, 3, 4, &[3, 4]));
-    tell.ram(Ram {
+    recording.graph(graph(4, 3, 4, &[3, 4]));
+    recording.ram(RamSnapshot {
         model: 3,
         at: 0,
-        pages: vec![pages(0, 1), pages(5, 4), second(0, 9)],
+        pages: vec![pages(0, 1), pages(5, 4), pages_of_second_file(0, 9)],
         copies: Vec::new(),
         tables: vec![(0, 12288)],
     });
-    let again = tell.begin(3, 2, 1);
-    tell.end(again, Vec::new(), vec![(0, 2)]);
-    tell.text("\"\\ \u{1}\r\n\t\u{7f}/ µ \u{2028}\u{1f600}");
+    let reread_pages = recording.begin(3, 2, 1);
+    recording.end(reread_pages, Vec::new(), vec![(0, 2)]);
+    recording.text("\"\\ \u{1}\r\n\t\u{7f}/ µ \u{2028}\u{1f600}");
     // The head shares an interval with the pass before it, so their disk reads can't be told apart.
-    let head = tell.begin(4, 1, 1);
-    tell.end(head, Vec::new(), vec![(0, 1)]);
-    let both = tell.begin(3, 2, 2);
-    tell.disk(Disk {
-        read: vec![second(9, 2)],
+    let head = recording.begin(4, 1, 1);
+    recording.end(head, Vec::new(), vec![(0, 1)]);
+    let both = recording.begin(3, 2, 2);
+    recording.disk(DiskInterval {
+        read: vec![pages_of_second_file(9, 2)],
         tables: vec![(0, 4096, 0)],
-        ..quiet(3, &[again, head])
+        ..idle_interval(3, &[reread_pages, head])
     });
-    tell.end(both, Vec::new(), vec![(0, 2)]);
+    recording.end(both, Vec::new(), vec![(0, 2)]);
     // This time the head has an interval of its own, between two passes of the model.
-    let head = tell.begin(4, 1, 1);
-    tell.disk(Disk {
-        gone: vec![second(9, 1)],
-        ..quiet(3, &[both])
+    let head = recording.begin(4, 1, 1);
+    recording.disk(DiskInterval {
+        evicted: vec![pages_of_second_file(9, 1)],
+        ..idle_interval(3, &[both])
     });
-    tell.end(head, Vec::new(), vec![(0, 1)]);
-    tell.wait();
-    tell.disk(Disk {
-        read: vec![second(9, 1)],
-        ..quiet(3, &[head])
+    recording.end(head, Vec::new(), vec![(0, 1)]);
+    recording.wait();
+    recording.disk(DiskInterval {
+        read: vec![pages_of_second_file(9, 1)],
+        ..idle_interval(3, &[head])
     });
 
     // Disk events are unavailable during one pass.
-    tell.lose("disk", 2);
-    tell.lose("tensors", 1);
-    tell.source(
+    recording.lost("disk", 2);
+    recording.lost("tensors", 1);
+    recording.source(
         "disk",
-        MadeState::Missing(Why::KernelLacks("mm_filemap_add_to_page_cache".to_owned())),
+        ExpectedSourceState::Unavailable(UnknownReason::KernelLacks(
+            "mm_filemap_add_to_page_cache".to_owned(),
+        )),
     );
-    let blind = tell.begin(3, 1, 1);
-    tell.end(blind, Vec::new(), vec![(0, 1)]);
-    tell.wait();
-    tell.source("disk", MadeState::Working);
-    tell.lose("disk", 3);
-    tell.story.push(Event::Strange(
+    let blind = recording.begin(3, 1, 1);
+    recording.end(blind, Vec::new(), vec![(0, 1)]);
+    recording.wait();
+    recording.source("disk", ExpectedSourceState::Working);
+    recording.lost("disk", 3);
+    recording.events.push(Event::Unknown(
         r#"{"temperature":61,"where":["processor",0]}"#,
     ));
-    tell.ram(Ram {
+    recording.ram(RamSnapshot {
         model: 3,
         at: 0,
-        pages: vec![pages(0, 1), pages(5, 4), second(0, 11)],
+        pages: vec![pages(0, 1), pages(5, 4), pages_of_second_file(0, 11)],
         copies: Vec::new(),
         tables: vec![(0, 8192)],
     });
-    let last = tell.begin(3, 1, 1);
-    tell.end(last, Vec::new(), vec![(0, 1)]);
+    let last = recording.begin(3, 1, 1);
+    recording.end(last, Vec::new(), vec![(0, 1)]);
     // The next pass begins before that interval has been reported, and it takes long. The line of
     // the interval that they share therefore comes before the end of the second pass, and only that
     // end shows how many rows it has looked up.
-    let slow = tell.begin(3, 2, 1);
-    tell.wait();
-    tell.disk(Disk {
+    let slow = recording.begin(3, 2, 1);
+    recording.wait();
+    recording.disk(DiskInterval {
         tables: vec![(0, 4096, 0)],
-        ..quiet(3, &[last, slow])
+        ..idle_interval(3, &[last, slow])
     });
-    tell.wait();
-    tell.end(slow, Vec::new(), vec![(0, 2)]);
-    tell.disk(quiet(3, &[slow]));
-    tell.alive(15_000_000, 36864, 4096);
-    tell.ended();
+    recording.wait();
+    recording.end(slow, Vec::new(), vec![(0, 2)]);
+    recording.disk(idle_interval(3, &[slow]));
+    recording.counters(15_000_000, 36864, 4096);
+    recording.exited();
 
     let parts = |tensors: &[Tensor]| -> Vec<Part> {
         let each = tensors
             .iter()
             .map(|tensor| Part::Tensor(tensor.name.clone()));
-        std::iter::once(Part::Everything).chain(each).collect()
+        std::iter::once(Part::WholeModel).chain(each).collect()
     };
     let main_parts = parts(&main_model(1, 1).tensors);
-    Story {
+    Scenario {
         label: "models",
-        head: head_with_everything(),
+        header: complete_header(),
         parts: vec![
             (1, main_parts.clone()),
             (
                 2,
-                vec![Part::Everything, Part::Tensor("output.weight".to_owned())],
+                vec![Part::WholeModel, Part::Tensor("output.weight".to_owned())],
             ),
             (3, main_parts),
         ],
-        events: tell.story,
-        engine: tell.engine,
+        events: recording.events,
+        engine_states: recording.engine_states,
         after: Vec::new(),
-        odd_keys: true,
+        add_unknown_keys: true,
     }
 }
 
 /// A header with everything that a recording can contain about the machine and the engine. One
 /// source isn't listed, so it's off.
-fn head_with_everything() -> Head {
-    let mut head = Head::with_text();
+fn complete_header() -> Header {
+    let mut head = Header::header_with_text();
     head.sources.retain(|(source, _)| *source != "touched");
     // An unknown source, as a later version might add one.
-    head.sources.push(("weather", MadeState::Working));
-    Head {
-        about: concat!(
+    head.sources.push(("weather", ExpectedSourceState::Working));
+    Header {
+        json_fields: concat!(
             r#""date":"1970-01-01T00:00:00Z","#,
             r#""machine":{"kernel":"7.0.0","processor":"a name","memory":137438953472,"gpu":0},"#,
             r#""target":{"program":"llama-server","pid":4711},"#,
@@ -213,7 +217,7 @@ fn main_model(number: u32, scheduler: u32) -> Model {
     let in_second = |tensor| Tensor { file: 1, ..tensor };
     Model {
         number,
-        at: 0,
+        found_ns: 0,
         name: "Main",
         architecture: "llama",
         experts_used: Vec::new(),
@@ -233,29 +237,31 @@ fn main_model(number: u32, scheduler: u32) -> Model {
             in_second(tensor("blk.1.nextn.eh_proj.weight", &[64, 32], 36864)),
         ],
         scheduler,
-        later: Vec::new(),
-        helps: false,
+        scheduler_changes: Vec::new(),
+        is_draft: false,
     }
 }
 
 /// Pages of the second file.
-fn second(first: u64, count: u64) -> Run {
-    Run {
+fn pages_of_second_file(first: u64, count: u64) -> PageRun {
+    PageRun {
         file: 1,
         ..pages(first, count)
     }
 }
 
 /// A graph that reads the embedding table by row, and all of these tensors.
-fn list(number: u32, model: u32, scheduler: u32, whole: &[usize]) -> List {
-    let whole = whole.iter().map(|tensor| (*tensor, How::Whole, Home::File));
-    let table = std::iter::once((0, How::Rows, Home::File));
-    List {
+fn graph(number: u32, model: u32, scheduler: u32, tensors: &[usize]) -> Graph {
+    let tensors = tensors
+        .iter()
+        .map(|tensor| (*tensor, Access::Whole, Location::File));
+    let table = std::iter::once((0, Access::Rows, Location::File));
+    Graph {
         number,
         model,
         scheduler,
-        reads: reads(&table.chain(whole).collect::<Vec<_>>()),
-        sets: Vec::new(),
+        reads: reads(&table.chain(tensors).collect::<Vec<_>>()),
+        selections: Vec::new(),
         cache_bytes: None,
     }
 }

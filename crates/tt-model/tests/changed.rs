@@ -11,8 +11,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use common::{bytes, consistent};
-use tt_fixtures::Made;
-use tt_model::{Error, FileNo, Model, Table, TensorType};
+use tt_fixtures::GeneratedModel;
+use tt_model::{Error, FileIndex, Model, TensorTable, TensorType};
 
 /// Number of random changes per model file, and per table.
 const CHANGES: u32 = 100;
@@ -21,59 +21,59 @@ const CHANGES: u32 = 100;
 fn randomly_changed_files_never_panic_or_give_inconsistent_models() {
     let directory = common::directory("changed");
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
-    let mut seen = Seen::default();
-    for made in common::models() {
-        let directory = directory.join(&made.label);
+    let mut outcomes = Outcomes::default();
+    for generated in common::models() {
+        let directory = directory.join(&generated.label);
         fs::create_dir(&directory).unwrap();
-        let parts = parts(made, &directory);
+        let parts = parts(generated, &directory);
         for part in &parts {
             part.write(&part.header);
         }
         for part in &parts {
             for _ in 0..CHANGES {
                 part.write(&random.change(&part.header));
-                seen.check(tt_model::open(&part.path));
-                consistent::check_words(&part.path);
+                outcomes.check(tt_model::open(&part.path));
+                consistent::check_vocabulary(&part.path);
             }
             part.write(&part.header);
         }
     }
-    seen.assert_both_outcomes_are_common();
+    outcomes.assert_both_outcomes_are_common();
 }
 
 /// A table from a recording hasn't been checked by the file parser.
 #[test]
 fn randomly_changed_tables_never_panic_or_give_inconsistent_models() {
     let mut random = Random(0xd1b5_4a32_d192_ed03);
-    let mut seen = Seen::default();
-    for made in common::models() {
-        let model = tt_model::open(&made.files[0]).unwrap();
+    let mut outcomes = Outcomes::default();
+    for generated in common::models() {
+        let model = tt_model::open(&generated.files[0]).unwrap();
         for _ in 0..CHANGES {
             let mut table = model.table().clone();
             random.change_table(&mut table);
-            seen.check(Model::new(table));
+            outcomes.check(Model::new(table));
         }
     }
-    seen.assert_both_outcomes_are_common();
+    outcomes.assert_both_outcomes_are_common();
 }
 
 /// Counts how many inputs were accepted as a model and how many were rejected with a reason.
 #[derive(Default)]
-struct Seen {
+struct Outcomes {
     models: u32,
-    reasons: u32,
+    errors: u32,
 }
 
-impl Seen {
+impl Outcomes {
     fn check(&mut self, answer: Result<Model, Error>) {
         match answer {
             Ok(model) => {
                 consistent::check(&model);
                 self.models += 1;
             }
-            Err(why) => {
-                consistent::check_sentence(&why);
-                self.reasons += 1;
+            Err(error) => {
+                consistent::check_message(&error);
+                self.errors += 1;
             }
         }
     }
@@ -82,7 +82,7 @@ impl Seen {
     /// be a useful test.
     fn assert_both_outcomes_are_common(&self) {
         assert!(self.models > 300, "only {} accepted", self.models);
-        assert!(self.reasons > 300, "only {} rejected", self.reasons);
+        assert!(self.errors > 300, "only {} rejected", self.errors);
     }
 }
 
@@ -100,10 +100,13 @@ impl Part {
     }
 }
 
-fn parts(made: &Made, directory: &Path) -> Vec<Part> {
-    let read = |(no, file): (u32, &PathBuf)| {
+fn parts(generated: &GeneratedModel, directory: &Path) -> Vec<Part> {
+    let read = |(number, file): (u32, &PathBuf)| {
         let mut header = fs::read(file).unwrap();
-        let tensors = made.tensors.iter().filter(|tensor| tensor.file == no);
+        let tensors = generated
+            .tensors
+            .iter()
+            .filter(|tensor| tensor.file == number);
         let end = tensors.map(|tensor| tensor.offset_bytes).min();
         let end = end.map_or(header.len(), |end| usize::try_from(end).unwrap());
         let data_bytes = u64::try_from(header.len() - end).unwrap();
@@ -114,7 +117,7 @@ fn parts(made: &Made, directory: &Path) -> Vec<Part> {
             data_bytes,
         }
     };
-    (0..).zip(&made.files).map(read).collect()
+    (0..).zip(&generated.files).map(read).collect()
 }
 
 /// Pseudorandom number generator (xorshift) that returns the same numbers in every run.
@@ -134,7 +137,7 @@ impl Random {
 
     /// Returns a number that is likely to be an edge case: a power of two, one less than that, a
     /// negative power of two, or a small number.
-    fn border(&mut self) -> u64 {
+    fn edge_case(&mut self) -> u64 {
         let power = 1u64 << self.below(64);
         match self.below(4) {
             0 => power,
@@ -144,8 +147,8 @@ impl Random {
         }
     }
 
-    fn short_border(&mut self) -> u32 {
-        u32::try_from(self.border() & u64::from(u32::MAX)).unwrap()
+    fn edge_case_u32(&mut self) -> u32 {
+        u32::try_from(self.edge_case() & u64::from(u32::MAX)).unwrap()
     }
 
     fn change(&mut self, header: &[u8]) -> Vec<u8> {
@@ -156,7 +159,7 @@ impl Random {
         match self.below(6) {
             0 => bytes[at] ^= 1 << self.below(8),
             1 => {
-                let border = self.border().to_le_bytes();
+                let border = self.edge_case().to_le_bytes();
                 let width = [1, 2, 4, 8][self.below(4)].min(bytes.len() - at);
                 bytes[at..at + width].copy_from_slice(&border[..width]);
             }
@@ -174,7 +177,7 @@ impl Random {
         bytes
     }
 
-    fn change_table(&mut self, table: &mut Table) {
+    fn change_table(&mut self, table: &mut TensorTable) {
         let one = self.below(table.entries.len());
         let other = self.below(table.entries.len());
         let change = self.below(10);
@@ -182,18 +185,18 @@ impl Random {
         let entry = &mut table.entries[one];
         match change {
             0 => {
-                let place = self.below(entry.shape.len());
-                entry.shape[place] = self.border();
+                let index = self.below(entry.shape.len());
+                entry.shape[index] = self.edge_case();
             }
-            1 => entry.shape.push(self.border()),
+            1 => entry.shape.push(self.edge_case()),
             2 => entry.shape.clear(),
-            3 => entry.size_bytes = self.border(),
-            4 => entry.offset_bytes = self.border(),
-            5 => entry.ty = TensorType(self.short_border()),
-            6 => entry.file = FileNo(self.short_border()),
+            3 => entry.size_bytes = self.edge_case(),
+            4 => entry.offset_bytes = self.edge_case(),
+            5 => entry.ty = TensorType(self.edge_case_u32()),
+            6 => entry.file = FileIndex(self.edge_case_u32()),
             7 => entry.name = other_name,
             8 => table.entries.swap(one, other),
-            _ => table.experts_used = vec![self.short_border(); self.below(4)],
+            _ => table.experts_used = vec![self.edge_case_u32(); self.below(4)],
         }
     }
 }

@@ -10,8 +10,8 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use common::bytes::{Listed, header, list, number_setting, setting, text_setting, write_sparse};
-use tt_model::{Model, Part, join};
+use common::bytes::{TensorInfo, array, entry, header, string_entry, u32_entry, write_sparse};
+use tt_model::{Model, Part, join_parts};
 
 const F32: u32 = 0;
 /// Not the number of any tensor type.
@@ -22,33 +22,33 @@ const I8: u32 = 1;
 const I32: u32 = 5;
 const FRACTION: u32 = 6;
 const TEXT: u32 = 8;
-const LIST: u32 = 9;
+const ARRAY: u32 = 9;
 const U64: u32 = 10;
 const I64: u32 = 11;
 
 /// A single tensor of 256 bytes.
-const ONE: [Listed; 1] = [("output_norm.weight", &[64], F32, 0)];
+const ONE_TENSOR: [TensorInfo; 1] = [("output_norm.weight", &[64], F32, 0)];
 
-fn write(path: &Path, settings: &[Vec<u8>], tensors: &[Listed], data_bytes: u64) {
-    write_sparse(path, &header(settings, tensors), data_bytes);
+fn write(path: &Path, metadata: &[Vec<u8>], tensors: &[TensorInfo], data_bytes: u64) {
+    write_sparse(path, &header(metadata, tensors), data_bytes);
 }
 
 fn open(path: &Path) -> Result<Model, String> {
-    tt_model::open(path).map_err(|why| why.to_string())
+    tt_model::open(path).map_err(|error| error.to_string())
 }
 
-fn refused(path: &Path) -> String {
+fn open_error(path: &Path) -> String {
     match open(path) {
         Ok(_) => panic!("{path:?} should have been rejected"),
-        Err(why) => why,
+        Err(reason) => reason,
     }
 }
 
 #[test]
 fn model_name_falls_back_to_file_name() {
     let path = common::directory("name").join("the-file.gguf");
-    let name = |name| text_setting("general.name", name);
-    let q4_k_m = || number_setting("general.file_type", 15);
+    let name = |name| string_entry("general.name", name);
+    let q4_k_m = || u32_entry("general.file_type", 15);
     let table: [(Vec<Vec<u8>>, &str); 6] = [
         (vec![name("Tiny"), q4_k_m()], "Tiny Q4_K_M"),
         (vec![name("Tiny")], "Tiny"),
@@ -57,21 +57,21 @@ fn model_name_falls_back_to_file_name() {
         (vec![q4_k_m()], "the-file.gguf"),
         (vec![], "the-file.gguf"),
     ];
-    for (settings, expected) in table {
-        write(&path, &settings, &ONE, 256);
+    for (metadata, expected) in table {
+        write(&path, &metadata, &ONE_TENSOR, 256);
         assert_eq!(open(&path).unwrap().name(), expected);
     }
 }
 
-/// Writes one part of a split model that has one tensor per part. `no` starts at 0.
-fn write_part(directory: &Path, name: &str, no: u32, count: u32, tensor: &str) -> PathBuf {
+/// Writes one part of a split model that has one tensor per part. `number` starts at 0.
+fn write_part(directory: &Path, name: &str, number: u32, count: u32, tensor: &str) -> PathBuf {
     let path = directory.join(name);
-    let settings = [
-        number_setting("split.no", no),
-        number_setting("split.count", count),
-        number_setting("split.tensors.count", count),
+    let metadata = [
+        u32_entry("split.no", number),
+        u32_entry("split.count", count),
+        u32_entry("split.tensors.count", count),
     ];
-    write(&path, &settings, &[(tensor, &[64], F32, 0)], 256);
+    write(&path, &metadata, &[(tensor, &[64], F32, 0)], 256);
     path
 }
 
@@ -82,7 +82,7 @@ fn split_model_opens_from_any_part_and_rejects_wrong_parts() {
     let second = directory.join("tiny-00002-of-00002.gguf");
 
     let missing = "part tiny-00002-of-00002.gguf is missing";
-    assert_eq!(refused(&first), missing);
+    assert_eq!(open_error(&first), missing);
 
     write_part(&directory, "tiny-00002-of-00002.gguf", 1, 2, "two");
     for part in [&first, &second] {
@@ -95,19 +95,19 @@ fn split_model_opens_from_any_part_and_rejects_wrong_parts() {
 
     let another = "tiny-00002-of-00002.gguf is a different part or belongs to another model";
     write_part(&directory, "tiny-00002-of-00002.gguf", 0, 2, "two");
-    assert_eq!(refused(&first), another);
+    assert_eq!(open_error(&first), another);
     write_part(&directory, "tiny-00002-of-00002.gguf", 1, 3, "two");
-    assert_eq!(refused(&first), another);
+    assert_eq!(open_error(&first), another);
 
     write_part(&directory, "tiny-00002-of-00002.gguf", 1, 2, "one");
-    assert_eq!(refused(&first), "duplicate tensor one");
+    assert_eq!(open_error(&first), "duplicate tensor one");
 
     write(&second, &[], &[], 0);
-    assert_eq!(refused(&first), another);
+    assert_eq!(open_error(&first), another);
 
     write_sparse(&second, b"GGUF", 0);
     assert_eq!(
-        refused(&first),
+        open_error(&first),
         "cannot use part tiny-00002-of-00002.gguf: the header is truncated"
     );
 }
@@ -116,27 +116,27 @@ fn split_model_opens_from_any_part_and_rejects_wrong_parts() {
 fn renamed_part_is_rejected_with_the_expected_name_ending() {
     let directory = common::directory("renamed");
     let path = write_part(&directory, "renamed.gguf", 1, 3, "two");
-    assert!(refused(&path).ends_with("if its name ends with -00002-of-00003.gguf"));
+    assert!(open_error(&path).ends_with("if its name ends with -00002-of-00003.gguf"));
     let path = write_part(&directory, "beyond.gguf", 3, 3, "two");
-    assert_eq!(refused(&path), "invalid part number 4 of 3");
+    assert_eq!(open_error(&path), "invalid part number 4 of 3");
 }
 
 /// Reads a part from an open file.
 fn part(path: &Path) -> Part {
     let part = Part::read(path.file_name().unwrap(), &File::open(path).unwrap());
-    part.unwrap_or_else(|why| panic!("{path:?}: {why}"))
+    part.unwrap_or_else(|error| panic!("{path:?}: {error}"))
 }
 
 #[test]
 fn join_orders_parts_by_number_not_by_file_name() {
     let directory = common::directory("open-parts");
-    let write = |name, no, tensor| write_part(&directory, name, no, 3, tensor);
+    let write = |name, number, tensor| write_part(&directory, name, number, 3, tensor);
     let blobs = [
         write("c", 1, "two"),
         write("a", 2, "three"),
         write("b", 0, "one"),
     ];
-    let model = join(blobs.iter().map(|path| part(path)).collect()).unwrap();
+    let model = join_parts(blobs.iter().map(|path| part(path)).collect()).unwrap();
     let names = model.tensors().map(|(_, tensor)| tensor.name.as_str());
     assert_eq!(names.collect::<Vec<_>>(), ["one", "two", "three"]);
     let files = model.files().iter().map(|file| file.name.as_str());
@@ -144,13 +144,13 @@ fn join_orders_parts_by_number_not_by_file_name() {
     assert_eq!(model.name(), "b", "should be the first part's file name");
 
     let about = part(&blobs[0]);
-    let said = (about.no(), about.count(), about.total_tensors());
-    assert_eq!(said, (1, 3, Some(3)));
+    let parsed = (about.index(), about.count(), about.total_tensors());
+    assert_eq!(parsed, (1, 3, Some(3)));
     assert_eq!(about.name_of(0), None);
     let usual = part(&write("tiny-00002-of-00003.gguf", 1, "two"));
     assert_eq!(usual.name_of(0).unwrap(), "tiny-00001-of-00003.gguf");
 
-    let refused = |paths: &[&PathBuf]| join(paths.iter().map(|path| part(path)).collect());
+    let refused = |paths: &[&PathBuf]| join_parts(paths.iter().map(|path| part(path)).collect());
     let another = write_part(&directory, "d", 1, 2, "two");
     for wrong in [
         &[][..],
@@ -166,17 +166,17 @@ fn join_orders_parts_by_number_not_by_file_name() {
 #[test]
 fn lora_adapters_and_control_vectors_are_detected() {
     let path = common::directory("adapter").join("some.gguf");
-    let architecture = |name| text_setting("general.architecture", name);
-    let kind = |name| text_setting("general.type", name);
+    let architecture = |name| string_entry("general.architecture", name);
+    let kind = |name| string_entry("general.type", name);
     let table = [
         (vec![architecture("llama"), kind("adapter")], true),
         (vec![architecture("controlvector")], true),
         (vec![architecture("llama"), kind("model")], false),
         (vec![architecture("llama")], false),
-        (vec![number_setting("general.type", 1)], false),
+        (vec![u32_entry("general.type", 1)], false),
     ];
-    for (settings, expected) in table {
-        write(&path, &settings, &ONE, 256);
+    for (metadata, expected) in table {
+        write(&path, &metadata, &ONE_TENSOR, 256);
         assert_eq!(part(&path).is_adapter(), expected);
     }
 }
@@ -186,13 +186,10 @@ fn split_model_with_missing_tensors_is_rejected() {
     let directory = common::directory("fewer");
     let first = write_part(&directory, "tiny-00001-of-00002.gguf", 0, 2, "one");
     let second = directory.join("tiny-00002-of-00002.gguf");
-    let settings = [
-        number_setting("split.no", 1),
-        number_setting("split.count", 2),
-    ];
-    write(&second, &settings, &[], 0);
+    let metadata = [u32_entry("split.no", 1), u32_entry("split.count", 2)];
+    write(&second, &metadata, &[], 0);
     assert_eq!(
-        refused(&first),
+        open_error(&first),
         "the parts have 1 tensors in total, but the first part says 2"
     );
 }
@@ -200,7 +197,7 @@ fn split_model_with_missing_tensors_is_rejected() {
 #[test]
 fn size_of_unknown_type_is_derived_from_the_next_offset() {
     let path = common::directory("unknown-type").join("model.gguf");
-    let tensors: [Listed; 3] = [
+    let tensors: [TensorInfo; 3] = [
         // Listed first but stored last. There is space for seven bytes per row.
         ("last", &[5, 10], UNKNOWN, 128),
         // Three rows of 21 bytes, followed by one byte of padding.
@@ -217,7 +214,7 @@ fn size_of_unknown_type_is_derived_from_the_next_offset() {
 
     write(&path, &[], &tensors, 128 + 9);
     assert_eq!(
-        refused(&path),
+        open_error(&path),
         "tensor last extends past the end of the file"
     );
 }
@@ -225,7 +222,7 @@ fn size_of_unknown_type_is_derived_from_the_next_offset() {
 #[test]
 fn invalid_metadata_value_is_named_in_the_error() {
     let path = common::directory("settings").join("model.gguf");
-    let used = |kind, value: &[u8]| setting("tiny.expert_used_count", kind, value);
+    let used = |kind, value: &[u8]| entry("tiny.expert_used_count", kind, value);
     let table = [
         // The position of the sign bit depends on the type. If only bit 63 was checked, this would
         // be 255.
@@ -236,44 +233,47 @@ fn invalid_metadata_value_is_named_in_the_error() {
         (used(FRACTION, &1.5f32.to_le_bytes()), "is not an integer"),
         (used(TEXT, &0u64.to_le_bytes()), "is not an integer"),
         (
-            used(LIST, &list(U8, 1025, &[1; 1025])),
+            used(ARRAY, &array(U8, 1025, &[1; 1025])),
             "has more values than a model has layers",
         ),
     ];
-    let architecture = || text_setting("general.architecture", "tiny");
+    let architecture = || string_entry("general.architecture", "tiny");
     for (used, expected) in table {
-        write(&path, &[architecture(), used], &ONE, 256);
+        write(&path, &[architecture(), used], &ONE_TENSOR, 256);
         let expected = format!("metadata key tiny.expert_used_count {expected}");
-        assert_eq!(refused(&path), expected);
+        assert_eq!(open_error(&path), expected);
     }
     // Keys with the prefix of another architecture are not used, so their values don't matter.
-    let other = setting("other.expert_used_count", I32, &(-1i32).to_le_bytes());
-    write(&path, &[architecture(), other], &ONE, 256);
+    let other = entry("other.expert_used_count", I32, &(-1i32).to_le_bytes());
+    write(&path, &[architecture(), other], &ONE_TENSOR, 256);
     assert!(open(&path).is_ok());
 
-    let split = setting("split.count", LIST, &list(U8, 2, &[1, 1]));
-    write(&path, &[split], &ONE, 256);
-    assert_eq!(refused(&path), "metadata key split.count is an array");
+    let split = entry("split.count", ARRAY, &array(U8, 2, &[1, 1]));
+    write(&path, &[split], &ONE_TENSOR, 256);
+    assert_eq!(open_error(&path), "metadata key split.count is an array");
 }
 
 #[test]
 fn too_many_metadata_entries_are_rejected() {
     let path = common::directory("many-settings").join("model.gguf");
     let many = |count| {
-        let setting = |no| number_setting(&format!("{no}.expert_used_count"), 1);
+        let setting = |number| u32_entry(&format!("{number}.expert_used_count"), 1);
         (0..count).map(setting).collect::<Vec<_>>()
     };
-    write(&path, &many(64), &ONE, 256);
+    write(&path, &many(64), &ONE_TENSOR, 256);
     assert!(open(&path).is_ok());
-    write(&path, &many(65), &ONE, 256);
-    assert_eq!(refused(&path), "it has metadata for too many architectures");
+    write(&path, &many(65), &ONE_TENSOR, 256);
+    assert_eq!(
+        open_error(&path),
+        "it has metadata for too many architectures"
+    );
 
     // Only zeros follow the header. They would be read as key-value pairs with an empty key.
     let mut header = header(&[], &[]);
     header[16..24].copy_from_slice(&1_000_000u64.to_le_bytes());
     write_sparse(&path, &header, 1 << 30);
     assert_eq!(
-        refused(&path),
+        open_error(&path),
         "it has 1000000 metadata keys, more than any model needs"
     );
 }
@@ -287,24 +287,24 @@ fn too_many_tensors_or_a_huge_string_are_rejected() {
     header[8..16].copy_from_slice(&65_537u64.to_le_bytes());
     write_sparse(&path, &header, 1 << 30);
     assert_eq!(
-        refused(&path),
+        open_error(&path),
         "it has 65537 tensors, more than any engine can load"
     );
 
-    let long = setting("tiny.text", TEXT, &(300u64 << 20).to_le_bytes());
-    write(&path, &[long], &ONE, 1 << 30);
-    assert_eq!(refused(&path), "the header is too long");
+    let long = entry("tiny.text", TEXT, &(300u64 << 20).to_le_bytes());
+    write(&path, &[long], &ONE_TENSOR, 1 << 30);
+    assert_eq!(open_error(&path), "the header is too long");
 }
 
 #[test]
 fn only_regular_files_are_opened() {
     let directory = common::directory("no-file");
-    assert_eq!(refused(&directory), "not a regular file");
-    assert_eq!(refused(Path::new("/dev/null")), "not a regular file");
-    assert_eq!(refused(&directory.join("nothing")), "no such file");
+    assert_eq!(open_error(&directory), "not a regular file");
+    assert_eq!(open_error(Path::new("/dev/null")), "not a regular file");
+    assert_eq!(open_error(&directory.join("nothing")), "no such file");
     let empty = directory.join("empty.gguf");
     write_sparse(&empty, b"", 0);
-    assert_eq!(refused(&empty), "not a GGUF file");
+    assert_eq!(open_error(&empty), "not a GGUF file");
 }
 
 #[test]
@@ -314,11 +314,11 @@ fn opening_a_huge_model_takes_less_than_a_second() {
     const SIZE_BYTES: u64 = 4096 * 4096 * 4;
     let path = common::directory("huge").join("model.gguf");
     let names: Vec<String> = (0..TENSORS)
-        .map(|no| format!("blk.{no}.attn_q.weight"))
+        .map(|number| format!("blk.{number}.attn_q.weight"))
         .collect();
-    let tensors: Vec<Listed> = (0..)
+    let tensors: Vec<TensorInfo> = (0..)
         .zip(&names)
-        .map(|(no, name)| (name.as_str(), SHAPE, F32, no * SIZE_BYTES))
+        .map(|(number, name)| (name.as_str(), SHAPE, F32, number * SIZE_BYTES))
         .collect();
     write(&path, &[], &tensors, TENSORS * SIZE_BYTES);
     let start = Instant::now();

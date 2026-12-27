@@ -191,7 +191,7 @@
 //!
 //! Pages that are entirely inside a tensor that is or could be a table are never listed in these
 //! lines, because they would reveal the text as well. `tables` contains their total size instead.
-//! The first and the last page of a table often contain bytes of a neighbouring tensor. Such a page
+//! The first and the last page of a table often contain bytes of a neighboring tensor. Such a page
 //! is listed and doesn't count here. In a `ram` line, an entry is `[tensor, bytes in RAM]`. In a
 //! `disk` line, it's `[tensor, bytes read, bytes evicted]`: the bytes in RAM before the interval,
 //! plus the bytes read, minus the bytes evicted, are the bytes in RAM after it. A page that was

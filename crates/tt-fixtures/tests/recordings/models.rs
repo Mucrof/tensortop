@@ -1,8 +1,8 @@
 //! A main model with a draft model, and then the main model alone with an MTP head.
 
-use tt_fixtures::{Ended, MadeState, Part, Used};
+use tt_fixtures::{ExpectedEnd, ExpectedSourceState, ExpectedUsage, Part};
 
-use crate::{NO_PASSES, after, at_the_end, exactly, in_ram, moved, pass, recording, tensor};
+use crate::{EMPTY_RANGE, at_end, at_pass, exactly, in_ram, pass, recording, tensor, traffic};
 
 const HEAD: &str = "blk.1.nextn.eh_proj.weight";
 
@@ -13,7 +13,7 @@ fn draft_model_passes_are_numbered_separately() {
     let calls: Vec<(u64, u32, u64, u32)> = recording("models")
         .passes
         .iter()
-        .map(|pass| (pass.call, pass.model, pass.pass, pass.helpers))
+        .map(|pass| (pass.call, pass.model, pass.pass, pass.draft_passes))
         .collect();
     let expected = [
         (1, 1, 1, 0),
@@ -39,36 +39,39 @@ fn draft_model_passes_are_numbered_separately() {
 /// The last tensor isn't in any graph, and half of it is in RAM.
 #[test]
 fn split_model_counts_both_files() {
-    let everything = after("models", 1, 1, &Part::Everything);
+    let everything = at_pass("models", 1, 1, &Part::WholeModel);
     assert_eq!(everything.size_bytes, 73728);
-    assert_eq!(everything.homes[0], in_ram(73728 - 4096, 4096));
-    assert_eq!(everything.used, exactly(3 * 256 + 3 * 16384));
-    assert_eq!(everything.traffic, moved(16384, 16384, 0));
+    assert_eq!(everything.locations[0], in_ram(73728 - 4096, 4096));
+    assert_eq!(everything.usage, exactly(3 * 256 + 3 * 16384));
+    assert_eq!(everything.traffic, traffic(16384, 16384, 0));
     // Between the two passes, a page of the first file was evicted. The second pass read it again.
-    assert_eq!(pass("models", 1, 1).read_afterwards, moved(0, 0, 4096));
-    let attention = after("models", 1, 2, &tensor("blk.0.attn_output.weight"));
-    assert_eq!(attention.traffic, moved(4096, 4096, 0));
+    assert_eq!(pass("models", 1, 1).traffic_after_pass, traffic(0, 0, 4096));
+    let attention = at_pass("models", 1, 2, &tensor("blk.0.attn_output.weight"));
+    assert_eq!(attention.traffic, traffic(4096, 4096, 0));
     // The draft model read its own output matrix.
-    let output = after("models", 2, 1, &tensor("output.weight"));
-    assert_eq!(output.traffic, moved(4096, 4096, 0));
+    let output = at_pass("models", 2, 1, &tensor("output.weight"));
+    assert_eq!(output.traffic, traffic(4096, 4096, 0));
 }
 
 /// Calls 6 and 7 share an interval. Only the MTP head uses the last tensor, but its passes don't
 /// count as passes of the model.
 #[test]
 fn mtp_head_pass_counts_as_user_of_shared_traffic() {
-    let last = after("models", 3, 1, &tensor(HEAD));
-    assert_eq!((last.used, last.last_use), (Used::No, None));
-    assert_eq!(last.traffic, moved(8192, 8192, 0));
+    let last = at_pass("models", 3, 1, &tensor(HEAD));
+    assert_eq!((last.usage, last.last_use), (ExpectedUsage::No, None));
+    assert_eq!(last.traffic, traffic(8192, 8192, 0));
     // Two rows for call 6, one for call 7.
-    let table = after("models", 3, 1, &tensor("token_embd.weight"));
-    assert_eq!(table.used, exactly(2 * 256));
-    assert_eq!(table.traffic, moved(4096, 3 * 256, 0));
+    let table = at_pass("models", 3, 1, &tensor("token_embd.weight"));
+    assert_eq!(table.usage, exactly(2 * 256));
+    assert_eq!(table.traffic, traffic(4096, 3 * 256, 0));
     // Call 9 has its own interval, between two passes of the model.
-    assert_eq!(pass("models", 3, 2).read_afterwards, moved(4096, 4096, 0));
     assert_eq!(
-        after("models", 3, 2, &tensor(HEAD)).traffic,
-        moved(0, 0, 4096)
+        pass("models", 3, 2).traffic_after_pass,
+        traffic(4096, 4096, 0)
+    );
+    assert_eq!(
+        at_pass("models", 3, 2, &tensor(HEAD)).traffic,
+        traffic(0, 0, 4096)
     );
 }
 
@@ -80,10 +83,10 @@ fn answer_can_change_when_next_pass_of_shared_interval_ends() {
         (&last.disk_shared_with[..], &slow.disk_shared_with[..]),
         (&[5][..], &[4][..])
     );
-    let table = |pass| after("models", 3, pass, &tensor("token_embd.weight")).traffic;
-    assert_eq!(table(4), moved(4096, 3 * 256, 0));
-    assert_eq!(table(5), moved(4096, 3 * 256, 0));
-    assert_eq!(slow.ended, Ended::Took { ns: 2_000_900_000 });
+    let table = |pass| at_pass("models", 3, pass, &tensor("token_embd.weight")).traffic;
+    assert_eq!(table(4), traffic(4096, 3 * 256, 0));
+    assert_eq!(table(5), traffic(4096, 3 * 256, 0));
+    assert_eq!(slow.ended, ExpectedEnd::Completed { ns: 2_000_900_000 });
     // After the end of call 12 there are three more lines: its last interval, the counters, and the
     // end of the process.
     let lines = recording("models").text.lines().count();
@@ -94,10 +97,14 @@ fn answer_can_change_when_next_pass_of_shared_interval_ends() {
 fn final_state_covers_only_loaded_model() {
     let models = recording("models");
     assert_eq!(models.models, [3]);
-    let sources = ["tensors", "experts", "ram", "disk"].map(|source| (source, MadeState::Working));
-    let others = [("touched", MadeState::Off), ("text", MadeState::Working)];
+    let sources =
+        ["tensors", "experts", "ram", "disk"].map(|source| (source, ExpectedSourceState::Working));
+    let others = [
+        ("touched", ExpectedSourceState::Off),
+        ("text", ExpectedSourceState::Working),
+    ];
     let expected = sources.into_iter().chain(others);
-    let expected: Vec<(String, MadeState)> = expected
+    let expected: Vec<(String, ExpectedSourceState)> = expected
         .map(|(source, state)| (source.to_owned(), state))
         .collect();
     assert_eq!(models.sources, expected);
@@ -107,11 +114,11 @@ fn final_state_covers_only_loaded_model() {
     );
     // Three passes have generated tokens since the model was loaded again, and the disk traffic of
     // one of them is unknown. The last pass processes a prompt.
-    let now = at_the_end("models", 3, 5, &tensor("output.weight"));
+    let now = at_end("models", 3, 5, &tensor("output.weight"));
     assert_eq!((now.window.passes, now.window.used_in), (3, 3));
     assert_eq!(now.window.traffic, None);
     assert_eq!((now.prompt.passes, now.prompt.used_bytes), (1, 16384));
-    assert_eq!(after("models", 3, 4, &tensor(HEAD)).prompt, NO_PASSES);
+    assert_eq!(at_pass("models", 3, 4, &tensor(HEAD)).prompt, EMPTY_RANGE);
 }
 
 #[test]

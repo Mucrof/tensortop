@@ -1,15 +1,15 @@
 //! Several llama.cpp contexts for one model, each with its own scheduler.
 
-use super::{Head, Story, Teller, all_parts, pages, quiet, reads, tensor};
+use super::{Header, RecordingBuilder, Scenario, all_parts, idle_interval, pages, reads, tensor};
 use crate::Part;
-use crate::story::{Disk, Home, How, List, Model, Ram, Read};
+use crate::event::{Access, DiskInterval, Graph, Location, Model, RamSnapshot, Read};
 
 /// Pages 1 and 2 contain the embedding table, pages 3 to 5 the attention matrix, and pages 6 and 7
 /// the output matrix.
 fn model(later: Vec<(u64, u32)>) -> Model {
     Model {
         number: 1,
-        at: 0,
+        found_ns: 0,
         name: "Contexts",
         architecture: "llama",
         experts_used: Vec::new(),
@@ -23,35 +23,35 @@ fn model(later: Vec<(u64, u32)>) -> Model {
             tensor("output.weight", &[32, 64], 24576),
         ],
         scheduler: 1,
-        later,
-        helps: false,
+        scheduler_changes: later,
+        is_draft: false,
     }
 }
 
-fn list(scheduler: u32, reads: Vec<Read>) -> List {
-    List {
+fn list(scheduler: u32, reads: Vec<Read>) -> Graph {
+    Graph {
         number: scheduler,
         model: 1,
         scheduler,
         reads,
-        sets: Vec::new(),
+        selections: Vec::new(),
         cache_bytes: None,
     }
 }
 
 fn everything() -> Vec<Read> {
     reads(&[
-        (0, How::Rows, Home::File),
-        (1, How::Whole, Home::File),
-        (2, How::Whole, Home::File),
+        (0, Access::Rows, Location::File),
+        (1, Access::Whole, Location::File),
+        (2, Access::Whole, Location::File),
     ])
 }
 
 /// Adds the model and the graph of the first context. The whole file is in RAM.
-fn start(tell: &mut Teller, later: Vec<(u64, u32)>) {
-    tell.model(model(later));
-    tell.list(list(1, everything()));
-    tell.ram(Ram {
+fn start(recording: &mut RecordingBuilder, later: Vec<(u64, u32)>) {
+    recording.model(model(later));
+    recording.graph(list(1, everything()));
+    recording.ram(RamSnapshot {
         model: 1,
         at: 0,
         pages: vec![pages(0, 1), pages(3, 5)],
@@ -61,10 +61,10 @@ fn start(tell: &mut Teller, later: Vec<(u64, u32)>) {
 }
 
 /// Adds a complete pass of a scheduler, and the disk traffic during that pass.
-fn pass(tell: &mut Teller, scheduler: u32, tokens: u32, file: Disk) {
-    let call = tell.begin(scheduler, tokens, 1);
-    tell.end(call, Vec::new(), vec![(0, u64::from(tokens))]);
-    tell.disk(Disk {
+fn pass(recording: &mut RecordingBuilder, scheduler: u32, tokens: u32, file: DiskInterval) {
+    let call = recording.begin(scheduler, tokens, 1);
+    recording.end(call, Vec::new(), vec![(0, u64::from(tokens))]);
+    recording.disk(DiskInterval {
         calls: vec![call],
         ..file
     });
@@ -72,70 +72,70 @@ fn pass(tell: &mut Teller, scheduler: u32, tokens: u32, file: Disk) {
 
 /// Two contexts that read the same tensors take turns, as in calls 2, 3 and 4. Then the first one
 /// is no longer used. With call 6, the second one has run two passes in a row.
-pub(super) fn contexts() -> Story {
-    let mut tell = Teller::new();
-    start(&mut tell, vec![(6, 2)]);
-    let nothing = || quiet(1, &[]);
-    pass(&mut tell, 1, 4, nothing());
-    pass(&mut tell, 1, 1, nothing());
-    tell.list(list(2, everything()));
+pub(super) fn contexts() -> Scenario {
+    let mut recording = RecordingBuilder::new();
+    start(&mut recording, vec![(6, 2)]);
+    let nothing = || idle_interval(1, &[]);
+    pass(&mut recording, 1, 4, nothing());
+    pass(&mut recording, 1, 1, nothing());
+    recording.graph(list(2, everything()));
     // Other programs need memory.
-    let drops = |page| Disk {
-        gone: vec![pages(page, 1)],
+    let drops = |page| DiskInterval {
+        evicted: vec![pages(page, 1)],
         ..nothing()
     };
-    let reads = |page| Disk {
+    let reads = |page| DiskInterval {
         read: vec![pages(page, 1)],
         ..nothing()
     };
-    pass(&mut tell, 2, 3, drops(6));
-    pass(&mut tell, 1, 1, reads(6));
-    pass(&mut tell, 2, 1, drops(3));
-    pass(&mut tell, 2, 1, reads(3));
-    pass(&mut tell, 2, 1, nothing());
-    Story {
+    pass(&mut recording, 2, 3, drops(6));
+    pass(&mut recording, 1, 1, reads(6));
+    pass(&mut recording, 2, 1, drops(3));
+    pass(&mut recording, 2, 1, reads(3));
+    pass(&mut recording, 2, 1, nothing());
+    Scenario {
         label: "contexts",
-        head: Head::plain(),
+        header: Header::default_header(),
         parts: vec![(1, all_parts(&model(Vec::new()), &[]))],
-        events: tell.story,
-        engine: tell.engine,
+        events: recording.events,
+        engine_states: recording.engine_states,
         after: Vec::new(),
-        odd_keys: false,
+        add_unknown_keys: false,
     }
 }
 
 /// The second context doesn't read the output matrix, so it could be a helper of the first one.
 /// With call 67 it has run 65 passes in a row, more than any helper does.
-pub(super) fn smaller() -> Story {
-    let mut tell = Teller::new();
-    start(&mut tell, vec![(67, 2)]);
-    alone(&mut tell);
-    Story {
+pub(super) fn smaller() -> Scenario {
+    let mut recording = RecordingBuilder::new();
+    start(&mut recording, vec![(67, 2)]);
+    alone(&mut recording);
+    Scenario {
         label: "smaller",
-        head: Head::plain(),
-        events: tell.story,
-        engine: tell.engine,
-        parts: vec![(1, vec![Part::Everything, output()])],
+        header: Header::default_header(),
+        events: recording.events,
+        engine_states: recording.engine_states,
+        parts: vec![(1, vec![Part::WholeModel, output()])],
         after: vec![1, 2, 64, 65, 67],
-        odd_keys: false,
+        add_unknown_keys: false,
     }
 }
 
 /// The same, but then the first context is used again. It reads more of the model, so it becomes
 /// the main one right away.
-pub(super) fn back() -> Story {
-    let mut tell = Teller::new();
-    start(&mut tell, vec![(67, 2), (70, 1)]);
-    alone(&mut tell);
-    pass(&mut tell, 1, 1, quiet(1, &[]));
-    Story {
+pub(super) fn back() -> Scenario {
+    let mut recording = RecordingBuilder::new();
+    start(&mut recording, vec![(67, 2), (70, 1)]);
+    alone(&mut recording);
+    pass(&mut recording, 1, 1, idle_interval(1, &[]));
+    Scenario {
         label: "back",
-        head: Head::plain(),
-        events: tell.story,
-        engine: tell.engine,
-        parts: vec![(1, vec![Part::Everything, output()])],
+        header: Header::default_header(),
+        events: recording.events,
+        engine_states: recording.engine_states,
+        parts: vec![(1, vec![Part::WholeModel, output()])],
         after: Vec::new(),
-        odd_keys: false,
+        add_unknown_keys: false,
     }
 }
 
@@ -144,13 +144,13 @@ fn output() -> Part {
 }
 
 /// Two passes of the first context, and 67 of the second.
-fn alone(tell: &mut Teller) {
-    pass(tell, 1, 4, quiet(1, &[]));
-    pass(tell, 1, 1, quiet(1, &[]));
+fn alone(recording: &mut RecordingBuilder) {
+    pass(recording, 1, 4, idle_interval(1, &[]));
+    pass(recording, 1, 1, idle_interval(1, &[]));
     let mut less = everything();
     less.pop();
-    tell.list(list(2, less));
+    recording.graph(list(2, less));
     for _ in 0..67 {
-        pass(tell, 2, 1, quiet(1, &[]));
+        pass(recording, 2, 1, idle_interval(1, &[]));
     }
 }

@@ -32,24 +32,26 @@ use crate::{
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Error {
     /// Only a privileged user may load them.
-    NotAllowed,
+    PermissionDenied,
     /// The kernel rejected something. `log` contains all messages of libbpf and the verifier and
     /// can have many lines.
-    Refused {
-        what: &'static str,
-        why: String,
+    Rejected {
+        subject: &'static str,
+        reason: String,
         log: String,
     },
     /// This didn't finish within ten seconds.
-    NotFinished(&'static str),
+    Timeout(&'static str),
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::NotAllowed => f.write_str("loading eBPF programs requires root"),
-            Error::Refused { what, why, .. } => write!(f, "the kernel rejected {what}: {why}"),
-            Error::NotFinished(who) => write!(f, "timeout while waiting for {who}"),
+            Error::PermissionDenied => f.write_str("loading eBPF programs requires root"),
+            Error::Rejected {
+                subject, reason, ..
+            } => write!(f, "the kernel rejected {subject}: {reason}"),
+            Error::Timeout(subject) => write!(f, "timeout while waiting for {subject}"),
         }
     }
 }
@@ -57,29 +59,29 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// Messages of libbpf. It only supports one callback per process.
-static SAID: Mutex<String> = Mutex::new(String::new());
+static LOG: Mutex<String> = Mutex::new(String::new());
 
-fn listen(_: PrintLevel, text: String) {
-    if let Ok(mut said) = SAID.lock() {
-        said.push_str(&text);
+fn collect_log(_: PrintLevel, text: String) {
+    if let Ok(mut log) = LOG.lock() {
+        log.push_str(&text);
     }
 }
 
-pub(crate) fn refused(what: &'static str) -> impl Fn(libbpf_rs::Error) -> Error {
-    move |why| {
-        let log = SAID
+pub(crate) fn rejected(subject: &'static str) -> impl Fn(libbpf_rs::Error) -> Error {
+    move |error| {
+        let log = LOG
             .lock()
-            .map(|mut said| std::mem::take(&mut *said))
+            .map(|mut log| std::mem::take(&mut *log))
             .unwrap_or_default();
         // The kernel returns the same error if we lack the privileges and if the verifier rejects a
         // program. Only in the second case libbpf prints a verifier log.
         let was_read = log.contains("PROG LOAD LOG");
-        if why.kind() == libbpf_rs::ErrorKind::PermissionDenied && !was_read {
-            return Error::NotAllowed;
+        if error.kind() == libbpf_rs::ErrorKind::PermissionDenied && !was_read {
+            return Error::PermissionDenied;
         }
-        Error::Refused {
-            what,
-            why: why.to_string(),
+        Error::Rejected {
+            subject,
+            reason: error.to_string(),
             log,
         }
     }
@@ -87,7 +89,7 @@ pub(crate) fn refused(what: &'static str) -> impl Fn(libbpf_rs::Error) -> Error 
 
 /// Byte offsets of the fields of `ggml_tensor` in this engine.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Fields {
+pub struct TensorOffsets {
     pub sources: u32,
     /// `ne`, the four dimensions, and `nb`, their strides in bytes.
     pub sizes: u32,
@@ -97,15 +99,15 @@ pub struct Fields {
 
 /// Whether to read the token IDs of each pass. They reveal the text.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Text {
+pub enum TokenIds {
     /// The verifier removes the code that reads them.
-    Unread,
+    Ignore,
     Read,
 }
 
 /// A probe, named after the location where it belongs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Program {
+pub enum Probe {
     /// Entry of the function that computes a graph.
     Compute,
     /// Return address of that function.
@@ -113,35 +115,35 @@ pub enum Program {
     /// Entry of the function that resets a scheduler.
     Reset,
     /// Entry of the function that computes a `GET_ROWS`.
-    RowLookUp,
+    RowLookup,
 }
 
 /// Event counts since the programs were loaded.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
-pub struct Counts {
+pub struct EventCounts {
     pub compute_calls: u64,
     /// Events dropped because the buffer was full, not counting `GET_ROWS`.
     pub lost: u64,
     /// `GET_ROWS` operations, how many of them have nothing to do with experts, and how many had a
     /// dropped event.
-    pub look_ups: u64,
-    pub other_look_ups: u64,
-    pub lost_look_ups: u64,
+    pub lookups: u64,
+    pub other_lookups: u64,
+    pub lost_lookups: u64,
 }
 
 /// The loaded programs, before they are attached.
-pub struct Loaded<'a> {
-    programs: EngineSkel<'a>,
+pub struct Programs<'a> {
+    skeleton: EngineSkel<'a>,
 }
 
 /// An attached probe. Dropping it detaches the probe.
-pub struct Attached(#[allow(dead_code, reason = "only held for its Drop")] pub(crate) Link);
+pub struct AttachedProbe(#[allow(dead_code, reason = "only held for its Drop")] pub(crate) Link);
 
 /// Detaches all these probes in parallel. For each one, the kernel waits about 40 ms until no
-/// program is running any more, and only then restores the engine's code. If this process is killed
+/// program is running anymore, and only then restores the engine's code. If this process is killed
 /// before that, the breakpoint stays in the engine.
 /// KERNEL(7.0, 7.4): kernel/trace/bpf_trace.c perf_event_detach_bpf_prog
-pub fn take_out(probes: impl IntoIterator<Item = Attached>) {
+pub fn detach_all(probes: impl IntoIterator<Item = AttachedProbe>) {
     thread::scope(|scope| {
         for probe in probes {
             // If no thread can be created, the closure is dropped, which detaches the probe right
@@ -151,91 +153,93 @@ pub fn take_out(probes: impl IntoIterator<Item = Attached>) {
     });
 }
 
-/// Loads the programs, calls `work` with them, and unloads them. `room_bytes` is the size of the
-/// ring buffer: a power of two and a multiple of the page size.
-pub fn with<R>(
-    fields: Fields,
-    text: Text,
-    room_bytes: u32,
-    work: impl FnOnce(&Loaded<'_>) -> R,
+/// Loads the programs, calls `callback` with them, and unloads them. `room_bytes` is the size of
+/// the ring buffer: a power of two and a multiple of the page size.
+pub fn with_programs<R>(
+    fields: TensorOffsets,
+    text: TokenIds,
+    buffer_bytes: u32,
+    callback: impl FnOnce(&Programs<'_>) -> R,
 ) -> Result<R, Error> {
-    libbpf_rs::set_print(Some((PrintLevel::Info, listen)));
+    libbpf_rs::set_print(Some((PrintLevel::Info, collect_log)));
     let mut storage = MaybeUninit::uninit();
     let mut open = EngineSkelBuilder::default()
         .open(&mut storage)
-        .map_err(refused("the engine probes"))?;
+        .map_err(rejected("the engine probes"))?;
     open.maps
         .events
-        .set_max_entries(room_bytes)
-        .map_err(refused("the ring buffer size"))?;
-    if let Some(known) = open.maps.rodata_data.as_deref_mut() {
-        (known.at_sources, known.at_ne) = (fields.sources, fields.sizes);
-        (known.at_nb, known.at_data) = (fields.strides, fields.data);
-        known.with_text = text == Text::Read;
+        .set_max_entries(buffer_bytes)
+        .map_err(rejected("the ring buffer size"))?;
+    if let Some(constants) = open.maps.rodata_data.as_deref_mut() {
+        constants.src_offset = fields.sources;
+        constants.ne_offset = fields.sizes;
+        constants.nb_offset = fields.strides;
+        constants.data_offset = fields.data;
+        constants.with_text = text == TokenIds::Read;
         // The rest is headroom for events that arrive before the reader wakes up.
-        known.wake_bytes = u64::from(room_bytes / 4);
-        known.numbers_bytes = u64::from(room_bytes - room_bytes / 16);
+        constants.wakeup_bytes = u64::from(buffer_bytes / 4);
+        constants.max_lookup_bytes = u64::from(buffer_bytes - buffer_bytes / 16);
     }
-    let programs = open.load().map_err(refused("the engine probes"))?;
-    Ok(work(&Loaded { programs }))
+    let programs = open.load().map_err(rejected("the engine probes"))?;
+    Ok(callback(&Programs { skeleton: programs }))
 }
 
-impl Loaded<'_> {
+impl Programs<'_> {
     /// Attaches a program at an offset of a file, for one process and all of its threads. The
     /// caller has to make sure that an instruction starts there.
     pub fn attach(
         &self,
-        program: Program,
+        program: Probe,
         pid: i32,
         file: &Path,
         offset: usize,
-    ) -> Result<Attached, Error> {
-        let all = &self.programs.progs;
+    ) -> Result<AttachedProbe, Error> {
+        let all = &self.skeleton.progs;
         let (program, what) = match program {
-            Program::Compute => (&all.on_compute, "the probe on the compute function"),
-            Program::Return => (&all.on_return, "the probe on its return address"),
-            Program::Reset => (&all.on_reset, "the probe on the scheduler reset"),
-            Program::RowLookUp => (&all.on_rows, "the probe on GET_ROWS"),
+            Probe::Compute => (&all.on_compute, "the probe on the compute function"),
+            Probe::Return => (&all.on_return, "the probe on its return address"),
+            Probe::Reset => (&all.on_reset, "the probe on the scheduler reset"),
+            Probe::RowLookup => (&all.on_get_rows, "the probe on GET_ROWS"),
         };
         let link = program.attach_uprobe_with_opts(pid, file, offset, UprobeOpts::default());
-        link.map(Attached).map_err(refused(what))
+        link.map(AttachedProbe).map_err(rejected(what))
     }
 
     /// The map with the intervals of page events, for programs that are loaded later.
-    pub(crate) fn periods(&self) -> Result<MapHandle, Error> {
-        MapHandle::try_from(&self.programs.maps.periods).map_err(refused("the interval map"))
+    pub(crate) fn intervals(&self) -> Result<MapHandle, Error> {
+        MapHandle::try_from(&self.skeleton.maps.intervals).map_err(rejected("the interval map"))
     }
 
     /// The ring buffer. It can be sent to another thread.
-    pub fn events(&self) -> Result<Events, Error> {
-        MapHandle::try_from(&self.programs.maps.events)
-            .map(Events)
-            .map_err(refused("the ring buffer"))
+    pub fn events(&self) -> Result<EventBuffer, Error> {
+        MapHandle::try_from(&self.skeleton.maps.events)
+            .map(EventBuffer)
+            .map_err(rejected("the ring buffer"))
     }
 
     /// Reads the counters through mmap, because the kernel skips tracepoint programs on a CPU that
     /// is executing a map syscall.
-    pub fn counts(&self) -> Counts {
-        let Some(all) = self.programs.maps.bss_data.as_deref() else {
-            return Counts::default();
+    pub fn counts(&self) -> EventCounts {
+        let Some(all) = self.skeleton.maps.bss_data.as_deref() else {
+            return EventCounts::default();
         };
-        let read = |counter| shared(counter).load(Ordering::Relaxed);
-        Counts {
+        let read = |counter| as_atomic(counter).load(Ordering::Relaxed);
+        EventCounts {
             compute_calls: read(&all.calls),
-            lost: read(&all.lost),
-            look_ups: read(&all.look_ups),
-            other_look_ups: read(&all.others),
-            lost_look_ups: read(&all.look_ups_lost),
+            lost: read(&all.lost_events),
+            lookups: read(&all.lookups),
+            other_lookups: read(&all.other_lookups),
+            lost_lookups: read(&all.lost_lookups),
         }
     }
 
     /// The reset counter, for the thread that copies compute graphs.
-    pub fn resets(&self) -> Option<Resets<'_>> {
-        self.programs
+    pub fn resets(&self) -> Option<ResetCounter<'_>> {
+        self.skeleton
             .maps
             .bss_data
             .as_deref()
-            .map(|all| Resets(shared(&all.resets)))
+            .map(|all| ResetCounter(as_atomic(&all.resets)))
     }
 }
 
@@ -245,62 +249,66 @@ impl Loaded<'_> {
 /// during a call is therefore intact if the counter still has the value from the begin event of
 /// that call.
 #[derive(Clone, Copy)]
-pub struct Resets<'a>(&'a AtomicU64);
+pub struct ResetCounter<'a>(&'a AtomicU64);
 
-impl Resets<'_> {
+impl ResetCounter<'_> {
     /// Returns whether nothing has been reset since the counter had this value. Everything that was
     /// read from the engine before this call was read before the counter.
-    pub fn still(&self, value: u32) -> bool {
+    pub fn is_unchanged_since(&self, value: u32) -> bool {
         // The events contain the lower 32 bits. They wrap around after four billion graphs.
         self.0.load(Ordering::Acquire) & u64::from(u32::MAX) == u64::from(value)
     }
 }
 
 #[allow(unsafe_code, reason = "the kernel can change this memory at any time")]
-fn shared(counter: &u64) -> &AtomicU64 {
-    let place = std::ptr::from_ref(counter).cast_mut();
+fn as_atomic(counter: &u64) -> &AtomicU64 {
+    let pointer = std::ptr::from_ref(counter).cast_mut();
     // SAFETY: the pointer is aligned and valid as long as the reference. The eBPF programs only
     // change the counter atomically, and user space never writes to it.
-    unsafe { AtomicU64::from_ptr(place) }
+    unsafe { AtomicU64::from_ptr(pointer) }
 }
 
 /// The ring buffer with the events of the programs.
-pub struct Events(MapHandle);
+pub struct EventBuffer(MapHandle);
 
-impl Events {
-    /// Returns a reader that passes every event to `take` when [`Reader::read`] is called.
-    pub fn reader<'t>(&self, mut take: impl FnMut(Event<'_>) + 't) -> Result<Reader<'t>, Error> {
+impl EventBuffer {
+    /// Returns a reader that passes every event to `handle_event` when [`EventReader::read`] is
+    /// called.
+    pub fn reader<'t>(
+        &self,
+        mut handle_event: impl FnMut(Event<'_>) + 't,
+    ) -> Result<EventReader<'t>, Error> {
         let mut builder = RingBufferBuilder::new();
         let one = move |bytes: &[u8]| {
             if let Some(event) = event::read(bytes) {
-                take(event);
+                handle_event(event);
             }
             0
         };
         builder
             .add(&self.0, one)
-            .map_err(refused("a ring buffer reader"))?;
+            .map_err(rejected("a ring buffer reader"))?;
         builder
             .build()
-            .map(Reader)
-            .map_err(refused("a ring buffer reader"))
+            .map(EventReader)
+            .map_err(rejected("a ring buffer reader"))
     }
 }
 
 /// For `poll`. The descriptor becomes readable when a compute call begins or when the buffer fills
 /// up.
-impl AsFd for Events {
+impl AsFd for EventBuffer {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.as_fd()
     }
 }
 
-pub struct Reader<'t>(RingBuffer<'t>);
+pub struct EventReader<'t>(RingBuffer<'t>);
 
-impl Reader<'_> {
+impl EventReader<'_> {
     /// Processes all available events in order.
     pub fn read(&self) -> Result<(), Error> {
-        self.0.consume().map_err(refused("a ring buffer read"))
+        self.0.consume().map_err(rejected("a ring buffer read"))
     }
 
     /// Returns how far the buffer has been read, and how far space has been reserved in it.

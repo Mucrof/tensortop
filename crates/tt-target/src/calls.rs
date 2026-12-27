@@ -21,225 +21,225 @@ use std::{
     sync::Arc,
 };
 
-use tt_probe::{Event, Numbers, Taken, What};
-use tt_session::{ChosenExperts, Reason};
+use tt_probe::{Event, EventKind, PageInterval, RowIds};
+use tt_session::{Reason, UsedExperts};
 
 use crate::{
-    ask::Answer,
-    list::{List, News, Product},
+    expert_probe::ExpertStatus,
+    graph::{Graph, Selection, WeightChanges},
     memory::Address,
-    record::Weight,
-    rows::Unseen,
+    query::RamResult,
+    raw_struct::Weight,
 };
 
 /// Maximum number of tokens per pass for which the eBPF program reports the experts.
-const MOST_TOKENS: u32 = 16_384;
+const MAX_TOKENS: u32 = 16_384;
 /// Maximum number of tokens in one event.
-const TOKENS_IN_RECORD: u32 = 128;
+const TOKENS_PER_EVENT: u32 = 128;
 /// Maximum number of calls to remember for later intervals. A single interval has far fewer, so the
 /// limit only matters if no intervals are collected.
-const MOST_SPANS: usize = 4096;
+const MAX_SPANS: usize = 4096;
 
 /// Reads compute graphs out of the engine. This is a trait so that tests can run without an engine.
-pub trait Lists {
+pub trait GraphSource {
     /// Reads the graph at this address. Returns `None` if it can't be read, or if the engine may
     /// have started to overwrite it in the meantime. `resets` is the value of the reset counter at
     /// the start of the call.
-    fn read(&mut self, at: Address, resets: u32) -> (Option<List>, News);
+    fn read(&mut self, at: Address, resets: u32) -> (Option<Graph>, WeightChanges);
 }
 
-/// Messages from the reader, asker and searcher threads to the caller of `Engine::follow`.
+/// Messages from the reader, query and search threads to the caller of `Engine::trace`.
 #[derive(Debug, PartialEq)]
 pub enum Message {
     /// Compute calls return to this address. A probe has to be attached there to see them end.
-    ReturnsTo(Address),
+    ReturnAddress(Address),
     /// What was learned while reading the graph of a call that began at `at_ns`.
-    News {
-        news: News,
+    Weights {
+        changes: WeightChanges,
         at_ns: u64,
     },
     Began {
         call: u64,
         at_ns: u64,
         scheduler: Address,
-        list: Arc<List>,
+        graph: Arc<Graph>,
     },
-    /// `experts` has one entry per product of the graph. `words` contains the input token IDs, or
-    /// `None` if the text is turned off or some of them were lost.
+    /// `experts` has one entry per expert selection of the graph. `tokens` contains the input token
+    /// IDs, or `None` if the text is turned off or some of them were lost.
     Ended {
         call: u64,
-        took_ns: u64,
-        experts: Vec<ChosenExperts>,
-        words: Option<Vec<u32>>,
+        duration_ns: u64,
+        experts: Vec<UsedExperts>,
+        tokens: Option<Vec<u32>>,
     },
     /// Number of calls or events that were lost.
     Lost {
         count: u32,
         at_ns: u64,
     },
-    /// An interval of page cache activity has ended. `calls` ran during it, and `others` is set if
-    /// there were unknown calls as well. `elsewhere_bytes` is what the engine read from disk
-    /// besides the model.
-    Period {
-        taken: Taken,
+    /// An interval of page cache activity has ended. `calls` ran during it, and
+    /// `has_unknown_calls` is set if there were others as well. `other_bytes` is what the engine
+    /// read from disk besides the model.
+    Interval {
+        pages: PageInterval,
         calls: Vec<u64>,
-        others: bool,
-        elsewhere_bytes: u64,
+        has_unknown_calls: bool,
+        other_bytes: u64,
     },
-    Answer(Answer),
+    RamResult(RamResult),
     /// Result of a memory search: the tensors that were found, grouped by buffer.
-    Found(Vec<Vec<Weight>>),
-    /// All intervals that had begun before the last `Answer::Pages` have been sent.
-    Settled,
+    SearchResult(Vec<Vec<Weight>>),
+    /// All intervals that had begun before the last `RamResult::Pages` have been sent.
+    IntervalsFlushed,
 }
 
 /// The intervals in which a call ran.
-struct Span {
+struct CallSpan {
     call: u64,
     thread: u32,
     scheduler: Address,
-    returns_to: u64,
+    return_address: u64,
     /// Stack pointer at function entry.
     stack: u64,
     /// The graph couldn't be read.
-    unknown: bool,
-    first: u64,
+    is_unknown: bool,
+    first_interval: u64,
     /// `None` while the call is running.
-    last: Option<u64>,
+    last_interval: Option<u64>,
 }
 
 /// A running compute call.
-struct Running {
+struct RunningCall {
     call: u64,
     scheduler: Address,
     began_ns: u64,
-    returns_to: u64,
-    list: Arc<List>,
-    seen: Vec<Seen>,
-    words: Words,
+    return_address: u64,
+    graph: Arc<Graph>,
+    experts: Vec<ExpertBits>,
+    token_ids: InputTokens,
 }
 
 pub struct Calls<'a, L, T> {
-    lists: L,
-    tell: T,
+    graphs: L,
+    send: T,
     /// The running call of each thread.
-    running: HashMap<u32, Running>,
+    running: HashMap<u32, RunningCall>,
     /// The current graph of each scheduler, with its address. Valid until the scheduler is reset.
-    current: HashMap<Address, (Address, Arc<List>)>,
-    unseen: &'a Unseen,
+    current: HashMap<Address, (Address, Arc<Graph>)>,
+    expert_status: &'a ExpertStatus,
     /// The return addresses of compute calls, and whether the probe there has ever fired.
-    returns: HashMap<u64, bool>,
+    return_addresses: HashMap<u64, bool>,
     /// Total number of lost events, according to the last event.
-    pub lost: u32,
+    pub lost_events: u32,
     /// The calls that later intervals can still belong to.
-    spans: Vec<Span>,
+    spans: Vec<CallSpan>,
     /// The latest interval that is known to have begun.
-    period: u64,
+    interval: u64,
     /// The intervals that may contain calls we missed. The end is `u64::MAX` while it is unknown.
-    unseen_in: Option<RangeInclusive<u64>>,
+    unknown_calls: Option<RangeInclusive<u64>>,
 }
 
-impl<'a, L: Lists, T: FnMut(Message)> Calls<'a, L, T> {
-    pub fn new(lists: L, unseen: &'a Unseen, tell: T) -> Calls<'a, L, T> {
+impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
+    pub fn new(graphs: L, expert_status: &'a ExpertStatus, send: T) -> Calls<'a, L, T> {
         let (running, current) = (HashMap::new(), HashMap::new());
         Calls {
-            lists,
-            tell,
+            graphs,
+            send,
             running,
             current,
-            unseen,
-            returns: HashMap::new(),
-            lost: 0,
+            expert_status,
+            return_addresses: HashMap::new(),
+            lost_events: 0,
             spans: Vec::new(),
-            period: 0,
-            unseen_in: None,
+            interval: 0,
+            unknown_calls: None,
         }
     }
 
-    pub fn take(&mut self, event: &Event<'_>) {
-        self.gap(event.lost, event.at_ns);
-        match event.what {
-            What::Begin {
+    pub fn handle_event(&mut self, event: &Event<'_>) {
+        self.handle_loss(event.lost_events, event.at_ns);
+        match event.kind {
+            EventKind::Begin {
                 scheduler,
-                list,
+                graph,
                 returns_to,
                 resets,
-                period,
-                switched,
+                interval,
+                ended_interval,
             } => {
-                if let Entry::Vacant(new) = self.returns.entry(returns_to) {
+                if let Entry::Vacant(new) = self.return_addresses.entry(returns_to) {
                     new.insert(false);
-                    (self.tell)(Message::ReturnsTo(Address(returns_to)));
+                    (self.send)(Message::ReturnAddress(Address(returns_to)));
                 }
                 let scheduler = Address(scheduler);
-                self.left(event, scheduler);
-                let before = period.saturating_sub(u64::from(switched));
-                self.are_over(event.thread, scheduler, before);
-                self.runs(period);
-                if self.spans.len() >= MOST_SPANS {
+                self.drop_finished_calls(event, scheduler);
+                let before = interval.saturating_sub(u64::from(ended_interval));
+                self.close_spans(event.thread, scheduler, before);
+                self.start_interval(interval);
+                if self.spans.len() >= MAX_SPANS {
                     self.drop_spans();
                 }
-                let is_known = self.begin(event, scheduler, Address(list), returns_to, resets);
-                self.spans.push(Span {
+                let is_known = self.begin(event, scheduler, Address(graph), returns_to, resets);
+                self.spans.push(CallSpan {
                     call: event.call,
                     thread: event.thread,
                     scheduler,
-                    returns_to,
+                    return_address: returns_to,
                     stack: event.stack,
-                    unknown: !is_known,
-                    first: period,
-                    last: None,
+                    is_unknown: !is_known,
+                    first_interval: interval,
+                    last_interval: None,
                 });
             }
-            What::Back {
+            EventKind::Return {
                 address,
                 status,
-                period,
-            } => self.end(event, address, status, period),
-            What::Reset { scheduler } => {
+                interval,
+            } => self.end(event, address, status, interval),
+            EventKind::Reset { scheduler } => {
                 let scheduler = Address(scheduler);
                 self.current.remove(&scheduler);
                 // If a call still seems to be running, we either missed its end, or it is
                 // allocating its graph itself. In both cases it's unknown what it computes.
-                self.left(event, scheduler);
-                self.are_over(event.thread, scheduler, self.period);
+                self.drop_finished_calls(event, scheduler);
+                self.close_spans(event.thread, scheduler, self.interval);
             }
-            What::LookUp(numbers) => self.look_up(event.thread, &numbers),
+            EventKind::RowLookup(ids) => self.handle_lookup(event.thread, &ids),
         }
     }
 
     /// Discards everything that a lost event may have changed. `lost` is the total number of lost
     /// events so far.
-    fn gap(&mut self, lost: u32, at_ns: u64) {
-        if lost == self.lost {
+    fn handle_loss(&mut self, lost: u32, at_ns: u64) {
+        if lost == self.lost_events {
             return;
         }
-        (self.tell)(Message::Lost {
-            count: lost.wrapping_sub(self.lost),
+        (self.send)(Message::Lost {
+            count: lost.wrapping_sub(self.lost_events),
             at_ns,
         });
-        self.lost = lost;
+        self.lost_events = lost;
         self.running.clear();
         self.current.clear();
         // `spans` is kept, because a call from before the gap may still be running. It counts as
         // running until the next call begins.
-        self.unseen(self.period, u64::MAX);
+        self.mark_unknown_calls(self.interval, u64::MAX);
     }
 
     /// Marks intervals that may contain calls we missed.
-    fn unseen(&mut self, first: u64, last: u64) {
-        let before = self.unseen_in.take().unwrap_or(first..=last);
-        self.unseen_in = Some(first.min(*before.start())..=last.max(*before.end()));
+    fn mark_unknown_calls(&mut self, first: u64, last: u64) {
+        let before = self.unknown_calls.take().unwrap_or(first..=last);
+        self.unknown_calls = Some(first.min(*before.start())..=last.max(*before.end()));
     }
 
     /// Notes that this interval has begun.
-    fn runs(&mut self, period: u64) {
-        self.period = self.period.max(period);
+    fn start_interval(&mut self, interval: u64) {
+        self.interval = self.interval.max(interval);
         // The first event after a gap shows in which interval the gap ended.
-        if let Some(unseen) = &mut self.unseen_in
-            && *unseen.end() == u64::MAX
+        if let Some(missed_calls) = &mut self.unknown_calls
+            && *missed_calls.end() == u64::MAX
         {
-            *unseen = *unseen.start()..=self.period;
+            *missed_calls = *missed_calls.start()..=self.interval;
         }
     }
 
@@ -247,14 +247,16 @@ impl<'a, L: Lists, T: FnMut(Message)> Calls<'a, L, T> {
     /// the same scheduler, which only computes one graph at a time. Usually their end is missing
     /// because an exception was thrown out of the call. But if the probe at the return address has
     /// never fired, it may have been attached too late, so the call is reported as lost.
-    fn left(&mut self, event: &Event<'_>, scheduler: Address) {
-        let before =
-            |thread: &u32, run: &mut Running| *thread == event.thread || run.scheduler == scheduler;
-        let may_be_healthy = |run: &Running| self.returns.get(&run.returns_to) != Some(&true);
-        let left = self.running.extract_if(before);
-        let count = left.filter(|(_, run)| may_be_healthy(run)).count();
+    fn drop_finished_calls(&mut self, event: &Event<'_>, scheduler: Address) {
+        let before = |thread: &u32, run: &mut RunningCall| {
+            *thread == event.thread || run.scheduler == scheduler
+        };
+        let may_be_healthy =
+            |run: &RunningCall| self.return_addresses.get(&run.return_address) != Some(&true);
+        let finished = self.running.extract_if(before);
+        let count = finished.filter(|(_, run)| may_be_healthy(run)).count();
         if count > 0 {
-            (self.tell)(Message::Lost {
+            (self.send)(Message::Lost {
                 count: u32::try_from(count).unwrap_or(u32::MAX),
                 at_ns: event.at_ns,
             });
@@ -263,53 +265,63 @@ impl<'a, L: Lists, T: FnMut(Message)> Calls<'a, L, T> {
 
     /// Sets the last interval of all calls on this thread or with this scheduler that still count
     /// as running.
-    fn are_over(&mut self, thread: u32, scheduler: Address, period: u64) {
+    fn close_spans(&mut self, thread: u32, scheduler: Address, interval: u64) {
         for span in &mut self.spans {
-            if span.last.is_none() && (span.thread == thread || span.scheduler == scheduler) {
-                span.last = Some(period);
+            if span.last_interval.is_none()
+                && (span.thread == thread || span.scheduler == scheduler)
+            {
+                span.last_interval = Some(interval);
             }
         }
     }
 
     /// Drops finished calls if no interval was collected for a long time.
     fn drop_spans(&mut self) {
-        let first = self.spans.iter().map(|span| span.first).min();
-        let last = self.spans.iter().filter_map(|span| span.last).max();
-        self.spans.retain(|span| span.last.is_none());
+        let first = self.spans.iter().map(|span| span.first_interval).min();
+        let last = self
+            .spans
+            .iter()
+            .filter_map(|span| span.last_interval)
+            .max();
+        self.spans.retain(|span| span.last_interval.is_none());
         if let (Some(first), Some(last)) = (first, last) {
-            self.unseen(first, last);
+            self.mark_unknown_calls(first, last);
         }
     }
 
     /// Handles an interval that has ended. All events of the calls that began or ended in it must
     /// have been handled before.
-    pub fn over(&mut self, taken: Taken, elsewhere_bytes: u64) {
-        let now = taken.period;
-        let ran = |span: &&Span| span.first <= now && span.last.is_none_or(|last| last >= now);
-        let mut others = self
-            .unseen_in
+    pub fn end_interval(&mut self, interval: PageInterval, other_bytes: u64) {
+        let now = interval.number;
+        let ran = |span: &&CallSpan| {
+            span.first_interval <= now && span.last_interval.is_none_or(|last| last >= now)
+        };
+        let mut has_unknown_calls = self
+            .unknown_calls
             .as_ref()
-            .is_some_and(|in_it| in_it.contains(&now));
+            .is_some_and(|calls| calls.contains(&now));
         let mut calls = Vec::new();
         for span in self.spans.iter().filter(ran) {
-            others |= span.unknown;
+            has_unknown_calls |= span.is_unknown;
             calls.push(span.call);
         }
         let is_past = |last: u64| last <= now;
-        self.spans.retain(|span| !span.last.is_some_and(is_past));
-        self.unseen_in.take_if(|unseen| is_past(*unseen.end()));
-        self.period = self.period.max(now + 1);
-        (self.tell)(Message::Period {
-            taken,
+        self.spans
+            .retain(|span| !span.last_interval.is_some_and(is_past));
+        self.unknown_calls
+            .take_if(|missed_calls| is_past(*missed_calls.end()));
+        self.interval = self.interval.max(now + 1);
+        (self.send)(Message::Interval {
+            pages: interval,
             calls,
-            others,
-            elsewhere_bytes,
+            has_unknown_calls,
+            other_bytes,
         });
     }
 
     /// Reports that all intervals up to the last page query have been handled.
-    pub fn settled(&mut self) {
-        (self.tell)(Message::Settled);
+    pub fn flush_intervals(&mut self) {
+        (self.send)(Message::IntervalsFlushed);
     }
 
     /// Handles the start of a call. Returns whether its graph could be read.
@@ -325,30 +337,34 @@ impl<'a, L: Lists, T: FnMut(Message)> Calls<'a, L, T> {
             .current
             .get(&scheduler)
             .filter(|(known, _)| *known == at);
-        let known = known.map(|(_, list)| list.clone());
-        let Some(list) = known.or_else(|| self.read(event.at_ns, scheduler, at, resets)) else {
-            (self.tell)(Message::Lost {
+        let known = known.map(|(_, graph)| graph.clone());
+        let Some(graph) = known.or_else(|| self.read(event.at_ns, scheduler, at, resets)) else {
+            (self.send)(Message::Lost {
                 count: 1,
                 at_ns: event.at_ns,
             });
             return false;
         };
         let (call, began_ns) = (event.call, event.at_ns);
-        (self.tell)(Message::Began {
+        (self.send)(Message::Began {
             call,
             at_ns: began_ns,
             scheduler,
-            list: list.clone(),
+            graph: graph.clone(),
         });
-        let seen = list.products.iter().map(|_| Seen::default()).collect();
-        let running = Running {
+        let experts = graph
+            .selections
+            .iter()
+            .map(|_| ExpertBits::default())
+            .collect();
+        let running = RunningCall {
             call,
             scheduler,
             began_ns,
-            returns_to,
-            list,
-            seen,
-            words: Words::default(),
+            return_address: returns_to,
+            graph,
+            experts,
+            token_ids: InputTokens::default(),
         };
         self.running.insert(event.thread, running);
         true
@@ -360,166 +376,165 @@ impl<'a, L: Lists, T: FnMut(Message)> Calls<'a, L, T> {
         scheduler: Address,
         at: Address,
         resets: u32,
-    ) -> Option<Arc<List>> {
-        let (list, news) = self.lists.read(at, resets);
-        if !news.gone.is_empty() {
+    ) -> Option<Arc<Graph>> {
+        let (graph, changes) = self.graphs.read(at, resets);
+        if !changes.removed.is_empty() {
             self.current.clear();
         }
-        if news != News::default() {
-            (self.tell)(Message::News { news, at_ns });
+        if changes != WeightChanges::default() {
+            (self.send)(Message::Weights { changes, at_ns });
         }
-        let list = Arc::new(list?);
-        self.current.insert(scheduler, (at, list.clone()));
-        Some(list)
+        let graph = Arc::new(graph?);
+        self.current.insert(scheduler, (at, graph.clone()));
+        Some(graph)
     }
 
-    fn end(&mut self, event: &Event<'_>, address: u64, status: i32, period: u64) {
+    fn end(&mut self, event: &Event<'_>, address: u64, status: i32, interval: u64) {
         // The instruction at the return address can also be reached without returning from the
         // call. After a real return, the stack pointer is 8 bytes higher than at function entry,
         // because `ret` has popped the return address.
-        self.returns.insert(address, true);
-        self.runs(period);
-        let is_it = |span: &&mut Span| {
-            let runs = span.thread == event.thread && span.last.is_none();
-            runs && span.returns_to == address && span.stack + 8 == event.stack
+        self.return_addresses.insert(address, true);
+        self.start_interval(interval);
+        let is_it = |span: &&mut CallSpan| {
+            let runs = span.thread == event.thread && span.last_interval.is_none();
+            runs && span.return_address == address && span.stack + 8 == event.stack
         };
         let Some(span) = self.spans.iter_mut().find(is_it) else {
             return;
         };
-        span.last = Some(period);
+        span.last_interval = Some(interval);
         // A failed call didn't compute the whole graph.
         // ENGINE(llama.cpp b13710): ggml/include/ggml.h GGML_STATUS_SUCCESS
         if let Some(run) = self.running.remove(&event.thread)
             && status == 0
         {
-            let products = run.list.products.iter().zip(&run.seen);
-            let unseen = self.unseen.why();
-            let chosen = |(product, seen): (&Product, &Seen)| match &unseen {
-                Some(why) => ChosenExperts {
-                    seen: Vec::new(),
-                    missing: Some(why.clone()),
+            let selections = run.graph.selections.iter().zip(&run.experts);
+            let missing_reason = self.expert_status.reason();
+            let used_experts = |(product, bits): (&Selection, &ExpertBits)| match &missing_reason {
+                Some(reason) => UsedExperts {
+                    experts: Vec::new(),
+                    incomplete: Some(reason.clone()),
                 },
-                None => seen.chosen(product),
+                None => bits.used_experts(product),
             };
-            let experts = products.map(chosen).collect();
-            let took_ns = event.at_ns.saturating_sub(run.began_ns);
-            (self.tell)(Message::Ended {
+            let experts = selections.map(used_experts).collect();
+            let duration_ns = event.at_ns.saturating_sub(run.began_ns);
+            (self.send)(Message::Ended {
                 call: run.call,
-                took_ns,
+                duration_ns,
                 experts,
-                words: run.words.all(&run.list),
+                tokens: run.token_ids.all(&run.graph),
             });
         }
     }
 
     /// Handles a row lookup. Only those of the first compute thread are reported. That is the
     /// thread that called the compute function, so they belong to the call running on it.
-    /// ENGINE(llama.cpp b13710): ggml/src/ggml-cpu/ggml-cpu.c ggml_graph_compute, workers[0]
-    fn look_up(&mut self, thread: u32, numbers: &Numbers<'_>) {
+    /// ENGINE(llama.cpp b13710): ggml/src/ggml-cpu/ggml-cpu.c ggml_graph_compute, `workers[0]`
+    fn handle_lookup(&mut self, thread: u32, ids: &RowIds<'_>) {
         let Some(run) = self.running.get_mut(&thread) else {
             return;
         };
         // `GET_ROWS` is used for many things. The tensor that contains the row numbers shows which
         // one this is.
-        let record = Address(numbers.record);
-        let is_it = |product: &Product| product.numbers == record;
-        if let Some(at) = run.list.products.iter().position(is_it) {
-            run.seen[at].take(&run.list.products[at], numbers);
-        } else if run.list.words == Some(record) {
-            run.words.take(numbers);
+        let record = Address(ids.tensor);
+        let is_it = |product: &Selection| product.ids == record;
+        if let Some(at) = run.graph.selections.iter().position(is_it) {
+            run.experts[at].add(&run.graph.selections[at], ids);
+        } else if run.graph.token_ids == Some(record) {
+            run.token_ids.add(ids);
         }
     }
 }
 
 /// The input token IDs of a pass, as far as they have arrived.
 #[derive(Default)]
-struct Words {
-    numbers: Vec<u32>,
+struct InputTokens {
+    ids: Vec<u32>,
     /// The lookup that the IDs come from. A graph can use the same IDs with more than one embedding
     /// table, so only the first lookup counts.
-    look_up: Option<u32>,
+    lookup: Option<u32>,
 }
 
-impl Words {
-    fn take(&mut self, numbers: &Numbers<'_>) {
+impl InputTokens {
+    fn add(&mut self, ids: &RowIds<'_>) {
         // The events of a lookup arrive in order. If one is missing, the text would be incomplete,
         // so it isn't reported at all.
-        let is_next = usize::try_from(numbers.first) == Ok(self.numbers.len());
-        if is_next && *self.look_up.get_or_insert(numbers.look_up) == numbers.look_up {
-            let words = numbers.of_tokens().flatten().map(i32::cast_unsigned);
-            self.numbers.extend(words);
+        let is_next = usize::try_from(ids.first_token) == Ok(self.ids.len());
+        if is_next && *self.lookup.get_or_insert(ids.lookup) == ids.lookup {
+            let tokens = ids.by_token().flatten().map(i32::cast_unsigned);
+            self.ids.extend(tokens);
         }
     }
 
-    fn all(self, list: &List) -> Option<Vec<u32>> {
-        self.look_up?;
-        let is_all = u32::try_from(self.numbers.len()).ok() == list.tokens;
-        is_all.then_some(self.numbers)
+    fn all(self, graph: &Graph) -> Option<Vec<u32>> {
+        self.lookup?;
+        let is_all = u32::try_from(self.ids.len()).ok() == graph.tokens;
+        is_all.then_some(self.ids)
     }
 }
 
-/// The experts of one product, as far as they have arrived.
+/// The experts of one selection, as far as they have arrived.
 #[derive(Default)]
-struct Seen {
+struct ExpertBits {
     /// One bit per expert.
     bits: Vec<u64>,
     tokens: u32,
     /// The lookup that the numbers come from. The same numbers can be looked up more than once, so
     /// only the first lookup counts.
-    look_up: Option<u32>,
+    lookup: Option<u32>,
     /// Some of the numbers can't be experts, so the struct layout is probably wrong.
-    wrong: bool,
+    is_invalid: bool,
 }
 
-impl Seen {
-    fn take(&mut self, product: &Product, numbers: &Numbers<'_>) {
-        if *self.look_up.get_or_insert(numbers.look_up) != numbers.look_up {
+impl ExpertBits {
+    fn add(&mut self, product: &Selection, ids: &RowIds<'_>) {
+        if *self.lookup.get_or_insert(ids.lookup) != ids.lookup {
             return;
         }
-        self.wrong |= (numbers.used, numbers.tokens) != (product.used, product.tokens);
-        for token in numbers.of_tokens() {
-            let mut own = [u32::MAX; Numbers::MOST_USED];
+        self.is_invalid |=
+            (ids.ids_per_token, ids.tokens) != (product.used_per_token, product.tokens);
+        for token in ids.by_token() {
+            let mut own = [u32::MAX; RowIds::MAX_EXPERTS_PER_TOKEN];
             for (i, number) in token.enumerate() {
                 let number = u32::try_from(number).unwrap_or(u32::MAX);
                 if number >= product.experts || own.contains(&number) {
-                    self.wrong = true;
+                    self.is_invalid = true;
                     continue;
                 }
                 own[i] = number;
-                let place = usize::try_from(number / 64).unwrap_or(0);
-                if self.bits.len() <= place {
-                    self.bits.resize(place + 1, 0);
+                let index = usize::try_from(number / 64).unwrap_or(0);
+                if self.bits.len() <= index {
+                    self.bits.resize(index + 1, 0);
                 }
-                self.bits[place] |= 1 << (number % 64);
+                self.bits[index] |= 1 << (number % 64);
             }
             self.tokens += 1;
         }
     }
 
-    fn chosen(&self, product: &Product) -> ChosenExperts {
-        let missing = if self.wrong {
+    fn used_experts(&self, product: &Selection) -> UsedExperts {
+        let loss_reason = if self.is_invalid {
             Some(Reason::UnknownLayout("invalid expert IDs".to_owned()))
         } else if self.tokens >= product.tokens {
             None
-        } else if self.tokens == MOST_TOKENS {
-            Some(Reason::LongPass {
-                followed: MOST_TOKENS,
-            })
+        } else if self.tokens == MAX_TOKENS {
+            Some(Reason::LongPass { traced: MAX_TOKENS })
         } else {
-            let records = (product.tokens - self.tokens).div_ceil(TOKENS_IN_RECORD);
+            let records = (product.tokens - self.tokens).div_ceil(TOKENS_PER_EVENT);
             Some(Reason::Lost {
-                records: u64::from(records),
+                events: u64::from(records),
             })
         };
-        let words = (0..).step_by(64).zip(&self.bits);
-        let experts = words.flat_map(|(first, word)| {
+        let groups = (0..).step_by(64).zip(&self.bits);
+        let experts = groups.flat_map(|(first, word)| {
             (0..64)
                 .filter(move |bit| word >> bit & 1 == 1)
                 .map(move |bit| first + bit)
         });
-        ChosenExperts {
-            seen: experts.collect(),
-            missing,
+        UsedExperts {
+            experts: experts.collect(),
+            incomplete: loss_reason,
         }
     }
 }
@@ -527,7 +542,7 @@ impl Seen {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::list::WeightNo;
+    use crate::graph::WeightId;
 
     const SCHEDULER: u64 = 0x10;
     const LIST: u64 = 0x20;
@@ -537,54 +552,54 @@ mod tests {
 
     /// A fake engine that returns these graphs one after the other.
     #[derive(Default)]
-    struct Answers(Vec<Option<List>>);
+    struct Answers(Vec<Option<Graph>>);
 
-    impl Lists for Answers {
-        fn read(&mut self, _: Address, _: u32) -> (Option<List>, News) {
-            (self.0.remove(0), News::default())
+    impl GraphSource for Answers {
+        fn read(&mut self, _: Address, _: u32) -> (Option<Graph>, WeightChanges) {
+            (self.0.remove(0), WeightChanges::default())
         }
     }
 
     /// The graph of a pass over this many tokens, each using 2 of 100 experts.
-    fn list(tokens: u32) -> Option<List> {
-        let (numbers, weight) = (Address(NUMBERS), WeightNo(0));
-        let products = vec![Product {
-            numbers,
+    fn list(tokens: u32) -> Option<Graph> {
+        let (ids, weight) = (Address(NUMBERS), WeightId(0));
+        let selections = vec![Selection {
+            ids,
             weight,
-            used: 2,
+            used_per_token: 2,
             experts: 100,
             tokens,
         }];
-        Some(List {
-            products,
+        Some(Graph {
+            selections,
             tokens: Some(tokens),
-            ..List::default()
+            ..Graph::default()
         })
     }
 
-    fn event(call: u64, stack: u64, what: What<'_>) -> Event<'_> {
+    fn event(call: u64, stack: u64, kind: EventKind<'_>) -> Event<'_> {
         Event {
             at_ns: 1000 * call,
             thread: 1,
             call,
             stack,
-            lost: 0,
-            what,
+            lost_events: 0,
+            kind,
         }
     }
 
     fn begin(call: u64) -> Event<'static> {
-        let (scheduler, list, returns_to) = (SCHEDULER, LIST, BACK);
+        let (scheduler, graph, returns_to) = (SCHEDULER, LIST, BACK);
         event(
             call,
             STACK,
-            What::Begin {
+            EventKind::Begin {
                 scheduler,
-                list,
+                graph,
                 returns_to,
                 resets: 0,
-                period: 0,
-                switched: false,
+                interval: 0,
+                ended_interval: false,
             },
         )
     }
@@ -593,10 +608,10 @@ mod tests {
         event(
             call,
             STACK + 8,
-            What::Back {
+            EventKind::Return {
                 address: BACK,
                 status: 0,
-                period: 0,
+                interval: 0,
             },
         )
     }
@@ -605,7 +620,7 @@ mod tests {
         event(
             call,
             STACK,
-            What::Reset {
+            EventKind::Reset {
                 scheduler: SCHEDULER,
             },
         )
@@ -614,46 +629,49 @@ mod tests {
     /// The numbers of these tokens, padded to the fixed size per token that events have.
     fn padded(tokens: &[[i32; 2]]) -> Vec<[u8; 4]> {
         let token = |two: &[i32; 2]| {
-            let mut all = [[7; 4]; Numbers::MOST_USED];
+            let mut all = [[7; 4]; RowIds::MAX_EXPERTS_PER_TOKEN];
             (all[0], all[1]) = (two[0].to_le_bytes(), two[1].to_le_bytes());
             all
         };
         tokens.iter().flat_map(token).collect()
     }
 
-    /// Returns the messages for these events as text, except for `ReturnsTo`.
-    fn messages(lists: Vec<Option<List>>, events: &[Event<'_>]) -> Vec<String> {
-        let mut told = Vec::new();
-        let unseen = Unseen::default();
-        let mut calls = Calls::new(Answers(lists), &unseen, |message| match message {
-            Message::ReturnsTo(at) => assert_eq!(at, Address(BACK)),
-            Message::News { .. } => {}
-            Message::Began { call, list, .. } => {
-                told.push(format!("{call}: {:?} tokens", list.tokens))
+    /// Returns the messages for these events as text, except for `ReturnAddress`.
+    fn messages(graphs: Vec<Option<Graph>>, events: &[Event<'_>]) -> Vec<String> {
+        let mut log = Vec::new();
+        let expert_status = ExpertStatus::default();
+        let mut calls = Calls::new(Answers(graphs), &expert_status, |message| match message {
+            Message::ReturnAddress(at) => assert_eq!(at, Address(BACK)),
+            Message::Weights { .. } => {}
+            Message::Began { call, graph, .. } => {
+                log.push(format!("{call}: {:?} tokens", graph.tokens))
             }
             Message::Ended {
                 call,
-                took_ns,
+                duration_ns,
                 experts,
-                words,
+                tokens,
             } => {
-                let experts: Vec<_> = experts.iter().map(|e| (&e.seen, &e.missing)).collect();
-                let words = words.map_or(String::new(), |words| format!(" of {words:?}"));
-                told.push(format!("{call} took {took_ns}: {experts:?}{words}"));
+                let experts: Vec<_> = experts
+                    .iter()
+                    .map(|e| (&e.experts, &e.incomplete))
+                    .collect();
+                let text = tokens.map_or(String::new(), |tokens| format!(" of {tokens:?}"));
+                log.push(format!("{call} took {duration_ns}: {experts:?}{text}"));
             }
-            Message::Lost { count, .. } => told.push(format!("lost {count}")),
+            Message::Lost { count, .. } => log.push(format!("lost {count}")),
             other => panic!("{other:?}"),
         });
         for event in events {
-            calls.take(event);
+            calls.handle_event(event);
         }
         drop(calls);
-        told
+        log
     }
 
     #[test]
     fn graph_is_read_again_only_after_a_reset() {
-        let lists = vec![list(0), list(0)];
+        let graphs = vec![list(0), list(0)];
         let events = [
             begin(1),
             back(1),
@@ -663,29 +681,29 @@ mod tests {
             begin(3),
             back(3),
         ];
-        let took = |call| {
+        let texts_after = |call| {
             [
                 format!("{call}: Some(0) tokens"),
                 format!("{call} took 0: [([], None)]"),
             ]
         };
         assert_eq!(
-            messages(lists, &events),
-            [took(1), took(2), took(3)].concat()
+            messages(graphs, &events),
+            [texts_after(1), texts_after(2), texts_after(3)].concat()
         );
     }
 
     #[test]
     fn experts_of_all_tokens_are_merged() {
         let (first, second) = (padded(&[[3, 70]]), padded(&[[99, 3], [0, 70]]));
-        let numbers = |first, numbers| {
+        let ids = |first, ids| {
             event(
                 1,
                 STACK - 64,
-                What::LookUp(Numbers::new((5, NUMBERS), (2, 3, first), numbers)),
+                EventKind::RowLookup(RowIds::new((5, NUMBERS), (2, 3, first), ids)),
             )
         };
-        let events = [begin(1), numbers(0, &first), numbers(1, &second), back(1)];
+        let events = [begin(1), ids(0, &first), ids(1, &second), back(1)];
         assert_eq!(
             messages(vec![list(3)], &events)[1],
             "1 took 0: [([0, 3, 70, 99], None)]"
@@ -694,10 +712,10 @@ mod tests {
         let again = event(
             1,
             STACK,
-            What::LookUp(Numbers::new((6, NUMBERS), (2, 3, 0), &second)),
+            EventKind::RowLookup(RowIds::new((6, NUMBERS), (2, 3, 0), &second)),
         );
-        let events = [begin(1), numbers(0, &first), again, back(1)];
-        let lost = "1 took 0: [([3, 70], Some(Lost { records: 1 }))]";
+        let events = [begin(1), ids(0, &first), again, back(1)];
+        let lost = "1 took 0: [([3, 70], Some(Lost { events: 1 }))]";
         assert_eq!(messages(vec![list(3)], &events)[1], lost);
     }
 
@@ -705,45 +723,49 @@ mod tests {
     #[test]
     fn token_ids_come_from_the_first_lookup() {
         const WORDS: u64 = 77;
-        let list = || {
-            Some(List {
-                words: Some(Address(WORDS)),
+        let graph = || {
+            Some(Graph {
+                token_ids: Some(Address(WORDS)),
                 tokens: Some(3),
-                ..List::default()
+                ..Graph::default()
             })
         };
         let (one, two) = (padded(&[[5, 0]]), padded(&[[6, 0], [-1, 0]]));
-        let numbers = |look_up, first, numbers| {
+        let ids = |look_up, first, id_list| {
             let record = if look_up == 9 { NUMBERS } else { WORDS };
-            let numbers = Numbers::new((look_up, record), (1, 3, first), numbers);
-            event(1, STACK - 64, What::LookUp(numbers))
+            let ids = RowIds::new((look_up, record), (1, 3, first), id_list);
+            event(1, STACK - 64, EventKind::RowLookup(ids))
         };
-        let all = [numbers(1, 0, &one), numbers(1, 1, &two)];
-        let words = format!("1 took 0: [] of [5, 6, {}]", u32::MAX);
-        for (numbers, expected) in [
-            (all.to_vec(), words.as_str()),
+        let all = [ids(1, 0, &one), ids(1, 1, &two)];
+        let text = format!("1 took 0: [] of [5, 6, {}]", u32::MAX);
+        for (ids, expected) in [
+            (all.to_vec(), text.as_str()),
             // The same IDs are used with a second embedding table, and another tensor is read with
             // different numbers.
             (
-                [&all[..], &[numbers(2, 0, &one), numbers(9, 0, &two)]].concat(),
-                &words,
+                [&all[..], &[ids(2, 0, &one), ids(9, 0, &two)]].concat(),
+                &text,
             ),
             // Some events were lost, so there is no text.
             (vec![all[0]], "1 took 0: []"),
             (vec![all[1]], "1 took 0: []"),
             (Vec::new(), "1 took 0: []"),
         ] {
-            let events = [vec![begin(1)], numbers, vec![back(1)]].concat();
-            assert_eq!(messages(vec![list()], &events)[1], expected);
+            let events = [vec![begin(1)], ids, vec![back(1)]].concat();
+            assert_eq!(messages(vec![graph()], &events)[1], expected);
         }
     }
 
     #[test]
     fn invalid_expert_numbers_are_rejected() {
-        for numbers in [[100, 1], [-1, 1], [1, 1]] {
-            let numbers = padded(&[numbers]);
-            let experts = Numbers::new((5, NUMBERS), (2, 1, 0), &numbers);
-            let events = [begin(1), event(1, STACK, What::LookUp(experts)), back(1)];
+        for ids in [[100, 1], [-1, 1], [1, 1]] {
+            let ids = padded(&[ids]);
+            let experts = RowIds::new((5, NUMBERS), (2, 1, 0), &ids);
+            let events = [
+                begin(1),
+                event(1, STACK, EventKind::RowLookup(experts)),
+                back(1),
+            ];
             assert!(messages(vec![list(1)], &events)[1].contains("([1], Some(UnknownLayout("));
         }
     }
@@ -755,19 +777,19 @@ mod tests {
         let failed = event(
             1,
             STACK + 8,
-            What::Back {
+            EventKind::Return {
                 address: BACK,
                 status: -1,
-                period: 0,
+                interval: 0,
             },
         );
         let other_way = event(
             1,
             STACK + 16,
-            What::Back {
+            EventKind::Return {
                 address: BACK,
                 status: 0,
-                period: 0,
+                interval: 0,
             },
         );
         for events in [
@@ -794,72 +816,88 @@ mod tests {
     #[test]
     fn call_that_ends_before_its_probe_is_attached_counts_as_lost() {
         let last = "3 took 0: [([], None)]";
-        for (over, lists) in [(begin(2), 1), (reset(1), 2)] {
-            let told = messages(
+        for (event, lists) in [(begin(2), 1), (reset(1), 2)] {
+            let log = messages(
                 (0..lists).map(|_| list(0)).collect(),
-                &[begin(1), over, begin(3), back(3)],
+                &[begin(1), event, begin(3), back(3)],
             );
-            assert_eq!(told[..2], ["1: Some(0) tokens", "lost 1"]);
-            assert_eq!(told.last().map(String::as_str), Some(last));
+            assert_eq!(log[..2], ["1: Some(0) tokens", "lost 1"]);
+            assert_eq!(log.last().map(String::as_str), Some(last));
         }
     }
 
     #[test]
     fn state_is_discarded_after_lost_events() {
-        let after = |event: Event<'static>| Event { lost: 3, ..event };
+        let after = |event: Event<'static>| Event {
+            lost_events: 3,
+            ..event
+        };
         let events = [begin(1), after(back(1)), after(begin(2)), after(back(2))];
-        let told = messages(vec![list(0), list(0)], &events);
+        let log = messages(vec![list(0), list(0)], &events);
         assert_eq!(
-            told[..3],
+            log[..3],
             ["1: Some(0) tokens", "lost 3", "2: Some(0) tokens"]
         );
-        assert_eq!(told.len(), 4);
+        assert_eq!(log.len(), 4);
     }
 
     #[test]
     fn unreadable_graph_is_read_again_by_the_next_call() {
-        let told = messages(vec![None, list(0)], &[begin(1), back(1), begin(2), back(2)]);
-        assert_eq!(told[..2], ["lost 1", "2: Some(0) tokens"]);
+        let log = messages(vec![None, list(0)], &[begin(1), back(1), begin(2), back(2)]);
+        assert_eq!(log[..2], ["lost 1", "2: Some(0) tokens"]);
     }
 
     /// Moves an event to this thread and scheduler, and to interval `now`. `new` is set if the
     /// event started that interval.
-    fn on(at: (u32, u64), mut event: Event<'static>, now: u64, new: bool) -> Event<'static> {
-        let (thread, of) = at;
-        match &mut event.what {
-            What::Begin {
+    fn move_event(
+        at: (u32, u64),
+        mut event: Event<'static>,
+        now: u64,
+        new: bool,
+    ) -> Event<'static> {
+        let (thread, call) = at;
+        match &mut event.kind {
+            EventKind::Begin {
                 scheduler,
-                period,
-                switched,
+                interval,
+                ended_interval,
                 ..
-            } => (*scheduler, *period, *switched) = (of, now, new),
-            What::Reset { scheduler } => *scheduler = of,
-            What::Back { period, .. } => *period = now,
-            What::LookUp(_) => {}
+            } => (*scheduler, *interval, *ended_interval) = (call, now, new),
+            EventKind::Reset { scheduler } => *scheduler = call,
+            EventKind::Return { interval, .. } => *interval = now,
+            EventKind::RowLookup(_) => {}
         }
         Event { thread, ..event }
     }
 
     /// Ends an interval after each group of events, starting with interval 0. Returns the calls of
     /// each interval, and whether there were unknown ones.
-    fn periods(lists: Vec<Option<List>>, groups: &[Vec<Event<'static>>]) -> Vec<(Vec<u64>, bool)> {
-        let told = std::cell::RefCell::new(Vec::new());
-        let unseen = Unseen::default();
-        let mut calls = Calls::new(Answers(lists), &unseen, |message| {
-            if let Message::Period { calls, others, .. } = message {
-                told.borrow_mut().push((calls, others));
+    fn interval_messages(
+        graphs: Vec<Option<Graph>>,
+        groups: &[Vec<Event<'static>>],
+    ) -> Vec<(Vec<u64>, bool)> {
+        let intervals = std::cell::RefCell::new(Vec::new());
+        let expert_status = ExpertStatus::default();
+        let mut calls = Calls::new(Answers(graphs), &expert_status, |message| {
+            if let Message::Interval {
+                calls,
+                has_unknown_calls,
+                ..
+            } = message
+            {
+                intervals.borrow_mut().push((calls, has_unknown_calls));
             }
         });
-        for (period, events) in (0..).zip(groups) {
-            events.iter().for_each(|event| calls.take(event));
-            let taken = Taken {
-                period,
-                ..Taken::default()
+        for (interval, events) in (0..).zip(groups) {
+            events.iter().for_each(|event| calls.handle_event(event));
+            let interval = PageInterval {
+                number: interval,
+                ..PageInterval::default()
             };
-            calls.over(taken, 0);
+            calls.end_interval(interval, 0);
         }
         drop(calls);
-        told.into_inner()
+        intervals.into_inner()
     }
 
     #[test]
@@ -867,19 +905,25 @@ mod tests {
         let (one, two) = ((1, SCHEDULER), (2, SCHEDULER + 1));
         let groups = [
             // Call 1 runs from interval 0 to 1. The reader ended interval 0, not a new call.
-            vec![on(one, begin(1), 0, false)],
+            vec![move_event(one, begin(1), 0, false)],
             // Call 2 ends interval 1 and starts interval 2.
-            vec![on(one, back(1), 1, false), on(one, begin(2), 2, true)],
+            vec![
+                move_event(one, back(1), 1, false),
+                move_event(one, begin(2), 2, true),
+            ],
             // Call 3 shares interval 2. An exception skips its end, and then call 4 starts interval
             // 3.
-            vec![on(two, begin(3), 2, false), on(two, begin(4), 3, true)],
-            vec![on(one, back(2), 3, false)],
+            vec![
+                move_event(two, begin(3), 2, false),
+                move_event(two, begin(4), 3, true),
+            ],
+            vec![move_event(one, back(2), 3, false)],
             // The end of call 4 is skipped as well.
-            vec![on(two, reset(4), 4, false)],
+            vec![move_event(two, reset(4), 4, false)],
             vec![],
         ];
-        let told = periods(vec![list(0), list(0)], &groups);
-        let ran: Vec<Vec<u64>> = told
+        let intervals = interval_messages(vec![list(0), list(0)], &groups);
+        let ran: Vec<Vec<u64>> = intervals
             .into_iter()
             .map(|(ran, others)| {
                 assert!(!others);
@@ -897,15 +941,18 @@ mod tests {
     #[test]
     fn call_ends_at_the_latest_when_its_scheduler_starts_the_next_one() {
         let (one, two) = ((1, SCHEDULER), (2, SCHEDULER));
-        for next in [vec![], vec![on(two, reset(1), 0, false)]] {
-            let next = [next, vec![on(two, begin(2), 1, true)]].concat();
+        for next in [vec![], vec![move_event(two, reset(1), 0, false)]] {
+            let next = [next, vec![move_event(two, begin(2), 1, true)]].concat();
             let groups = [
-                [vec![on(one, begin(1), 0, false)], next].concat(),
-                vec![on(two, back(2), 1, false), on(two, begin(3), 2, true)],
-                vec![on(two, back(3), 2, false)],
+                [vec![move_event(one, begin(1), 0, false)], next].concat(),
+                vec![
+                    move_event(two, back(2), 1, false),
+                    move_event(two, begin(3), 2, true),
+                ],
+                vec![move_event(two, back(3), 2, false)],
             ];
-            let told = periods(vec![list(0), list(0)], &groups);
-            assert_eq!(told, [1, 2, 3].map(|call| (vec![call], false)));
+            let intervals = interval_messages(vec![list(0), list(0)], &groups);
+            assert_eq!(intervals, [1, 2, 3].map(|call| (vec![call], false)));
         }
     }
 
@@ -914,18 +961,24 @@ mod tests {
         let one = (1, SCHEDULER);
         // Events are lost between calls 2 and 5, including the end of call 2. It counts as running
         // until call 5 begins.
-        let after = |event: Event<'static>| Event { lost: 3, ..event };
+        let after = |event: Event<'static>| Event {
+            lost_events: 3,
+            ..event
+        };
         let groups = [
-            vec![on(one, begin(1), 0, false), on(one, back(1), 0, false)],
-            vec![on(one, begin(2), 1, false)],
-            vec![after(on(one, reset(4), 3, false))],
             vec![
-                after(on(one, begin(5), 3, false)),
-                after(on(one, back(5), 4, false)),
+                move_event(one, begin(1), 0, false),
+                move_event(one, back(1), 0, false),
             ],
-            vec![after(on(one, begin(6), 5, true))],
+            vec![move_event(one, begin(2), 1, false)],
+            vec![after(move_event(one, reset(4), 3, false))],
+            vec![
+                after(move_event(one, begin(5), 3, false)),
+                after(move_event(one, back(5), 4, false)),
+            ],
+            vec![after(move_event(one, begin(6), 5, true))],
         ];
-        let told = periods(vec![list(0), list(0), list(0)], &groups);
+        let intervals = interval_messages(vec![list(0), list(0), list(0)], &groups);
         let ran = [
             (vec![1], false),
             (vec![2], false),
@@ -933,40 +986,43 @@ mod tests {
             (vec![5], true),
             (vec![5], false),
         ];
-        assert_eq!(told, ran);
+        assert_eq!(intervals, ran);
         // The graph couldn't be read.
         let groups = [
-            vec![on(one, begin(1), 0, false), on(one, back(1), 0, false)],
+            vec![
+                move_event(one, begin(1), 0, false),
+                move_event(one, back(1), 0, false),
+            ],
             vec![],
         ];
         assert_eq!(
-            periods(vec![None], &groups),
+            interval_messages(vec![None], &groups),
             [(vec![1], true), (vec![], false)]
         );
         // No interval was collected for a long time.
         let many = (0..5000)
             .flat_map(|call| [begin(call), back(call)])
             .collect();
-        let told = periods(vec![list(0)], &[many, vec![]]);
-        assert!(told[0].0.len() > 500 && told[0].1);
-        assert_eq!(told[1], (vec![], false));
+        let intervals = interval_messages(vec![list(0)], &[many, vec![]]);
+        assert!(intervals[0].0.len() > 500 && intervals[0].1);
+        assert_eq!(intervals[1], (vec![], false));
     }
 
     /// The reader ends an interval at least once a second, so a long pass spans several.
     #[test]
     fn running_pass_keeps_its_intervals_after_lost_events() {
-        let elsewhere = What::Back {
+        let elsewhere = EventKind::Return {
             address: BACK + 1,
             status: 0,
-            period: 1,
+            interval: 1,
         };
         let after = Event {
-            lost: 1,
+            lost_events: 1,
             ..event(1, STACK, elsewhere)
         };
         let groups = [vec![begin(1)], vec![after], vec![], vec![]];
-        let told = periods(vec![list(1)], &groups);
+        let intervals = interval_messages(vec![list(1)], &groups);
         let others = [false, true, false, false];
-        assert_eq!(told, others.map(|others| (vec![1], others)));
+        assert_eq!(intervals, others.map(|others| (vec![1], others)));
     }
 }

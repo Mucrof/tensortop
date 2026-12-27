@@ -3,15 +3,20 @@
 //! Each one is a sequence of events that a real engine could have caused: whatever a pass uses from
 //! the file is already in RAM, or it is read during that pass.
 
-use crate::answers::{after_each_pass, at_the_end, made_passes};
-use crate::story::{Chosen, Disk, Event, Home, How, Model, Read, Run, Set, Tensor};
-use crate::{MadeEngine, MadeRecording, MadeState, Part};
+use crate::answers::{expected_passes, stats_at_end, stats_of_passes};
+use crate::event::{
+    Access, DiskInterval, Event, ExpertSelection, Location, Model, PageRun, Read, Tensor,
+    UsedExperts,
+};
+use crate::{ExpectedEngineState, ExpectedSourceState, Part, SyntheticRecording};
 
+mod builder;
 mod contexts;
 mod example;
 mod first;
-mod homes;
+mod folios;
 mod idle;
+mod locations;
 mod long;
 mod models;
 mod passes;
@@ -20,30 +25,28 @@ mod possible;
 mod reasons;
 mod sleep;
 mod states;
-mod teller;
-mod units;
 mod waiting;
 
-use teller::Teller;
+use builder::RecordingBuilder;
 
 /// Returns all synthetic recordings with the expected answers.
-pub fn recordings() -> Vec<MadeRecording> {
-    stories().iter().map(recording).collect()
+pub fn recordings() -> Vec<SyntheticRecording> {
+    scenarios().iter().map(recording).collect()
 }
 
-fn stories() -> Vec<Story> {
+fn scenarios() -> Vec<Scenario> {
     vec![
         first::first(),
         waiting::waiting(),
         waiting::attached(),
         states::states(),
         sleep::sleep(),
-        homes::homes(),
+        locations::locations(),
         idle::idle(),
         idle::asked(),
         reasons::reasons(),
         passes::passes(),
-        units::units(),
+        folios::units(),
         models::models(),
         long::long(),
         contexts::contexts(),
@@ -54,48 +57,48 @@ fn stories() -> Vec<Story> {
 }
 
 /// A recording before it is converted to text.
-struct Story {
+struct Scenario {
     label: &'static str,
-    head: Head,
+    header: Header,
     events: Vec<Event>,
     /// Expected engine state after some of the lines.
-    engine: Vec<MadeEngine>,
+    engine_states: Vec<ExpectedEngineState>,
     /// The parts of each model for which answers are computed.
     parts: Vec<(u32, Vec<Part>)>,
     /// The passes for which answers are computed. Empty means all of them.
     after: Vec<u64>,
     /// Add an unknown key to every line, as a later version of the format might have.
-    odd_keys: bool,
+    add_unknown_keys: bool,
 }
 
 /// Contents of the header line.
-struct Head {
+struct Header {
     /// JSON keys that follow the version, each with a trailing comma. Can be empty.
-    about: &'static str,
-    sources: Vec<(&'static str, MadeState)>,
+    json_fields: &'static str,
+    sources: Vec<(&'static str, ExpectedSourceState)>,
 }
 
 /// The sources, in the order in which they are reported.
 const SOURCES: [&str; 6] = ["tensors", "experts", "ram", "disk", "touched", "text"];
 
-impl Head {
+impl Header {
     /// A header without date and machine. All sources that are on by default work.
-    fn plain() -> Head {
+    fn default_header() -> Header {
         let state = |source| match source {
-            "touched" | "text" => MadeState::Off,
-            _ => MadeState::Working,
+            "touched" | "text" => ExpectedSourceState::Off,
+            _ => ExpectedSourceState::Working,
         };
-        Head {
-            about: "",
+        Header {
+            json_fields: "",
             sources: SOURCES.map(|source| (source, state(source))).to_vec(),
         }
     }
 
     /// The same, with the text source turned on.
-    fn with_text() -> Head {
-        let mut head = Head::plain();
+    fn header_with_text() -> Header {
+        let mut head = Header::default_header();
         head.sources.retain(|(source, _)| *source != "text");
-        head.sources.push(("text", MadeState::Working));
+        head.sources.push(("text", ExpectedSourceState::Working));
         head
     }
 
@@ -103,59 +106,59 @@ impl Head {
         let sources: Vec<String> = self
             .sources
             .iter()
-            .map(|(source, state)| format!(r#""{source}":{}"#, crate::story::state_text(state)))
+            .map(|(source, state)| format!(r#""{source}":{}"#, crate::event::state_text(state)))
             .collect();
         format!(
             r#"{{"tensortop":1,"version":"0.1.0",{}"made_up":true,"page":4096,"sources":{{{}}}}}"#,
-            self.about,
+            self.json_fields,
             sources.join(",")
         )
     }
 }
 
 /// Converts a story to text and computes the expected answers.
-fn recording(story: &Story) -> MadeRecording {
-    let events = &story.events;
-    let there = loaded_at_the_end(events);
+fn recording(scenario: &Scenario) -> SyntheticRecording {
+    let events = &scenario.events;
+    let loaded = loaded_at_end(events);
     let mut answers = Vec::new();
     let mut now = Vec::new();
     for event in events {
         let Event::Model(model) = event else {
             continue;
         };
-        for (_, parts) in story
+        for (_, parts) in scenario
             .parts
             .iter()
             .filter(|(number, _)| *number == model.number)
         {
-            answers.extend(after_each_pass(events, model, parts, &story.after));
-            if there.contains(&model.number) {
-                now.extend(at_the_end(events, model, parts));
+            answers.extend(stats_of_passes(events, model, parts, &scenario.after));
+            if loaded.contains(&model.number) {
+                now.extend(stats_at_end(events, model, parts));
             }
         }
     }
-    MadeRecording {
-        label: story.label.to_owned(),
-        text: written(story),
-        passes: made_passes(events),
+    SyntheticRecording {
+        label: scenario.label.to_owned(),
+        text: to_text(scenario),
+        passes: expected_passes(events),
         answers,
-        now,
-        models: there,
-        sources: sources_at_the_end(&story.head, events),
+        answers_at_end: now,
+        models: loaded,
+        sources: sources_at_end(&scenario.header, events),
         lost: lost(events),
-        engine: story.engine.clone(),
+        engine_states: scenario.engine_states.clone(),
         swap_bytes: events.iter().rev().find_map(|event| match event {
-            Event::Alive { swap_bytes, .. } => Some(*swap_bytes),
+            Event::Counters { swap_bytes, .. } => Some(*swap_bytes),
             _ => None,
         }),
     }
 }
 
-fn written(story: &Story) -> String {
-    let lines = story.events.iter().map(Event::line);
+fn to_text(scenario: &Scenario) -> String {
+    let lines = scenario.events.iter().map(Event::line);
     let mut text = String::new();
-    for mut line in std::iter::once(story.head.line()).chain(lines) {
-        if story.odd_keys && line.pop().is_some() {
+    for mut line in std::iter::once(scenario.header.line()).chain(lines) {
+        if scenario.add_unknown_keys && line.pop().is_some() {
             line.push_str(r#","mood":{"calm":[-1.5e3,null,true,"}\"]"]}}"#);
         }
         text.push_str(&line);
@@ -166,39 +169,39 @@ fn written(story: &Story) -> String {
 
 /// The models that are loaded at the end, draft models last. If none is loaded, the one that was
 /// unloaded last. No story ends with two models being unloaded at the same time.
-fn loaded_at_the_end(events: &[Event]) -> Vec<u32> {
-    let (mut there, mut last_gone) = (Vec::new(), None);
+fn loaded_at_end(events: &[Event]) -> Vec<u32> {
+    let (mut loaded, mut last_unload) = (Vec::new(), None);
     for event in events {
         match event {
             Event::Model(Model { number: model, .. })
             | Event::ModelLoading { model, .. }
             | Event::ModelLoaded { model, .. }
-                if !there.contains(model) =>
+                if !loaded.contains(model) =>
             {
-                there.push(*model);
+                loaded.push(*model);
             }
-            Event::ModelGone { model, .. } => {
-                there.retain(|other| other != model);
-                last_gone = Some(*model);
+            Event::ModelUnloaded { model, .. } => {
+                loaded.retain(|other| other != model);
+                last_unload = Some(*model);
             }
             _ => {}
         }
     }
-    if there.is_empty() {
-        return last_gone.into_iter().collect();
+    if loaded.is_empty() {
+        return last_unload.into_iter().collect();
     }
-    let helps = |number: &u32| {
+    let is_draft = |number: &u32| {
         let mut models = events.iter().filter_map(|event| match event {
-            Event::Model(model) if model.number == *number => Some(model.helps),
+            Event::Model(model) if model.number == *number => Some(model.is_draft),
             _ => None,
         });
         models.next()
     };
-    there.sort_by_key(helps);
-    there
+    loaded.sort_by_key(is_draft);
+    loaded
 }
 
-fn sources_at_the_end(head: &Head, events: &[Event]) -> Vec<(String, MadeState)> {
+fn sources_at_end(head: &Header, events: &[Event]) -> Vec<(String, ExpectedSourceState)> {
     let latest = |source: &str| {
         let changes = events.iter().rev().filter_map(|event| match event {
             Event::Source { source, state, .. } => Some((source, state)),
@@ -209,7 +212,7 @@ fn sources_at_the_end(head: &Head, events: &[Event]) -> Vec<(String, MadeState)>
         // A source that isn't listed is off.
         states
             .next()
-            .map_or(MadeState::Off, |(_, state)| state.clone())
+            .map_or(ExpectedSourceState::Off, |(_, state)| state.clone())
     };
     let states = SOURCES
         .iter()
@@ -246,7 +249,7 @@ fn tensor(name: &str, shape: &[u64], offset_bytes: u64) -> Tensor {
 }
 
 /// A stacked F32 tensor with one matrix per expert.
-fn stack(name: &str, matrix: [u64; 2], experts: u32, offset_bytes: u64) -> Tensor {
+fn expert_tensor(name: &str, matrix: [u64; 2], experts: u32, offset_bytes: u64) -> Tensor {
     let shape = [matrix[0], matrix[1], u64::from(experts)];
     Tensor {
         experts: Some(experts),
@@ -255,52 +258,57 @@ fn stack(name: &str, matrix: [u64; 2], experts: u32, offset_bytes: u64) -> Tenso
 }
 
 /// Pages of the first file, in folios of one page.
-fn pages(first: u64, pages: u64) -> Run {
-    pages_in_units(first, pages, 0)
+fn pages(first: u64, pages: u64) -> PageRun {
+    pages_in_folios(first, pages, 0)
 }
 
 /// Pages of the first file, in folios of `2^unit` pages.
-fn pages_in_units(first: u64, pages: u64, unit: u32) -> Run {
-    Run {
+fn pages_in_folios(first: u64, pages: u64, folio: u32) -> PageRun {
+    PageRun {
         file: 0,
         first,
         pages,
-        unit,
+        folio_order: folio,
     }
 }
 
 /// An interval with these compute calls and no disk traffic for this model.
-fn quiet(model: u32, calls: &[u64]) -> Disk {
-    Disk {
+fn idle_interval(model: u32, calls: &[u64]) -> DiskInterval {
+    DiskInterval {
         calls: calls.to_vec(),
         at: 0,
         model,
         read: Vec::new(),
-        gone: Vec::new(),
+        evicted: Vec::new(),
         tables: Vec::new(),
-        again_bytes: 0,
+        reread_bytes: 0,
         other_bytes: 0,
         uncertain: false,
     }
 }
 
 /// What a pass reads: the index of each tensor in the model, how it is read, and its location.
-fn reads(ways: &[(usize, How, Home)]) -> Vec<Read> {
-    ways.iter()
-        .map(|&(tensor, how, home)| Read { tensor, how, home })
+fn reads(accesses: &[(usize, Access, Location)]) -> Vec<Read> {
+    accesses
+        .iter()
+        .map(|&(tensor, access, location)| Read {
+            tensor,
+            access,
+            location,
+        })
         .collect()
 }
 
-fn known(experts: &[u32]) -> Chosen {
-    Chosen {
-        seen: experts.to_vec(),
-        missing: None,
+fn known_experts(experts: &[u32]) -> UsedExperts {
+    UsedExperts {
+        experts: experts.to_vec(),
+        incomplete: None,
     }
 }
 
 /// The whole model, every tensor, and every expert of these sets.
-fn all_parts(model: &Model, sets: &[Set]) -> Vec<Part> {
-    let mut parts = vec![Part::Everything];
+fn all_parts(model: &Model, sets: &[ExpertSelection]) -> Vec<Part> {
+    let mut parts = vec![Part::WholeModel];
     parts.extend(
         model
             .tensors
@@ -311,7 +319,7 @@ fn all_parts(model: &Model, sets: &[Set]) -> Vec<Part> {
         let tensors: Vec<&Tensor> = set
             .tensors
             .iter()
-            .map(|place| &model.tensors[*place])
+            .map(|index| &model.tensors[*index])
             .collect();
         let experts = tensors.first().and_then(|tensor| tensor.experts);
         parts.extend((0..experts.unwrap_or(0)).map(|expert| Part::Expert {

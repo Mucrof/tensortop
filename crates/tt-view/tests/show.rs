@@ -4,12 +4,12 @@
 // helpers in this file.
 #![allow(clippy::unwrap_used)]
 
-use tt_fixtures::{Answer, InMemory, MadeRecording, Part, recordings};
+use tt_fixtures::{ExpectedStats, Part, RamBytes, SyntheticRecording, recordings};
 use tt_session::recording::Reader;
-use tt_session::{EngineState, ModelNo, PassNo, Session};
+use tt_session::{EngineState, ModelId, PassNumber, Session};
 use tt_view::show;
 
-fn played(recording: &MadeRecording) -> Session {
+fn played_session(recording: &SyntheticRecording) -> Session {
     let mut session = Session::new(64 << 20);
     for observation in Reader::new(recording.text.as_bytes()).unwrap() {
         session.observe(observation.unwrap()).unwrap();
@@ -19,27 +19,29 @@ fn played(recording: &MadeRecording) -> Session {
 
 #[test]
 fn unloaded_models_are_not_shown() {
-    let made = recordings().into_iter().find(|made| made.label == "sleep");
+    let recording = recordings()
+        .into_iter()
+        .find(|recording| recording.label == "sleep");
     let mut session = Session::new(64 << 20);
     let (mut without, mut loading) = (0, 0);
-    for observation in Reader::new(made.unwrap().text.as_bytes()).unwrap() {
+    for observation in Reader::new(recording.unwrap().text.as_bytes()).unwrap() {
         session.observe(observation.unwrap()).unwrap();
         let models = show::models(&session);
         match session.engine().state {
             EngineState::NoModel => {
                 assert!(models.is_empty());
-                let known = show::known(&session);
-                assert!(known.homes && known.in_ram);
+                let completeness = show::completeness(&session);
+                assert!(completeness.locations && completeness.in_ram);
                 let begin = match session.models().is_empty() {
                     true => "No model was found in the engine. If it has one, pass its path",
                     false => "The engine has no model loaded. Some servers unload the model",
                 };
-                let why = show::no_model(&session);
-                assert!(why.starts_with(begin), "{why}");
+                let reason = show::no_model_message(&session);
+                assert!(reason.starts_with(begin), "{reason}");
                 without += 1;
             }
             EngineState::Loading if models.iter().all(|model| model.pass().is_none()) => {
-                let open = show::left_open(&session);
+                let open = show::explain_unknown_values(&session);
                 assert!(
                     open[0].starts_with("The model is still loading"),
                     "{open:?}"
@@ -65,33 +67,41 @@ fn unknown_values_are_explained() {
             "idle",
             "Tensors with the location \"unknown\" were not used",
         ),
-        ("homes", "1 tensor is not loaded by default"),
+        ("locations", "1 tensor is not loaded by default"),
     ];
     for (label, expected) in cases {
-        let made = recordings().into_iter().find(|made| made.label == label);
-        let session = played(&made.unwrap());
-        let said = show::left_open(&session);
-        let found = said.iter().any(|sentence| sentence.starts_with(expected));
-        assert!(found, "{label}: {said:?}");
-        assert_eq!(show::known(&session).homes, label == "homes", "{label}");
+        let recording = recordings()
+            .into_iter()
+            .find(|recording| recording.label == label);
+        let session = played_session(&recording.unwrap());
+        let messages = show::explain_unknown_values(&session);
+        let found = messages.iter().any(|message| message.starts_with(expected));
+        assert!(found, "{label}: {messages:?}");
+        assert_eq!(
+            show::completeness(&session).locations,
+            label == "locations",
+            "{label}"
+        );
     }
 }
 
-const HOMES: [&str; 5] = ["file", "repacked", "copied", "GPU", "unknown"];
+const LOCATIONS: [&str; 5] = ["file", "repacked", "copied", "GPU", "unknown"];
 
 /// The expected locations. Unknown if no pass has used the tensor and no search has found it.
-fn homes(answer: &Answer) -> String {
-    if answer.unnamed_bytes > 0 {
+fn locations(expected: &ExpectedStats) -> String {
+    if expected.assumed_file_bytes > 0 {
         return "unknown".to_owned();
     }
-    let bytes = |at: &InMemory| at.in_ram_bytes + at.not_in_ram_bytes + at.unknown_bytes;
-    let homes = HOMES.into_iter().zip(&answer.homes);
-    let homes = homes.filter(|(_, at)| bytes(at) > 0).map(|(home, _)| home);
-    homes.collect::<Vec<&str>>().join("+")
+    let bytes = |at: &RamBytes| at.in_ram_bytes + at.not_in_ram_bytes + at.unknown_bytes;
+    let locations = LOCATIONS.into_iter().zip(&expected.locations);
+    let locations = locations
+        .filter(|(_, at)| bytes(at) > 0)
+        .map(|(name, _)| name);
+    locations.collect::<Vec<&str>>().join("+")
 }
 
-fn in_ram(answer: &Answer) -> String {
-    let sum = |bytes: fn(&InMemory) -> u64| answer.homes.iter().map(bytes).sum::<u64>();
+fn in_ram(expected: &ExpectedStats) -> String {
+    let sum = |bytes: fn(&RamBytes) -> u64| expected.locations.iter().map(bytes).sum::<u64>();
     match (sum(|at| at.in_ram_bytes), sum(|at| at.unknown_bytes)) {
         (in_ram, 0) => in_ram.to_string(),
         (0, _) => "unknown".to_owned(),
@@ -108,55 +118,63 @@ fn number(word: &str) -> u64 {
 #[test]
 fn table_matches_the_expected_answers() {
     let (mut tables, mut compared) = (0, 0);
-    for made in recordings() {
-        let session = played(&made);
-        let passes = made.answers.iter().filter(|answer| answer.pass > 0);
-        let passes = passes.map(|whole| {
-            let after = session.after(ModelNo(whole.model), PassNo(whole.pass));
-            (whole, after.unwrap(), &made.answers)
+    for recording in recordings() {
+        let session = played_session(&recording);
+        let passes = recording
+            .answers
+            .iter()
+            .filter(|expected| expected.pass > 0);
+        let passes = passes.map(|total| {
+            let after = session.at_pass(ModelId(total.model), PassNumber(total.pass));
+            (total, after.unwrap(), &recording.answers)
         });
-        let now = made.now.iter().map(|whole| {
-            let now = session.now(ModelNo(whole.model));
-            (whole, now.unwrap(), &made.now)
+        let now = recording.answers_at_end.iter().map(|total| {
+            let now = session.current(ModelId(total.model));
+            (total, now.unwrap(), &recording.answers_at_end)
         });
-        for (whole, after, answers) in passes.chain(now) {
-            if whole.part != Part::Everything {
+        for (total, after, answers) in passes.chain(now) {
+            if total.part != Part::WholeModel {
                 continue;
             }
             let table = show::table(&[after]);
-            let what = format!("{}, pass {}:\n{table}", made.label, whole.pass);
+            let context = format!("{}, pass {}:\n{table}", recording.label, total.pass);
             let lines = table.lines().map(|line| line.split_whitespace().collect());
             let lines: Vec<Vec<&str>> = lines.collect();
             let [titles, tensors @ .., last] = &lines[..] else {
-                panic!("{what}");
+                panic!("{context}");
             };
             assert_eq!(
                 titles.join(" "),
                 "name type bytes in RAM read from",
-                "{what}"
+                "{context}"
             );
 
-            assert_eq!(tensors.len(), after.model().tensors().count(), "{what}");
+            assert_eq!(tensors.len(), after.model().tensors().count(), "{context}");
             let mut sums = [0; 5];
             for ((_, tensor), line) in after.model().tensors().zip(tensors) {
                 let [name, ty, bytes, ram, from] = line[..] else {
-                    panic!("{line:?} in {what}");
+                    panic!("{line:?} in {context}");
                 };
                 assert_eq!(
                     (name, ty),
                     (&*tensor.name, &*tensor.ty.to_string()),
-                    "{what}"
+                    "{context}"
                 );
-                assert_eq!(number(bytes), tensor.range.len_bytes(), "{what}");
-                for home in from.split('+') {
-                    let place = HOMES.iter().position(|known| *known == home);
-                    sums[place.unwrap()] += number(bytes);
+                assert_eq!(number(bytes), tensor.range.len_bytes(), "{context}");
+                for name in from.split('+') {
+                    let index = LOCATIONS.iter().position(|known| *known == name);
+                    sums[index.unwrap()] += number(bytes);
                 }
                 let part = Part::Tensor(tensor.name.clone());
-                let is_it =
-                    |a: &&Answer| (a.model, a.pass, &a.part) == (whole.model, whole.pass, &part);
-                if let Some(answer) = answers.iter().find(is_it) {
-                    assert_eq!((ram, from), (&*in_ram(answer), &*homes(answer)), "{what}");
+                let is_it = |a: &&ExpectedStats| {
+                    (a.model, a.pass, &a.part) == (total.model, total.pass, &part)
+                };
+                if let Some(expected) = answers.iter().find(is_it) {
+                    assert_eq!(
+                        (ram, from),
+                        (&*in_ram(expected), &*locations(expected)),
+                        "{context}"
+                    );
                     compared += 1;
                 }
             }
@@ -164,28 +182,28 @@ fn table_matches_the_expected_answers() {
             let expected = [
                 tensors.len().to_string(),
                 "tensors".to_owned(),
-                whole.size_bytes.to_string(),
-                in_ram(whole),
+                total.size_bytes.to_string(),
+                in_ram(total),
             ];
-            assert_eq!(last[..4], expected, "{what}");
-            let at_homes = last[4..].join(" ");
-            let mut said = [0; 5];
-            for of_home in at_homes.split(", ") {
-                let (home, bytes) = of_home.split_once(' ').unwrap();
-                said[HOMES.iter().position(|known| *known == home).unwrap()] = number(bytes);
+            assert_eq!(last[..4], expected, "{context}");
+            let by_location = last[4..].join(" ");
+            let mut totals = [0; 5];
+            for entry in by_location.split(", ") {
+                let (name, bytes) = entry.split_once(' ').unwrap();
+                totals[LOCATIONS.iter().position(|known| *known == name).unwrap()] = number(bytes);
             }
-            assert_eq!(said, sums, "{what}");
+            assert_eq!(totals, sums, "{context}");
             // The answers count tensors with an unknown location as part of the file.
-            let [file, converted, copied, gpu, unknown] = said;
-            let [in_file, in_converted, in_copied, in_gpu, elsewhere] = whole
-                .homes
+            let [file, repacked, copied, gpu, unknown] = totals;
+            let [in_file, in_repacked, in_copied, in_gpu, elsewhere] = total
+                .locations
                 .map(|at| at.in_ram_bytes + at.not_in_ram_bytes + at.unknown_bytes);
             assert_eq!(
-                [converted, copied, gpu],
-                [in_converted, in_copied, in_gpu],
-                "{what}"
+                [repacked, copied, gpu],
+                [in_repacked, in_copied, in_gpu],
+                "{context}"
             );
-            assert_eq!(file + unknown, in_file + elsewhere, "{what}");
+            assert_eq!(file + unknown, in_file + elsewhere, "{context}");
             tables += 1;
         }
     }

@@ -10,29 +10,30 @@
 
 mod disk;
 mod engine;
-mod facts;
-mod homes;
-mod list;
-mod loaded;
+mod graph;
+mod history;
+mod intervals;
+mod layout;
+mod locations;
+mod model_state;
 mod numbers;
 mod observation;
 mod passes;
-mod past;
-mod periods;
-mod places;
 mod ram;
 pub mod recording;
 mod session;
-mod used;
+mod stats;
+mod usage;
 
-pub use facts::{
-    Amount, AtHome, Engine, EngineState, Facts, FromDisk, Homes, Matched, OfNoPiece, Pass, PassEnd,
-    PassKind, PassNo, Presence, Use, Uses, WorkingSet,
-};
 pub use observation::{
-    About, Alive, CallNo, ChosenExperts, Copied, DiskPeriod, ExpertProduct, Home, How, InRam,
-    ListNo, Machine, ModelNo, Observation, PageRun, PassBegan, PassEnded, Placed, Read, Reason,
-    SchedulerNo, Source, SourceState, Start, TableBytes, TableRows, TableTraffic, Target, Time,
-    WorkList,
+    Access, CallId, ComputeGraph, CopyRange, DiskInterval, EngineInfo, ExpertSelection,
+    FoundLocations, GraphId, Location, Machine, ModelId, Observation, PageRun, PassBegan,
+    PassEnded, ProcessCounters, RamSnapshot, Read, Reason, SchedulerId, Source, SourceState, Start,
+    TableBytes, TableRows, TableTraffic, Target, Time, UsedExperts,
 };
-pub use session::{After, Contradiction, MOST_GONE, Run, Session};
+pub use session::{InvalidObservation, MAX_UNLOADED_MODELS, ModelView, PassRange, Session};
+pub use stats::{
+    Amount, BytesByLocation, DiskActivity, Engine, EngineState, GraphMatch, LoadState, Pass,
+    PassEnd, PassKind, PassNumber, Residency, Stats, UnattributedReads, Usage, UseCount,
+    WorkingSet,
+};

@@ -2,10 +2,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use tt_model::{Piece, SetNo, TensorNo};
+use tt_model::{Piece, SetId, TensorId};
 use tt_session::recording::from_line;
 use tt_session::{
-    Amount, EngineState, FromDisk, ModelNo, PassEnd, PassNo, Presence, Session, Time,
+    Amount, DiskActivity, EngineState, LoadState, ModelId, PassEnd, PassNumber, Session, Time,
 };
 
 const START: &str = r#"{"tensortop":1,"version":"0.1.0","page":4096,"sources":{"tensors":"working","experts":"working","ram":"working","disk":"working"}}"#;
@@ -14,66 +14,68 @@ const START: &str = r#"{"tensortop":1,"version":"0.1.0","page":4096,"sources":{"
 /// pages 9 to 17, and a norm on page 17.
 const MODEL: &str = r#"{"model":1,"at":0,"name":"Tiny","architecture":"llama","experts_used":[2],"value_experts_used":[],"files":[["tiny.gguf",73728]],"tensors":[["token_embd.weight",0,[64,128],0,4096,32768],["blk.0.ffn_gate_inp.weight",0,[64,4],0,36864,1024],["blk.0.ffn_up_exps.weight",0,[64,32,4],0,37888,32768],["output_norm.weight",0,[64],0,70656,256]]}"#;
 
-const LIST: &str = r#"{"list":7,"model":1,"scheduler":1,"reads":[[0,"rows","file"],[1,"whole","file"],[2,"experts","file"],[3,"whole","file"]],"experts":[[2,2]],"matched":4}"#;
+const GRAPH: &str = r#"{"list":7,"model":1,"scheduler":1,"reads":[[0,"rows","file"],[1,"whole","file"],[2,"experts","file"],[3,"whole","file"]],"experts":[[2,2]],"matched":4}"#;
 
-const THIS: ModelNo = ModelNo(1);
+const THIS_PASS: ModelId = ModelId(1);
 
 fn play(session: &mut Session, line: &str) {
-    let told = from_line(line).unwrap_or_else(|why| panic!("{why}: {line}"));
-    let told = told.expect("a known kind of line");
+    let parsed = from_line(line).unwrap_or_else(|error| panic!("{error}: {line}"));
+    let observation = parsed.expect("a known kind of line");
     session
-        .observe(told)
-        .unwrap_or_else(|why| panic!("{why}: {line}"));
+        .observe(observation)
+        .unwrap_or_else(|error| panic!("{error}: {line}"));
 }
 
-fn after(lines: &[&str]) -> Session {
+fn session_after(lines: &[&str]) -> Session {
     let mut session = Session::new(usize::MAX);
     lines.iter().for_each(|line| play(&mut session, line));
     session
 }
 
-fn everything() -> Vec<Piece> {
-    (0..4).map(|no| Piece::Tensor(TensorNo(no))).collect()
+fn whole_model() -> Vec<Piece> {
+    (0..4)
+        .map(|number| Piece::Tensor(TensorId(number)))
+        .collect()
 }
 
 /// A location from a graph takes precedence over one that a memory search has found, even if the
 /// search came later. A model that isn't loaded has no locations.
 #[test]
 fn graph_locations_take_precedence_over_memory_search() {
-    let mut session = after(&[
+    let mut session = session_after(&[
         START,
         MODEL,
         r#"{"list":7,"model":1,"scheduler":1,"reads":[[1,"whole","copied"]],"experts":[],"matched":1}"#,
         r#"{"placed":1,"at":1000,"tensors":[[1,"file"],[3,"copied"]]}"#,
         r#"{"ram":1,"at":2000,"pages":[],"copies":[[3,0,256]],"tables":[]}"#,
     ]);
-    let homes = |session: &Session, tensor| {
-        let facts = session
-            .now(THIS)
+    let bytes_at = |session: &Session, tensor| {
+        let stats = session
+            .current(THIS_PASS)
             .unwrap()
-            .facts(&[Piece::Tensor(TensorNo(tensor))]);
-        let bytes = facts.homes.all().map(|(_, at)| at.bytes());
+            .stats(&[Piece::Tensor(TensorId(tensor))]);
+        let bytes = stats.locations.all().map(|(_, at)| at.bytes());
         (
             bytes,
-            facts.homes.only_placed_bytes,
-            facts.homes.copied.in_ram_bytes,
+            stats.locations.scan_only_bytes,
+            stats.locations.copied.in_ram_bytes,
         )
     };
-    assert_eq!(homes(&session, 1), ([0, 0, 1024, 0, 0], 0, 0));
-    assert_eq!(homes(&session, 3), ([0, 0, 256, 0, 0], 256, 256));
+    assert_eq!(bytes_at(&session, 1), ([0, 0, 1024, 0, 0], 0, 0));
+    assert_eq!(bytes_at(&session, 3), ([0, 0, 256, 0, 0], 256, 256));
     for wrong in [
         r#"{"placed":2,"at":3000,"tensors":[]}"#,
         r#"{"placed":1,"at":3000,"tensors":[[4,"file"]]}"#,
     ] {
-        let told = from_line(wrong).unwrap().unwrap();
-        assert!(session.observe(told).is_err(), "{wrong}");
+        let observation = from_line(wrong).unwrap().unwrap();
+        assert!(session.observe(observation).is_err(), "{wrong}");
     }
     for without in ["model_loading", "model_gone"] {
         play(&mut session, &format!(r#"{{"{without}":1,"at":4000}}"#));
-        assert_eq!(homes(&session, 3), ([256, 0, 0, 0, 0], 0, 0));
-        let told = from_line(r#"{"placed":1,"at":5000,"tensors":[[3,"file"]]}"#);
+        assert_eq!(bytes_at(&session, 3), ([256, 0, 0, 0, 0], 0, 0));
+        let observation = from_line(r#"{"placed":1,"at":5000,"tensors":[[3,"file"]]}"#);
         assert!(
-            session.observe(told.unwrap().unwrap()).is_err(),
+            session.observe(observation.unwrap().unwrap()).is_err(),
             "{without}"
         );
     }
@@ -83,16 +85,19 @@ fn graph_locations_take_precedence_over_memory_search() {
 /// second one is reported after the next pass has begun.
 #[test]
 fn disk_reads_are_partial_until_last_interval_is_reported() {
-    let mut session = after(&[START, MODEL, LIST]);
+    let mut session = session_after(&[START, MODEL, GRAPH]);
     play(
         &mut session,
         r#"{"begin":1,"at":1000,"list":7,"tokens":1,"outputs":1}"#,
     );
-    let told = |session: &Session| {
-        let disk = session.after(THIS, PassNo(1)).unwrap().disk(&everything());
-        disk.map(|disk| (disk.read_bytes, disk.so_far))
+    let reads = |session: &Session| {
+        let disk = session
+            .at_pass(THIS_PASS, PassNumber(1))
+            .unwrap()
+            .disk(&whole_model());
+        disk.map(|disk| (disk.read_bytes, disk.is_partial))
     };
-    assert_eq!(told(&session), None);
+    assert_eq!(reads(&session), None);
     for (line, wanted) in [
         (
             r#"{"disk":[1],"at":3000001000,"model":1,"read":[[0,9,2,0]],"gone":[],"tables":[]}"#,
@@ -112,20 +117,24 @@ fn disk_reads_are_partial_until_last_interval_is_reported() {
         ),
     ] {
         play(&mut session, line);
-        assert_eq!(told(&session), Some(wanted), "after {line}");
+        assert_eq!(reads(&session), Some(wanted), "after {line}");
     }
     // The sum of both passes is partial while the second one is running.
     play(
         &mut session,
         r#"{"disk":[2],"at":5000002500,"model":1,"read":[],"gone":[],"tables":[]}"#,
     );
-    let both = session.now(THIS).unwrap().window(64).disk(&everything());
-    let wanted = FromDisk {
+    let both = session
+        .current(THIS_PASS)
+        .unwrap()
+        .window(64)
+        .disk(&whole_model());
+    let wanted = DiskActivity {
         read_bytes: 16384,
         // The router and expert 0. Expert 2 is on later pages.
         used: Amount::Exactly(1024 + 8192),
-        so_far: true,
-        ..FromDisk::default()
+        is_partial: true,
+        ..DiskActivity::default()
     };
     assert_eq!(both, Some(wanted));
 }
@@ -134,26 +143,29 @@ fn disk_reads_are_partial_until_last_interval_is_reported() {
 /// the table is also in the page cache. After a snapshot, only the total is known.
 #[test]
 fn page_cache_bytes_beside_a_copy_can_be_unknown() {
-    let list = LIST.replace(r#"[0,"rows","file"]"#, r#"[0,"rows","copied"]"#);
-    assert_ne!(list, LIST);
-    let mut session = after(&[
+    let graph = GRAPH.replace(r#"[0,"rows","file"]"#, r#"[0,"rows","copied"]"#);
+    assert_ne!(graph, GRAPH);
+    let mut session = session_after(&[
         START,
         MODEL,
-        &list,
+        &graph,
         r#"{"begin":1,"at":1000,"list":7,"tokens":1,"outputs":1}"#,
         r#"{"pass":1,"ns":500,"experts":[[0,2]],"rows":[[0,1]]}"#,
     ]);
-    let beside = |session: &Session| {
+    let unused_cache = |session: &Session| {
         let half = Piece::Rows {
-            tensor: TensorNo(0),
+            tensor: TensorId(0),
             first: 0,
             count: 64,
         };
-        [Piece::Tensor(TensorNo(0)), half]
-            .map(|piece| session.now(THIS).unwrap().facts(&[piece]))
-            .map(|facts| facts.beside_copy)
+        [Piece::Tensor(TensorId(0)), half]
+            .map(|piece| session.current(THIS_PASS).unwrap().stats(&[piece]))
+            .map(|stats| stats.unused_cache)
     };
-    assert_eq!(beside(&session), [Amount::AtLeast(0), Amount::AtLeast(0)]);
+    assert_eq!(
+        unused_cache(&session),
+        [Amount::AtLeast(0), Amount::AtLeast(0)]
+    );
     for (bytes, half) in [
         (0, Amount::Exactly(0)),
         (12288, Amount::AtLeast(0)),
@@ -163,7 +175,7 @@ fn page_cache_bytes_beside_a_copy_can_be_unknown() {
             r#"{{"ram":1,"at":2000,"pages":[],"copies":[[0,0,32768]],"tables":[[0,{bytes}]]}}"#
         );
         play(&mut session, &ram);
-        assert_eq!(beside(&session), [Amount::Exactly(bytes), half]);
+        assert_eq!(unused_cache(&session), [Amount::Exactly(bytes), half]);
     }
 }
 
@@ -172,15 +184,15 @@ fn page_cache_bytes_beside_a_copy_can_be_unknown() {
 #[test]
 fn new_context_becomes_main_when_old_one_is_abandoned() {
     let reads = r#"[1,"whole","file"],[2,"experts","file"]"#;
-    let list = |number: u32, reads: &str| {
+    let graph = |number: u32, reads: &str| {
         format!(
             r#"{{"list":{number},"model":1,"scheduler":{number},"reads":[{reads}],"experts":[[2,2]],"matched":1}}"#
         )
     };
     let whole = format!(r#"{reads},[3,"whole","file"]"#);
-    let lists = [list(1, &whole), list(2, &whole), list(3, reads)];
-    let of = |context: &str, passes: usize| context.repeat(passes);
-    let (sixty_four, all_a) = (of("C", 64), of("A", 65));
+    let lists = [graph(1, &whole), graph(2, &whole), graph(3, reads)];
+    let repeat = |context: &str, passes: usize| context.repeat(passes);
+    let (sixty_four, all_a) = (repeat("C", 64), repeat("A", 65));
     for (passes, counted) in [
         // They take turns, then B runs twice in a row.
         ("AABABBBAA".to_owned(), "AAAAABBBA".to_owned()),
@@ -194,22 +206,22 @@ fn new_context_becomes_main_when_old_one_is_abandoned() {
             format!("{all_a}{all_a}CCA"),
         ),
     ] {
-        let mut session = after(&[START, MODEL]);
-        for list in &lists {
-            play(&mut session, list);
+        let mut session = session_after(&[START, MODEL]);
+        for graph in &lists {
+            play(&mut session, graph);
         }
-        let begun = passes.char_indices().zip(counted.chars());
-        for ((place, context), counted) in begun {
-            let call = place + 1;
-            let list = u32::from(context) - u32::from('A') + 1;
+        let started = passes.char_indices().zip(counted.chars());
+        for ((index, context), counted) in started {
+            let call = index + 1;
+            let graph = u32::from(context) - u32::from('A') + 1;
             let at = 1000 * call;
             play(
                 &mut session,
-                &format!(r#"{{"begin":{call},"at":{at},"list":{list},"tokens":1,"outputs":1}}"#),
+                &format!(r#"{{"begin":{call},"at":{at},"list":{graph},"tokens":1,"outputs":1}}"#),
             );
-            let calls = session.passes(THIS).map(|pass| pass.call.0);
-            let of_counted = (1..).zip(passes[..call].chars());
-            let wanted = of_counted.filter(|(_, context)| *context == counted);
+            let calls = session.passes(THIS_PASS).map(|pass| pass.call.0);
+            let numbered = (1..).zip(passes[..call].chars());
+            let wanted = numbered.filter(|(_, context)| *context == counted);
             assert_eq!(
                 calls.collect::<Vec<u64>>(),
                 wanted.map(|(call, _)| call).collect::<Vec<u64>>(),
@@ -223,7 +235,7 @@ fn new_context_becomes_main_when_old_one_is_abandoned() {
 /// a whole. Still, only the total is used for its copy. For the norm, the ranges are used.
 #[test]
 fn copy_of_embedding_table_is_only_counted() {
-    let mut session = after(&[
+    let mut session = session_after(&[
         START,
         MODEL,
         r#"{"list":7,"model":1,"scheduler":1,"reads":[[0,"whole","copied"],[3,"whole","copied"]],"experts":[],"matched":2}"#,
@@ -236,8 +248,8 @@ fn copy_of_embedding_table_is_only_counted() {
         let ram = format!(r#"{{"ram":1,"at":0,"pages":[],"copies":[{table}{norm}],"tables":[]}}"#);
         play(&mut session, &ram);
         let copied = |piece| {
-            let facts = session.now(THIS).unwrap().facts(&[piece]);
-            let copied = facts.homes.copied;
+            let stats = session.current(THIS_PASS).unwrap().stats(&[piece]);
+            let copied = stats.locations.copied;
             [
                 copied.in_ram_bytes,
                 copied.not_in_ram_bytes,
@@ -245,7 +257,7 @@ fn copy_of_embedding_table_is_only_counted() {
             ]
         };
         let bytes = |tensor, start, end| Piece::Bytes {
-            tensor: TensorNo(tensor),
+            tensor: TensorId(tensor),
             start,
             end,
         };
@@ -260,26 +272,26 @@ fn copy_of_embedding_table_is_only_counted() {
 /// the router must stay the same.
 #[test]
 fn kept_passes_remember_their_tensor_locations() {
-    let list = |number: u64, home: &str| {
+    let graph = |number: u64, name: &str| {
         format!(
-            r#"{{"list":{number},"model":1,"scheduler":1,"reads":[[1,"whole","{home}"]],"experts":[],"matched":1}}"#
+            r#"{{"list":{number},"model":1,"scheduler":1,"reads":[[1,"whole","{name}"]],"experts":[],"matched":1}}"#
         )
     };
     let mut session = Session::new(0);
-    for line in [START, MODEL, &list(0, "file"), &list(1, "converted")] {
+    for line in [START, MODEL, &graph(0, "file"), &graph(1, "converted")] {
         play(&mut session, line);
     }
     for call in 1..=10 {
-        let (at, list) = (1000 * call, call % 2);
+        let (at, graph) = (1000 * call, call % 2);
         play(
             &mut session,
-            &format!(r#"{{"begin":{call},"at":{at},"list":{list},"tokens":1,"outputs":1}}"#),
+            &format!(r#"{{"begin":{call},"at":{at},"list":{graph},"tokens":1,"outputs":1}}"#),
         );
         for pass in 1..=call {
-            let after = session.after(THIS, PassNo(pass)).unwrap();
-            let homes = after.facts(&[Piece::Tensor(TensorNo(1))]).homes;
+            let after = session.at_pass(THIS_PASS, PassNumber(pass)).unwrap();
+            let locations = after.stats(&[Piece::Tensor(TensorId(1))]).locations;
             let wanted = if pass % 2 == 0 { [1024, 0] } else { [0, 1024] };
-            let bytes = [homes.file.bytes(), homes.converted.bytes()];
+            let bytes = [locations.file.bytes(), locations.repacked.bytes()];
             assert_eq!(bytes, wanted, "pass {pass} after pass {call}");
         }
     }
@@ -289,7 +301,7 @@ fn kept_passes_remember_their_tensor_locations() {
 /// has named it.
 #[test]
 fn expert_pages_can_be_listed_before_any_graph() {
-    let mut session = after(&[START, MODEL]);
+    let mut session = session_after(&[START, MODEL]);
     for line in [
         r#"{"ram":1,"at":0,"pages":[[0,9,2,0]],"copies":[],"tables":[]}"#,
         r#"{"disk":[],"at":1000,"model":1,"read":[[0,11,3,0]],"gone":[],"tables":[]}"#,
@@ -299,10 +311,15 @@ fn expert_pages_can_be_listed_before_any_graph() {
     // The first expert ends on page 11, the second one on page 13.
     let expert = |expert| {
         let slice = [Piece::Slice {
-            tensor: TensorNo(2),
+            tensor: TensorId(2),
             expert,
         }];
-        let file = session.now(THIS).unwrap().facts(&slice).homes.file;
+        let file = session
+            .current(THIS_PASS)
+            .unwrap()
+            .stats(&slice)
+            .locations
+            .file;
         (file.in_ram_bytes, file.not_in_ram_bytes, file.unknown_bytes)
     };
     assert_eq!(
@@ -323,36 +340,46 @@ fn listing_pages_of_a_counted_tensor_is_rejected() {
         line.replace(r#"[2,"experts","file"]"#, r#"[2,"whole","file"]"#)
             .replace(r#""experts":[[2,2]]"#, r#""experts":[]"#)
     };
-    let mut session = after(&[
+    let mut session = session_after(&[
         START,
         &without_experts(MODEL),
         r#"{"ram":1,"at":0,"pages":[[0,9,1,0]],"copies":[],"tables":[[2,16384]]}"#,
-        &without_experts(LIST),
+        &without_experts(GRAPH),
         r#"{"begin":1,"at":1000,"list":7,"tokens":1,"outputs":1}"#,
     ]);
-    let line = |read: &str, gone: &str| {
-        format!(r#"{{"disk":[1],"at":2000,"model":1,"read":[{read}],"gone":[{gone}],"tables":[]}}"#)
+    let line = |read: &str, evicted: &str| {
+        format!(
+            r#"{{"disk":[1],"at":2000,"model":1,"read":[{read}],"gone":[{evicted}],"tables":[]}}"#
+        )
     };
-    let is_refused = |session: &mut Session, read: &str, gone: &str| {
-        let told = from_line(&line(read, gone)).unwrap().unwrap();
-        let why = session.observe(told).unwrap_err().to_string();
-        assert_eq!(why, "it lists pages of a tensor that may only have a total");
+    let is_refused = |session: &mut Session, read: &str, evicted: &str| {
+        let observation = from_line(&line(read, evicted)).unwrap().unwrap();
+        let reason = session.observe(observation).unwrap_err().to_string();
+        assert_eq!(
+            reason,
+            "it lists pages of a tensor that may only have a total"
+        );
     };
     let in_ram = |session: &Session| {
-        let matrix = [Piece::Tensor(TensorNo(2))];
-        let file = session.now(THIS).unwrap().facts(&matrix).homes.file;
+        let matrix = [Piece::Tensor(TensorId(2))];
+        let file = session
+            .current(THIS_PASS)
+            .unwrap()
+            .stats(&matrix)
+            .locations
+            .file;
         assert_eq!(file.unknown_bytes, 0);
         file.in_ram_bytes
     };
     // Pages 10 to 16 only contain this matrix.
-    for (read, gone) in [
+    for (read, evicted) in [
         ("[0,10,1,0]", ""),
         ("", "[0,10,7,0]"),
         ("[0,9,2,0]", ""),
         ("", "[0,16,2,1]"),
         ("[0,0,18,0]", "[0,9,1,0]"),
     ] {
-        is_refused(&mut session, read, gone);
+        is_refused(&mut session, read, evicted);
         assert_eq!(in_ram(&session), 3072 + 16384);
     }
     // Pages 9 and 17 are shared with other tensors.
@@ -375,30 +402,30 @@ fn listing_pages_of_a_counted_tensor_is_rejected() {
 /// the last 16 passes and the last one of the main scheduler may stay.
 #[test]
 fn abandoned_contexts_are_freed() {
-    const ROOM: usize = 80_000;
-    let mut session = Session::new(ROOM);
+    const MAX_CONTEXTS: usize = 80_000;
+    let mut session = Session::new(MAX_CONTEXTS);
     play(&mut session, START);
     let many_experts = MODEL.replace("[64,32,4]", "[1,1,8192]");
     play(&mut session, &many_experts.replace("[64,4]", "[1,256]"));
     let mut call = 0;
     let mut pass = |session: &mut Session, context: u32| {
         call += 1;
-        let list = LIST.replace(r#""list":7"#, &format!(r#""list":{context}"#));
-        let of = format!(r#""scheduler":{context}"#);
-        play(session, &list.replace(r#""scheduler":1"#, &of));
+        let graph = GRAPH.replace(r#""list":7"#, &format!(r#""list":{context}"#));
+        let scheduler = format!(r#""scheduler":{context}"#);
+        play(session, &graph.replace(r#""scheduler":1"#, &scheduler));
         let at = 1000 * call;
         for line in [
             format!(r#"{{"begin":{call},"at":{at},"list":{context},"tokens":1,"outputs":1}}"#),
             format!(r#"{{"pass":{call},"ns":900,"experts":[[0,{context}]],"rows":[[0,1]]}}"#),
         ] {
             play(session, &line);
-            let kept = session.kept_bytes();
-            assert!(kept <= ROOM, "{kept} bytes after pass {call}");
+            let kept = session.history_bytes();
+            assert!(kept <= MAX_CONTEXTS, "{kept} bytes after pass {call}");
         }
     };
     let counted = |session: &Session| -> Vec<(u64, u64)> {
-        let passes = session.passes(THIS);
-        passes.map(|pass| (pass.no.0, pass.call.0)).collect()
+        let passes = session.passes(THIS_PASS);
+        passes.map(|pass| (pass.number.0, pass.call.0)).collect()
     };
     for context in 1..=100 {
         pass(&mut session, context);
@@ -406,8 +433,8 @@ fn abandoned_contexts_are_freed() {
     assert_eq!(counted(&session), [(1, 1)]);
     // Call 5 has been dropped, but its context still can't begin it again.
     let again = r#"{"begin":5,"at":200000,"list":5,"tokens":1,"outputs":1}"#;
-    let told = from_line(again).unwrap().unwrap();
-    assert!(session.observe(told).is_err());
+    let observation = from_line(again).unwrap().unwrap();
+    assert!(session.observe(observation).is_err());
     // The second context is used again and becomes the main one. Its first pass has been dropped
     // but still counts.
     pass(&mut session, 2);
@@ -415,13 +442,13 @@ fn abandoned_contexts_are_freed() {
     pass(&mut session, 2);
     assert_eq!(counted(&session), [(2, 101), (3, 102)]);
     let expert = |expert| Piece::Expert {
-        set: SetNo(0),
+        set: SetId(0),
         expert,
     };
-    let now = session.now(THIS).unwrap();
-    assert_eq!(now.facts(&[expert(2)]).last_use, Some(PassNo(3)));
-    assert_eq!(now.window(64).uses(&[expert(2), expert(3)]).used, 2);
-    assert_eq!(now.window(64).uses(&[expert(3)]).used, 0);
+    let now = session.current(THIS_PASS).unwrap();
+    assert_eq!(now.stats(&[expert(2)]).last_use, Some(PassNumber(3)));
+    assert_eq!(now.window(64).use_count(&[expert(2), expert(3)]).used, 2);
+    assert_eq!(now.window(64).use_count(&[expert(3)]).used, 0);
     // The first pass of context 1 was kept while that was the main one. Now it's dropped.
     for _ in 0..40 {
         pass(&mut session, 3);
@@ -436,7 +463,7 @@ fn abandoned_contexts_are_freed() {
 /// than all kept passes of the first context, but it must still be known what was in RAM after it.
 #[test]
 fn history_covers_passes_of_all_contexts() {
-    let list = |number: u32, scheduler: u32, reads: &str| {
+    let graph = |number: u32, scheduler: u32, reads: &str| {
         format!(
             r#"{{"list":{number},"model":1,"scheduler":{scheduler},"reads":[{reads}],"experts":[],"matched":1}}"#
         )
@@ -447,22 +474,22 @@ fn history_covers_passes_of_all_contexts() {
         for line in [
             START,
             MODEL,
-            &list(1, 1, &format!(r#"{router},[2,"whole","file"]"#)),
-            &list(2, 2, router),
+            &graph(1, 1, &format!(r#"{router},[2,"whole","file"]"#)),
+            &graph(2, 2, router),
             r#"{"ram":1,"at":0,"pages":[[0,9,9,0]],"copies":[],"tables":[]}"#,
         ] {
             play(&mut session, line);
         }
         for call in 1..=20 {
-            let (at, list) = (1000 * call, if call == 2 { 2 } else { 1 });
+            let (at, graph) = (1000 * call, if call == 2 { 2 } else { 1 });
             // The first pass needs more memory than the others.
             let text = "a".repeat(if call == 1 { 1_000 } else { 1 });
-            let gone = if call == 3 { "[0,9,1,0]" } else { "" };
+            let evicted = if call == 3 { "[0,9,1,0]" } else { "" };
             for line in [
-                format!(r#"{{"begin":{call},"at":{at},"list":{list},"tokens":1,"outputs":1}}"#),
+                format!(r#"{{"begin":{call},"at":{at},"list":{graph},"tokens":1,"outputs":1}}"#),
                 format!(r#"{{"pass":{call},"ns":900,"experts":[],"rows":[],"text":"{text}"}}"#),
                 format!(
-                    r#"{{"disk":[{call}],"at":{},"model":1,"read":[],"gone":[{gone}],"tables":[]}}"#,
+                    r#"{{"disk":[{call}],"at":{},"model":1,"read":[],"gone":[{evicted}],"tables":[]}}"#,
                     at + 900
                 ),
             ] {
@@ -471,20 +498,20 @@ fn history_covers_passes_of_all_contexts() {
         }
         session
     };
-    let all = play_until_the_last(usize::MAX).kept_bytes();
+    let all = play_until_the_last(usize::MAX).history_bytes();
     let mut session = play_until_the_last(all - 500);
-    let oldest = |session: &Session| session.passes(THIS).next().map(|pass| pass.call.0);
+    let oldest = |session: &Session| session.passes(THIS_PASS).next().map(|pass| pass.call.0);
     assert_eq!(oldest(&session), Some(3), "only the first pass is dropped");
     let all_of_it = format!(r#"{router},[2,"whole","file"],[3,"whole","file"]"#);
-    play(&mut session, &list(3, 2, &all_of_it));
+    play(&mut session, &graph(3, 2, &all_of_it));
     play(
         &mut session,
         r#"{"begin":21,"at":21000,"list":3,"tokens":1,"outputs":1}"#,
     );
     assert_eq!(oldest(&session), Some(2));
     let in_ram = |pass| {
-        let after = session.after(THIS, PassNo(pass)).unwrap();
-        after.facts(&[Piece::Tensor(TensorNo(1))]).homes.file
+        let after = session.at_pass(THIS_PASS, PassNumber(pass)).unwrap();
+        after.stats(&[Piece::Tensor(TensorId(1))]).locations.file
     };
     assert_eq!(in_ram(1).in_ram_bytes, 1024);
     assert_eq!(in_ram(2).not_in_ram_bytes, 1024);
@@ -494,7 +521,7 @@ fn history_covers_passes_of_all_contexts() {
 /// only as long as no pass is running.
 #[test]
 fn passes_take_precedence_over_loading_another_model() {
-    let mut session = after(&[START, MODEL, LIST]);
+    let mut session = session_after(&[START, MODEL, GRAPH]);
     let other = MODEL.replace(r#""model":1"#, r#""model":2"#);
     for (line, state, since) in [
         (
@@ -544,49 +571,49 @@ fn passes_take_precedence_over_loading_another_model() {
         let engine = session.engine();
         assert_eq!((engine.state, engine.since), (state, Time(since)), "{line}");
     }
-    assert_eq!(session.models(), [THIS, ModelNo(2)]);
+    assert_eq!(session.models(), [THIS_PASS, ModelId(2)]);
 }
 
 /// A pass can be reported after its model was unloaded. That doesn't mean that the model is loaded
 /// again, but a pass that begins later does.
 #[test]
 fn late_pass_event_does_not_mark_model_as_loaded() {
-    let mut session = after(&[START, MODEL, LIST, r#"{"model_gone":1,"at":5000}"#]);
+    let mut session = session_after(&[START, MODEL, GRAPH, r#"{"model_gone":1,"at":5000}"#]);
     let begin = |call: u64, at: u64| {
         format!(r#"{{"begin":{call},"at":{at},"list":7,"tokens":1,"outputs":1}}"#)
     };
     let now = |session: &Session| {
         let engine = session.engine();
-        let ends: Vec<PassEnd> = session.passes(THIS).map(|pass| pass.end).collect();
-        let presence = session.presence(THIS).unwrap();
-        (presence, engine.state, engine.since.0, ends)
+        let ends: Vec<PassEnd> = session.passes(THIS_PASS).map(|pass| pass.end).collect();
+        let load_state = session.load_state(THIS_PASS).unwrap();
+        (load_state, engine.state, engine.since.0, ends)
     };
     play(&mut session, &begin(1, 4000));
-    let late = vec![PassEnd::BrokenOff];
-    let gone = (Presence::Gone, EngineState::NoModel, 5000, late);
-    assert_eq!(now(&session), gone);
+    let late = vec![PassEnd::Missing];
+    let evicted = (LoadState::Unloaded, EngineState::NoModel, 5000, late);
+    assert_eq!(now(&session), evicted);
     play(&mut session, &begin(2, 6000));
-    let both = vec![PassEnd::BrokenOff, PassEnd::Running];
-    let back = (Presence::Loaded, EngineState::Live, 6000, both);
-    assert_eq!(now(&session), back);
+    let both = vec![PassEnd::Missing, PassEnd::Running];
+    let passes_back = (LoadState::Loaded, EngineState::Live, 6000, both);
+    assert_eq!(now(&session), passes_back);
 }
 
 /// A pass without an end event is over once its model is loaded again, even if the pass is reported
 /// late. It must not make the engine look busy after that.
 #[test]
 fn pass_from_before_reload_counts_as_broken_off() {
-    let other_list = LIST.replace(r#""list":7"#, r#""list":8"#);
-    let other_list = other_list.replace(r#""scheduler":1"#, r#""scheduler":2"#);
+    let other_graph = GRAPH.replace(r#""list":7"#, r#""list":8"#);
+    let other_graph = other_graph.replace(r#""scheduler":1"#, r#""scheduler":2"#);
     let begin = r#"{"begin":1,"at":4000,"list":7,"tokens":1,"outputs":1}"#;
-    let gone = r#"{"model_gone":1,"at":5000}"#;
-    for told in [[begin, gone], [gone, begin]] {
-        let mut session = after(&[START, MODEL, LIST, &other_list]);
-        told.iter().for_each(|line| play(&mut session, line));
+    let unloaded = r#"{"model_gone":1,"at":5000}"#;
+    for order in [[begin, unloaded], [unloaded, begin]] {
+        let mut session = session_after(&[START, MODEL, GRAPH, &other_graph]);
+        order.iter().for_each(|line| play(&mut session, line));
         play(&mut session, r#"{"model_loaded":1,"at":6000}"#);
         let engine = session.engine();
         assert_eq!((engine.state, engine.since.0), (EngineState::Waiting, 6000));
-        let end = |session: &Session| session.passes(THIS).next().unwrap().end;
-        assert_eq!(end(&session), PassEnd::BrokenOff);
+        let end = |session: &Session| session.passes(THIS_PASS).next().unwrap().end;
+        assert_eq!(end(&session), PassEnd::Missing);
         // Run a pass in another context, which doesn't end the first one. Then use the CPU for more
         // than three seconds.
         for line in [
@@ -610,16 +637,16 @@ fn pass_from_before_reload_counts_as_broken_off() {
 /// only these can be loaded again.
 #[test]
 fn only_last_16_unloaded_models_are_kept() {
-    let of = |line: &str, number: u32| {
+    let with_number = |line: &str, number: u32| {
         let line = line.replace(r#""list":7"#, &format!(r#""list":{number}"#));
         line.replace(r#""model":1"#, &format!(r#""model":{number}"#))
     };
-    let mut session = after(&[START]);
+    let mut session = session_after(&[START]);
     for number in 1..=20 {
         let at = 1000 * number;
         for line in [
-            of(MODEL, number),
-            of(LIST, number),
+            with_number(MODEL, number),
+            with_number(GRAPH, number),
             format!(r#"{{"begin":{number},"at":{at},"list":{number},"tokens":1,"outputs":1}}"#),
             format!(r#"{{"model_gone":{number},"at":{at}}}"#),
         ] {
@@ -627,19 +654,19 @@ fn only_last_16_unloaded_models_are_kept() {
         }
     }
     for number in 1..=20 {
-        let (no, is_known) = (ModelNo(number), number > 4);
-        assert_eq!(session.model(no).is_some(), is_known, "model {number}");
-        assert_eq!(session.passes(no).count(), usize::from(is_known));
-        assert_eq!(session.after(no, PassNo(1)).is_some(), is_known);
-        assert_eq!(session.now(no).is_some(), is_known);
+        let (id, is_known) = (ModelId(number), number > 4);
+        assert_eq!(session.model(id).is_some(), is_known, "model {number}");
+        assert_eq!(session.passes(id).count(), usize::from(is_known));
+        assert_eq!(session.at_pass(id, PassNumber(1)).is_some(), is_known);
+        assert_eq!(session.current(id).is_some(), is_known);
     }
     // Observations about a dropped model are ignored without an error.
     for line in [
         r#"{"pass":1,"ns":900,"experts":[[0,1]],"rows":[[0,1]]}"#,
         r#"{"disk":[1],"at":21000,"model":1,"read":[[0,9,2,0]],"gone":[],"tables":[]}"#,
         r#"{"ram":1,"at":21000,"pages":[],"copies":[],"tables":[]}"#,
-        &of(LIST, 1),
-        &of(LIST, 1).replace(r#""list":1"#, r#""list":21"#),
+        &with_number(GRAPH, 1),
+        &with_number(GRAPH, 1).replace(r#""list":1"#, r#""list":21"#),
         r#"{"begin":21,"at":21000,"list":1,"tokens":1,"outputs":1}"#,
         r#"{"begin":22,"at":22000,"list":21,"tokens":1,"outputs":1}"#,
         r#"{"disk":[21,22],"at":22000,"model":20,"read":[],"gone":[],"tables":[]}"#,
@@ -650,10 +677,10 @@ fn only_last_16_unloaded_models_are_kept() {
     assert_eq!(session.engine().now, Time(22000));
     // The number of a dropped model can't be reused, and it can't be loaded or unloaded again.
     let is_refused = |session: &mut Session, line: &str| {
-        let told = from_line(line).unwrap().unwrap();
-        assert!(session.observe(told).is_err(), "{line}");
+        let observation = from_line(line).unwrap().unwrap();
+        assert!(session.observe(observation).is_err(), "{line}");
     };
-    is_refused(&mut session, &of(MODEL, 1));
+    is_refused(&mut session, &with_number(MODEL, 1));
     for kind in ["model_gone", "model_loading", "model_loaded"] {
         is_refused(&mut session, &format!(r#"{{"{kind}":1,"at":23000}}"#));
     }
@@ -662,19 +689,19 @@ fn only_last_16_unloaded_models_are_kept() {
     play(&mut session, r#"{"model_loading":5,"at":23000}"#);
     is_refused(&mut session, r#"{"model_loading":5,"at":23000}"#);
     play(&mut session, r#"{"model_loaded":5,"at":23000}"#);
-    assert_eq!(session.models(), [ModelNo(5)]);
+    assert_eq!(session.models(), [ModelId(5)]);
     play(&mut session, r#"{"model_gone":5,"at":23000}"#);
-    assert_eq!(session.passes(ModelNo(5)).count(), 1);
+    assert_eq!(session.passes(ModelId(5)).count(), 1);
     for (number, is_known) in [(5, true), (6, true), (4, false)] {
-        let presence = session.presence(ModelNo(number));
-        assert_eq!(presence.is_some(), is_known, "model {number}");
+        let load_state = session.load_state(ModelId(number));
+        assert_eq!(load_state.is_some(), is_known, "model {number}");
     }
     // Loaded models are never dropped, so their number is limited.
     for number in 101..=164 {
-        play(&mut session, &of(MODEL, number));
+        play(&mut session, &with_number(MODEL, number));
     }
-    is_refused(&mut session, &of(MODEL, 165));
+    is_refused(&mut session, &with_number(MODEL, 165));
     play(&mut session, r#"{"model_gone":102,"at":23000}"#);
-    play(&mut session, &of(MODEL, 165));
-    is_refused(&mut session, &of(MODEL, 166));
+    play(&mut session, &with_number(MODEL, 165));
+    is_refused(&mut session, &with_number(MODEL, 166));
 }

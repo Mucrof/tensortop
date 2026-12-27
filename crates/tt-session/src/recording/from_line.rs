@@ -3,16 +3,18 @@
 //! This only checks the format: all required keys must be present, and numbers must fit their
 //! types. The session checks whether an observation is consistent with the ones before it.
 
-use tt_model::{FileNo, ModelFile, PageRange, PageSize, Table, TableEntry, TensorNo, TensorType};
+use tt_model::{
+    FileIndex, ModelFile, PageRange, PageSize, TableEntry, TensorId, TensorTable, TensorType,
+};
 
 use super::json::Json;
 use super::to_line::source_word;
 use super::{LineError, VERSION};
 use crate::{
-    About, Alive, CallNo, ChosenExperts, Copied, DiskPeriod, ExpertProduct, Home, How, InRam,
-    ListNo, Machine, ModelNo, Observation, PageRun, PassBegan, PassEnded, Placed, Read, Reason,
-    SchedulerNo, Source, SourceState, Start, TableBytes, TableRows, TableTraffic, Target, Time,
-    WorkList,
+    Access, CallId, ComputeGraph, CopyRange, DiskInterval, EngineInfo, ExpertSelection,
+    FoundLocations, GraphId, Location, Machine, ModelId, Observation, PageRun, PassBegan,
+    PassEnded, ProcessCounters, RamSnapshot, Read, Reason, SchedulerId, Source, SourceState, Start,
+    TableBytes, TableRows, TableTraffic, Target, Time, UsedExperts,
 };
 
 type Result<T> = std::result::Result<T, LineError>;
@@ -24,17 +26,17 @@ pub fn from_line(line: &str) -> Result<Option<Observation>> {
     let observation = match &*kind {
         "tensortop" => read_start(&mut json).map(Observation::Start),
         "model" => read_model(&mut json),
-        "model_loading" | "model_loaded" | "model_gone" => read_presence(&mut json, &kind),
-        "list" => read_list(&mut json).map(Observation::List),
-        "placed" => read_placed(&mut json).map(Observation::Placed),
-        "ram" => read_ram(&mut json).map(Observation::InRam),
+        "model_loading" | "model_loaded" | "model_gone" => read_load_state(&mut json, &kind),
+        "list" => read_graph(&mut json).map(Observation::Graph),
+        "placed" => read_found_locations(&mut json).map(Observation::LocationsFound),
+        "ram" => read_ram_snapshot(&mut json).map(Observation::Ram),
         "begin" => read_begin(&mut json).map(Observation::PassBegan),
         "pass" => read_end(&mut json).map(Observation::PassEnded),
-        "disk" => read_period(&mut json).map(Observation::Disk),
-        "alive" => read_alive(&mut json).map(Observation::Alive),
+        "disk" => read_interval(&mut json).map(Observation::Disk),
+        "alive" => read_counters(&mut json).map(Observation::Counters),
         "lost" => read_lost(&mut json),
         "source" => read_source_change(&mut json),
-        "ended" => read_target_gone(&mut json),
+        "ended" => read_target_exited(&mut json),
         _ => {
             json.skip()?;
             json.end()?;
@@ -51,7 +53,7 @@ fn need<T>(value: Option<T>, key: &str) -> Result<T> {
 }
 
 fn read_start(json: &mut Json) -> Result<Start> {
-    let (mut version, mut date, mut made_up, mut page) = (None, None, false, None);
+    let (mut version, mut date, mut is_synthetic, mut page) = (None, None, false, None);
     let (mut machine, mut target, mut engine, mut sources) = (None, None, None, None);
     json.object(|json, key| {
         match key {
@@ -66,7 +68,7 @@ fn read_start(json: &mut Json) -> Result<Start> {
             }
             "version" => version = Some(json.string()?.into_owned()),
             "date" => date = Some(json.string()?.into_owned()),
-            "made_up" => made_up = json.boolean()?,
+            "made_up" => is_synthetic = json.boolean()?,
             "page" => {
                 let bytes = json.number()?;
                 let size = PageSize::new(bytes).ok_or_else(|| {
@@ -87,7 +89,7 @@ fn read_start(json: &mut Json) -> Result<Start> {
     Ok(Start {
         version: need(version, "version")?,
         date,
-        made_up,
+        is_synthetic,
         page: need(page, "page")?,
         machine,
         target,
@@ -132,7 +134,7 @@ fn read_target(json: &mut Json) -> Result<Target> {
     })
 }
 
-fn read_engine(json: &mut Json) -> Result<About> {
+fn read_engine(json: &mut Json) -> Result<EngineInfo> {
     let (mut name, mut version, mut options) = (None, None, None);
     json.object(|json, key| {
         match key {
@@ -143,7 +145,7 @@ fn read_engine(json: &mut Json) -> Result<About> {
         }
         Ok(())
     })?;
-    Ok(About {
+    Ok(EngineInfo {
         name: need(name, "name")?,
         version: need(version, "version")?,
         options: need(options, "options")?,
@@ -158,7 +160,7 @@ fn read_option(json: &mut Json) -> Result<(String, Option<String>)> {
         .into_iter();
     match (words.next(), words.next(), words.next()) {
         (Some(name), value, None) => Ok((name, value)),
-        _ => Err(before.wrong("expected an option")),
+        _ => Err(before.error("expected an option")),
     }
 }
 
@@ -181,7 +183,7 @@ fn read_model(json: &mut Json) -> Result<Observation> {
     let (mut files, mut entries, mut read_ahead_bytes) = (None, None, None);
     json.object(|json, key| {
         match key {
-            "model" => model = Some(ModelNo(json.small()?)),
+            "model" => model = Some(ModelId(json.small()?)),
             "at" => at = Some(Time(json.number()?)),
             "read_ahead" => read_ahead_bytes = Some(json.number()?),
             "name" => name = Some(json.string()?.into_owned()),
@@ -197,7 +199,7 @@ fn read_model(json: &mut Json) -> Result<Observation> {
     Ok(Observation::ModelFound {
         model: need(model, "model")?,
         at: need(at, "at")?,
-        table: Table {
+        table: TensorTable {
             name: need(name, "name")?,
             architecture: need(architecture, "architecture")?,
             files: need(files, "files")?,
@@ -226,7 +228,7 @@ fn read_tensor(json: &mut Json) -> Result<TableEntry> {
     json.comma()?;
     let shape = json.list(Json::number)?;
     json.comma()?;
-    let file = FileNo(json.small()?);
+    let file = FileIndex(json.small()?);
     json.comma()?;
     let offset_bytes = json.number()?;
     json.comma()?;
@@ -243,12 +245,12 @@ fn read_tensor(json: &mut Json) -> Result<TableEntry> {
 }
 
 /// Reads a `model_loading`, `model_loaded` or `model_gone` line, depending on `kind`.
-fn read_presence(json: &mut Json, kind: &str) -> Result<Observation> {
+fn read_load_state(json: &mut Json, kind: &str) -> Result<Observation> {
     let (mut model, mut at) = (None, None);
     json.object(|json, key| {
         match key {
             "at" => at = Some(Time(json.number()?)),
-            _ if key == kind => model = Some(ModelNo(json.small()?)),
+            _ if key == kind => model = Some(ModelId(json.small()?)),
             _ => json.skip()?,
         }
         Ok(())
@@ -257,122 +259,126 @@ fn read_presence(json: &mut Json, kind: &str) -> Result<Observation> {
     Ok(match kind {
         "model_loading" => Observation::ModelLoading { model, at },
         "model_loaded" => Observation::ModelLoaded { model, at },
-        _ => Observation::ModelGone { model, at },
+        _ => Observation::ModelUnloaded { model, at },
     })
 }
 
-fn read_list(json: &mut Json) -> Result<WorkList> {
-    let (mut list, mut model, mut scheduler) = (None, None, None);
+fn read_graph(json: &mut Json) -> Result<ComputeGraph> {
+    let (mut graph, mut model, mut scheduler) = (None, None, None);
     let (mut reads, mut experts, mut matched, mut cache_bytes) = (None, None, None, None);
     json.object(|json, key| {
         match key {
-            "list" => list = Some(ListNo(json.small()?)),
-            "model" => model = Some(ModelNo(json.small()?)),
-            "scheduler" => scheduler = Some(SchedulerNo(json.small()?)),
-            "reads" => reads = Some(json.list(read_read)?),
-            "experts" => experts = Some(json.list(read_product)?),
+            "list" => graph = Some(GraphId(json.small()?)),
+            "model" => model = Some(ModelId(json.small()?)),
+            "scheduler" => scheduler = Some(SchedulerId(json.small()?)),
+            "reads" => reads = Some(json.list(read_access)?),
+            "experts" => experts = Some(json.list(read_selection)?),
             "matched" => matched = Some(json.small()?),
             "cache" => cache_bytes = Some(json.number()?),
             _ => json.skip()?,
         }
         Ok(())
     })?;
-    Ok(WorkList {
-        list: need(list, "list")?,
+    Ok(ComputeGraph {
+        graph: need(graph, "list")?,
         model: need(model, "model")?,
         scheduler: need(scheduler, "scheduler")?,
         reads: need(reads, "reads")?,
-        experts: need(experts, "experts")?,
+        selections: need(experts, "experts")?,
         matched: need(matched, "matched")?,
         cache_bytes,
     })
 }
 
-fn read_read(json: &mut Json) -> Result<Read> {
+fn read_access(json: &mut Json) -> Result<Read> {
     json.open()?;
-    let tensor = TensorNo(json.small()?);
+    let tensor = TensorId(json.small()?);
     json.comma()?;
-    let how = json.word(|word| {
+    let access = json.word(|word| {
         Some(match word {
-            "whole" => How::Whole,
-            "rows" => How::Rows,
-            "experts" => How::Experts,
+            "whole" => Access::Whole,
+            "rows" => Access::Rows,
+            "experts" => Access::Experts,
             _ => return None,
         })
     })?;
     json.comma()?;
-    let home = read_home(json)?;
+    let location = read_location(json)?;
     json.close()?;
-    Ok(Read { tensor, how, home })
+    Ok(Read {
+        tensor,
+        access,
+        location,
+    })
 }
 
-fn read_home(json: &mut Json) -> Result<Home> {
+fn read_location(json: &mut Json) -> Result<Location> {
     json.word(|word| {
         Some(match word {
-            "file" => Home::File,
-            "converted" => Home::Converted,
-            "copied" => Home::Copied,
-            "gpu" => Home::Gpu,
-            "unknown" => Home::Unknown,
+            "file" => Location::File,
+            "converted" => Location::Repacked,
+            "copied" => Location::Copied,
+            "gpu" => Location::Gpu,
+            "unknown" => Location::Unknown,
             _ => return None,
         })
     })
 }
 
-fn read_placed(json: &mut Json) -> Result<Placed> {
+fn read_found_locations(json: &mut Json) -> Result<FoundLocations> {
     let (mut model, mut at, mut tensors) = (None, None, None);
     json.object(|json, key| {
         match key {
-            "placed" => model = Some(ModelNo(json.small()?)),
+            "placed" => model = Some(ModelId(json.small()?)),
             "at" => at = Some(Time(json.number()?)),
-            "tensors" => tensors = Some(json.list(read_placed_tensor)?),
+            "tensors" => tensors = Some(json.list(read_found_location)?),
             _ => json.skip()?,
         }
         Ok(())
     })?;
-    Ok(Placed {
+    Ok(FoundLocations {
         model: need(model, "placed")?,
         at: need(at, "at")?,
         tensors: need(tensors, "tensors")?,
     })
 }
 
-fn read_placed_tensor(json: &mut Json) -> Result<(TensorNo, Home)> {
+fn read_found_location(json: &mut Json) -> Result<(TensorId, Location)> {
     json.open()?;
-    let tensor = TensorNo(json.small()?);
+    let tensor = TensorId(json.small()?);
     json.comma()?;
-    let home = read_home(json)?;
+    let location = read_location(json)?;
     json.close()?;
-    Ok((tensor, home))
+    Ok((tensor, location))
 }
 
-fn read_product(json: &mut Json) -> Result<ExpertProduct> {
+fn read_selection(json: &mut Json) -> Result<ExpertSelection> {
     json.open()?;
-    let tensor = TensorNo(json.small()?);
+    let tensor = TensorId(json.small()?);
     json.comma()?;
     let used_per_token = json.small()?;
     json.close()?;
-    Ok(ExpertProduct {
+    Ok(ExpertSelection {
         tensor,
         used_per_token,
     })
 }
 
-fn read_ram(json: &mut Json) -> Result<InRam> {
+fn read_ram_snapshot(json: &mut Json) -> Result<RamSnapshot> {
     let (mut model, mut at) = (None, None);
     let (mut pages, mut copies, mut tables) = (None, None, None);
     json.object(|json, key| {
         match key {
-            "ram" => model = Some(ModelNo(json.small()?)),
+            "ram" => model = Some(ModelId(json.small()?)),
             "at" => at = Some(Time(json.number()?)),
-            "pages" => pages = Some(json.list(read_run)?),
-            "copies" => copies = Some(json.list(read_copy)?),
+            "pages" => pages = Some(json.list(read_page_run)?),
+            "copies" => copies = Some(json.list(read_copy_range)?),
             "tables" => tables = Some(json.list(read_table_bytes)?),
             _ => json.skip()?,
         }
         Ok(())
     })?;
-    Ok(InRam {
+    Ok(RamSnapshot {
         model: need(model, "ram")?,
         at: need(at, "at")?,
         pages: need(pages, "pages")?,
@@ -381,36 +387,36 @@ fn read_ram(json: &mut Json) -> Result<InRam> {
     })
 }
 
-fn read_run(json: &mut Json) -> Result<PageRun> {
+fn read_page_run(json: &mut Json) -> Result<PageRun> {
     let before = *json;
-    let [file, start, pages, unit] = json.numbers()?;
+    let [file, start, pages, folio_order] = json.numbers()?;
     let run = || {
         Some(PageRun {
-            file: FileNo(file.try_into().ok()?),
+            file: FileIndex(file.try_into().ok()?),
             pages: PageRange {
                 start,
                 end: start.checked_add(pages)?,
             },
-            unit: unit.try_into().ok()?,
+            folio_order: folio_order.try_into().ok()?,
         })
     };
-    run().ok_or_else(|| before.wrong("expected a page run with smaller numbers"))
+    run().ok_or_else(|| before.error("expected a page run with smaller numbers"))
 }
 
-fn read_copy(json: &mut Json) -> Result<Copied> {
+fn read_copy_range(json: &mut Json) -> Result<CopyRange> {
     json.open()?;
-    let tensor = TensorNo(json.small()?);
+    let tensor = TensorId(json.small()?);
     json.comma()?;
     let start = json.number()?;
     json.comma()?;
     let end = json.number()?;
     json.close()?;
-    Ok(Copied { tensor, start, end })
+    Ok(CopyRange { tensor, start, end })
 }
 
 fn read_table_bytes(json: &mut Json) -> Result<TableBytes> {
     json.open()?;
-    let tensor = TensorNo(json.small()?);
+    let tensor = TensorId(json.small()?);
     json.comma()?;
     let bytes = json.number()?;
     json.close()?;
@@ -418,13 +424,13 @@ fn read_table_bytes(json: &mut Json) -> Result<TableBytes> {
 }
 
 fn read_begin(json: &mut Json) -> Result<PassBegan> {
-    let (mut call, mut at, mut list) = (None, None, None);
+    let (mut call, mut at, mut graph) = (None, None, None);
     let (mut tokens, mut outputs) = (None, None);
     json.object(|json, key| {
         match key {
-            "begin" => call = Some(CallNo(json.number()?)),
+            "begin" => call = Some(CallId(json.number()?)),
             "at" => at = Some(Time(json.number()?)),
-            "list" => list = Some(ListNo(json.small()?)),
+            "list" => graph = Some(GraphId(json.small()?)),
             "tokens" => tokens = Some(json.small()?),
             "outputs" => outputs = Some(json.small()?),
             _ => json.skip()?,
@@ -434,7 +440,7 @@ fn read_begin(json: &mut Json) -> Result<PassBegan> {
     Ok(PassBegan {
         call: need(call, "begin")?,
         at: need(at, "at")?,
-        list: need(list, "list")?,
+        graph: need(graph, "list")?,
         tokens: need(tokens, "tokens")?,
         outputs: need(outputs, "outputs")?,
     })
@@ -445,7 +451,7 @@ fn read_end(json: &mut Json) -> Result<PassEnded> {
     let (mut rows, mut text) = (None, None);
     json.object(|json, key| {
         match key {
-            "pass" => call = Some(CallNo(json.number()?)),
+            "pass" => call = Some(CallId(json.number()?)),
             "ns" => took_ns = Some(json.number()?),
             "experts" => experts = Some(json.list(read_experts)?),
             "rows" => rows = Some(json.list(read_table_rows)?),
@@ -456,7 +462,7 @@ fn read_end(json: &mut Json) -> Result<PassEnded> {
     })?;
     Ok(PassEnded {
         call: need(call, "pass")?,
-        took_ns: need(took_ns, "ns")?,
+        duration_ns: need(took_ns, "ns")?,
         experts: need(experts, "experts")?,
         rows: need(rows, "rows")?,
         text,
@@ -465,62 +471,62 @@ fn read_end(json: &mut Json) -> Result<PassEnded> {
 
 /// Reads the experts that were used: a list if all of them are known, otherwise an object with
 /// those that were seen and the reason why others may be missing.
-fn read_experts(json: &mut Json) -> Result<ChosenExperts> {
+fn read_experts(json: &mut Json) -> Result<UsedExperts> {
     if json.begins_with(b'[') {
-        return Ok(ChosenExperts {
-            seen: json.list(Json::small)?,
-            missing: None,
+        return Ok(UsedExperts {
+            experts: json.list(Json::small)?,
+            incomplete: None,
         });
     }
-    let mut seen = None;
-    let missing = read_reason(json, |json, key| {
+    let mut experts = None;
+    let unavailable = read_reason(json, |json, key| {
         if key == "seen" {
-            seen = Some(json.list(Json::small)?);
+            experts = Some(json.list(Json::small)?);
         }
         Ok(key == "seen")
     })?;
-    Ok(ChosenExperts {
-        seen: need(seen, "seen")?,
-        missing: Some(missing),
+    Ok(UsedExperts {
+        experts: need(experts, "seen")?,
+        incomplete: Some(unavailable),
     })
 }
 
 fn read_table_rows(json: &mut Json) -> Result<TableRows> {
     json.open()?;
-    let tensor = TensorNo(json.small()?);
+    let tensor = TensorId(json.small()?);
     json.comma()?;
     let rows = json.number()?;
     json.close()?;
     Ok(TableRows { tensor, rows })
 }
 
-fn read_period(json: &mut Json) -> Result<DiskPeriod> {
+fn read_interval(json: &mut Json) -> Result<DiskInterval> {
     let (mut calls, mut at, mut model) = (None, None, None);
-    let (mut read, mut gone, mut tables) = (None, None, None);
-    let (mut again_bytes, mut other_bytes, mut uncertain) = (0, 0, false);
+    let (mut read, mut evicted, mut tables) = (None, None, None);
+    let (mut reread_bytes, mut other_bytes, mut uncertain) = (0, 0, false);
     json.object(|json, key| {
         match key {
-            "disk" => calls = Some(json.list(|json| Ok(CallNo(json.number()?)))?),
+            "disk" => calls = Some(json.list(|json| Ok(CallId(json.number()?)))?),
             "at" => at = Some(Time(json.number()?)),
-            "model" => model = Some(ModelNo(json.small()?)),
-            "read" => read = Some(json.list(read_run)?),
-            "gone" => gone = Some(json.list(read_run)?),
+            "model" => model = Some(ModelId(json.small()?)),
+            "read" => read = Some(json.list(read_page_run)?),
+            "gone" => evicted = Some(json.list(read_page_run)?),
             "tables" => tables = Some(json.list(read_table_traffic)?),
-            "again" => again_bytes = json.number()?,
+            "again" => reread_bytes = json.number()?,
             "other" => other_bytes = json.number()?,
             "uncertain" => uncertain = json.boolean()?,
             _ => json.skip()?,
         }
         Ok(())
     })?;
-    Ok(DiskPeriod {
+    Ok(DiskInterval {
         model: need(model, "model")?,
         calls: need(calls, "disk")?,
-        at: need(at, "at")?,
+        end: need(at, "at")?,
         read: need(read, "read")?,
-        gone: need(gone, "gone")?,
+        evicted: need(evicted, "gone")?,
         tables: need(tables, "tables")?,
-        again_bytes,
+        reread_bytes,
         other_bytes,
         uncertain,
     })
@@ -528,20 +534,20 @@ fn read_period(json: &mut Json) -> Result<DiskPeriod> {
 
 fn read_table_traffic(json: &mut Json) -> Result<TableTraffic> {
     json.open()?;
-    let tensor = TensorNo(json.small()?);
+    let tensor = TensorId(json.small()?);
     json.comma()?;
     let read_bytes = json.number()?;
     json.comma()?;
-    let gone_bytes = json.number()?;
+    let evicted_bytes = json.number()?;
     json.close()?;
     Ok(TableTraffic {
         tensor,
         read_bytes,
-        gone_bytes,
+        evicted_bytes,
     })
 }
 
-fn read_alive(json: &mut Json) -> Result<Alive> {
+fn read_counters(json: &mut Json) -> Result<ProcessCounters> {
     let (mut at, mut cpu_ns, mut read_bytes, mut swap_bytes) = (None, None, None, None);
     json.object(|json, key| {
         match key {
@@ -553,7 +559,7 @@ fn read_alive(json: &mut Json) -> Result<Alive> {
         }
         Ok(())
     })?;
-    Ok(Alive {
+    Ok(ProcessCounters {
         at: need(at, "alive")?,
         cpu_ns: need(cpu_ns, "cpu")?,
         read_bytes: need(read_bytes, "read")?,
@@ -597,7 +603,7 @@ fn read_source_change(json: &mut Json) -> Result<Observation> {
     })
 }
 
-fn read_target_gone(json: &mut Json) -> Result<Observation> {
+fn read_target_exited(json: &mut Json) -> Result<Observation> {
     let mut at = None;
     json.object(|json, key| {
         match key {
@@ -606,7 +612,7 @@ fn read_target_gone(json: &mut Json) -> Result<Observation> {
         }
         Ok(())
     })?;
-    Ok(Observation::TargetGone {
+    Ok(Observation::TargetExited {
         at: need(at, "ended")?,
     })
 }
@@ -617,7 +623,7 @@ fn source_named(word: &str) -> Option<Source> {
         Source::Experts,
         Source::Ram,
         Source::Disk,
-        Source::Touched,
+        Source::Accessed,
         Source::Text,
     ];
     ALL.into_iter().find(|source| source_word(*source) == word)
@@ -625,7 +631,7 @@ fn source_named(word: &str) -> Option<Source> {
 
 fn read_state(json: &mut Json) -> Result<SourceState> {
     if json.begins_with(b'{') {
-        return read_reason(json, |_, _| Ok(false)).map(SourceState::Missing);
+        return read_reason(json, |_, _| Ok(false)).map(SourceState::Unavailable);
     }
     json.word(|word| match word {
         "working" => Some(SourceState::Working),
@@ -640,24 +646,24 @@ fn read_reason(
     mut other: impl FnMut(&mut Json, &str) -> Result<bool>,
 ) -> Result<Reason> {
     let before = *json;
-    let (mut why, mut what, mut followed, mut records) = (None, None, None, None);
+    let (mut reason, mut what, mut traced, mut records) = (None, None, None, None);
     json.object(|json, key| {
         if other(json, key)? {
             return Ok(());
         }
         match key {
-            "why" => why = Some(json.string()?.into_owned()),
+            "why" => reason = Some(json.string()?.into_owned()),
             "what" => what = Some(json.string()?.into_owned()),
-            "followed" => followed = Some(json.small()?),
+            "followed" => traced = Some(json.small()?),
             "records" => records = Some(json.number()?),
             _ => json.skip()?,
         }
         Ok(())
     })?;
-    Ok(match &*need(why, "why")? {
+    Ok(match &*need(reason, "why")? {
         "needs_root" => Reason::NeedsRoot,
         "kernel_lacks" => Reason::KernelLacks(need(what, "what")?),
-        "kernel_refused" => Reason::KernelRefused(need(what, "what")?),
+        "kernel_refused" => Reason::KernelRejected(need(what, "what")?),
         "engine_lacks" => Reason::EngineLacks(need(what, "what")?),
         "unknown_layout" => Reason::UnknownLayout(need(what, "what")?),
         "other_file" => Reason::OtherFile(need(what, "what")?),
@@ -665,14 +671,14 @@ fn read_reason(
         "bad_file" => Reason::BadFile(need(what, "what")?),
         "on_gpu" => Reason::ComputedOnGpu,
         "long_pass" => Reason::LongPass {
-            followed: need(followed, "followed")?,
+            traced: need(traced, "followed")?,
         },
         "lost" => Reason::Lost {
-            records: need(records, "records")?,
+            events: need(records, "records")?,
         },
         "not_ended" => Reason::NotEnded,
-        "rows_are_text" => Reason::RowsAreText,
-        "not_asked" => Reason::NotAsked,
-        _ => return Err(before.wrong("unknown reason")),
+        "rows_are_text" => Reason::RowsRevealText,
+        "not_asked" => Reason::Disabled,
+        _ => return Err(before.error("unknown reason")),
     })
 }

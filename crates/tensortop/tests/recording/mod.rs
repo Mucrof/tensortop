@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 /// A line that starts with a space continues the previous line.
-const BEGINNING: &str = r#"
+const HEADER: &str = r#"
 {"tensortop":1,"version":"0.1.0","made_up":true,"page":4096,
  "sources":{"tensors":"working","experts":"working","ram":"working","disk":"working"}}
 {"model":1,"at":0,"name":"Small","architecture":"llama","experts_used":[],"value_experts_used":[],
@@ -18,12 +18,12 @@ const BEGINNING: &str = r#"
 /// Each pass generates one token and takes half of `pace_ms`. The first one starts after `pace_ms`.
 pub fn text(passes: u64, pace_ms: u64) -> String {
     let pace = pace_ms * 1_000_000;
-    let mut text = BEGINNING.trim_start().replace("\n ", "");
+    let mut text = HEADER.trim_start().replace("\n ", "");
     for pass in 1..=passes {
-        let (begins, took, over) = (pass * pace, pace / 2, (pass + 1) * pace);
+        let (begins, elapsed_ms, over) = (pass * pace, pace / 2, (pass + 1) * pace);
         text += &format!(
             r#"{{"begin":{pass},"at":{begins},"list":1,"tokens":1,"outputs":1}}
-{{"pass":{pass},"ns":{took},"experts":[],"rows":[]}}
+{{"pass":{pass},"ns":{elapsed_ms},"experts":[],"rows":[]}}
 {{"disk":[{pass}],"at":{over},"model":1,"read":[],"gone":[],"tables":[]}}
 "#
         );
@@ -32,6 +32,6 @@ pub fn text(passes: u64, pace_ms: u64) -> String {
 }
 
 /// Writes the text to the file `recording`.
-pub fn write(place: &Path, text: &str) {
-    fs::write(place.join("recording"), text).unwrap();
+pub fn write(dir: &Path, text: &str) {
+    fs::write(dir.join("recording"), text).unwrap();
 }

@@ -5,24 +5,24 @@ use std::borrow::Cow;
 use ratatui::style::Style;
 use tt_model::Model;
 
-use crate::Colours;
-use crate::below::{Hint, always, keys};
+use crate::ColorSupport;
+use crate::canvas::{BOLD, Canvas, DIM, PLAIN, display_width, to_column};
 use crate::file;
-use crate::head::title;
-use crate::moment::Moment;
-use crate::palette::{Light, PAINTS, Place, of_sign};
-use crate::paper::{FAINT, PLAIN, Paper, STRONG, columns, in_window};
-use crate::signs::{SIGNS, WINDOW};
+use crate::footer::{Hint, common_hints, draw_hints};
+use crate::frame_data::FrameData;
+use crate::header::draw_title;
+use crate::palette::{Brightness, DataLocation, LOCATION_COLORS, symbol_color};
+use crate::symbols::{SYMBOLS, WINDOW};
 
 /// Width of the page, even if the window is wider.
 const WIDTH: u16 = 80;
 /// Column of the right half.
-const RIGHT: u16 = 43;
+const RIGHT_COLUMN: u16 = 43;
 /// Blank columns between a term and its explanation.
 const GAP: u16 = 2;
 
 /// The column headings of the map.
-const COLUMNS: [(&str, &str); 6] = [
+const MAP_COLUMNS: [(&str, &str); 6] = [
     ("n", "norms, router, other small tensors"),
     ("qkvo", "attention matrices"),
     ("attn", "other attention matrices"),
@@ -32,49 +32,49 @@ const COLUMNS: [(&str, &str); 6] = [
 ];
 
 /// Keys for moving through the model.
-const THROUGH: [(&str, &str); 2] = [
+const NAVIGATION_KEYS: [(&str, &str); 2] = [
     ("↑ ↓", "select a layer"),
     ("enter", "open it, esc to go back"),
 ];
 
 /// Draws the help for a running engine.
-pub(crate) fn page(paper: &mut Paper, moment: &Moment, colours: Colours) {
-    title(paper, moment, WIDTH);
+pub(crate) fn draw(canvas: &mut Canvas, frame: &FrameData, colors: ColorSupport) {
+    draw_title(canvas, frame, WIDTH);
     let plain = |lines: &[(&str, &str)]| -> Vec<(String, Style, String)> {
         let lines = lines.iter();
         lines
-            .map(|(name, words)| ((*name).to_owned(), PLAIN, (*words).to_owned()))
+            .map(|(name, text)| ((*name).to_owned(), PLAIN, (*text).to_owned()))
             .collect()
     };
-    let signs = SIGNS.iter().map(|entry| {
-        let sign = entry.character.to_string();
-        (sign, PLAIN, entry.meaning.to_owned())
+    let symbols = SYMBOLS.iter().map(|entry| {
+        let character = entry.character.to_string();
+        (character, PLAIN, entry.help.to_owned())
     });
-    let signs: Vec<_> = signs.collect();
-    let left = list(paper, 1, 1, "Cells", &signs);
-    let left = list(paper, 1, left + 1, "Columns", &plain(&COLUMNS));
+    let symbols: Vec<_> = symbols.collect();
+    let left = draw_section(canvas, 1, 1, "Cells", &symbols);
+    let left = draw_section(canvas, 1, left + 1, "Columns", &plain(&MAP_COLUMNS));
 
-    let right = if colours == Colours::None {
+    let right = if colors == ColorSupport::None {
         let letters = [
             ("c", "mostly read from a copy"),
             ("g", "mostly in GPU memory"),
         ];
-        list(paper, RIGHT, 1, "Row markers", &plain(&letters))
+        draw_section(canvas, RIGHT_COLUMN, 1, "Row markers", &plain(&letters))
     } else {
-        let paints = PAINTS.iter().map(|paint| {
-            let light = match paint.place {
-                Place::NotInRam => Light::Normal,
-                _ => Light::Bright,
+        let color_entries = LOCATION_COLORS.iter().map(|entry| {
+            let brightness = match entry.location {
+                DataLocation::NotInRam => Brightness::Normal,
+                _ => Brightness::Bright,
             };
-            let colour = Style::new().fg(of_sign(paint.place, light, colours));
-            ("█".to_owned(), colour, paint.words[0].to_owned())
+            let color = Style::new().fg(symbol_color(entry.location, brightness, colors));
+            ("█".to_owned(), color, entry.descriptions[0].to_owned())
         });
-        let paints: Vec<_> = paints.collect();
-        list(paper, RIGHT, 1, "Colors", &paints)
+        let color_lines: Vec<_> = color_entries.collect();
+        draw_section(canvas, RIGHT_COLUMN, 1, "Colors", &color_lines)
     };
     let window = format!("the last {WINDOW} passes combined");
-    let mut does = THROUGH.to_vec();
-    does.extend([
+    let mut entries = NAVIGATION_KEYS.to_vec();
+    entries.extend([
         ("← →", "previous or next pass"),
         ("space", "pause or resume"),
         ("End", "go to the latest pass"),
@@ -84,12 +84,12 @@ pub(crate) fn page(paper: &mut Paper, moment: &Moment, colours: Colours) {
         ("s", "data sources"),
         ("m", "switch between models"),
     ]);
-    if matches!(colours, Colours::Full | Colours::Of256) {
-        does.push(("h", "two layers per row"));
+    if matches!(colors, ColorSupport::Full | ColorSupport::Ansi256) {
+        entries.push(("h", "two layers per row"));
     }
-    let right = list(paper, RIGHT, right + 1, "Keys", &plain(&does));
+    let right = draw_section(canvas, RIGHT_COLUMN, right + 1, "Keys", &plain(&entries));
 
-    let words = [
+    let texts = [
         // Must be short, because in the smallest window the last key is in the same row.
         ("▂▅█", "disk reads of each pass"),
         (
@@ -102,19 +102,19 @@ pub(crate) fn page(paper: &mut Paper, moment: &Moment, colours: Colours) {
         ),
     ];
     // If the lists are long, there is no room for an empty row above these lines.
-    let keys = paper.height().saturating_sub(1);
-    let row = (left.max(right) + 1).min(keys.saturating_sub(in_window(words.len())));
-    lines(paper, 1, row, &plain(&words));
-    leave(paper);
+    let keys = canvas.height().saturating_sub(1);
+    let row = (left.max(right) + 1).min(keys.saturating_sub(to_column(texts.len())));
+    draw_entries(canvas, 1, row, &plain(&texts));
+    draw_close_hint(canvas);
 }
 
 /// Draws the help for a model file.
-pub(crate) fn of_a_file(paper: &mut Paper, model: &Model) {
-    file::title(paper, model, WIDTH);
+pub(crate) fn draw_for_file(canvas: &mut Canvas, model: &Model) {
+    file::draw_title(canvas, model, WIDTH);
     let plain = |lines: &[(&str, &str)]| -> Vec<(String, Style, String)> {
         let lines = lines.iter();
         lines
-            .map(|(name, words)| ((*name).to_owned(), PLAIN, (*words).to_owned()))
+            .map(|(name, text)| ((*name).to_owned(), PLAIN, (*text).to_owned()))
             .collect()
     };
     let mut cells = plain(&[
@@ -124,50 +124,55 @@ pub(crate) fn of_a_file(paper: &mut Paper, model: &Model) {
     ]);
     cells.push((
         "▅".to_owned(),
-        STRONG,
+        BOLD,
         "bright: every token reads all of it".to_owned(),
     ));
     cells.push((
         "▅".to_owned(),
-        FAINT,
+        DIM,
         "dim: a token reads part of it, or nothing".to_owned(),
     ));
-    let left = list(paper, 1, 1, "Cells", &cells);
-    list(paper, 1, left + 1, "Columns", &plain(&COLUMNS));
-    list(paper, RIGHT, 1, "Keys", &plain(&THROUGH));
-    leave(paper);
+    let left = draw_section(canvas, 1, 1, "Cells", &cells);
+    draw_section(canvas, 1, left + 1, "Columns", &plain(&MAP_COLUMNS));
+    draw_section(canvas, RIGHT_COLUMN, 1, "Keys", &plain(&NAVIGATION_KEYS));
+    draw_close_hint(canvas);
 }
 
-fn leave(paper: &mut Paper) {
-    let [help, quit] = always();
+fn draw_close_hint(canvas: &mut Canvas) {
+    let [help, quit] = common_hints();
     let help = Hint {
         short: Cow::Borrowed("back"),
         ..help
     };
-    let last = paper.height().saturating_sub(1);
-    keys(paper, last, WIDTH, &[help, quit]);
+    let last = canvas.height().saturating_sub(1);
+    draw_hints(canvas, last, WIDTH, &[help, quit]);
 }
 
 /// Draws a heading with entries below it. Returns the first free row.
-fn list(
-    paper: &mut Paper,
+fn draw_section(
+    canvas: &mut Canvas,
     column: u16,
     row: u16,
     heading: &str,
     entries: &[(String, Style, String)],
 ) -> u16 {
-    paper.text(column, row, heading, STRONG);
-    lines(paper, column, row + 1, entries)
+    canvas.text(column, row, heading, BOLD);
+    draw_entries(canvas, column, row + 1, entries)
 }
 
 /// Draws terms in their style, and their explanations aligned in a second column. Returns the first
 /// free row.
-fn lines(paper: &mut Paper, column: u16, row: u16, entries: &[(String, Style, String)]) -> u16 {
-    let names = entries.iter().map(|(name, ..)| columns(name));
-    let words = column + names.max().unwrap_or(0) + GAP;
+fn draw_entries(
+    canvas: &mut Canvas,
+    column: u16,
+    row: u16,
+    entries: &[(String, Style, String)],
+) -> u16 {
+    let names = entries.iter().map(|(name, ..)| display_width(name));
+    let text_column = column + names.max().unwrap_or(0) + GAP;
     for (row, (name, style, text)) in (row..).zip(entries) {
-        paper.text(column, row, name, *style);
-        paper.text(words, row, text, PLAIN);
+        canvas.text(column, row, name, *style);
+        canvas.text(text_column, row, text, PLAIN);
     }
-    row.saturating_add(in_window(entries.len()))
+    row.saturating_add(to_column(entries.len()))
 }

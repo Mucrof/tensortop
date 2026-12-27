@@ -13,10 +13,10 @@ fn engine_loads_exactly_the_models_marked_loadable() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("engine_loads");
     std::fs::create_dir_all(&dir).unwrap();
     let mut unexpected = Vec::new();
-    for made in tt_fixtures::models(&dir).unwrap() {
+    for generated in tt_fixtures::models(&dir).unwrap() {
         let run = Command::new(Path::new(&engine).join("llama-completion"))
             .arg("-m")
-            .arg(&made.files[0])
+            .arg(&generated.files[0])
             .args(["-p", "some text", "-n", "2", "-t", "2", "-c", "64"])
             .args(["-no-cnv", "--temp", "0"])
             .stdin(Stdio::null())
@@ -25,11 +25,11 @@ fn engine_loads_exactly_the_models_marked_loadable() {
         // Only check the exit status. llama.cpp doesn't flush its logger before it exits, so the
         // last messages can be missing if the machine is busy.
         // ENGINE(llama.cpp b13710): common/log.cpp common_log_main
-        if run.status.success() != made.engine_loads {
+        if run.status.success() != generated.is_loadable {
             let says = String::from_utf8_lossy(&run.stderr);
-            let why: Vec<&str> = says.lines().filter(|line| line.contains(" E ")).collect();
-            let why = why.join(" / ");
-            unexpected.push(format!("{}: {} {why}", made.label, run.status));
+            let errors: Vec<&str> = says.lines().filter(|line| line.contains(" E ")).collect();
+            let reason = errors.join(" / ");
+            unexpected.push(format!("{}: {} {reason}", generated.label, run.status));
         }
     }
     assert!(

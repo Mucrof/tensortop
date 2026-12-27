@@ -5,11 +5,11 @@
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct TensorType(pub u32);
 
-/// Block of a data type: `numbers` elements take `bytes` bytes. A row always consists of whole
+/// Block of a data type: `elements` elements take `bytes` bytes. A row always consists of whole
 /// blocks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Block {
-    pub numbers: u64,
+    pub elements: u64,
     pub bytes: u64,
 }
 
@@ -65,13 +65,13 @@ impl TensorType {
 
     /// Name of the type, such as `Q4_K`. `None` if the type is unknown.
     pub fn name(self) -> Option<&'static str> {
-        self.known().map(|(_, name, _, _)| name)
+        self.info().map(|(_, name, _, _)| name)
     }
 
     /// Block size of the type. `None` if the type is unknown.
     pub fn block(self) -> Option<Block> {
-        self.known()
-            .map(|(_, _, numbers, bytes)| Block { numbers, bytes })
+        self.info()
+            .map(|(_, _, elements, bytes)| Block { elements, bytes })
     }
 
     /// Returns the size of a tensor with this shape, whose first dimension is the length of a row.
@@ -80,14 +80,14 @@ impl TensorType {
     pub fn size_bytes(self, shape: &[u64]) -> Option<u64> {
         let block = self.block()?;
         let row = shape.first().copied().unwrap_or(1);
-        if !row.is_multiple_of(block.numbers) {
+        if !row.is_multiple_of(block.elements) {
             return None;
         }
-        let row_bytes = (row / block.numbers).checked_mul(block.bytes)?;
+        let row_bytes = (row / block.elements).checked_mul(block.bytes)?;
         rows(shape)?.checked_mul(row_bytes)
     }
 
-    fn known(self) -> Option<(u32, &'static str, u64, u64)> {
+    fn info(self) -> Option<(u32, &'static str, u64, u64)> {
         TYPES.into_iter().find(|(number, ..)| *number == self.0)
     }
 }

@@ -11,12 +11,12 @@ use crate::Observation;
 /// Maximum length of a line. The longest lines in practice list all pages of a model that are in
 /// RAM, with about 20 bytes per page run. This is enough for three million runs, or 50 GiB of
 /// scattered 16 KiB folios. A longer line can only be an attempt to use up memory.
-const LONGEST_LINE_BYTES: usize = 64 << 20;
+const MAX_LINE_BYTES: usize = 64 << 20;
 
 /// Maximum amount of uncompressed text in a recording. An engine with 25 passes per second takes
 /// days to reach it. A compressed file of 1 MB can expand to 30 GB, so without a limit, a malicious
 /// file could keep the program busy indefinitely.
-const MOST_TEXT_BYTES: usize = 16 << 30;
+const MAX_TEXT_BYTES: usize = 16 << 30;
 
 /// Magic number at the start of zstd data.
 const COMPRESSED: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
@@ -28,7 +28,7 @@ pub enum ReadError {
     Line {
         /// Counted from 1.
         number: u64,
-        why: LineError,
+        error: LineError,
     },
 }
 
@@ -36,7 +36,7 @@ impl std::fmt::Display for ReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ReadError::Io(error) => error.fmt(f),
-            ReadError::Line { number, why } => write!(f, "line {number}: {why}"),
+            ReadError::Line { number, error } => write!(f, "line {number}: {error}"),
         }
     }
 }
@@ -45,7 +45,7 @@ impl std::error::Error for ReadError {}
 
 /// Iterator over the observations in a recording, which can be compressed or plain text. It stops
 /// after the first error. A truncated file, for example after a crash, isn't an error, but
-/// [`Reader::cut_off`] returns true.
+/// [`Reader::is_truncated`] returns true.
 pub struct Reader<R: Read> {
     text: Text<R>,
     /// The current line and its number.
@@ -53,15 +53,15 @@ pub struct Reader<R: Read> {
     number: u64,
     read_bytes: usize,
     ended: bool,
-    cut_off: bool,
+    truncated: bool,
 }
 
 /// The input with its first bytes put back, which were read to check for compression.
-type Whole<R> = BufReader<Chain<Cursor<Vec<u8>>, R>>;
+type Input<R> = BufReader<Chain<Cursor<Vec<u8>>, R>>;
 
 enum Text<R: Read> {
-    Compressed(BufReader<Decoder<'static, Whole<R>>>),
-    Plain(Whole<R>),
+    Compressed(BufReader<Decoder<'static, Input<R>>>),
+    Plain(Input<R>),
 }
 
 impl<R: Read> Reader<R> {
@@ -69,11 +69,11 @@ impl<R: Read> Reader<R> {
         let mut first = Vec::new();
         input.by_ref().take(4).read_to_end(&mut first)?;
         let compressed = first == COMPRESSED;
-        let whole = BufReader::new(Cursor::new(first).chain(input));
+        let full_input = BufReader::new(Cursor::new(first).chain(input));
         let text = if compressed {
-            Text::Compressed(BufReader::new(Decoder::with_buffer(whole)?))
+            Text::Compressed(BufReader::new(Decoder::with_buffer(full_input)?))
         } else {
-            Text::Plain(whole)
+            Text::Plain(full_input)
         };
         Ok(Reader {
             text,
@@ -81,7 +81,7 @@ impl<R: Read> Reader<R> {
             number: 0,
             read_bytes: 0,
             ended: false,
-            cut_off: false,
+            truncated: false,
         })
     }
 
@@ -92,15 +92,15 @@ impl<R: Read> Reader<R> {
 
     /// Whether the file ended in the middle of a line or before the end of the zstd data. Only
     /// valid after everything has been read.
-    pub fn cut_off(&self) -> bool {
-        self.cut_off
+    pub fn is_truncated(&self) -> bool {
+        self.truncated
     }
 
     /// Reads the next line, including the line break if there is one. Returns its length, which is
     /// 0 at the end of the file.
     fn read_line(&mut self) -> io::Result<usize> {
         // Read one byte more than allowed, to detect lines that are too long.
-        let limit = u64::try_from(LONGEST_LINE_BYTES + 1).unwrap_or(u64::MAX);
+        let limit = u64::try_from(MAX_LINE_BYTES + 1).unwrap_or(u64::MAX);
         self.line.clear();
         match &mut self.text {
             Text::Compressed(text) => text.take(limit).read_until(b'\n', &mut self.line),
@@ -110,12 +110,12 @@ impl<R: Read> Reader<R> {
 
     /// Parses the current line. `None` if its kind is unknown.
     fn observation(&self) -> Result<Option<Observation>, LineError> {
-        if self.line.len() > LONGEST_LINE_BYTES {
-            let limit = LONGEST_LINE_BYTES >> 20;
+        if self.line.len() > MAX_LINE_BYTES {
+            let limit = MAX_LINE_BYTES >> 20;
             return Err(LineError(format!("longer than {limit} MiB")));
         }
-        if self.read_bytes > MOST_TEXT_BYTES {
-            let limit = MOST_TEXT_BYTES >> 30;
+        if self.read_bytes > MAX_TEXT_BYTES {
+            let limit = MAX_TEXT_BYTES >> 30;
             return Err(LineError(format!(
                 "the recording is larger than {limit} GiB uncompressed"
             )));
@@ -135,11 +135,11 @@ impl<R: Read> Reader<R> {
     }
 
     /// Whether the current line may be the start of a longer one that was cut off.
-    fn is_cut_off(&self) -> bool {
+    fn may_be_truncated(&self) -> bool {
         let first = b"{\"tensortop\"";
         let begins_well = self.line.starts_with(first) || first.starts_with(&self.line);
-        let whole = self.line.ends_with(b"\n") || self.line.len() > LONGEST_LINE_BYTES;
-        !whole && (self.number > 1 || begins_well)
+        let is_complete = self.line.ends_with(b"\n") || self.line.len() > MAX_LINE_BYTES;
+        !is_complete && (self.number > 1 || begins_well)
     }
 }
 
@@ -151,7 +151,7 @@ impl<R: Read> Iterator for Reader<R> {
             match self.read_line() {
                 Ok(0) => {
                     self.ended = true;
-                    self.cut_off = self.number == 0;
+                    self.truncated = self.number == 0;
                     break;
                 }
                 Ok(bytes) => {
@@ -161,7 +161,7 @@ impl<R: Read> Iterator for Reader<R> {
                 // The zstd data ends too early.
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
                     self.ended = true;
-                    self.cut_off = true;
+                    self.truncated = true;
                     break;
                 }
                 Err(error) => {
@@ -172,14 +172,14 @@ impl<R: Read> Iterator for Reader<R> {
             match self.observation() {
                 Ok(Some(observation)) => return Some(Ok(observation)),
                 Ok(None) => {}
-                Err(_) if self.is_cut_off() => {
+                Err(_) if self.may_be_truncated() => {
                     self.ended = true;
-                    self.cut_off = true;
+                    self.truncated = true;
                 }
-                Err(why) => {
+                Err(error) => {
                     self.ended = true;
                     let number = self.number;
-                    return Some(Err(ReadError::Line { number, why }));
+                    return Some(Err(ReadError::Line { number, error }));
                 }
             }
         }

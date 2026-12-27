@@ -13,7 +13,7 @@ use std::io::{self, BufWriter, ErrorKind, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use tt_model::{Model, Piece, Reading, Tensor, TensorNo};
+use tt_model::{Model, Piece, ReadPattern, Tensor, TensorId};
 
 fn main() -> ExitCode {
     let mut arguments = std::env::args_os().skip(1);
@@ -23,15 +23,15 @@ fn main() -> ExitCode {
     };
     let model = match tt_model::open(Path::new(&path)) {
         Ok(model) => model,
-        Err(why) => {
-            eprintln!("ERROR {}: {why}", path.display());
+        Err(error) => {
+            eprintln!("ERROR {}: {error}", path.display());
             return ExitCode::FAILURE;
         }
     };
     match print(&model, &mut BufWriter::new(io::stdout().lock())) {
         // A broken pipe is not an error: `head`, for example, exits as soon as it has enough lines.
-        Err(why) if why.kind() != ErrorKind::BrokenPipe => {
-            eprintln!("ERROR cannot write the table: {why}");
+        Err(error) if error.kind() != ErrorKind::BrokenPipe => {
+            eprintln!("ERROR cannot write the table: {error}");
             ExitCode::FAILURE
         }
         _ => ExitCode::SUCCESS,
@@ -49,18 +49,18 @@ fn print(model: &Model, out: &mut impl Write) -> io::Result<()> {
     }
     writeln!(out, "# layers\t{}", model.layers().len())?;
     writeln!(out, "# expert sets\t{}", model.expert_sets().len())?;
-    let token = model.one_token();
+    let token = model.one_token_reads();
     let least = if token.incomplete { " or more" } else { "" };
     writeln!(out, "# one token reads\t{}{least}", token.total_bytes())?;
     writeln!(out, "# of that in experts\t{}", token.expert_bytes)?;
-    let converted: HashSet<TensorNo> = model.converted_at_load().collect();
-    let bytes: u64 = converted
+    let repacked: HashSet<TensorId> = model.repacked_at_load().collect();
+    let bytes: u64 = repacked
         .iter()
         .map(|tensor| model.piece_bytes(Piece::Tensor(*tensor)))
         .sum();
-    writeln!(out, "# repacked tensors\t{}", converted.len())?;
+    writeln!(out, "# repacked tensors\t{}", repacked.len())?;
     writeln!(out, "# repacked bytes\t{bytes}")?;
-    for (no, tensor) in model.tensors() {
+    for (id, tensor) in model.tensors() {
         let range = tensor.range;
         write!(
             out,
@@ -74,11 +74,11 @@ fn print(model: &Model, out: &mut impl Write) -> io::Result<()> {
             "{}\t{}\t{}\t",
             tensor.ty,
             shape(tensor),
-            reading(tensor)
+            read_pattern(tensor)
         )?;
         let load = match tensor.skipped {
             true => "skipped",
-            false if converted.contains(&no) => "repacked",
+            false if repacked.contains(&id) => "repacked",
             false => "mapped",
         };
         writeln!(out, "{load}\t{}", tensor.name.escape_debug())?;
@@ -91,11 +91,11 @@ fn shape(tensor: &Tensor) -> String {
     lengths.join("x")
 }
 
-fn reading(tensor: &Tensor) -> &'static str {
-    match tensor.reading {
-        Reading::Whole => "whole",
-        Reading::ByExpert { .. } => "experts",
-        Reading::ByRow { .. } => "rows",
-        Reading::ByRowAndWhole { .. } => "rows and whole",
+fn read_pattern(tensor: &Tensor) -> &'static str {
+    match tensor.read_pattern {
+        ReadPattern::Whole => "whole",
+        ReadPattern::ByExpert { .. } => "experts",
+        ReadPattern::ByRow { .. } => "rows",
+        ReadPattern::ByRowAndWhole { .. } => "rows and whole",
     }
 }

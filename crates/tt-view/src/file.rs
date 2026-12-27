@@ -5,105 +5,110 @@ use std::collections::BTreeMap;
 
 use ratatui::buffer::Buffer;
 use ratatui::text::Line;
-use tt_model::{Layer, Model, Piece, Reading, TensorNo, TensorType};
+use tt_model::{Layer, Model, Piece, ReadPattern, TensorId, TensorType};
 
-use crate::below::{Below, Hint, always, layers};
+use crate::canvas::{BOLD, Canvas, DIM, PLAIN, Segment, truncate, wrap};
+use crate::footer::{Footer, Hint, common_hints, layer_hints};
+use crate::format::{self, bytes, enumerate};
 use crate::layout::{Cell, Layout};
-use crate::live::{Look, Page, has_room};
+use crate::live::{Page, ViewSettings, is_large_enough};
 use crate::map::{Map, table_name};
-use crate::paper::{FAINT, PLAIN, Paper, Part, STRONG, cut, wrap};
-use crate::state::name;
-use crate::words::{self, bytes, list};
+use crate::state::model_name;
 use crate::{help, layer, tensor};
 
 /// Column of the text above the map, after its labels.
-const TEXT: u16 = 13;
+const TEXT_COLUMN: u16 = 13;
 /// From the largest cells to the smallest. Each step stands for half the size of the previous one.
 const BARS: [char; 8] = ['█', '▇', '▆', '▅', '▄', '▃', '▂', '▁'];
 
 /// Draws the current page. Without an engine there are no passes or sources, so the map is shown
 /// instead of those pages.
-pub(crate) fn picture(model: &Model, look: &mut Look, width: u16, height: u16) -> Buffer {
-    let mut paper = Paper::new(width, height);
-    if has_room(&mut paper) {
-        match look.page {
-            Page::Map | Page::Passes | Page::Sources => map_page(&mut paper, model, look),
-            Page::Layer => layer::of_a_file(&mut paper, model, look),
-            Page::Tensor => tensor::of_a_file(&mut paper, model, look),
-            Page::Help => help::of_a_file(&mut paper, model),
+pub(crate) fn draw_page(
+    model: &Model,
+    settings: &mut ViewSettings,
+    width: u16,
+    height: u16,
+) -> Buffer {
+    let mut canvas = Canvas::new(width, height);
+    if is_large_enough(&mut canvas) {
+        match settings.page {
+            Page::Map | Page::Passes | Page::Sources => draw_map_page(&mut canvas, model, settings),
+            Page::Layer => layer::draw_for_file(&mut canvas, model, settings),
+            Page::Tensor => tensor::draw_for_file(&mut canvas, model, settings),
+            Page::Help => help::draw_for_file(&mut canvas, model),
         }
     }
-    paper.into_buffer()
+    canvas.into_buffer()
 }
 
-fn map_page(paper: &mut Paper, model: &Model, look: &mut Look) {
-    let (width, height) = (paper.width(), paper.height());
-    let sheet = Sheet::new(model, width);
+fn draw_map_page(canvas: &mut Canvas, model: &Model, settings: &mut ViewSettings) {
+    let (width, height) = (canvas.width(), canvas.height());
+    let map = FileMap::new(model, width);
     // Two more rows are needed for the column headings and the key hints.
-    let room = height.saturating_sub(sheet.map_row() + 2);
+    let room = height.saturating_sub(map.map_row() + 2);
     let rows = Layout::rows(model, width, room, 0, false);
-    let layout = look.lay_out(model, width, rows);
-    let row = sheet.draw(paper, &layout, look.chosen);
-    let mut hints = layers(&layout, look);
-    hints.extend(always());
-    sheet.below(&layout, hints).draw(paper, row, width);
+    let layout = settings.layout(model, width, rows);
+    let row = map.draw(canvas, &layout, settings.selected_layer);
+    let mut hints = layer_hints(&layout, settings);
+    hints.extend(common_hints());
+    map.footer(&layout, hints).draw(canvas, row, width);
 }
 
 /// Draws the map with all layers and without key hints, for output that isn't a terminal.
-pub(crate) fn printed(model: &Model, width: u16) -> Buffer {
-    let sheet = Sheet::new(model, width);
+pub(crate) fn draw_full(model: &Model, width: u16) -> Buffer {
+    let map = FileMap::new(model, width);
     let rows = u16::try_from(Layout::rows_needed(model, width, false)).unwrap_or(u16::MAX);
     let layout = Layout::new(model, width, rows, 0, false);
-    let below = sheet.below(&layout, Vec::new());
-    let height = u16::try_from(below.rows(width)).unwrap_or(u16::MAX);
+    let footer = map.footer(&layout, Vec::new());
+    let height = u16::try_from(footer.rows(width)).unwrap_or(u16::MAX);
     let height = height
-        .saturating_add(sheet.map_row() + 1)
+        .saturating_add(map.map_row() + 1)
         .saturating_add(rows);
     // Leave one row empty below the map, and one where the key hints would be.
-    let mut paper = Paper::new(width, height.saturating_add(2));
-    let row = sheet.draw(&mut paper, &layout, None);
-    below.draw(&mut paper, row, width);
-    paper.into_buffer()
+    let mut canvas = Canvas::new(width, height.saturating_add(2));
+    let row = map.draw(&mut canvas, &layout, None);
+    footer.draw(&mut canvas, row, width);
+    canvas.into_buffer()
 }
 
 /// Draws the title line of all pages about a file.
-pub(crate) fn title(paper: &mut Paper, model: &Model, width: u16) {
-    let name = name(model);
+pub(crate) fn draw_title(canvas: &mut Canvas, model: &Model, width: u16) {
+    let name = model_name(model);
     let parts = [
-        Part::next([Line::styled("tensortop", FAINT), Line::default()]),
-        Part::next([60, 36, 24].map(|width| Line::styled(cut(&name, width), STRONG))),
-        Part::next([Line::from(bytes(model.size_bytes()))]),
-        Part::at_end([Line::from("estimated, not measured")]),
+        Segment::next([Line::styled("tensortop", DIM), Line::default()]),
+        Segment::next([60, 36, 24].map(|width| Line::styled(truncate(&name, width), BOLD))),
+        Segment::next([Line::from(bytes(model.size_bytes()))]),
+        Segment::at_end([Line::from("estimated, not measured")]),
     ];
-    paper.parts(0, width, &parts, &[1, 1, 0]);
+    canvas.segments(0, width, &parts, &[1, 1, 0]);
 }
 
 /// The parts of the map page that don't depend on which layers are visible.
-struct Sheet<'a> {
+struct FileMap<'a> {
     model: &'a Model,
     /// Width of the map and the text above it. The window can be wider.
     width: u16,
     /// The text below the title: labels, each with the lines next to it.
     texts: [(&'static str, Vec<String>); 2],
-    /// The highest bar stands for 2^`highest` bytes or more.
-    highest: u32,
+    /// The highest bar stands for 2^`max_power` bytes or more.
+    max_power: u32,
 }
 
-impl<'a> Sheet<'a> {
-    fn new(model: &'a Model, width: u16) -> Sheet<'a> {
+impl<'a> FileMap<'a> {
+    fn new(model: &'a Model, width: u16) -> FileMap<'a> {
         let all = Layout::new(model, width, u16::MAX, 0, false);
         let cells = all.lines.iter().flat_map(|line| &line.cells);
         let largest = cells.map(|cell| cell_bytes(model, cell)).max();
-        let width = all.columns.width_of_words(width);
-        let text = |text: String| wrap(&text, width.saturating_sub(TEXT + 1));
-        Sheet {
+        let width = all.columns.text_width(width);
+        let text = |text: String| wrap(&text, width.saturating_sub(TEXT_COLUMN + 1));
+        FileMap {
             model,
             width,
             texts: [
-                ("one token", text(one_token(model))),
-                ("at load", text(at_load(model))),
+                ("one token", text(one_token_text(model))),
+                ("at load", text(repacking_text(model))),
             ],
-            highest: largest.and_then(u64::checked_ilog2).unwrap_or(0),
+            max_power: largest.and_then(u64::checked_ilog2).unwrap_or(0),
         }
     }
 
@@ -114,13 +119,13 @@ impl<'a> Sheet<'a> {
     }
 
     /// Returns the first row below the map.
-    fn draw(&self, paper: &mut Paper, layout: &Layout, chosen: Option<usize>) -> u16 {
-        title(paper, self.model, self.width);
+    fn draw(&self, canvas: &mut Canvas, layout: &Layout, selected: Option<usize>) -> u16 {
+        draw_title(canvas, self.model, self.width);
         let mut row = 1;
-        for (about, lines) in &self.texts {
-            paper.text(1, row, about, FAINT);
+        for (description, lines) in &self.texts {
+            canvas.text(1, row, description, DIM);
             for line in lines {
-                paper.text(TEXT, row, line, PLAIN);
+                canvas.text(TEXT_COLUMN, row, line, PLAIN);
                 row += 1;
             }
         }
@@ -128,55 +133,55 @@ impl<'a> Sheet<'a> {
             model: self.model,
             layout,
             row,
-            chosen,
+            selected,
         };
-        map.frame(paper);
-        map.signs(paper, |line, cell| {
+        map.draw_frame(canvas);
+        map.draw_symbols(canvas, |line, cell| {
             let cell = layout.lines.get(line)?.cells.get(cell)?;
             let whole = cell
                 .pieces
                 .iter()
-                .any(|piece| read_whole(self.model, *piece));
+                .any(|piece| is_read_completely(self.model, *piece));
             let bar = self.bar(cell_bytes(self.model, cell));
-            Some((bar, if whole { STRONG } else { FAINT }))
+            Some((bar, if whole { BOLD } else { DIM }))
         });
         if layout.columns.blocks.is_empty() {
-            self.layers_in_words(paper, &map);
+            self.draw_layer_text(canvas, &map);
         }
         map.end()
     }
 
     /// Writes the size and the tensor types of each layer next to its cells. Only a model without
     /// experts has room for that.
-    fn layers_in_words(&self, paper: &mut Paper, map: &Map) {
-        let size = map.layout.columns.words;
-        let stored = size + 11;
-        paper.text(size, map.row, "size", FAINT);
-        paper.text(stored, map.row, "stored as", FAINT);
-        let layers = self.model.layers().get(map.layout.seen.clone());
+    fn draw_layer_text(&self, canvas: &mut Canvas, map: &Map) {
+        let size = map.layout.columns.text;
+        let column = size + 11;
+        canvas.text(size, map.row, "size", DIM);
+        canvas.text(column, map.row, "stored as", DIM);
+        let layers = self.model.layers().get(map.layout.visible.clone());
         for (layer, line) in layers.unwrap_or_default().iter().zip(&map.layout.lines) {
-            let row = map.row_of(line);
-            let types = types(self.model, layer);
+            let row = map.row_of_line(line);
+            let types = layer_types(self.model, layer);
             let sum = types.iter().map(|(_, bytes)| bytes).sum();
-            paper.text(size, row, &bytes(sum), PLAIN);
+            canvas.text(size, row, &bytes(sum), PLAIN);
             let names: Vec<String> = types.iter().map(|(ty, _)| ty.to_string()).collect();
-            paper.text(stored, row, &names.join(", "), PLAIN);
+            canvas.text(column, row, &names.join(", "), PLAIN);
         }
     }
 
     fn bar(&self, bytes: u64) -> char {
-        let Some(power) = bytes.checked_ilog2() else {
+        let Some(exponent) = bytes.checked_ilog2() else {
             return ' ';
         };
-        let step = usize::try_from(self.highest.saturating_sub(power)).unwrap_or(usize::MAX);
+        let step = usize::try_from(self.max_power.saturating_sub(exponent)).unwrap_or(usize::MAX);
         BARS.get(step).copied().unwrap_or('▁')
     }
 
-    fn below(&self, layout: &Layout, hints: Vec<Hint>) -> Below {
-        Below {
+    fn footer(&self, layout: &Layout, hints: Vec<Hint>) -> Footer {
+        Footer {
             text: Vec::new(),
             legend: vec![Line::from(self.legend())],
-            sentences: self.sentences(layout),
+            messages: self.messages(layout),
             hints,
         }
     }
@@ -186,10 +191,10 @@ impl<'a> Sheet<'a> {
         let mut steps = Vec::new();
         let mut unit_before = "";
         for (bar, step) in BARS.iter().zip(0..) {
-            let Some(power) = self.highest.checked_sub(step) else {
+            let Some(exponent) = self.max_power.checked_sub(step) else {
                 break;
             };
-            let (number, unit) = words::power_of_two(power);
+            let (number, unit) = format::power_of_two(exponent);
             steps.push(match step {
                 0 => format!("{bar} {number} {unit} or more"),
                 7 => format!("{bar} less"),
@@ -201,11 +206,11 @@ impl<'a> Sheet<'a> {
         steps.join("  ")
     }
 
-    fn sentences(&self, layout: &Layout) -> Vec<String> {
-        let mut sentences = Vec::new();
-        sentences.extend(skipped(self.model));
-        sentences.extend(layout.columns.several_in_a_cell());
-        sentences
+    fn messages(&self, layout: &Layout) -> Vec<String> {
+        let mut messages = Vec::new();
+        messages.extend(skipped_text(self.model));
+        messages.extend(layout.columns.experts_per_cell_note());
+        messages
     }
 }
 
@@ -215,23 +220,23 @@ fn cell_bytes(model: &Model, cell: &Cell) -> u64 {
 }
 
 /// Whether every token reads the whole piece.
-fn read_whole(model: &Model, piece: Piece) -> bool {
-    let (Piece::Tensor(no) | Piece::Rows { tensor: no, .. }) = piece else {
+fn is_read_completely(model: &Model, piece: Piece) -> bool {
+    let (Piece::Tensor(id) | Piece::Rows { tensor: id, .. }) = piece else {
         return false;
     };
-    model.tensor(no).is_some_and(|tensor| {
+    model.tensor(id).is_some_and(|tensor| {
         let whole = matches!(
-            tensor.reading,
-            Reading::Whole | Reading::ByRowAndWhole { .. }
+            tensor.read_pattern,
+            ReadPattern::Whole | ReadPattern::ByRowAndWhole { .. }
         );
         whole && !tensor.skipped
     })
 }
 
 /// Returns the data types in a layer with the total size of their tensors, largest first.
-fn types(model: &Model, layer: &Layer) -> Vec<(TensorType, u64)> {
+fn layer_types(model: &Model, layer: &Layer) -> Vec<(TensorType, u64)> {
     let mut types: Vec<(TensorType, u64)> = Vec::new();
-    let tensors = layer.tensors.iter().filter_map(|no| model.tensor(*no));
+    let tensors = layer.tensors.iter().filter_map(|id| model.tensor(*id));
     for tensor in tensors.filter(|tensor| !tensor.range.is_empty()) {
         let bytes = tensor.range.len_bytes();
         match types.iter_mut().find(|(ty, _)| *ty == tensor.ty) {
@@ -244,19 +249,22 @@ fn types(model: &Model, layer: &Layer) -> Vec<(TensorType, u64)> {
 }
 
 /// Describes what a pass over one token reads, as far as that's known from the file.
-fn one_token(model: &Model) -> String {
-    let token = model.one_token();
+fn one_token_text(model: &Model) -> String {
+    let token = model.one_token_reads();
     let all: u64 = model
         .tensors()
         .map(|(_, tensor)| tensor.range.len_bytes())
         .sum();
-    let amount = words::part(token.total_bytes(), all);
-    let parts: Vec<String> = experts(model).into_iter().chain(rows(model)).collect();
-    let loaded = model.tensors().all(|(_, tensor)| !tensor.skipped);
-    if parts.is_empty() && loaded {
+    let amount = format::bytes_and_percent(token.total_bytes(), all);
+    let parts: Vec<String> = experts_text(model)
+        .into_iter()
+        .chain(lookup_text(model))
+        .collect();
+    let is_loaded = model.tensors().all(|(_, tensor)| !tensor.skipped);
+    if parts.is_empty() && is_loaded {
         return format!("reads {amount}: everything");
     }
-    let rest = if loaded {
+    let rest = if is_loaded {
         "all other tensors"
     } else {
         "all other loaded tensors"
@@ -271,15 +279,15 @@ fn one_token(model: &Model) -> String {
 }
 
 /// Describes how many experts one token uses. `None` if the engine doesn't load any.
-fn experts(model: &Model) -> Option<String> {
+fn experts_text(model: &Model) -> Option<String> {
     // Maps the expert sets of a layer, as (used per token, total), to the number of such layers.
     let mut kinds: BTreeMap<Vec<(Option<u32>, u32)>, usize> = BTreeMap::new();
     for layer in model.layers() {
-        let sets = layer.expert_sets.iter().filter_map(|no| {
-            let set = model.expert_set(*no)?;
-            let mut tensors = set.tensors.iter().filter_map(|no| model.tensor(*no));
-            let loaded = tensors.any(|tensor| !tensor.skipped);
-            loaded.then_some((set.used_per_token, set.experts))
+        let sets = layer.expert_sets.iter().filter_map(|id| {
+            let set = model.expert_set(*id)?;
+            let mut tensors = set.tensors.iter().filter_map(|id| model.tensor(*id));
+            let is_loaded = tensors.any(|tensor| !tensor.skipped);
+            is_loaded.then_some((set.used_per_token, set.experts))
         });
         let sets: Vec<(Option<u32>, u32)> = sets.collect();
         if !sets.is_empty() {
@@ -288,15 +296,15 @@ fn experts(model: &Model) -> Option<String> {
     }
     let with_experts: usize = kinds.values().sum();
     let layers = model.layers().len();
-    let of_set = |(used, experts): &(Option<u32>, u32)| match used {
+    let describe_set = |(used, experts): &(Option<u32>, u32)| match used {
         Some(used) => format!("{used} of {experts}"),
         None => format!("an unknown number of {experts}"),
     };
     let which = match kinds.len() {
         0 => return None,
         1 => {
-            let sets: Vec<String> = kinds.keys().flatten().map(of_set).collect();
-            format!("{} experts", list(&sets))
+            let sets: Vec<String> = kinds.keys().flatten().map(describe_set).collect();
+            format!("{} experts", enumerate(&sets))
         }
         _ => "some of the experts".to_owned(),
     };
@@ -308,11 +316,13 @@ fn experts(model: &Model) -> Option<String> {
 }
 
 /// Describes the embedding tables from which one token reads a single row.
-fn rows(model: &Model) -> Option<String> {
+fn lookup_text(model: &Model) -> Option<String> {
     let mut tables = model
         .tensors()
-        .filter(|(_, tensor)| matches!(tensor.reading, Reading::ByRow { .. }) && !tensor.skipped)
-        .map(|(no, _)| no);
+        .filter(|(_, tensor)| {
+            matches!(tensor.read_pattern, ReadPattern::ByRow { .. }) && !tensor.skipped
+        })
+        .map(|(id, _)| id);
     let first = tables.next()?;
     Some(match tables.count() {
         0 => format!("one row of {}", table_name(model, first)),
@@ -321,36 +331,36 @@ fn rows(model: &Model) -> Option<String> {
 }
 
 /// Describes how much of the file is repacked when the engine loads the model.
-fn at_load(model: &Model) -> String {
+fn repacking_text(model: &Model) -> String {
     let copied: u64 = model
-        .converted_at_load()
-        .map(|no| model.piece_bytes(Piece::Tensor(no)))
+        .repacked_at_load()
+        .map(|id| model.piece_bytes(Piece::Tensor(id)))
         .sum();
-    let how = "by default, llama.cpp on x86 without a GPU repacks";
+    let access = "by default, llama.cpp on x86 without a GPU repacks";
     match copied {
-        0 => format!("{how} none of it"),
-        _ => format!("{how} {} of it", bytes(copied)),
+        0 => format!("{access} none of it"),
+        _ => format!("{access} {} of it", bytes(copied)),
     }
 }
 
 /// Returns a message if the file contains tensors that the engine doesn't load by default.
-fn skipped(model: &Model) -> Option<String> {
+fn skipped_text(model: &Model) -> Option<String> {
     let skipped = || model.tensors().filter(|(_, tensor)| tensor.skipped);
     let sum: u64 = skipped().map(|(_, tensor)| tensor.range.len_bytes()).sum();
     let mut layers: Vec<u32> = skipped().filter_map(|(_, tensor)| tensor.layer).collect();
     layers.dedup();
-    let names = |no: &TensorNo| table_name(model, *no);
-    let what = match layers.as_slice() {
+    let names = |id: &TensorId| table_name(model, *id);
+    let label = match layers.as_slice() {
         _ if sum == 0 => return None,
-        [] => list(&skipped().map(|(no, _)| names(&no)).collect::<Vec<_>>()),
+        [] => enumerate(&skipped().map(|(id, _)| names(&id)).collect::<Vec<_>>()),
         [one] => format!("layer {one}"),
         several => {
             let numbers: Vec<String> = several.iter().map(u32::to_string).collect();
-            format!("layers {}", list(&numbers))
+            format!("layers {}", enumerate(&numbers))
         }
     };
     Some(format!(
-        "By default, llama.cpp does not load {what} ({} of the file).",
+        "By default, llama.cpp does not load {label} ({} of the file).",
         bytes(sum)
     ))
 }

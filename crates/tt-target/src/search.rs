@@ -18,10 +18,10 @@ use std::{
 };
 
 use crate::{
-    ask::in_memory,
-    ggml::{HOLDS_WEIGHTS, Layout, tensor},
+    ggml::{Layout, USAGE_WEIGHTS, tensor},
     memory::{Address, Mapping, Mappings, Process},
-    record::{Record, Weight},
+    query::resident_ranges,
+    raw_struct::{RawStruct, Weight},
     system,
 };
 
@@ -32,7 +32,7 @@ const MAX_SCAN_BYTES: u64 = 256 << 20;
 const CHUNK_BYTES: usize = 4 << 20;
 /// ggml allocates tensor structs at multiples of this.
 /// ENGINE(llama.cpp b13710): ggml/include/ggml.h GGML_MEM_ALIGN
-const STEP: usize = 16;
+const STRUCT_ALIGNMENT: usize = 16;
 /// Offsets of the first two function pointers in `ggml_backend_buffer`. The first may be null.
 /// ENGINE(llama.cpp b13710): ggml/src/ggml-backend-impl.h struct ggml_backend_buffer_i
 const FUNCTIONS: [usize; 2] = [0, 8];
@@ -65,12 +65,12 @@ pub struct Searcher<'a> {
     pub layout: Layout,
     pub page_bytes: u64,
     /// Set on shutdown to cancel a running search.
-    pub leaving: &'a AtomicBool,
+    pub cancelled: &'a AtomicBool,
 }
 
 impl Searcher<'_> {
-    /// Returns the tensors that were found, grouped by buffer. A tensor that the engine keeps in two
-    /// buffers is in both groups. Returns `None` if the search was cancelled.
+    /// Returns the tensors that were found, grouped by buffer. A tensor that the engine keeps in
+    /// two buffers is in both groups. Returns `None` if the search was cancelled.
     pub fn search(&self, request: SearchRequest) -> Option<Vec<Vec<Weight>>> {
         let pagemap = File::open(self.process.file("pagemap"));
         let (Ok(maps), Ok(pagemap)) = (self.process.mappings(), pagemap) else {
@@ -80,7 +80,7 @@ impl Searcher<'_> {
         let wanted: HashSet<TensorKey> = missing.iter().cloned().chain(request.optional).collect();
         let types: BTreeSet<u32> = wanted.iter().map(|key| key.ty).collect();
         let mut scan = Scan {
-            of: self,
+            searcher: self,
             maps: &maps,
             wanted,
             types: types.into_iter().collect(),
@@ -93,8 +93,8 @@ impl Searcher<'_> {
         for mapping in searchable(&maps) {
             // Only read resident pages. Reading the others would swap them back in.
             let size = mapping.end.0 - mapping.start.0;
-            let whole = (mapping.start, size);
-            let resident = in_memory(&pagemap, whole, self.page_bytes, self.leaving);
+            let full_range = (mapping.start, size);
+            let resident = resident_ranges(&pagemap, full_range, self.page_bytes, self.cancelled);
             for (start, end) in resident.unwrap_or_default() {
                 scan.read(mapping.start.0 + start..mapping.start.0 + end);
             }
@@ -104,9 +104,9 @@ impl Searcher<'_> {
                 break;
             }
         }
-        let cancelled = self.leaving.load(Ordering::Relaxed);
+        let cancelled = self.cancelled.load(Ordering::Relaxed);
         let found = scan.found.into_values();
-        (!cancelled).then(|| found.map(|of| of.into_iter().collect()).collect())
+        (!cancelled).then(|| found.map(|weights| weights.into_iter().collect()).collect())
     }
 }
 
@@ -122,14 +122,15 @@ fn searchable(maps: &Mappings) -> Vec<&Mapping> {
 }
 
 struct Scan<'a> {
-    of: &'a Searcher<'a>,
+    searcher: &'a Searcher<'a>,
     maps: &'a Mappings,
     wanted: HashSet<TensorKey>,
     /// The distinct types in `wanted`, for a cheap first check.
     types: Vec<u32>,
     /// Required tensors that have not been found yet.
     missing: HashSet<TensorKey>,
-    /// Address range of each buffer seen so far, or `None` if the buffer is not a live weight buffer.
+    /// Address range of each buffer seen so far, or `None` if the buffer is not a live weight
+    /// buffer.
     buffers: HashMap<Address, Option<Range<u64>>>,
     /// The tensors found in each buffer. A set, because the engine can have several copies of the
     /// same struct.
@@ -140,12 +141,12 @@ struct Scan<'a> {
 
 impl Scan<'_> {
     fn should_stop(&self) -> bool {
-        self.budget_bytes == 0 || self.of.leaving.load(Ordering::Relaxed)
+        self.budget_bytes == 0 || self.searcher.cancelled.load(Ordering::Relaxed)
     }
 
     /// Scans a range of resident memory for tensor structs.
     fn read(&mut self, range: Range<u64>) {
-        let struct_bytes = self.of.layout.tensor_bytes;
+        let struct_bytes = self.searcher.layout.tensor_bytes;
         let mut scratch = mem::take(&mut self.scratch);
         for start in range.clone().step_by(CHUNK_BYTES) {
             if self.should_stop() {
@@ -153,13 +154,13 @@ impl Scan<'_> {
             }
             // Chunks overlap by one struct, so that one on the boundary is not missed.
             let count = usize::try_from(range.end - start).unwrap_or(usize::MAX);
-            let into = &mut scratch[..count.min(CHUNK_BYTES + struct_bytes)];
-            let read = system::read_up_to(self.of.process.0, start, into);
-            let bytes = &into[..read.unwrap_or(0)];
+            let buffer = &mut scratch[..count.min(CHUNK_BYTES + struct_bytes)];
+            let read = system::read_up_to(self.searcher.process.0, start, buffer);
+            let bytes = &buffer[..read.unwrap_or(0)];
             self.budget_bytes = self.budget_bytes.saturating_sub(bytes.len() as u64);
-            let offsets = (0..CHUNK_BYTES).step_by(STEP);
+            let offsets = (0..CHUNK_BYTES).step_by(STRUCT_ALIGNMENT);
             let structs = offsets.map_while(|at| bytes.get(at..at + struct_bytes));
-            for tensor in structs.map(Record) {
+            for tensor in structs.map(RawStruct) {
                 if self.may_be_weight(&tensor) {
                     self.check(&tensor);
                 }
@@ -169,16 +170,16 @@ impl Scan<'_> {
     }
 
     /// Cheap check that rejects nearly everything that is not a weight.
-    fn may_be_weight(&self, tensor: &Record<'_>) -> bool {
+    fn may_be_weight(&self, tensor: &RawStruct<'_>) -> bool {
         self.types.contains(&tensor.u32(tensor::TYPE))
-            && tensor.operation() == self.of.layout.operations.none
+            && tensor.operation() == self.searcher.layout.operations.none
             && !tensor.address(tensor::BUFFER).is_none()
             && !tensor.address(tensor::DATA).is_none()
             && tensor.view_of().is_none()
     }
 
     /// Adds the tensor to `found` if it is one of the wanted ones and its buffer is live.
-    fn check(&mut self, tensor: &Record<'_>) {
+    fn check(&mut self, tensor: &RawStruct<'_>) {
         let weight = tensor.weight();
         let key = TensorKey {
             name: weight.name.clone(),
@@ -196,7 +197,8 @@ impl Scan<'_> {
             range
         });
         // CPU buffers must contain the data. For GPU buffers the context is not an address, and the
-        // data isn't mapped into the process. Data inside a buffer that is no longer mapped is stale.
+        // data isn't mapped into the process. Data inside a buffer that is no longer mapped is
+        // stale.
         let is_mapped = self.maps.at(weight.data).is_some();
         if range.is_some_and(|range| range.contains(&weight.data.0) == is_mapped) {
             self.missing.remove(&key);
@@ -207,17 +209,20 @@ impl Scan<'_> {
     /// Returns the address range of a weight buffer. Returns `None` for other buffers and for freed
     /// ones, whose function pointers have usually been overwritten.
     fn buffer_range(&self, buffer: Address) -> Option<Range<u64>> {
-        let layout = &self.of.layout;
+        let layout = &self.searcher.layout;
         let size = layout.buffer_size;
         let context = size.checked_sub(CONTEXT_BEFORE_SIZE)?;
         let mut bytes = vec![0; layout.buffer_usage.max(size) + 8];
-        let whole = [(buffer, bytes.len())];
-        self.of.process.read_pieces(&whole, &mut bytes).ok()?;
-        let fields = Record(&bytes);
+        let full_range = [(buffer, bytes.len())];
+        self.searcher
+            .process
+            .read_pieces(&full_range, &mut bytes)
+            .ok()?;
+        let fields = RawStruct(&bytes);
         let is_code = |at: Address| self.maps.at(at).is_some_and(|mapping| mapping.executable);
         let [first, second] = FUNCTIONS.map(|at| fields.address(at));
         let is_live = (first.is_none() || is_code(first)) && is_code(second);
-        let has_weights = fields.u32(layout.buffer_usage) == HOLDS_WEIGHTS;
+        let has_weights = fields.u32(layout.buffer_usage) == USAGE_WEIGHTS;
         let start = fields.u64(context);
         let end = start.saturating_add(fields.u64(size));
         (is_live && has_weights).then_some(start..end)
@@ -239,19 +244,19 @@ mod tests {
     const BUFFER_BYTES: usize = 48;
     /// These tests scan the memory of the test process, including memory that another test has just
     /// freed, so they can't run at the same time.
-    static ALONE: Mutex<()> = Mutex::new(());
+    static SERIAL: Mutex<()> = Mutex::new(());
 
-    fn searcher(leaving: &AtomicBool) -> Searcher<'_> {
+    fn searcher(cancelled: &AtomicBool) -> Searcher<'_> {
         let operations = Operations {
             count: 2,
             none: 0,
-            look_up_rows: 1,
-            multiply_experts: 1,
-            add_experts: None,
+            get_rows: 1,
+            mul_mat_id: 1,
+            add_id: None,
             views: Vec::new(),
         };
         Searcher {
-            process: Process::own(),
+            process: Process::current(),
             layout: Layout {
                 tensor_bytes: tensor::BYTES,
                 buffer_usage: USAGE,
@@ -260,7 +265,7 @@ mod tests {
                 version: None,
             },
             page_bytes: PAGE as u64,
-            leaving,
+            cancelled,
         }
     }
 
@@ -301,7 +306,7 @@ mod tests {
             }
             self.write_u64(at + CONTEXT, start.0);
             self.write_u64(at + SIZE, bytes);
-            self.write_u64(at + USAGE, HOLDS_WEIGHTS.into());
+            self.write_u64(at + USAGE, USAGE_WEIGHTS.into());
         }
 
         /// Writes the struct of a 64-byte tensor.
@@ -340,7 +345,11 @@ mod tests {
     }
 
     fn names(found: &[Vec<Weight>]) -> Vec<&str> {
-        found.iter().flatten().map(|of| of.name.as_str()).collect()
+        found
+            .iter()
+            .flatten()
+            .map(|weight| weight.name.as_str())
+            .collect()
     }
 
     #[test]
@@ -349,60 +358,62 @@ mod tests {
         // Every case has a page of its own with the tensor struct, its buffer struct and the data.
         const BUFFER: usize = 512;
         const DATA: usize = 1024;
-        let _alone = ALONE.lock();
+        let _serial = SERIAL.lock();
         let cases: &[(&str, bool, Change)] = &[
             ("unchanged", true, |_, _| {}),
-            ("first function is null", true, |m, at| {
-                m.write_u64(at + BUFFER, 0)
+            ("first function is null", true, |memory, at| {
+                memory.write_u64(at + BUFFER, 0)
             }),
-            ("first function is not code", false, |m, at| {
-                m.write_u64(at + BUFFER, m.address(at).0)
+            ("first function is not code", false, |memory, at| {
+                memory.write_u64(at + BUFFER, memory.address(at).0)
             }),
-            ("second function is not code", false, |m, at| {
-                m.write_u64(at + BUFFER + 8, m.address(at).0)
+            ("second function is not code", false, |memory, at| {
+                memory.write_u64(at + BUFFER + 8, memory.address(at).0)
             }),
-            ("second function is null", false, |m, at| {
-                m.write_u64(at + BUFFER + 8, 0)
+            ("second function is null", false, |memory, at| {
+                memory.write_u64(at + BUFFER + 8, 0)
             }),
-            ("buffer is not for weights", false, |m, at| {
-                m.write_u64(at + BUFFER + USAGE, 0)
+            ("buffer is not for weights", false, |memory, at| {
+                memory.write_u64(at + BUFFER + USAGE, 0)
             }),
-            ("data outside of its buffer", false, |m, at| {
-                m.write_u64(at + tensor::DATA, m.address(at + DATA).0 + 64);
+            ("data outside of its buffer", false, |memory, at| {
+                memory.write_u64(at + tensor::DATA, memory.address(at + DATA).0 + 64);
             }),
-            ("data on a GPU", true, |m, at| {
-                m.write_u64(at + tensor::DATA, 16)
+            ("data on a GPU", true, |memory, at| {
+                memory.write_u64(at + tensor::DATA, 16)
             }),
-            ("buffer no longer mapped", false, |m, at| {
-                m.write_u64(at + tensor::DATA, 16);
-                m.write_u64(at + BUFFER + CONTEXT, 16);
+            ("buffer no longer mapped", false, |memory, at| {
+                memory.write_u64(at + tensor::DATA, 16);
+                memory.write_u64(at + BUFFER + CONTEXT, 16);
             }),
-            ("data is null", false, |m, at| {
-                m.write_u64(at + tensor::DATA, 0)
+            ("data is null", false, |memory, at| {
+                memory.write_u64(at + tensor::DATA, 0)
             }),
-            ("buffer is null", false, |m, at| {
-                m.write_u64(at + tensor::BUFFER, 0)
+            ("buffer is null", false, |memory, at| {
+                memory.write_u64(at + tensor::BUFFER, 0)
             }),
-            ("buffer address is invalid", false, |m, at| {
-                m.write_u64(at + tensor::BUFFER, 16)
+            ("buffer address is invalid", false, |memory, at| {
+                memory.write_u64(at + tensor::BUFFER, 16)
             }),
-            ("other type", false, |m, at| {
-                m.write(at + tensor::TYPE, &[8])
+            ("other type", false, |memory, at| {
+                memory.write(at + tensor::TYPE, &[8])
             }),
-            ("other size", false, |m, at| {
-                m.write_u64(at + tensor::SIZES + 24, 2)
+            ("other size", false, |memory, at| {
+                memory.write_u64(at + tensor::SIZES + 24, 2)
             }),
-            ("result of an operation", false, |m, at| {
-                m.write(at + tensor::OPERATION, &[1])
+            ("result of an operation", false, |memory, at| {
+                memory.write(at + tensor::OPERATION, &[1])
             }),
-            ("view", false, |m, at| m.write_u64(at + tensor::VIEW_OF, 16)),
-            ("other name", false, |m, at| {
-                m.write(at + tensor::NAME, b"O")
+            ("view", false, |memory, at| {
+                memory.write_u64(at + tensor::VIEW_OF, 16)
+            }),
+            ("other name", false, |memory, at| {
+                memory.write(at + tensor::NAME, b"O")
             }),
         ];
         let mut memory = Memory::new(cases.len());
-        for (no, (name, _, change)) in cases.iter().enumerate() {
-            let at = no * PAGE;
+        for (index, (name, _, change)) in cases.iter().enumerate() {
+            let at = index * PAGE;
             let data = memory.address(at + DATA);
             memory.buffer(at + BUFFER, (data, 64));
             memory.weight(at, name, memory.address(at + BUFFER), data);
@@ -417,35 +428,36 @@ mod tests {
     #[test]
     fn scan_covers_chunk_boundaries_and_skips_nonresident_pages() {
         const STRUCTS_FROM: usize = 2 * PAGE;
-        let _alone = ALONE.lock();
+        let _serial = SERIAL.lock();
         let count = 2 * CHUNK_BYTES / tensor::BYTES;
         let pages = (STRUCTS_FROM + count * tensor::BYTES).div_ceil(PAGE);
         let mut memory = Memory::new(pages);
         let (first, second) = (memory.address(0), memory.address(BUFFER_BYTES));
         // The second page stays untouched, so it must not become resident.
-        let whole = (memory.address(0), (pages * PAGE) as u64);
-        memory.buffer(0, whole);
-        memory.buffer(BUFFER_BYTES, whole);
+        let full_range = (memory.address(0), (pages * PAGE) as u64);
+        memory.buffer(0, full_range);
+        memory.buffer(BUFFER_BYTES, full_range);
         let mut name = String::new();
-        for no in 0..count {
-            let at = STRUCTS_FROM + no * tensor::BYTES;
+        for index in 0..count {
+            let at = STRUCTS_FROM + index * tensor::BYTES;
             name.clear();
-            write!(name, "tensor {no}").unwrap();
-            let buffer = if no % 3 == 0 { second } else { first };
+            write!(name, "tensor {index}").unwrap();
+            let buffer = if index % 3 == 0 { second } else { first };
             memory.weight(at, &name, buffer, memory.address(at));
         }
         // A duplicate struct must be reported once.
         let data = memory.address(STRUCTS_FROM + 7 * tensor::BYTES);
         memory.weight(1024, "tensor 7", first, data);
 
-        let all: Vec<String> = (0..count).map(|no| format!("tensor {no}")).collect();
+        let all: Vec<String> = (0..count).map(|index| format!("tensor {index}")).collect();
         let all: Vec<&str> = all.iter().map(String::as_str).collect();
         let found = search(&all, &[]);
         let counts: Vec<usize> = found.iter().map(Vec::len).collect();
         assert_eq!(counts, [count - count.div_ceil(3), count.div_ceil(3)]);
         let pagemap = File::open("/proc/self/pagemap").unwrap();
         let start = (memory.address(0), 3 * PAGE as u64);
-        let resident = in_memory(&pagemap, start, PAGE as u64, &AtomicBool::new(false)).unwrap();
+        let resident =
+            resident_ranges(&pagemap, start, PAGE as u64, &AtomicBool::new(false)).unwrap();
         assert_eq!(
             resident,
             [(0, PAGE as u64), (2 * PAGE as u64, 3 * PAGE as u64)]
@@ -458,7 +470,7 @@ mod tests {
         const NEAR: usize = PAGE;
         const FAR: usize = 4 * PAGE;
         const DATA: usize = 1024;
-        let _alone = ALONE.lock();
+        let _serial = SERIAL.lock();
         let mut memory = Memory::new(5);
         for (at, name) in [(NEAR, "near"), (FAR, "far")] {
             let data = memory.address(at + DATA);
@@ -485,7 +497,10 @@ mod tests {
              a00000-a01000 rw-s 00000000 08:01 1234                       /a file\n\
              b00000-b01000 rw-p 00000000 00:00 0                          [stack]\n",
         );
-        let starts: Vec<u64> = searchable(&maps).iter().map(|of| of.start.0).collect();
+        let starts: Vec<u64> = searchable(&maps)
+            .iter()
+            .map(|mapping| mapping.start.0)
+            .collect();
         assert_eq!(starts, [0x50_0000, 0xb0_0000, 0x40_0000, 0x10_0000]);
     }
 

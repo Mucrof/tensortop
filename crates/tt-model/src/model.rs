@@ -2,18 +2,20 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::error::shown;
+use crate::error::escape_name;
 use crate::header::check_count;
-use crate::kind::{Family, Name, family, guesses_ahead, never_loaded, scores_with_token_table};
-use crate::{ByteRange, Error, Kind, ModelFile, Reading, SetNo, Table, Tensor, TensorNo};
+use crate::kind::{ExpertFamily, TensorName, family, has_tied_output, is_mtp_tensor, never_loaded};
+use crate::{
+    ByteRange, Error, ModelFile, ReadPattern, SetId, Tensor, TensorId, TensorKind, TensorTable,
+};
 
 /// Tensors with the same block number (`blk.N.`).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Layer {
     pub number: u32,
     /// In file order.
-    pub tensors: Vec<TensorNo>,
-    pub expert_sets: Vec<SetNo>,
+    pub tensors: Vec<TensorId>,
+    pub expert_sets: Vec<SetId>,
 }
 
 /// Stacked tensors of one layer that are indexed by the same expert IDs. A layer can have several
@@ -27,32 +29,32 @@ pub struct ExpertSet {
     /// Number of experts selected per token, at most `experts`. `None` if the file doesn't specify
     /// it.
     pub used_per_token: Option<u32>,
-    pub tensors: Vec<TensorNo>,
+    pub tensors: Vec<TensorId>,
 }
 
 /// Part of a model whose byte ranges can be looked up with [`Model::ranges`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Piece {
-    Tensor(TensorNo),
+    Tensor(TensorId),
     /// One expert: its slice of every tensor in the set.
     Expert {
-        set: SetNo,
+        set: SetId,
         expert: u32,
     },
     /// One expert's slice of a single tensor.
     Slice {
-        tensor: TensorNo,
+        tensor: TensorId,
         expert: u32,
     },
     /// Rows of a tensor that is read by row.
     Rows {
-        tensor: TensorNo,
+        tensor: TensorId,
         first: u64,
         count: u64,
     },
     /// Bytes of a tensor, relative to its start.
     Bytes {
-        tensor: TensorNo,
+        tensor: TensorId,
         start: u64,
         end: u64,
     },
@@ -61,7 +63,7 @@ pub enum Piece {
 /// Number of bytes that a pass over one token reads, predicted from the file. Tensors that the
 /// engine doesn't load are not counted.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
-pub struct OneToken {
+pub struct OneTokenReads {
     /// Tensors that every pass reads completely.
     pub whole_bytes: u64,
     /// Slices of the selected experts.
@@ -73,7 +75,7 @@ pub struct OneToken {
     pub incomplete: bool,
 }
 
-impl OneToken {
+impl OneTokenReads {
     pub fn total_bytes(&self) -> u64 {
         self.whole_bytes + self.expert_bytes + self.row_bytes
     }
@@ -82,11 +84,11 @@ impl OneToken {
 /// A model with its files, tensors, layers and expert sets.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Model {
-    table: Table,
+    table: TensorTable,
     tensors: Vec<Tensor>,
     layers: Vec<Layer>,
     expert_sets: Vec<ExpertSet>,
-    by_name: HashMap<String, TensorNo>,
+    by_name: HashMap<String, TensorId>,
 }
 
 impl Model {
@@ -94,30 +96,30 @@ impl Model {
     ///
     /// Fails if the table has too many tensors or is inconsistent: a tensor outside its file,
     /// overlapping tensors, duplicate names, or tensors that are not in file order.
-    pub fn new(table: Table) -> Result<Model, Error> {
+    pub fn new(table: TensorTable) -> Result<Model, Error> {
         check_count(u64::try_from(table.entries.len()).unwrap_or(u64::MAX))?;
-        let places = table.places()?;
+        let ranges = table.byte_ranges()?;
         let mut by_name = HashMap::new();
-        for (no, entry) in (0..).map(TensorNo).zip(&table.entries) {
-            if by_name.insert(entry.name.clone(), no).is_some() {
-                let name = shown(&entry.name);
+        for (id, entry) in (0..).map(TensorId).zip(&table.entries) {
+            if by_name.insert(entry.name.clone(), id).is_some() {
+                let name = escape_name(&entry.name);
                 return Err(Error::new(format!("duplicate tensor {name}")));
             }
         }
         let scores_with_table =
-            !by_name.contains_key("output.weight") && scores_with_token_table(&table.architecture);
+            !by_name.contains_key("output.weight") && has_tied_output(&table.architecture);
         let mut tensors: Vec<Tensor> = table
             .entries
             .iter()
-            .zip(places)
-            .map(|(entry, place)| {
-                let scores_too = scores_with_table && entry.name == "token_embd.weight";
-                Tensor::new(entry, place, &table.architecture, scores_too)
+            .zip(ranges)
+            .map(|(entry, range)| {
+                let is_tied_output = scores_with_table && entry.name == "token_embd.weight";
+                Tensor::new(entry, range, &table.architecture, is_tied_output)
             })
             .collect();
         mark_skipped(&mut tensors);
-        let expert_sets = join_experts(&mut tensors, &table);
-        let layers = join_layers(&tensors, &expert_sets);
+        let expert_sets = group_experts(&mut tensors, &table);
+        let layers = group_layers(&tensors, &expert_sets);
         Ok(Model {
             table,
             tensors,
@@ -128,7 +130,7 @@ impl Model {
     }
 
     /// The table that the model was built from.
-    pub fn table(&self) -> &Table {
+    pub fn table(&self) -> &TensorTable {
         &self.table
     }
 
@@ -145,17 +147,17 @@ impl Model {
         self.table.files.iter().map(|file| file.size_bytes).sum()
     }
 
-    pub fn tensors(&self) -> impl Iterator<Item = (TensorNo, &Tensor)> {
-        (0..).map(TensorNo).zip(&self.tensors)
+    pub fn tensors(&self) -> impl Iterator<Item = (TensorId, &Tensor)> {
+        (0..).map(TensorId).zip(&self.tensors)
     }
 
     /// Returns `None` if there is no such tensor. The number may come from a recording, so this
     /// isn't necessarily a bug in the caller.
-    pub fn tensor(&self, no: TensorNo) -> Option<&Tensor> {
-        self.tensors.get(usize::try_from(no.0).ok()?)
+    pub fn tensor(&self, id: TensorId) -> Option<&Tensor> {
+        self.tensors.get(usize::try_from(id.0).ok()?)
     }
 
-    pub fn find(&self, name: &str) -> Option<TensorNo> {
+    pub fn find(&self, name: &str) -> Option<TensorId> {
         self.by_name.get(name).copied()
     }
 
@@ -168,8 +170,8 @@ impl Model {
         &self.expert_sets
     }
 
-    pub fn expert_set(&self, no: SetNo) -> Option<&ExpertSet> {
-        self.expert_sets.get(usize::try_from(no.0).ok()?)
+    pub fn expert_set(&self, id: SetId) -> Option<&ExpertSet> {
+        self.expert_sets.get(usize::try_from(id.0).ok()?)
     }
 
     /// Returns the byte ranges of a piece. Empty if the model doesn't have it.
@@ -192,7 +194,7 @@ impl Model {
                 count,
             } => one(self.tensor(tensor).and_then(|t| t.rows(first, count))),
             Piece::Bytes { tensor, start, end } => {
-                one(self.tensor(tensor).and_then(|t| t.part(start, end)))
+                one(self.tensor(tensor).and_then(|t| t.sub_range(start, end)))
             }
         }
     }
@@ -203,15 +205,15 @@ impl Model {
 
     /// Predicts how much a pass over one token reads. An embedding table that is also the output
     /// matrix is counted completely.
-    pub fn one_token(&self) -> OneToken {
-        let mut sum = OneToken::default();
+    pub fn one_token_reads(&self) -> OneTokenReads {
+        let mut sum = OneTokenReads::default();
         for tensor in self.tensors.iter().filter(|tensor| !tensor.skipped) {
             let bytes = tensor.range.len_bytes();
-            match tensor.reading {
-                Reading::Whole if tensor.kind == Kind::Experts => sum.incomplete = true,
-                Reading::Whole | Reading::ByRowAndWhole { .. } => sum.whole_bytes += bytes,
-                Reading::ByRow { rows } => sum.row_bytes += bytes / rows,
-                Reading::ByExpert { experts } => {
+            match tensor.read_pattern {
+                ReadPattern::Whole if tensor.kind == TensorKind::Experts => sum.incomplete = true,
+                ReadPattern::Whole | ReadPattern::ByRowAndWhole { .. } => sum.whole_bytes += bytes,
+                ReadPattern::ByRow { rows } => sum.row_bytes += bytes / rows,
+                ReadPattern::ByExpert { experts } => {
                     let used = tensor
                         .expert_set
                         .and_then(|set| self.expert_set(set)?.used_per_token);
@@ -230,82 +232,84 @@ fn mark_skipped(tensors: &mut [Tensor]) {
     // MTP layers come after all other layers and are not loaded by default. If a file has no other
     // layers, it is a draft model, and then they are loaded.
     let first = tensors.iter().filter_map(|tensor| tensor.layer).min();
-    let first_guessing = tensors
+    let first_mtp_layer = tensors
         .iter()
-        .filter(|tensor| guesses_ahead(Name::parse(&tensor.name)))
+        .filter(|tensor| is_mtp_tensor(TensorName::parse(&tensor.name)))
         .filter_map(|tensor| tensor.layer)
         .min()
         .filter(|layer| Some(*layer) != first);
     for tensor in tensors {
-        let guesses = first_guessing.is_some_and(|first| tensor.layer >= Some(first));
-        tensor.skipped = guesses || never_loaded(Name::parse(&tensor.name).base);
+        let is_mtp = first_mtp_layer.is_some_and(|first| tensor.layer >= Some(first));
+        tensor.skipped = is_mtp || never_loaded(TensorName::parse(&tensor.name).base);
     }
 }
 
 /// Groups the stacked tensors into expert sets, and stores the number of its set in each tensor.
-fn join_experts(tensors: &mut [Tensor], table: &Table) -> Vec<ExpertSet> {
+fn group_experts(tensors: &mut [Tensor], table: &TensorTable) -> Vec<ExpertSet> {
     let mut sets: Vec<ExpertSet> = Vec::new();
-    let mut known: BTreeMap<(Option<u32>, Family, u32), usize> = BTreeMap::new();
-    for (no, tensor) in (0..).map(TensorNo).zip(tensors) {
-        let Reading::ByExpert { experts } = tensor.reading else {
+    let mut known: BTreeMap<(Option<u32>, ExpertFamily, u32), usize> = BTreeMap::new();
+    for (id, tensor) in (0..).map(TensorId).zip(tensors) {
+        let ReadPattern::ByExpert { experts } = tensor.read_pattern else {
             continue;
         };
-        let Some(family) = family(Name::parse(&tensor.name).base) else {
+        let Some(family) = family(TensorName::parse(&tensor.name).base) else {
             continue;
         };
-        let place = *known
+        let index = *known
             .entry((tensor.layer, family, experts))
             .or_insert(sets.len());
         // This always fits: there are no more sets than tensors, and `check_count` limits those.
-        tensor.expert_set = u32::try_from(place).ok().map(SetNo);
-        if let Some(set) = sets.get_mut(place) {
-            set.tensors.push(no);
+        tensor.expert_set = u32::try_from(index).ok().map(SetId);
+        if let Some(set) = sets.get_mut(index) {
+            set.tensors.push(id);
             continue;
         }
-        let stated = match family {
-            Family::FeedForward => used_in(&table.experts_used, tensor.layer),
-            Family::AttentionValue => used_in(&table.value_experts_used, tensor.layer),
+        let specified = match family {
+            ExpertFamily::FeedForward => experts_used_in_layer(&table.experts_used, tensor.layer),
+            ExpertFamily::AttentionValue => {
+                experts_used_in_layer(&table.value_experts_used, tensor.layer)
+            }
             // Two selected experts can share a chunk expert, so the number in use varies.
-            Family::Grouped => None,
+            ExpertFamily::Grouped => None,
         };
         sets.push(ExpertSet {
             layer: tensor.layer,
             experts,
-            used_per_token: stated.map(|used| used.min(experts)),
-            tensors: vec![no],
+            used_per_token: specified.map(|used| used.min(experts)),
+            tensors: vec![id],
         });
     }
     sets
 }
 
-/// Returns how many experts a layer uses. `stated` has one number for all layers or one per layer,
-/// with 0 for layers without experts. If the layer does have experts, 0 means that the number is
-/// unknown.
+/// Returns how many experts a layer uses. `specified` has one number for all layers or one per
+/// layer, with 0 for layers without experts. If the layer does have experts, 0 means that the
+/// number is unknown.
 // ENGINE(llama.cpp b13710): src/llama-model.cpp llama_model_base::load_hparams
-fn used_in(stated: &[u32], layer: Option<u32>) -> Option<u32> {
-    let used = match stated {
+fn experts_used_in_layer(specified: &[u32], layer: Option<u32>) -> Option<u32> {
+    let used = match specified {
         [one] => Some(*one),
         several => several.get(usize::try_from(layer?).ok()?).copied(),
     };
     used.filter(|used| *used > 0)
 }
 
-fn join_layers(tensors: &[Tensor], sets: &[ExpertSet]) -> Vec<Layer> {
+fn group_layers(tensors: &[Tensor], sets: &[ExpertSet]) -> Vec<Layer> {
     let mut layers: BTreeMap<u32, Layer> = BTreeMap::new();
-    for (no, tensor) in (0..).map(TensorNo).zip(tensors) {
+    for (id, tensor) in (0..).map(TensorId).zip(tensors) {
         if let Some(number) = tensor.layer {
             let layer = layers.entry(number).or_insert_with(|| Layer {
                 number,
                 tensors: Vec::new(),
                 expert_sets: Vec::new(),
             });
-            layer.tensors.push(no);
+            layer.tensors.push(id);
         }
     }
-    for (no, set) in (0..).map(SetNo).zip(sets) {
+    for (id, set) in (0..).map(SetId).zip(sets) {
         // The layer always exists, because the set got its number from one of the layer's tensors.
         if let Some(layer) = set.layer.and_then(|number| layers.get_mut(&number)) {
-            layer.expert_sets.push(no);
+            layer.expert_sets.push(id);
         }
     }
     layers.into_values().collect()

@@ -1,14 +1,14 @@
 //! Only the passes of the main scheduler count, which isn't always the first one.
 
-use tt_fixtures::{MadePass, Part};
+use tt_fixtures::{ExpectedPass, Part};
 
-use crate::{after, moved, recording, tensor};
+use crate::{at_pass, recording, tensor, traffic};
 
 /// Pass number, call number and number of helper passes for each pass that counts at the end.
 fn passes(label: &str) -> Vec<(u64, u64, u32)> {
-    let made = recording(label);
-    let told = |pass: &MadePass| (pass.pass, pass.call, pass.helpers);
-    made.passes.iter().map(told).collect()
+    let recording = recording(label);
+    let numbers = |pass: &ExpectedPass| (pass.pass, pass.call, pass.draft_passes);
+    recording.passes.iter().map(numbers).collect()
 }
 
 /// Calls 1, 2 and 4 belong to the first context, the others to the second. With call 6 the second
@@ -36,17 +36,17 @@ fn context_with_two_consecutive_passes_becomes_main() {
 /// evicted during call 5 and read again during call 6.
 #[test]
 fn traffic_is_attributed_to_the_pass_that_caused_it() {
-    let output = |pass| after("contexts", 1, pass, &tensor("output.weight"));
-    assert_eq!(output(1).traffic, moved(0, 0, 4096));
-    assert_eq!(output(2).traffic, moved(0, 0, 0));
-    assert_eq!(output(1).homes[0].not_in_ram_bytes, 4096);
-    assert_eq!(output(2).homes[0].not_in_ram_bytes, 0);
-    let attention = |pass| after("contexts", 1, pass, &tensor("blk.0.attn_output.weight"));
-    assert_eq!(attention(2).traffic, moved(0, 0, 4096));
-    assert_eq!(attention(3).traffic, moved(4096, 4096, 0));
+    let output = |pass| at_pass("contexts", 1, pass, &tensor("output.weight"));
+    assert_eq!(output(1).traffic, traffic(0, 0, 4096));
+    assert_eq!(output(2).traffic, traffic(0, 0, 0));
+    assert_eq!(output(1).locations[0].not_in_ram_bytes, 4096);
+    assert_eq!(output(2).locations[0].not_in_ram_bytes, 0);
+    let attention = |pass| at_pass("contexts", 1, pass, &tensor("blk.0.attn_output.weight"));
+    assert_eq!(attention(2).traffic, traffic(0, 0, 4096));
+    assert_eq!(attention(3).traffic, traffic(4096, 4096, 0));
     // What was read during the call of the other context is reported as traffic between the passes.
     let first = recording("contexts").passes[0].clone();
-    assert_eq!(first.read_afterwards, moved(4096, 4096, 0));
+    assert_eq!(first.traffic_after_pass, traffic(4096, 4096, 0));
 }
 
 /// The second context has calls 3 to 69. Call 67 is its 65th pass in a row, more than a helper ever
@@ -57,10 +57,10 @@ fn smaller_context_becomes_main_after_65_consecutive_passes() {
     let wanted: Vec<(u64, u64, u32)> = (1..=67).map(|pass| (pass, pass + 2, 0)).collect();
     assert_eq!(made, wanted);
     // It never uses the output matrix.
-    let output = after("smaller", 1, 67, &tensor("output.weight"));
+    let output = at_pass("smaller", 1, 67, &tensor("output.weight"));
     assert_eq!(output.last_use, None);
-    let whole = after("smaller", 1, 67, &Part::Everything);
-    assert_eq!((whole.last_use, whole.window.passes), (Some(67), 64));
+    let total = at_pass("smaller", 1, 67, &Part::WholeModel);
+    assert_eq!((total.last_use, total.window.passes), (Some(67), 64));
 }
 
 /// The passes in between don't count as helper passes, because their context was the main one at

@@ -4,7 +4,7 @@
 // helper functions.
 #![allow(clippy::unwrap_used)]
 
-use tt_model::{FileNo, Model, ModelFile, Reading, Table, TableEntry, TensorType};
+use tt_model::{FileIndex, Model, ModelFile, ReadPattern, TableEntry, TensorTable, TensorType};
 
 const F32: u32 = 0;
 const F16: u32 = 1;
@@ -17,10 +17,10 @@ const IQ4_NL: u32 = 20;
 const I8: u32 = 24;
 const MXFP4: u32 = 39;
 
-type Line<'a> = (&'a str, u32, &'a [u64]);
+type TensorSpec<'a> = (&'a str, u32, &'a [u64]);
 
 /// Returns a table of these tensors, stored one after the other in a single file.
-fn made(architecture: &str, tensors: &[Line]) -> Table {
+fn table_of(architecture: &str, tensors: &[TensorSpec]) -> TensorTable {
     let mut end = 0;
     let mut entries = Vec::new();
     for (name, ty, shape) in tensors {
@@ -30,13 +30,13 @@ fn made(architecture: &str, tensors: &[Line]) -> Table {
             name: (*name).to_owned(),
             ty,
             shape: shape.to_vec(),
-            file: FileNo(0),
+            file: FileIndex(0),
             offset_bytes: end,
             size_bytes,
         });
         end += size_bytes;
     }
-    Table {
+    TensorTable {
         name: "by hand".to_owned(),
         architecture: architecture.to_owned(),
         files: vec![ModelFile {
@@ -49,22 +49,22 @@ fn made(architecture: &str, tensors: &[Line]) -> Table {
     }
 }
 
-fn model(architecture: &str, tensors: &[Line]) -> Model {
-    Model::new(made(architecture, tensors)).unwrap()
+fn model(architecture: &str, tensors: &[TensorSpec]) -> Model {
+    Model::new(table_of(architecture, tensors)).unwrap()
 }
 
-fn reading(model: &Model, name: &str) -> Reading {
-    let no = model.find(name).unwrap();
-    model.tensor(no).unwrap().reading
+fn read_pattern(model: &Model, name: &str) -> ReadPattern {
+    let id = model.find(name).unwrap();
+    model.tensor(id).unwrap().read_pattern
 }
 
 #[test]
 fn only_matmul_weights_of_supported_types_are_repacked() {
-    let output: Line = ("output.weight", F16, &[64, 64]);
+    let output: TensorSpec = ("output.weight", F16, &[64, 64]);
     let matrix = "blk.0.attn_q.weight";
     let stack = "blk.0.ffn_up_exps.weight";
     let tokens = "token_embd.weight";
-    let table: [(Line, bool); 21] = [
+    let table: [(TensorSpec, bool); 21] = [
         ((matrix, Q4_0, &[64, 64]), true),
         ((matrix, Q4_K, &[256, 64]), true),
         ((matrix, IQ4_NL, &[64, 64]), true),
@@ -93,32 +93,28 @@ fn only_matmul_weights_of_supported_types_are_repacked() {
     ];
     for (line, expected) in table {
         let model = model("llama", &[line, output]);
-        let converted = model.converted_at_load().count();
-        assert_eq!(converted, usize::from(expected), "{line:?}");
+        let repacked = model.repacked_at_load().count();
+        assert_eq!(repacked, usize::from(expected), "{line:?}");
     }
 }
 
 #[test]
 fn embedding_table_is_repacked_if_it_is_also_the_output_matrix() {
-    let tokens: Line = ("token_embd.weight", Q4_0, &[64, 96]);
+    let tokens: TensorSpec = ("token_embd.weight", Q4_0, &[64, 96]);
     let table = [("llama", 1), ("bitnet", 0), ("bert", 0), ("clip", 0)];
     for (architecture, expected) in table {
         let model = model(architecture, &[tokens]);
-        assert_eq!(
-            model.converted_at_load().count(),
-            expected,
-            "{architecture}"
-        );
+        assert_eq!(model.repacked_at_load().count(), expected, "{architecture}");
     }
 }
 
 #[test]
 fn embedding_table_is_read_whole_only_if_used_for_logits() {
-    let tokens: Line = ("token_embd.weight", F32, &[64, 96]);
-    let output: Line = ("output.weight", F32, &[64, 96]);
-    let by_row = Reading::ByRow { rows: 96 };
-    let both = Reading::ByRowAndWhole { rows: 96 };
-    let table: [(&str, &[Line], Reading, u64); 5] = [
+    let tokens: TensorSpec = ("token_embd.weight", F32, &[64, 96]);
+    let output: TensorSpec = ("output.weight", F32, &[64, 96]);
+    let by_row = ReadPattern::ByRow { rows: 96 };
+    let both = ReadPattern::ByRowAndWhole { rows: 96 };
+    let table: [(&str, &[TensorSpec], ReadPattern, u64); 5] = [
         ("llama", &[tokens, output], by_row, 256 + 96 * 256),
         ("llama", &[tokens], both, 96 * 256),
         ("unheard-of", &[tokens], both, 96 * 256),
@@ -128,8 +124,8 @@ fn embedding_table_is_read_whole_only_if_used_for_logits() {
     ];
     for (architecture, tensors, expected, token_bytes) in table {
         let model = model(architecture, tensors);
-        assert_eq!(reading(&model, "token_embd.weight"), expected);
-        assert_eq!(model.one_token().total_bytes(), token_bytes);
+        assert_eq!(read_pattern(&model, "token_embd.weight"), expected);
+        assert_eq!(model.one_token_reads().total_bytes(), token_bytes);
     }
 }
 
@@ -137,30 +133,30 @@ fn embedding_table_is_read_whole_only_if_used_for_logits() {
 /// embedding table if there is no output matrix.
 #[test]
 fn decision_head_reads_the_output_matrix_by_row() {
-    let tokens: Line = ("token_embd.weight", Q4_0, &[64, 96]);
-    let output: Line = ("output.weight", Q4_0, &[64, 96]);
-    let by_row = Reading::ByRow { rows: 96 };
+    let tokens: TensorSpec = ("token_embd.weight", Q4_0, &[64, 96]);
+    let output: TensorSpec = ("output.weight", Q4_0, &[64, 96]);
+    let by_row = ReadPattern::ByRow { rows: 96 };
     for architecture in ["clef", "clef-omni", "clef2"] {
         let both = model(architecture, &[tokens, output]);
-        assert_eq!(reading(&both, "output.weight"), by_row);
-        assert_eq!(reading(&both, "token_embd.weight"), by_row);
+        assert_eq!(read_pattern(&both, "output.weight"), by_row);
+        assert_eq!(read_pattern(&both, "token_embd.weight"), by_row);
         let alone = model(architecture, &[tokens]);
-        assert_eq!(reading(&alone, "token_embd.weight"), by_row);
+        assert_eq!(read_pattern(&alone, "token_embd.weight"), by_row);
         // A Q4_0 row of 64 elements has two blocks of 18 bytes.
         for (model, token_bytes) in [(both, 72), (alone, 36)] {
-            assert_eq!(model.one_token().total_bytes(), token_bytes);
-            assert_eq!(model.converted_at_load().count(), 0);
+            assert_eq!(model.one_token_reads().total_bytes(), token_bytes);
+            assert_eq!(model.repacked_at_load().count(), 0);
         }
     }
 }
 
 #[test]
 fn number_of_used_experts_can_be_global_or_per_layer() {
-    let stack: &[u64] = &[64, 32, 8];
-    let layers: [Line; 3] = [
-        ("blk.0.ffn_up_exps.weight", F32, stack),
-        ("blk.1.ffn_up_exps.weight", F32, stack),
-        ("blk.2.ffn_up_exps.weight", F32, stack),
+    let stack_shape: &[u64] = &[64, 32, 8];
+    let layers: [TensorSpec; 3] = [
+        ("blk.0.ffn_up_exps.weight", F32, stack_shape),
+        ("blk.1.ffn_up_exps.weight", F32, stack_shape),
+        ("blk.2.ffn_up_exps.weight", F32, stack_shape),
     ];
     // Metadata value, and the expected numbers for layers 0, 1 and 2.
     let table: [(&[u32], [Option<u32>; 3]); 5] = [
@@ -171,18 +167,18 @@ fn number_of_used_experts_can_be_global_or_per_layer() {
         (&[], [None, None, None]),
     ];
     let slice_bytes = 64 * 32 * 4;
-    for (stated, expected) in table {
-        let mut table = made("olmoe", &layers);
-        table.experts_used = stated.to_vec();
+    for (specified, expected) in table {
+        let mut table = table_of("olmoe", &layers);
+        table.experts_used = specified.to_vec();
         let model = Model::new(table).unwrap();
         let sets = model.expert_sets().iter();
         let used: Vec<Option<u32>> = sets.map(|set| set.used_per_token).collect();
-        assert_eq!(used, expected, "{stated:?}");
-        let token = model.one_token();
+        assert_eq!(used, expected, "{specified:?}");
+        let token = model.one_token_reads();
         // An unknown number counts as one expert.
         let slices: u32 = expected.iter().map(|used| used.unwrap_or(1)).sum();
         assert_eq!(token.expert_bytes, u64::from(slices) * slice_bytes);
-        assert_eq!(token.incomplete, expected.contains(&None), "{stated:?}");
+        assert_eq!(token.incomplete, expected.contains(&None), "{specified:?}");
     }
 }
 
@@ -190,8 +186,8 @@ fn number_of_used_experts_can_be_global_or_per_layer() {
 /// the shape of a normal bias vector. Both still belong to the expert set.
 #[test]
 fn single_expert_forms_an_expert_set() {
-    let up: Line = ("blk.0.ffn_up_exps.weight", F32, &[64, 32]);
-    let offsets: Line = ("blk.0.ffn_up_exps.bias", F32, &[32]);
+    let up: TensorSpec = ("blk.0.ffn_up_exps.weight", F32, &[64, 32]);
+    let offsets: TensorSpec = ("blk.0.ffn_up_exps.bias", F32, &[32]);
     let model = model("olmoe", &[up, offsets]);
     let sets = model.expert_sets().iter();
     let sets: Vec<_> = sets.map(|set| (set.experts, set.tensors.len())).collect();
@@ -203,16 +199,16 @@ fn single_expert_forms_an_expert_set() {
 /// experts are used.
 #[test]
 fn number_of_used_chunk_experts_is_unknown() {
-    let stack: &[u64] = &[64, 32, 8];
-    let experts: Line = ("blk.0.ffn_up_exps.weight", F32, stack);
-    let groups: Line = ("blk.0.ffn_up_chexps.weight", F32, stack);
-    let mut table = made("grovemoe", &[experts, groups]);
+    let stack_shape: &[u64] = &[64, 32, 8];
+    let experts: TensorSpec = ("blk.0.ffn_up_exps.weight", F32, stack_shape);
+    let groups: TensorSpec = ("blk.0.ffn_up_chexps.weight", F32, stack_shape);
+    let mut table = table_of("grovemoe", &[experts, groups]);
     table.experts_used = vec![2];
     let model = Model::new(table).unwrap();
     let sets = model.expert_sets().iter();
     let used: Vec<Option<u32>> = sets.map(|set| set.used_per_token).collect();
     assert_eq!(used, [Some(2), None]);
-    let token = model.one_token();
+    let token = model.one_token_reads();
     assert_eq!(token.expert_bytes, (2 + 1) * 64 * 32 * 4);
     assert!(token.incomplete);
 }
@@ -220,10 +216,10 @@ fn number_of_used_chunk_experts_is_unknown() {
 /// The bytes of a single expert can't be located in these tensors.
 #[test]
 fn stack_without_equal_slices_forms_no_expert_set() {
-    let gate: Line = ("blk.0.attn_q.weight", F32, &[64, 64]);
-    let mut interleaved = made("olmoe", &[gate, ("blk.0.ffn_ilv_exps.weight", I8, &[640])]);
+    let gate: TensorSpec = ("blk.0.attn_q.weight", F32, &[64, 64]);
+    let mut interleaved = table_of("olmoe", &[gate, ("blk.0.ffn_ilv_exps.weight", I8, &[640])]);
     interleaved.experts_used = vec![2];
-    let mut uneven = made(
+    let mut uneven = table_of(
         "olmoe",
         &[gate, ("blk.0.ffn_up_exps.weight", I8, &[10, 8, 8])],
     );
@@ -233,7 +229,7 @@ fn stack_without_equal_slices_forms_no_expert_set() {
     for table in [interleaved, uneven] {
         let model = Model::new(table).unwrap();
         assert!(model.expert_sets().is_empty());
-        let token = model.one_token();
+        let token = model.one_token_reads();
         assert_eq!(token.total_bytes(), 64 * 64 * 4);
         assert!(token.incomplete);
     }
@@ -241,11 +237,11 @@ fn stack_without_equal_slices_forms_no_expert_set() {
 
 #[test]
 fn mtp_layers_are_skipped_unless_the_file_has_no_others() {
-    let guess: Line = ("blk.2.nextn.eh_proj.weight", F32, &[64, 32]);
-    let beside: Line = ("blk.2.attn_q.weight", F32, &[64, 32]);
-    let first: Line = ("blk.0.attn_q.weight", F32, &[64, 32]);
-    let norm: Line = ("output_norm.weight", F32, &[64]);
-    let table: [(&[Line], &[&str]); 2] = [
+    let guess: TensorSpec = ("blk.2.nextn.eh_proj.weight", F32, &[64, 32]);
+    let beside: TensorSpec = ("blk.2.attn_q.weight", F32, &[64, 32]);
+    let first: TensorSpec = ("blk.0.attn_q.weight", F32, &[64, 32]);
+    let norm: TensorSpec = ("output_norm.weight", F32, &[64]);
+    let table: [(&[TensorSpec], &[&str]); 2] = [
         (&[first, beside, guess, norm], &[beside.0, guess.0]),
         // A draft model that consists only of MTP layers.
         (&[beside, guess, norm], &[]),
@@ -261,9 +257,9 @@ fn mtp_layers_are_skipped_unless_the_file_has_no_others() {
 /// A table can also come from a recording, which is untrusted input like a model file.
 #[test]
 fn inconsistent_tables_are_rejected() {
-    type Change = fn(&mut Table);
+    type Change = fn(&mut TensorTable);
     let changes: [(Change, &str); 7] = [
-        (|table| table.entries[1].file = FileNo(1), "unknown file"),
+        (|table| table.entries[1].file = FileIndex(1), "unknown file"),
         (|table| table.entries[1].size_bytes += 1, "past the end"),
         (
             |table| table.entries[1].offset_bytes = u64::MAX,
@@ -283,28 +279,28 @@ fn inconsistent_tables_are_rejected() {
             "too large",
         ),
     ];
-    let good = made("llama", &[("one", F32, &[64]), ("two", F32, &[64])]);
+    let good = table_of("llama", &[("one", F32, &[64]), ("two", F32, &[64])]);
     assert!(Model::new(good.clone()).is_ok());
     for (change, expected) in changes {
         let mut bad = good.clone();
         change(&mut bad);
-        let why = Model::new(bad).unwrap_err().to_string();
-        assert!(why.contains(expected), "{expected}: {why}");
+        let reason = Model::new(bad).unwrap_err().to_string();
+        assert!(reason.contains(expected), "{expected}: {reason}");
     }
 }
 
 /// Otherwise a small recording could use up a lot of memory by listing millions of tensors.
 #[test]
 fn table_with_too_many_tensors_is_rejected() {
-    let entry = |no: u64| TableEntry {
-        name: no.to_string(),
+    let entry = |number: u64| TableEntry {
+        name: number.to_string(),
         ty: TensorType(F32),
         shape: vec![1],
-        file: FileNo(0),
-        offset_bytes: 4 * no,
+        file: FileIndex(0),
+        offset_bytes: 4 * number,
         size_bytes: 4,
     };
-    let mut table = made("llama", &[]);
+    let mut table = table_of("llama", &[]);
     table.files[0].size_bytes = 1 << 20;
     table.entries = (0..1 << 16).map(entry).collect();
     assert!(Model::new(table.clone()).is_ok());

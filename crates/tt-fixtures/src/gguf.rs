@@ -11,7 +11,7 @@ use crate::numbers::Numbers;
 pub(crate) const MAGIC: [u8; 4] = *b"GGUF";
 pub(crate) const VERSION: u32 = 3;
 /// Default if the file has no `general.alignment` key.
-pub(crate) const USUAL_ALIGNMENT: u32 = 32;
+pub(crate) const DEFAULT_ALIGNMENT: u32 = 32;
 
 /// Data type of a tensor.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -69,30 +69,30 @@ impl Type {
     /// same offsets as in llama.cpp's block structs.
     // ENGINE(llama.cpp b13710): ggml/src/ggml-common.h block_q4_0, block_q8_0, block_q4_K,
     // block_q6_K, block_mxfp4
-    pub(crate) fn random_block(self, numbers: &mut Numbers) -> Vec<u8> {
+    pub(crate) fn random_block(self, random: &mut Numbers) -> Vec<u8> {
         // Powers of two as 16-bit floats.
         const TWO_TO_THE_MINUS_6: [u8; 2] = 0x2400_u16.to_le_bytes();
         const TWO_TO_THE_MINUS_10: [u8; 2] = 0x1400_u16.to_le_bytes();
         const TWO_TO_THE_MINUS_13: [u8; 2] = 0x0800_u16.to_le_bytes();
         const TWO_TO_THE_MINUS_14: [u8; 2] = 0x0400_u16.to_le_bytes();
         match self {
-            Type::F32 => numbers.weight().to_le_bytes().to_vec(),
+            Type::F32 => random.weight().to_le_bytes().to_vec(),
             Type::F16 => {
                 // Random sign and mantissa, with an absolute value between 2^-7 and 2^-6.
-                let [low, high, ..] = numbers.bytes();
+                let [low, high, ..] = random.bytes();
                 vec![low, 0x20 | (high & 0x83)]
             }
-            Type::Q4_0 => [&TWO_TO_THE_MINUS_6[..], &numbers.many_bytes(16)].concat(),
-            Type::Q8_0 => [&TWO_TO_THE_MINUS_10[..], &numbers.many_bytes(32)].concat(),
+            Type::Q4_0 => [&TWO_TO_THE_MINUS_6[..], &random.many_bytes(16)].concat(),
+            Type::Q8_0 => [&TWO_TO_THE_MINUS_10[..], &random.many_bytes(32)].concat(),
             Type::Q4K => [
                 &TWO_TO_THE_MINUS_13[..],
                 &TWO_TO_THE_MINUS_10[..],
-                &numbers.many_bytes(12 + 128),
+                &random.many_bytes(12 + 128),
             ]
             .concat(),
-            Type::Q6K => [&numbers.many_bytes(16 + 128 + 64)[..], &TWO_TO_THE_MINUS_14].concat(),
-            Type::Mxfp4 => [&[120][..], &numbers.many_bytes(16)].concat(),
-            Type::Unknown => numbers.many_bytes(20),
+            Type::Q6K => [&random.many_bytes(16 + 128 + 64)[..], &TWO_TO_THE_MINUS_14].concat(),
+            Type::Mxfp4 => [&[120][..], &random.many_bytes(16)].concat(),
+            Type::Unknown => random.many_bytes(20),
         }
     }
 }
@@ -106,7 +106,7 @@ pub(crate) struct Value {
 
 impl Value {
     pub(crate) const TEXT: u32 = 8;
-    pub(crate) const LIST: u32 = 9;
+    pub(crate) const ARRAY: u32 = 9;
 
     pub(crate) fn u16(value: u16) -> Value {
         Value {
@@ -136,28 +136,28 @@ impl Value {
         }
     }
 
-    pub(crate) fn text(value: &str) -> Value {
+    pub(crate) fn string(value: &str) -> Value {
         Value {
             type_number: Value::TEXT,
-            bytes: text(value.as_bytes()),
+            bytes: encode_string(value.as_bytes()),
         }
     }
 
     /// An array. All of its values must have the same type.
-    pub(crate) fn list(items: &[Value]) -> Value {
+    pub(crate) fn array(items: &[Value]) -> Value {
         let type_number = items.first().map_or(Value::TEXT, |item| item.type_number);
         let mut bytes = type_number.to_le_bytes().to_vec();
-        bytes.extend(length(items.len()));
+        bytes.extend(encode_length(items.len()));
         bytes.extend(items.iter().flat_map(|item| &item.bytes));
         Value {
-            type_number: Value::LIST,
+            type_number: Value::ARRAY,
             bytes,
         }
     }
 }
 
 /// Encodes a length as a 64-bit integer.
-fn length(count: usize) -> [u8; 8] {
+fn encode_length(count: usize) -> [u8; 8] {
     let mut bytes = [0; 8];
     for (to, from) in bytes.iter_mut().zip(count.to_le_bytes()) {
         *to = from;
@@ -166,14 +166,14 @@ fn length(count: usize) -> [u8; 8] {
 }
 
 /// A string: its length, followed by its bytes.
-pub(crate) fn text(bytes: &[u8]) -> Vec<u8> {
-    [&length(bytes.len())[..], bytes].concat()
+pub(crate) fn encode_string(bytes: &[u8]) -> Vec<u8> {
+    [&encode_length(bytes.len())[..], bytes].concat()
 }
 
 /// A metadata key with its value.
 pub(crate) fn key(name: &str, value: &Value) -> Vec<u8> {
     [
-        &text(name.as_bytes())[..],
+        &encode_string(name.as_bytes())[..],
         &value.type_number.to_le_bytes(),
         &value.bytes,
     ]
@@ -181,8 +181,13 @@ pub(crate) fn key(name: &str, value: &Value) -> Vec<u8> {
 }
 
 /// The tensor info entry of one tensor. The offset is relative to the data section.
-pub(crate) fn record(name: &str, shape: &[u64], type_number: u32, offset_bytes: u64) -> Vec<u8> {
-    let mut bytes = text(name.as_bytes());
+pub(crate) fn tensor_info(
+    name: &str,
+    shape: &[u64],
+    type_number: u32,
+    offset_bytes: u64,
+) -> Vec<u8> {
+    let mut bytes = encode_string(name.as_bytes());
     bytes.extend(shape.iter().map(|_| 1).sum::<u32>().to_le_bytes());
     bytes.extend(shape.iter().flat_map(|length| length.to_le_bytes()));
     bytes.extend(type_number.to_le_bytes());
@@ -191,7 +196,7 @@ pub(crate) fn record(name: &str, shape: &[u64], type_number: u32, offset_bytes: 
 }
 
 /// The file header. The counts are parameters, because a malformed file can contain wrong ones.
-pub(crate) fn head(version: u32, tensors: u64, keys: u64) -> Vec<u8> {
+pub(crate) fn header(version: u32, tensors: u64, keys: u64) -> Vec<u8> {
     let mut bytes = MAGIC.to_vec();
     bytes.extend(version.to_le_bytes());
     bytes.extend(tensors.to_le_bytes());

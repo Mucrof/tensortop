@@ -2,7 +2,7 @@
 
 use tt_fixtures::Part;
 
-use crate::after;
+use crate::at_pass;
 
 const STACK: &str = "blk.0.ffn_down_exps.weight";
 
@@ -11,7 +11,7 @@ const STACK: &str = "blk.0.ffn_down_exps.weight";
 /// has 512 bytes.
 #[test]
 fn needed_ram_counts_whole_folios() {
-    let after_pass = |pass| after("units", 1, pass, &Part::Everything);
+    let after_pass = |pass| at_pass("units", 1, pass, &Part::WholeModel);
     let need_bytes = (512 + 16 + 8) * 4096 + 512;
     assert_eq!(after_pass(1).window.need_bytes, Some(need_bytes));
     // Pass 2 used another row, and experts 4 and 5, which are in the first folio too.
@@ -27,7 +27,7 @@ fn needed_ram_uses_most_recent_folio_size() {
         start: 163_940,
         end: 164_040,
     };
-    let need_bytes = |pass| after("units", 1, pass, &few).window.need_bytes;
+    let need_bytes = |pass| at_pass("units", 1, pass, &few).window.need_bytes;
     assert_eq!(need_bytes(1), Some(0));
     assert_eq!(need_bytes(2), Some(16 * 4096));
     assert_eq!(need_bytes(4), Some(512 * 4096));

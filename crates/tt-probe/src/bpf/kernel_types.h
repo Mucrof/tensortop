@@ -18,8 +18,8 @@ typedef __u16 __be16;
 typedef __u32 __be32;
 typedef __u32 __wsum;
 
-/* KERNEL(7.0, 7.4): include/uapi/linux/bpf.h enum bpf_map_type, BPF_NOEXIST, BPF_F_MMAPABLE, BPF_RB_NO_WAKEUP, BPF_RB_FORCE_WAKEUP,
- * BPF_RB_AVAIL_DATA, struct bpf_iter_num */
+/* KERNEL(7.0, 7.4): include/uapi/linux/bpf.h enum bpf_map_type, BPF_NOEXIST, BPF_F_MMAPABLE,
+ * BPF_RB_NO_WAKEUP, BPF_RB_FORCE_WAKEUP, BPF_RB_AVAIL_DATA, struct bpf_iter_num */
 enum bpf_map_type { BPF_MAP_TYPE_HASH = 1, BPF_MAP_TYPE_ARRAY = 2, BPF_MAP_TYPE_RINGBUF = 27 };
 enum { BPF_NOEXIST = 1 };
 enum { BPF_F_MMAPABLE = 1 << 10 };
@@ -112,7 +112,7 @@ struct page {
 /* KERNEL(6.12): include/linux/mm_types.h struct folio.
  * There the field is a plain integer. libbpf ignores the part of a type name that starts with three
  * underscores. */
-struct folio___with_a_number {
+struct folio___plain_flags {
 	unsigned long flags;
 };
 

@@ -15,36 +15,36 @@ use crate::Key;
 /// Reads keys until this is dropped. The thread isn't joined, because it can hang: if the terminal
 /// goes away, crossterm keeps trying to read from it forever. Drawing the next picture fails in
 /// that case, which ends the screen.
-pub(super) struct Reader {
+pub(super) struct KeyReader {
     over: Arc<AtomicBool>,
 }
 
-impl Reader {
-    pub(super) fn start(events: Sender<Event>) -> io::Result<Reader> {
-        let over = Arc::new(AtomicBool::new(false));
-        let seen = Arc::clone(&over);
+impl KeyReader {
+    pub(super) fn start(events: Sender<Event>) -> io::Result<KeyReader> {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&stop_flag);
         thread::Builder::new()
             .name("keys".into())
-            .spawn(move || read(&events, &seen))?;
-        Ok(Reader { over })
+            .spawn(move || read(&events, &stop))?;
+        Ok(KeyReader { over: stop_flag })
     }
 }
 
-impl Drop for Reader {
+impl Drop for KeyReader {
     fn drop(&mut self) {
         self.over.store(true, Ordering::Relaxed);
     }
 }
 
-fn read(events: &Sender<Event>, over: &AtomicBool) {
-    while !over.load(Ordering::Relaxed) {
+fn read(events: &Sender<Event>, stop: &AtomicBool) {
+    while !stop.load(Ordering::Relaxed) {
         let read = match event::poll(Duration::from_millis(250)) {
             Ok(false) => continue,
             Ok(true) => event::read(),
             Err(error) => Err(error),
         };
         let (event, last) = match read {
-            Ok(event) => (understand(&event), false),
+            Ok(event) => (convert(&event), false),
             Err(error) => (Some(Event::NoKeys(error)), true),
         };
         if event.is_some_and(|event| events.send(event).is_err()) || last {
@@ -54,7 +54,7 @@ fn read(events: &Sender<Event>, over: &AtomicBool) {
 }
 
 /// Converts a terminal event. Returns `None` if no screen needs it.
-fn understand(event: &event::Event) -> Option<Event> {
+fn convert(event: &event::Event) -> Option<Event> {
     let key = match event {
         event::Event::Resize(..) => return Some(Event::Resized),
         event::Event::Key(key) if key.kind != KeyEventKind::Release => key,
@@ -86,7 +86,7 @@ mod tests {
     use super::*;
 
     fn pressed(code: KeyCode, modifiers: KeyModifiers) -> Option<Event> {
-        understand(&event::Event::Key(KeyEvent::new(code, modifiers)))
+        convert(&event::Event::Key(KeyEvent::new(code, modifiers)))
     }
 
     #[test]
@@ -115,8 +115,8 @@ mod tests {
     #[test]
     fn key_releases_are_ignored() {
         let mut key = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
-        assert!(understand(&event::Event::Key(key)).is_some());
+        assert!(convert(&event::Event::Key(key)).is_some());
         key.kind = KeyEventKind::Release;
-        assert!(understand(&event::Event::Key(key)).is_none());
+        assert!(convert(&event::Event::Key(key)).is_none());
     }
 }

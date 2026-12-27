@@ -32,9 +32,9 @@ fn main() {
     let built = builder("engine")
         .build_and_generate(out.join("engine.skel.rs"))
         .and_then(|()| builder("pages").build());
-    if let Err(why) = built {
+    if let Err(error) = built {
         // Compiler errors have several lines, but cargo::error only takes one.
-        for line in format!("cannot compile the eBPF programs: {why:?}").lines() {
+        for line in format!("cannot compile the eBPF programs: {error:?}").lines() {
             println!("cargo::error={line}");
         }
     }

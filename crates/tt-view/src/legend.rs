@@ -1,49 +1,49 @@
 //! The legend below a map: one line for the symbols and one for the colors. The descriptions
-//! themselves are in [`SIGNS`] and [`PAINTS`].
+//! themselves are in [`SYMBOLS`] and [`LOCATION_COLORS`].
 
 use std::collections::BTreeSet;
 
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use crate::Colours;
-use crate::beside::Letter;
-use crate::live::Look;
-use crate::palette::{Light, PAINTS, Place, shade};
-use crate::paper::{FAINT, PLAIN};
-use crate::seen::Seen;
-use crate::signs::{BARS, OFTEN, SIGNS, Sign, WINDOW};
+use crate::ColorSupport;
+use crate::canvas::{DIM, PLAIN};
+use crate::live::ViewSettings;
+use crate::map_cells::MapCells;
+use crate::map_text::LocationLetter;
+use crate::palette::{Brightness, DataLocation, LOCATION_COLORS, cell_color};
+use crate::symbols::{BARS, FREQUENT_USES, SYMBOLS, Symbol, WINDOW};
 
 /// A symbol or color with its description, in full and shortened.
 struct Entry {
-    mark: Span<'static>,
-    words: [&'static str; 2],
+    symbol: Span<'static>,
+    descriptions: [&'static str; 2],
 }
 
 /// Returns the lines of the legend, the most important one first. `passes` is the number of passes
 /// in the window.
 pub(crate) fn lines(
-    seen: &Seen,
-    look: &Look,
+    cells: &MapCells,
+    settings: &ViewSettings,
     passes: u32,
-    letters: &[Letter],
-    colours: Colours,
+    letters: &[LocationLetter],
+    colors: ColorSupport,
     width: u16,
     printed: bool,
 ) -> Vec<Line<'static>> {
-    let first = match (look.halves, look.window) {
-        (true, window) => vec![brightness(seen, window, colours)],
+    let first = match (settings.half_rows, settings.window) {
+        (true, window) => vec![brightness(cells, window, colors)],
         (false, true) => {
-            let unsure = [seen.uses_at_least(), seen.uses_unknown()];
-            vec![bars(passes, unsure, width)]
+            let uncertain = [cells.has_lower_bounds(), cells.has_unknown_counts()];
+            vec![bars(passes, uncertain, width)]
         }
-        (false, false) if printed => in_full(&look.shown),
-        (false, false) => vec![signs(&look.shown, width)],
+        (false, false) if printed => full(&settings.shown_symbols),
+        (false, false) => vec![symbols(&settings.shown_symbols, width)],
     };
-    let second = match colours {
-        Colours::None => places_by_letter(letters, width),
-        Colours::Full | Colours::Of256 | Colours::Of16 => {
-            places(&seen.places(), look.window, colours, width)
+    let second = match colors {
+        ColorSupport::None => location_letters(letters, width),
+        ColorSupport::Full | ColorSupport::Ansi256 | ColorSupport::Ansi16 => {
+            locations(&cells.locations(), settings.window, colors, width)
         }
     };
     let lines = first.into_iter().chain([second]);
@@ -52,15 +52,15 @@ pub(crate) fn lines(
 
 /// Returns the legend for the pages of a tensor. Its location is also written above them, so
 /// without colors only the symbols need an explanation.
-pub(crate) fn of_pages(
-    shown: &BTreeSet<Sign>,
-    in_places: &BTreeSet<Place>,
-    colours: Colours,
+pub(crate) fn strip_legend(
+    visible: &BTreeSet<Symbol>,
+    shown_locations: &BTreeSet<DataLocation>,
+    colors: ColorSupport,
     width: u16,
 ) -> Vec<Line<'static>> {
-    let mut lines = vec![signs(shown, width)];
-    if colours != Colours::None {
-        lines.push(places(in_places, false, colours, width));
+    let mut lines = vec![symbols(visible, width)];
+    if colors != ColorSupport::None {
+        lines.push(locations(shown_locations, false, colors, width));
     }
     lines.retain(|line| line.width() > 0);
     lines
@@ -68,28 +68,26 @@ pub(crate) fn of_pages(
 
 /// Symbols that are left out if the legend is too long, in this order: first those whose meaning is
 /// easy to guess, then the rare ones.
-const LEFT_OUT: [Sign; 4] = [
-    Sign::UseUnknown,
-    Sign::PlaceUnknown,
-    Sign::ReadAhead,
-    Sign::Dropped,
+const OMIT_ORDER: [Symbol; 4] = [
+    Symbol::UsageUnknown,
+    Symbol::LocationUnknown,
+    Symbol::ReadAhead,
+    Symbol::Evicted,
 ];
 
 /// `█ used  ● used, from disk  ▒ used lately  · in RAM  - partly  blank: not in RAM`
-fn signs(shown: &BTreeSet<Sign>, width: u16) -> Line<'static> {
-    let mut listed: Vec<Sign> = SIGNS.iter().map(|entry| entry.sign).collect();
-    listed.retain(|sign| shown.contains(sign));
-    let mut left_out = LEFT_OUT.iter();
+fn symbols(symbols: &BTreeSet<Symbol>, width: u16) -> Line<'static> {
+    let mut listed: Vec<Symbol> = SYMBOLS.iter().map(|entry| entry.symbol).collect();
+    listed.retain(|symbol| symbols.contains(symbol));
+    let mut omitted = OMIT_ORDER.iter();
     loop {
-        let entries: Vec<Entry> = listed.iter().map(|sign| of_sign(*sign)).collect();
+        let entries: Vec<Entry> = listed.iter().map(|symbol| entry(*symbol)).collect();
         let line = one_line(&entries, width);
-        let next = left_out
-            .next()
-            .filter(|_| line.width() > usize::from(width));
+        let next = omitted.next().filter(|_| line.width() > usize::from(width));
         let Some(next) = next else {
             return line;
         };
-        listed.retain(|sign| sign != next);
+        listed.retain(|symbol| symbol != next);
     }
 }
 
@@ -101,19 +99,21 @@ fn signs(shown: &BTreeSet<Sign>, width: u16) -> Line<'static> {
 /// █ used in this pass                     · not used recently, in RAM
 /// ▒ used 1 to 3 passes ago                  blank: not used recently, not in RAM
 /// ```
-fn in_full(shown: &BTreeSet<Sign>) -> Vec<Line<'static>> {
+fn full(symbols: &BTreeSet<Symbol>) -> Vec<Line<'static>> {
     /// Column of the right half. The longest description on the left ends two columns before it.
-    const RIGHT: usize = 40;
-    let shown = SIGNS.iter().filter(|entry| shown.contains(&entry.sign));
-    let (left, right): (Vec<_>, Vec<_>) = shown.partition(|entry| entry.is_about_the_use());
+    const RIGHT_COLUMN: usize = 40;
+    let shown = SYMBOLS
+        .iter()
+        .filter(|entry| symbols.contains(&entry.symbol));
+    let (left, right): (Vec<_>, Vec<_>) = shown.partition(|entry| entry.describes_usage());
     let rows = 0..left.len().max(right.len());
     let lines = rows.map(|row| {
         let mut line = Line::default();
-        for (column, half) in [(0, &left), (RIGHT, &right)] {
+        for (column, half) in [(0, &left), (RIGHT_COLUMN, &right)] {
             if let Some(entry) = half.get(row) {
                 line.push_span(" ".repeat(column.saturating_sub(line.width())));
                 line.push_span(Span::styled(format!("{} ", entry.character), PLAIN));
-                line.push_span(Span::styled(entry.meaning, FAINT));
+                line.push_span(Span::styled(entry.help, DIM));
             }
         }
         line
@@ -121,16 +121,16 @@ fn in_full(shown: &BTreeSet<Sign>) -> Vec<Line<'static>> {
     lines.collect()
 }
 
-fn of_sign(sign: Sign) -> Entry {
-    let entry = sign.entry();
-    let mark = match entry.character {
+fn entry(symbol: Symbol) -> Entry {
+    let entry = symbol.entry();
+    let prefix = match entry.character {
         // The description itself says `blank`.
         ' ' => String::new(),
         character => format!("{character} "),
     };
     Entry {
-        mark: Span::styled(mark, PLAIN),
-        words: entry.words,
+        symbol: Span::styled(prefix, PLAIN),
+        descriptions: entry.descriptions,
     }
 }
 
@@ -138,17 +138,24 @@ fn of_sign(sign: Sign) -> Entry {
 /// starting with the last one, and then the gaps between them.
 fn one_line(entries: &[Entry], width: u16) -> Line<'static> {
     let line = |shortened: usize, gap: &'static str| -> Line<'static> {
-        let in_full = entries.len().saturating_sub(shortened);
+        let full_count = entries.len().saturating_sub(shortened);
         let mut line = Line::default();
-        for (place, Entry { mark, words }) in entries.iter().enumerate() {
-            if place > 0 {
+        for (
+            index,
+            Entry {
+                symbol,
+                descriptions,
+            },
+        ) in entries.iter().enumerate()
+        {
+            if index > 0 {
                 line.push_span(gap);
             }
-            let [full, short] = words;
-            line.push_span(mark.clone());
+            let [full, short] = descriptions;
+            line.push_span(symbol.clone());
             line.push_span(Span::styled(
-                if place < in_full { *full } else { *short },
-                FAINT,
+                if index < full_count { *full } else { *short },
+                DIM,
             ));
         }
         line
@@ -170,10 +177,10 @@ fn bars(passes: u32, [at_least, unknown]: [bool; 2], width: u16) -> Line<'static
         // The full text wouldn't fit.
         (true, true) => "passes, at least:",
     };
-    let mut line = Line::from(Span::styled(name, FAINT));
-    let mut add = |sign: char, words: String| {
-        line.push_span(Span::styled(format!("  {sign} "), PLAIN));
-        line.push_span(Span::styled(words, FAINT));
+    let mut line = Line::from(Span::styled(name, DIM));
+    let mut add = |symbol: char, text: String| {
+        line.push_span(Span::styled(format!("  {symbol} "), PLAIN));
+        line.push_span(Span::styled(text, DIM));
     };
     for (bar, step) in BARS.into_iter().zip(0..) {
         match 1_u32 << step {
@@ -185,7 +192,7 @@ fn bars(passes: u32, [at_least, unknown]: [bool; 2], width: u16) -> Line<'static
     if unknown {
         add('?', "unknown".to_owned());
     }
-    let blank = Span::styled("  blank: none", FAINT);
+    let blank = Span::styled("  blank: none", DIM);
     if line.width() + blank.width() <= usize::from(width) {
         line.push_span(blank);
     }
@@ -193,73 +200,82 @@ fn bars(passes: u32, [at_least, unknown]: [bool; 2], width: u16) -> Line<'static
 }
 
 /// Explains the brightness of half-height cells, which have no room for a symbol.
-fn brightness(seen: &Seen, window: bool, colours: Colours) -> Line<'static> {
+fn brightness(cells: &MapCells, window: bool, colors: ColorSupport) -> Line<'static> {
     // Any location with a color will do.
-    let coloured = |place: &Place| !matches!(place, Place::Unknown | Place::NotInRam);
-    let place = seen.places().into_iter().find(coloured);
-    let place = place.unwrap_or(Place::File);
-    let words = if window {
-        let fewer = match seen.uses_at_least() {
+    let colored = |location: &DataLocation| {
+        !matches!(location, DataLocation::Unknown | DataLocation::NotInRam)
+    };
+    let example = cells.locations().into_iter().find(colored);
+    let location = example.unwrap_or(DataLocation::File);
+    let descriptions = if window {
+        let fewer = match cells.has_lower_bounds() {
             true => "by at least one",
             false => "by fewer",
         };
         [
-            format!("used by {OFTEN} or more passes"),
+            format!("used by {FREQUENT_USES} or more passes"),
             fewer.into(),
             "by none".into(),
         ]
     } else {
         ["used", "used recently", "not used recently"].map(str::to_owned)
     };
-    let lights = [Light::Bright, Light::Normal, Light::Dim];
+    let levels = [Brightness::Bright, Brightness::Normal, Brightness::Dim];
     let mut line = Line::default();
-    for (light, words) in lights.into_iter().zip(words) {
-        line.push_span(block(place, light, colours));
-        line.push_span(Span::styled(format!("{words}  "), FAINT));
+    for (light, text) in levels.into_iter().zip(descriptions) {
+        line.push_span(block(location, light, colors));
+        line.push_span(Span::styled(format!("{text}  "), DIM));
     }
-    if seen.use_unknown() {
-        line.push_span(block(Place::Unknown, Light::Normal, colours));
-        line.push_span(Span::styled("unknown", FAINT));
+    if cells.has_unknown_usage() {
+        line.push_span(block(DataLocation::Unknown, Brightness::Normal, colors));
+        line.push_span(Span::styled("unknown", DIM));
     }
     line
 }
 
 /// `█ in RAM, from the file  █ read from disk in this pass  █ not in RAM`
-fn places(places: &BTreeSet<Place>, window: bool, colours: Colours, width: u16) -> Line<'static> {
-    let entries = PAINTS.iter().filter(|paint| places.contains(&paint.place));
-    let entries = entries.map(|paint| Entry {
-        mark: match paint.place {
+fn locations(
+    locations: &BTreeSet<DataLocation>,
+    window: bool,
+    colors: ColorSupport,
+    width: u16,
+) -> Line<'static> {
+    let entries = LOCATION_COLORS
+        .iter()
+        .filter(|entry| locations.contains(&entry.location));
+    let entries = entries.map(|entry| Entry {
+        symbol: match entry.location {
             // On the map of a single pass, only small symbols have this color, and none is bright.
-            Place::NotInRam if !window => block(paint.place, Light::Normal, colours),
-            _ => block(paint.place, Light::Bright, colours),
+            DataLocation::NotInRam if !window => block(entry.location, Brightness::Normal, colors),
+            _ => block(entry.location, Brightness::Bright, colors),
         },
-        words: paint.words,
+        descriptions: entry.descriptions,
     });
     one_line(&entries.collect::<Vec<_>>(), width)
 }
 
-fn block(place: Place, light: Light, colours: Colours) -> Span<'static> {
-    Span::styled("█ ", Style::new().fg(shade(place, light, colours)))
+fn block(location: DataLocation, light: Brightness, colors: ColorSupport) -> Span<'static> {
+    Span::styled("█ ", Style::new().fg(cell_color(location, light, colors)))
 }
 
-fn places_by_letter(letters: &[Letter], width: u16) -> Line<'static> {
+fn location_letters(letters: &[LocationLetter], width: u16) -> Line<'static> {
     let entries = letters.iter().map(|letter| {
-        let (mark, words) = match letter {
-            Letter::Copy => (
+        let (prefix, descriptions) = match letter {
+            LocationLetter::Copy => (
                 "c ",
                 [
                     "most of this row is read from a copy",
                     "mostly read from a copy",
                 ],
             ),
-            Letter::Gpu => (
+            LocationLetter::Gpu => (
                 "g ",
                 ["most of this row is in GPU memory", "mostly in GPU memory"],
             ),
         };
         Entry {
-            mark: Span::styled(mark, PLAIN),
-            words,
+            symbol: Span::styled(prefix, PLAIN),
+            descriptions,
         }
     });
     one_line(&entries.collect::<Vec<_>>(), width)
@@ -273,26 +289,26 @@ mod tests {
     const WIDTH: u16 = 79;
 
     /// Returns every combination of symbols.
-    fn choices() -> impl Iterator<Item = BTreeSet<Sign>> {
-        (1_u32..1 << SIGNS.len()).map(|chosen| {
-            let shown = SIGNS.iter().zip(0..);
+    fn symbol_combinations() -> impl Iterator<Item = BTreeSet<Symbol>> {
+        (1_u32..1 << SYMBOLS.len()).map(|chosen| {
+            let shown = SYMBOLS.iter().zip(0..);
             let shown = shown.filter(|(_, bit)| chosen >> bit & 1 == 1);
-            shown.map(|(entry, _)| entry.sign).collect()
+            shown.map(|(entry, _)| entry.symbol).collect()
         })
     }
 
     #[test]
     fn legend_fits_and_only_omits_unimportant_symbols() {
-        for shown in choices() {
-            let line = signs(&shown, WIDTH);
+        for visible in symbol_combinations() {
+            let line = symbols(&visible, WIDTH);
             assert!(line.width() <= usize::from(WIDTH), "{line}");
             let text = line.to_string();
-            for sign in &shown {
-                let [full, short] = sign.entry().words;
+            for symbol in &visible {
+                let [full, short] = symbol.entry().descriptions;
                 let named = text.contains(full) || text.contains(short);
                 assert!(
-                    named || LEFT_OUT.contains(sign),
-                    "{sign:?} is not in {text}"
+                    named || OMIT_ORDER.contains(symbol),
+                    "{symbol:?} is not in {text}"
                 );
             }
         }
@@ -300,17 +316,20 @@ mod tests {
 
     #[test]
     fn printed_legend_has_the_full_descriptions_in_two_columns() {
-        for shown in choices() {
-            let lines = in_full(&shown);
+        for symbols in symbol_combinations() {
+            let lines = full(&symbols);
             let text: Vec<String> = lines.iter().map(ToString::to_string).collect();
-            for entry in SIGNS.iter().filter(|entry| shown.contains(&entry.sign)) {
-                let words = format!("{} {}", entry.character, entry.meaning);
+            for entry in SYMBOLS
+                .iter()
+                .filter(|entry| symbols.contains(&entry.symbol))
+            {
+                let entry_text = format!("{} {}", entry.character, entry.help);
                 let begins = text.iter().find_map(|line| {
-                    let before = line.find(&words)?;
+                    let before = line.find(&entry_text)?;
                     Some(Span::raw(&line[..before]).width())
                 });
-                let column = if entry.is_about_the_use() { 0 } else { 40 };
-                assert_eq!(begins, Some(column), "{words} in {text:#?}");
+                let column = if entry.describes_usage() { 0 } else { 40 };
+                assert_eq!(begins, Some(column), "{entry_text} in {text:#?}");
             }
             assert!(lines.iter().all(|line| line.width() <= usize::from(WIDTH)));
         }
@@ -319,31 +338,31 @@ mod tests {
     #[test]
     fn descriptions_are_only_shortened_as_far_as_necessary() {
         let shown = [
-            Sign::Used,
-            Sign::UsedFromDisk,
-            Sign::UsedLately,
-            Sign::InRam,
-            Sign::PartlyInRam,
-            Sign::NotInRam,
+            Symbol::Used,
+            Symbol::UsedFromDisk,
+            Symbol::RecentlyUsed,
+            Symbol::InRam,
+            Symbol::PartlyInRam,
+            Symbol::NotInRam,
         ];
         assert_eq!(
-            signs(&shown.into(), WIDTH).to_string(),
+            symbols(&shown.into(), WIDTH).to_string(),
             "█ used  ● used, from disk  ▒ recent  · in RAM  - partly  blank: not in RAM"
         );
         assert_eq!(
-            signs(&shown.into(), 100).to_string(),
+            symbols(&shown.into(), 100).to_string(),
             "█ used  ● used, from disk  ▒ used recently  · in RAM  - partly in RAM  blank: not in RAM"
         );
-        let more = [Sign::ReadAhead].into_iter().chain(shown).collect();
+        let more = [Symbol::ReadAhead].into_iter().chain(shown).collect();
         assert_eq!(
-            signs(&more, WIDTH).to_string(),
+            symbols(&more, WIDTH).to_string(),
             "█ used  ● from disk  ○ unused  ▒ recent  · in RAM  - partly  blank: not in RAM"
         );
     }
 
     #[test]
     fn bar_legend_only_lists_steps_that_can_occur() {
-        let text = |passes, unsure| bars(passes, unsure, WIDTH).to_string();
+        let text = |passes, uncertain| bars(passes, uncertain, WIDTH).to_string();
         assert_eq!(
             text(64, [false, false]),
             "passes using it:  ▁ 1  ▂ 2  ▃ 4  ▄ 8  ▅ 16  ▆ 32  █ all 64  blank: none"
@@ -369,11 +388,11 @@ mod tests {
 
     #[test]
     fn letter_legend_fits_the_smallest_window() {
-        let text = |letters: &[Letter]| places_by_letter(letters, WIDTH).to_string();
+        let text = |letters: &[LocationLetter]| location_letters(letters, WIDTH).to_string();
         let copy = "c most of this row is read from a copy";
-        assert_eq!(text(&[Letter::Copy]), copy);
+        assert_eq!(text(&[LocationLetter::Copy]), copy);
         assert_eq!(
-            text(&[Letter::Copy, Letter::Gpu]),
+            text(&[LocationLetter::Copy, LocationLetter::Gpu]),
             format!("{copy}  g most of this row is in GPU memory")
         );
     }

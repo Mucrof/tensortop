@@ -7,10 +7,12 @@
 
 use std::ops::Range;
 
-use tt_model::{AttentionPart, ExpertSet, Kind, Layer, Model, Piece, Reading, SetNo, TensorNo};
+use tt_model::{
+    AttentionPart, ExpertSet, Layer, Model, Piece, ReadPattern, SetId, TensorId, TensorKind,
+};
 
-use crate::map::TABLE_NAME;
-use crate::paper::in_window;
+use crate::canvas::to_column;
+use crate::map::TABLE_NAME_WIDTH;
 
 /// The map of a model for one window size: its columns and the visible lines.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -19,9 +21,9 @@ pub(crate) struct Layout {
     /// From top to bottom.
     pub lines: Vec<Line>,
     /// Indices of the visible layers.
-    pub seen: Range<usize>,
+    pub visible: Range<usize>,
     /// Total number of layers, including those that aren't visible.
-    pub layers: usize,
+    pub layer_count: usize,
 }
 
 /// One layer, or tensors outside the layers.
@@ -30,20 +32,20 @@ pub(crate) struct Line {
     /// Row on the map, starting at 0. If the cells have half the height, two layers share a row,
     /// and the first of them is the upper one.
     pub row: u16,
-    pub about: About,
+    pub kind: LineKind,
     /// Index of the layer, or the number of layers for tensors outside the layers.
-    pub place: usize,
+    pub index: usize,
     pub cells: Vec<Cell>,
     /// The embedding table whose rows are at the end of the line, after its name.
-    pub table: Option<TensorNo>,
+    pub table: Option<TensorId>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum About {
+pub(crate) enum LineKind {
     /// The layer with this number.
     Layer(u32),
     /// The output matrix, all small tensors outside the layers, and the first embedding table.
-    End,
+    NonLayer,
     /// Another embedding table.
     Table,
 }
@@ -52,13 +54,13 @@ pub(crate) enum About {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct Cell {
     pub column: u16,
-    pub part: Part,
+    pub kind: CellKind,
     pub pieces: Vec<Piece>,
 }
 
 /// What a cell contains.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Part {
+pub(crate) enum CellKind {
     /// Norms, the router, and all other tensors without a cell of their own.
     Small,
     Attention,
@@ -81,7 +83,7 @@ pub(crate) struct Columns {
     pub attention_cells: u16,
     /// Set if no layer has attention matrices other than one each for query, key, value and output.
     /// Each of the four then has a fixed column. Otherwise the matrices are in file order.
-    pub four: bool,
+    pub only_qkvo: bool,
     pub shared: Option<u16>,
     /// Column of the first expert, or of the first feed-forward matrix in a layer without experts.
     pub experts: u16,
@@ -97,7 +99,7 @@ pub(crate) struct Columns {
     pub table: u16,
     pub rows: u16,
     /// Column of the text about a layer, which is only shown if the model has no experts.
-    pub words: u16,
+    pub text: u16,
     /// The column after the last cell of the map.
     pub end: u16,
 }
@@ -112,7 +114,7 @@ pub(crate) struct Block {
 }
 
 /// The standard attention matrices, in the order of their columns.
-const FOUR: [AttentionPart; 4] = [
+const QKVO: [AttentionPart; 4] = [
     AttentionPart::Query,
     AttentionPart::Key,
     AttentionPart::Value,
@@ -122,87 +124,101 @@ const FOUR: [AttentionPart; 4] = [
 /// more, the rest share the last cell. Encoder-decoder models have twelve attention matrices per
 /// line: the encoder's self-attention, and the self-attention and cross-attention of the decoder
 /// layer with the same number.
-const MATRICES_MOST: u16 = 12;
+const MAX_MATRICES: u16 = 12;
 /// Maximum number of expert sets with cells of their own. Further sets are shown with the small
 /// tensors.
-const SETS_MOST: usize = 4;
+const MAX_SETS: usize = 4;
 /// Maximum number of experts in a set. Larger sets are shown with the small tensors: llama.cpp
 /// doesn't load such a model, and the cells for a malformed file could use up all memory.
 // ENGINE(llama.cpp b13710): src/llama-hparams.h LLAMA_MAX_EXPERTS
-const EXPERTS_MOST: u32 = 4096;
+const MAX_EXPERTS: u32 = 4096;
 /// Maximum number of cells for the rows of an embedding table. With the name in front of them, the
 /// line is about as wide as one with 64 experts.
-const ROWS_MOST: u16 = 48;
+const MAX_ROW_CELLS: u16 = 48;
 /// Maximum number of embedding tables with cells for their rows. These are the first ones in the
 /// file that have at least 1 % of the model's bytes, or the largest one if none has. The others are
 /// shown with the small tensors.
-const TABLES_MOST: usize = 3;
+const MAX_TABLES: usize = 3;
 
 /// Minimum number of rows between the map and the key hints, for the legend or a message.
-const WORDS_LEAST: u16 = 1;
+const MIN_TEXT_ROWS: u16 = 1;
 /// Minimum number of rows below a map that doesn't show all layers. They are reserved even if there
 /// is no message, so that the map keeps its height when one appears.
-const WORDS_BELOW_A_PART: u16 = 3;
+const MIN_TEXT_ROWS_WHEN_SCROLLED: u16 = 3;
 
 impl Layout {
     /// `rows` is the height of the map without its heading. `top` is the index of the first layer
-    /// to show, which is reduced if there is room for more layers. With `halves`, two layers share
-    /// a row.
-    pub(crate) fn new(model: &Model, width: u16, rows: u16, top: usize, halves: bool) -> Layout {
+    /// to show, which is reduced if there is room for more layers. With `half_rows`, two layers
+    /// share a row.
+    pub(crate) fn new(model: &Model, width: u16, rows: u16, top: usize, half_rows: bool) -> Layout {
         let columns = Columns::new(model, width);
-        let end = end_lines(model, &columns, width);
+        let end = non_layer_lines(model, &columns, width);
         let layers = model.layers();
-        let per_row = if halves { 2 } else { 1 };
+        let per_row = if half_rows { 2 } else { 1 };
         let room = usize::from(rows)
             .saturating_sub(end.len())
             .saturating_mul(per_row);
         let first = top.min(layers.len().saturating_sub(room));
-        let seen = first..layers.len().min(first.saturating_add(room));
-        let mut lines: Vec<Line> = layers[seen.clone()]
+        let visible = first..layers.len().min(first.saturating_add(room));
+        let mut lines: Vec<Line> = layers[visible.clone()]
             .iter()
             .zip(first..)
-            .map(|(layer, place)| Line {
-                row: u16::try_from((place - first) / per_row).unwrap_or(u16::MAX),
-                ..layer_line(model, &columns, layer, place)
+            .map(|(layer, index)| Line {
+                row: u16::try_from((index - first) / per_row).unwrap_or(u16::MAX),
+                ..layer_line(model, &columns, layer, index)
             })
             .collect();
-        let below = lines.last().map_or(0, |line| line.row.saturating_add(1));
-        lines.extend((below..).zip(end).map(|(row, line)| Line { row, ..line }));
+        let next_row = lines.last().map_or(0, |line| line.row.saturating_add(1));
+        lines.extend(
+            (next_row..)
+                .zip(end)
+                .map(|(row, line)| Line { row, ..line }),
+        );
         Layout {
             columns,
             lines,
-            seen,
-            layers: layers.len(),
+            visible,
+            layer_count: layers.len(),
         }
     }
 
     /// Returns a layout with only this layer, in the same columns as on the map.
-    pub(crate) fn of_layer(model: &Model, width: u16, place: usize) -> Layout {
+    pub(crate) fn single_layer(model: &Model, width: u16, index: usize) -> Layout {
         let columns = Columns::new(model, width);
         let layers = model.layers();
-        let layer = layers.get(place);
-        let lines = layer.map(|layer| layer_line(model, &columns, layer, place));
+        let layer = layers.get(index);
+        let lines = layer.map(|layer| layer_line(model, &columns, layer, index));
         Layout {
             columns,
             lines: lines.into_iter().collect(),
-            seen: place..place + usize::from(layer.is_some()),
-            layers: layers.len(),
+            visible: index..index + usize::from(layer.is_some()),
+            layer_count: layers.len(),
         }
     }
 
     /// Returns the number of rows needed to show all layers.
-    pub(crate) fn rows_needed(model: &Model, width: u16, halves: bool) -> usize {
+    pub(crate) fn rows_needed(model: &Model, width: u16, half_rows: bool) -> usize {
         let layers = model.layers().len();
-        let end = end_lines(model, &Columns::new(model, width), width).len();
-        end + if halves { layers.div_ceil(2) } else { layers }
+        let end = non_layer_lines(model, &Columns::new(model, width), width).len();
+        end + if half_rows {
+            layers.div_ceil(2)
+        } else {
+            layers
+        }
     }
 
     /// Returns the height of the map if there are `room` rows between its heading and the key hints
-    /// and the text below the map needs `words` of them.
-    pub(crate) fn rows(model: &Model, width: u16, room: u16, words: u16, halves: bool) -> u16 {
-        let rows = room.saturating_sub(words.max(WORDS_LEAST));
-        if Layout::rows_needed(model, width, halves) > usize::from(rows) {
-            rows.min(room.saturating_sub(WORDS_BELOW_A_PART))
+    /// and the text below the map needs `text_rows` of them.
+    pub(crate) fn rows(
+        model: &Model,
+        width: u16,
+        room: u16,
+        text_rows: u16,
+        half_rows: bool,
+    ) -> u16 {
+        let rows = room.saturating_sub(text_rows.max(MIN_TEXT_ROWS));
+        if Layout::rows_needed(model, width, half_rows) > usize::from(rows) {
+            rows.min(room.saturating_sub(MIN_TEXT_ROWS_WHEN_SCROLLED))
         } else {
             rows
         }
@@ -215,39 +231,39 @@ impl Columns {
         let digits = layers
             .last()
             .map_or(1, |layer| layer.number.to_string().len());
-        let number_end = 1 + in_window(digits.max(3));
+        let number_end = 1 + to_column(digits.max(3));
         let small = number_end + 1;
         let output = small + 2;
         let attention = small + 2;
 
-        let (mut attention_most, mut four) = (0, true);
+        let (mut attention_most, mut only_qkvo) = (0, true);
         let (mut feed_forward_most, mut any_shared) = (0, false);
         let mut experts_most: Vec<u32> = Vec::new();
         for layer in layers {
-            let matrices = attention_of(model, layer);
+            let matrices = attention_matrices(model, layer);
             attention_most = matrices.len().max(attention_most);
-            four &= FOUR.iter().all(|four| {
-                let same = matrices.iter().filter(|(part, _)| part == four);
-                same.count() <= 1
-            }) && matrices.iter().all(|(part, _)| FOUR.contains(part));
-            let parts = || parts_of(model, layer);
-            any_shared |= parts().any(|(part, _)| part == Part::SharedExperts);
+            only_qkvo &= QKVO.iter().all(|four| {
+                let is_same = matrices.iter().filter(|(part, _)| part == four);
+                is_same.count() <= 1
+            }) && matrices.iter().all(|(part, _)| QKVO.contains(part));
+            let parts = || kinds_of(model, layer);
+            any_shared |= parts().any(|(part, _)| part == CellKind::SharedExperts);
             let count = parts()
-                .filter(|(part, _)| *part == Part::FeedForward)
+                .filter(|(part, _)| *part == CellKind::FeedForward)
                 .count();
             feed_forward_most = count.max(feed_forward_most);
-            for (place, (_, set)) in sets_of(model, layer).enumerate() {
-                match experts_most.get_mut(place) {
-                    Some(most) => *most = set.experts.max(*most),
+            for (index, (_, set)) in shown_sets(model, layer).enumerate() {
+                match experts_most.get_mut(index) {
+                    Some(max) => *max = set.experts.max(*max),
                     None => experts_most.push(set.experts),
                 }
             }
         }
 
-        let attention_cells = match in_window(attention_most) {
+        let attention_cells = match to_column(attention_most) {
             0 => 0,
-            _ if four => 4,
-            several => several.min(MATRICES_MOST),
+            _ if only_qkvo => 4,
+            several => several.min(MAX_MATRICES),
         };
         // The heading above the attention matrices has four letters.
         let after_attention = match attention_cells {
@@ -256,11 +272,11 @@ impl Columns {
         };
         let shared = any_shared.then_some(after_attention);
         let experts = after_attention + if any_shared { 2 } else { 0 };
-        let (experts_per_cell, blocks) = share_out(&experts_most, experts, width);
+        let (experts_per_cell, blocks) = distribute(&experts_most, experts, width);
         let table = experts.max(output + 2);
-        let feed_forward_cells = in_window(feed_forward_most).min(MATRICES_MOST);
-        let rows = table + TABLE_NAME;
-        let behind_experts = blocks.last().map_or(experts + feed_forward_cells, |block| {
+        let feed_forward_cells = to_column(feed_forward_most).min(MAX_MATRICES);
+        let rows = table + TABLE_NAME_WIDTH;
+        let experts_end = blocks.last().map_or(experts + feed_forward_cells, |block| {
             block.column.saturating_add(block.cells)
         });
         Columns {
@@ -268,7 +284,7 @@ impl Columns {
             small,
             attention,
             attention_cells,
-            four,
+            only_qkvo,
             shared,
             experts,
             feed_forward_cells,
@@ -277,8 +293,8 @@ impl Columns {
             output,
             table,
             rows,
-            words: experts + feed_forward_cells.max(3) + 4,
-            end: behind_experts.max(rows + ROWS_MOST),
+            text: experts + feed_forward_cells.max(3) + 4,
+            end: experts_end.max(rows + MAX_ROW_CELLS),
         }
     }
 }
@@ -286,12 +302,12 @@ impl Columns {
 impl Columns {
     /// Returns the width of the text above and below the map. It's limited so that the text doesn't
     /// extend far beyond a small map in a wide window.
-    pub(crate) fn width_of_words(&self, window: u16) -> u16 {
+    pub(crate) fn text_width(&self, window: u16) -> u16 {
         self.end.saturating_add(1).max(80).min(window)
     }
 
     /// Returns a message if every cell stands for several experts.
-    pub(crate) fn several_in_a_cell(&self) -> Option<String> {
+    pub(crate) fn experts_per_cell_note(&self) -> Option<String> {
         (self.experts_per_cell > 1 && !self.blocks.is_empty())
             .then(|| format!("Each cell represents {} experts.", self.experts_per_cell))
     }
@@ -299,7 +315,7 @@ impl Columns {
 
 /// Returns the number of experts per cell, which is as small as the width allows, and the cells of
 /// each expert set. The sets are next to each other with a gap of one column.
-fn share_out(largest: &[u32], column: u16, width: u16) -> (u32, Vec<Block>) {
+fn distribute(largest: &[u32], column: u16, width: u16) -> (u32, Vec<Block>) {
     let room = u32::from(width.saturating_sub(column));
     let gaps = u32::try_from(largest.len())
         .unwrap_or(u32::MAX)
@@ -308,7 +324,7 @@ fn share_out(largest: &[u32], column: u16, width: u16) -> (u32, Vec<Block>) {
         let cells = largest.iter().map(|experts| experts.div_ceil(*per_cell));
         cells.sum::<u32>() + gaps <= room
     };
-    let per_cell = (1..EXPERTS_MOST).find(fits).unwrap_or(EXPERTS_MOST);
+    let per_cell = (1..MAX_EXPERTS).find(fits).unwrap_or(MAX_EXPERTS);
     let mut blocks = Vec::new();
     let mut column = column;
     for &experts in largest {
@@ -325,40 +341,43 @@ fn share_out(largest: &[u32], column: u16, width: u16) -> (u32, Vec<Block>) {
 }
 
 /// Returns the expert sets of a layer that have cells of their own.
-fn sets_of<'a>(
+fn shown_sets<'a>(
     model: &'a Model,
     layer: &'a Layer,
-) -> impl Iterator<Item = (SetNo, &'a ExpertSet)> + 'a {
+) -> impl Iterator<Item = (SetId, &'a ExpertSet)> + 'a {
     layer
         .expert_sets
         .iter()
-        .filter_map(|no| Some((*no, model.expert_set(*no)?)))
-        .filter(|(_, set)| set.experts <= EXPERTS_MOST)
-        .take(SETS_MOST)
+        .filter_map(|id| Some((*id, model.expert_set(*id)?)))
+        .filter(|(_, set)| set.experts <= MAX_EXPERTS)
+        .take(MAX_SETS)
 }
 
 /// Returns the tensors of a layer, each with the part of the line it belongs to.
-fn parts_of<'a>(model: &'a Model, layer: &'a Layer) -> impl Iterator<Item = (Part, TensorNo)> + 'a {
-    let sets: Vec<SetNo> = sets_of(model, layer).map(|(no, _)| no).collect();
-    layer.tensors.iter().filter_map(move |no| {
-        let tensor = model.tensor(*no)?;
+fn kinds_of<'a>(
+    model: &'a Model,
+    layer: &'a Layer,
+) -> impl Iterator<Item = (CellKind, TensorId)> + 'a {
+    let sets: Vec<SetId> = shown_sets(model, layer).map(|(id, _)| id).collect();
+    layer.tensors.iter().filter_map(move |id| {
+        let tensor = model.tensor(*id)?;
         let part = match tensor.kind {
-            _ if tensor.expert_set.is_some_and(|set| sets.contains(&set)) => Part::Experts,
-            Kind::Attention(_) => Part::Attention,
-            Kind::SharedExperts => Part::SharedExperts,
+            _ if tensor.expert_set.is_some_and(|set| sets.contains(&set)) => CellKind::Experts,
+            TensorKind::Attention(_) => CellKind::Attention,
+            TensorKind::SharedExperts => CellKind::SharedExperts,
             // Only without experts, because both use the same columns.
-            Kind::FeedForward if sets.is_empty() => Part::FeedForward,
-            _ => Part::Small,
+            TensorKind::FeedForward if sets.is_empty() => CellKind::FeedForward,
+            _ => CellKind::Small,
         };
-        Some((part, *no))
+        Some((part, *id))
     })
 }
 
 /// Returns the attention matrices of a layer in file order.
-fn attention_of(model: &Model, layer: &Layer) -> Vec<(AttentionPart, TensorNo)> {
-    let kind = |no: &TensorNo| model.tensor(*no).map(|tensor| tensor.kind);
-    let matrices = layer.tensors.iter().filter_map(|no| match kind(no)? {
-        Kind::Attention(part) => Some((part, *no)),
+fn attention_matrices(model: &Model, layer: &Layer) -> Vec<(AttentionPart, TensorId)> {
+    let kind = |id: &TensorId| model.tensor(*id).map(|tensor| tensor.kind);
+    let matrices = layer.tensors.iter().filter_map(|id| match kind(id)? {
+        TensorKind::Attention(part) => Some((part, *id)),
         _ => None,
     });
     matrices.collect()
@@ -366,24 +385,24 @@ fn attention_of(model: &Model, layer: &Layer) -> Vec<(AttentionPart, TensorNo)> 
 
 /// Returns the number of entries that can be selected on the map: one for each layer, and one for
 /// the tensors outside the layers if there are any.
-pub(crate) fn places(model: &Model) -> usize {
+pub(crate) fn line_count(model: &Model) -> usize {
     let layers = model.layers().len();
     layers + usize::from(!tensors_at(model, layers).is_empty())
 }
 
-pub(crate) fn tensors_at(model: &Model, place: usize) -> Vec<TensorNo> {
-    let outside = || model.tensors().filter(|(_, tensor)| tensor.layer.is_none());
-    match model.layers().get(place) {
+pub(crate) fn tensors_at(model: &Model, index: usize) -> Vec<TensorId> {
+    let non_layer_tensors = || model.tensors().filter(|(_, tensor)| tensor.layer.is_none());
+    match model.layers().get(index) {
         Some(layer) => layer.tensors.clone(),
-        None => outside().map(|(no, _)| no).collect(),
+        None => non_layer_tensors().map(|(id, _)| id).collect(),
     }
 }
 
-fn layer_line(model: &Model, columns: &Columns, layer: &Layer, place: usize) -> Line {
+fn layer_line(model: &Model, columns: &Columns, layer: &Layer, index: usize) -> Line {
     Line {
         row: 0,
-        about: About::Layer(layer.number),
-        place,
+        kind: LineKind::Layer(layer.number),
+        index,
         cells: layer_cells(model, columns, layer),
         table: None,
     }
@@ -391,29 +410,31 @@ fn layer_line(model: &Model, columns: &Columns, layer: &Layer, place: usize) -> 
 
 fn layer_cells(model: &Model, columns: &Columns, layer: &Layer) -> Vec<Cell> {
     let mut cells = Cells::default();
-    let mut feed_forward = 0..MATRICES_MOST;
-    for (part, no) in parts_of(model, layer) {
+    let mut feed_forward = 0..MAX_MATRICES;
+    for (part, id) in kinds_of(model, layer) {
         let column = match part {
-            Part::Small => columns.small,
-            Part::SharedExperts => columns.shared.unwrap_or(columns.small),
-            Part::FeedForward => columns.experts + feed_forward.next().unwrap_or(MATRICES_MOST - 1),
+            CellKind::Small => columns.small,
+            CellKind::SharedExperts => columns.shared.unwrap_or(columns.small),
+            CellKind::FeedForward => {
+                columns.experts + feed_forward.next().unwrap_or(MAX_MATRICES - 1)
+            }
             // Attention matrices and experts are added below.
             _ => continue,
         };
-        cells.add(part, column, Piece::Tensor(no));
+        cells.add(part, column, Piece::Tensor(id));
     }
-    for (place, (part, no)) in attention_of(model, layer).into_iter().enumerate() {
-        let named = FOUR.iter().position(|other| *other == part);
-        let place = in_window(named.filter(|_| columns.four).unwrap_or(place));
+    for (index, (part, id)) in attention_matrices(model, layer).into_iter().enumerate() {
+        let named = QKVO.iter().position(|other| *other == part);
+        let position = to_column(named.filter(|_| columns.only_qkvo).unwrap_or(index));
         let last = columns.attention_cells.saturating_sub(1);
-        let column = columns.attention + place.min(last);
-        cells.add(Part::Attention, column, Piece::Tensor(no));
+        let column = columns.attention + position.min(last);
+        cells.add(CellKind::Attention, column, Piece::Tensor(id));
     }
-    for ((set, about), block) in sets_of(model, layer).zip(&columns.blocks) {
-        for expert in 0..about.experts {
-            let place = u16::try_from(expert / columns.experts_per_cell).unwrap_or(u16::MAX);
-            let column = block.column.saturating_add(place);
-            cells.add(Part::Experts, column, Piece::Expert { set, expert });
+    for ((set, info), block) in shown_sets(model, layer).zip(&columns.blocks) {
+        for expert in 0..info.experts {
+            let offset = u16::try_from(expert / columns.experts_per_cell).unwrap_or(u16::MAX);
+            let column = block.column.saturating_add(offset);
+            cells.add(CellKind::Experts, column, Piece::Expert { set, expert });
         }
     }
     cells.0
@@ -421,35 +442,35 @@ fn layer_cells(model: &Model, columns: &Columns, layer: &Layer) -> Vec<Cell> {
 
 /// Returns the lines for the tensors outside the layers. Each embedding table after the first one
 /// has a line of its own, and everything else is in the first line.
-fn end_lines(model: &Model, columns: &Columns, width: u16) -> Vec<Line> {
-    let outside = || model.tensors().filter(|(_, tensor)| tensor.layer.is_none());
-    let mut tables: Vec<(TensorNo, u64, u64)> = outside()
-        .filter_map(|(no, tensor)| match tensor.reading {
-            Reading::ByRow { rows } | Reading::ByRowAndWhole { rows } => {
-                Some((no, rows, tensor.range.len_bytes()))
+fn non_layer_lines(model: &Model, columns: &Columns, width: u16) -> Vec<Line> {
+    let non_layer_tensors = || model.tensors().filter(|(_, tensor)| tensor.layer.is_none());
+    let mut tables: Vec<(TensorId, u64, u64)> = non_layer_tensors()
+        .filter_map(|(id, tensor)| match tensor.read_pattern {
+            ReadPattern::ByRow { rows } | ReadPattern::ByRowAndWhole { rows } => {
+                Some((id, rows, tensor.range.len_bytes()))
             }
-            Reading::Whole | Reading::ByExpert { .. } => None,
+            ReadPattern::Whole | ReadPattern::ByExpert { .. } => None,
         })
         .collect();
     let hundredth = model.size_bytes() / 100;
     let largest = tables.iter().map(|(_, _, bytes)| *bytes).max();
     tables.retain(|(_, _, bytes)| *bytes >= hundredth || Some(*bytes) == largest);
-    tables.truncate(TABLES_MOST);
+    tables.truncate(MAX_TABLES);
 
     let mut cells = Cells::default();
-    for (no, tensor) in outside() {
-        if tables.iter().any(|(table, _, _)| *table == no) {
+    for (id, tensor) in non_layer_tensors() {
+        if tables.iter().any(|(table, _, _)| *table == id) {
             continue;
         }
         match tensor.kind {
-            Kind::Output => cells.add(Part::Output, columns.output, Piece::Tensor(no)),
-            _ => cells.add(Part::Small, columns.small, Piece::Tensor(no)),
+            TensorKind::Output => cells.add(CellKind::Output, columns.output, Piece::Tensor(id)),
+            _ => cells.add(CellKind::Small, columns.small, Piece::Tensor(id)),
         }
     }
-    let line = |about, cells, table| Line {
+    let line = |kind, cells, table| Line {
         row: 0,
-        about,
-        place: model.layers().len(),
+        kind,
+        index: model.layers().len(),
         cells,
         table,
     };
@@ -460,26 +481,30 @@ fn end_lines(model: &Model, columns: &Columns, width: u16) -> Vec<Line> {
         cells.0.extend(row_cells(table, rows, columns, width));
     }
     if !cells.0.is_empty() {
-        lines.push(line(About::End, cells.0, first.map(|(table, _, _)| table)));
+        lines.push(line(
+            LineKind::NonLayer,
+            cells.0,
+            first.map(|(table, _, _)| table),
+        ));
     }
     lines.extend(tables.map(|(table, rows, _)| {
         let cells = row_cells(table, rows, columns, width);
-        line(About::Table, cells, Some(table))
+        line(LineKind::Table, cells, Some(table))
     }));
     lines
 }
 
 /// Returns the cells for the rows of an embedding table. The numbers of rows per cell differ by at
 /// most one.
-fn row_cells(tensor: TensorNo, rows: u64, columns: &Columns, width: u16) -> Vec<Cell> {
-    let room = width.saturating_sub(columns.rows).clamp(1, ROWS_MOST);
+fn row_cells(tensor: TensorId, rows: u64, columns: &Columns, width: u16) -> Vec<Cell> {
+    let room = width.saturating_sub(columns.rows).clamp(1, MAX_ROW_CELLS);
     let cells = rows.min(u64::from(room)).max(1);
-    let first = |cell: u64| border(rows, cells, cell);
+    let first = |cell: u64| split_point(rows, cells, cell);
     (0..cells)
         .zip(columns.rows..)
         .map(|(cell, column)| Cell {
             column,
-            part: Part::Rows,
+            kind: CellKind::Rows,
             pieces: vec![Piece::Rows {
                 tensor,
                 first: first(cell),
@@ -489,11 +514,11 @@ fn row_cells(tensor: TensorNo, rows: u64, columns: &Columns, width: u16) -> Vec<
         .collect()
 }
 
-/// Splits `whole` into `parts` parts whose sizes differ by at most one, and returns the start of
+/// Splits `total` into `parts` parts whose sizes differ by at most one, and returns the start of
 /// part number `part`. This is `whole * part / parts`, but it doesn't overflow if a malformed file
 /// contains a huge number.
-pub(crate) fn border(whole: u64, parts: u64, part: u64) -> u64 {
-    whole / parts * part + whole % parts * part / parts
+pub(crate) fn split_point(total: u64, parts: u64, part: u64) -> u64 {
+    total / parts * part + total % parts * part / parts
 }
 
 /// Collects the cells of a line, in the order of their first piece.
@@ -501,13 +526,13 @@ pub(crate) fn border(whole: u64, parts: u64, part: u64) -> u64 {
 struct Cells(Vec<Cell>);
 
 impl Cells {
-    fn add(&mut self, part: Part, column: u16, piece: Piece) {
+    fn add(&mut self, part: CellKind, column: u16, piece: Piece) {
         // Consecutive pieces usually belong to the same cell, so search from the end.
         match self.0.iter_mut().rev().find(|cell| cell.column == column) {
             Some(cell) => cell.pieces.push(piece),
             None => self.0.push(Cell {
                 column,
-                part,
+                kind: part,
                 pieces: vec![piece],
             }),
         }
@@ -518,7 +543,7 @@ impl Cells {
 mod tests {
     use std::collections::BTreeMap;
 
-    use tt_fixtures::{Made, MadeTensor, Place, Row};
+    use tt_fixtures::{GeneratedModel, GeneratedTensor, MapPosition, Row};
     use tt_model::ByteRange;
 
     use super::*;
@@ -532,37 +557,42 @@ mod tests {
     }
 
     /// Returns the tensors that contain the bytes of a cell, according to the generator.
-    fn owners<'a>(made: &'a Made, model: &Model, cell: &Cell) -> Vec<&'a MadeTensor> {
+    fn tensors_in<'a>(
+        generated: &'a GeneratedModel,
+        model: &Model,
+        cell: &Cell,
+    ) -> Vec<&'a GeneratedTensor> {
         let ranges = cell.pieces.iter().flat_map(|piece| model.ranges(*piece));
         let ranges = ranges.filter(|bytes| !bytes.is_empty());
         ranges
             .map(|bytes| {
-                let holds = |tensor: &&MadeTensor| {
+                let holds = |tensor: &&GeneratedTensor| {
                     tensor.file == bytes.file.0
                         && tensor.offset_bytes <= bytes.start
                         && bytes.end <= tensor.offset_bytes + tensor.size_bytes
                 };
-                let owner = made.tensors.iter().find(holds);
-                owner.unwrap_or_else(|| panic!("{}: no tensor contains {bytes:?}", made.label))
+                let expected = generated.tensors.iter().find(holds);
+                expected
+                    .unwrap_or_else(|| panic!("{}: no tensor contains {bytes:?}", generated.label))
             })
             .collect()
     }
 
-    fn expected_part(place: Place) -> Part {
-        match place {
-            Place::Small => Part::Small,
-            Place::Attention(_) => Part::Attention,
-            Place::Shared => Part::SharedExperts,
-            Place::FeedForward(_) => Part::FeedForward,
-            Place::Experts => Part::Experts,
-            Place::Table => Part::Rows,
-            Place::Output => Part::Output,
+    fn expected_kind(position: MapPosition) -> CellKind {
+        match position {
+            MapPosition::Small => CellKind::Small,
+            MapPosition::Attention(_) => CellKind::Attention,
+            MapPosition::Shared => CellKind::SharedExperts,
+            MapPosition::FeedForward(_) => CellKind::FeedForward,
+            MapPosition::Experts => CellKind::Experts,
+            MapPosition::Table => CellKind::Rows,
+            MapPosition::Output => CellKind::Output,
         }
     }
 
     #[test]
     fn every_byte_is_in_exactly_one_cell() {
-        for (made, model) in models() {
+        for (generated, model) in models() {
             for width in WIDTHS {
                 let mut covered: Vec<ByteRange> = Vec::new();
                 for line in &full_layout(model, width).lines {
@@ -572,29 +602,35 @@ mod tests {
                 covered.retain(|bytes| !bytes.is_empty());
                 covered.sort_by_key(|bytes| (bytes.file, bytes.start));
                 for two in covered.windows(2) {
-                    let apart = two[0].file != two[1].file || two[0].end <= two[1].start;
-                    assert!(apart, "{}: {two:?} at {width}", made.label);
+                    let are_disjoint = two[0].file != two[1].file || two[0].end <= two[1].start;
+                    assert!(are_disjoint, "{}: {two:?} at {width}", generated.label);
                 }
                 let covered: u64 = covered.iter().map(ByteRange::len_bytes).sum();
-                let written: u64 = made.tensors.iter().map(|tensor| tensor.size_bytes).sum();
-                assert_eq!(covered, written, "{} at {width}", made.label);
+                let written: u64 = generated
+                    .tensors
+                    .iter()
+                    .map(|tensor| tensor.size_bytes)
+                    .sum();
+                assert_eq!(covered, written, "{} at {width}", generated.label);
             }
         }
     }
 
     #[test]
     fn tensors_are_in_the_expected_line_and_part() {
-        for (made, model) in models() {
+        for (generated, model) in models() {
             for line in &full_layout(model, 80).lines {
                 for cell in &line.cells {
-                    for tensor in owners(made, model, cell) {
-                        let what = format!("{}: {}", made.label, tensor.name);
+                    for tensor in tensors_in(generated, model, cell) {
+                        let context = format!("{}: {}", generated.label, tensor.name);
                         let right_row = match tensor.row {
-                            Row::Layer(number) => line.about == About::Layer(number),
-                            Row::End => matches!(line.about, About::End | About::Table),
+                            Row::Layer(number) => line.kind == LineKind::Layer(number),
+                            Row::NonLayer => {
+                                matches!(line.kind, LineKind::NonLayer | LineKind::Table)
+                            }
                         };
-                        assert!(right_row, "{what} is in {:?}", line.about);
-                        assert_eq!(cell.part, expected_part(tensor.place), "{what}");
+                        assert!(right_row, "{context} is in {:?}", line.kind);
+                        assert_eq!(cell.kind, expected_kind(tensor.position), "{context}");
                     }
                 }
             }
@@ -603,15 +639,18 @@ mod tests {
 
     #[test]
     fn attention_and_feed_forward_matrices_are_in_the_expected_order() {
-        for (made, model) in models() {
+        for (generated, model) in models() {
             for line in &full_layout(model, 80).lines {
                 let mut cells: Vec<&Cell> = line.cells.iter().collect();
                 cells.sort_by_key(|cell| cell.column);
                 let (mut attention, mut feed_forward) = (Vec::new(), Vec::new());
-                for tensor in cells.iter().flat_map(|cell| owners(made, model, cell)) {
-                    match tensor.place {
-                        Place::Attention(number) => attention.push(number),
-                        Place::FeedForward(number) => feed_forward.push(number),
+                for tensor in cells
+                    .iter()
+                    .flat_map(|cell| tensors_in(generated, model, cell))
+                {
+                    match tensor.position {
+                        MapPosition::Attention(number) => attention.push(number),
+                        MapPosition::FeedForward(number) => feed_forward.push(number),
                         _ => {}
                     }
                 }
@@ -620,9 +659,9 @@ mod tests {
                         numbers
                             .iter()
                             .copied()
-                            .eq(0..in_window(numbers.len()).into()),
+                            .eq(0..to_column(numbers.len()).into()),
                         "{}: {numbers:?}",
-                        made.label
+                        generated.label
                     );
                 }
             }
@@ -633,12 +672,12 @@ mod tests {
     #[test]
     fn missing_attention_matrix_leaves_its_column_empty() {
         let layout = full_layout(model("two-expert-sets"), 80);
-        assert!(layout.columns.four);
+        assert!(layout.columns.only_qkvo);
         let columns = |line: &Line| -> Vec<u16> {
             let cells = line
                 .cells
                 .iter()
-                .filter(|cell| cell.part == Part::Attention);
+                .filter(|cell| cell.kind == CellKind::Attention);
             let mut columns: Vec<u16> = cells
                 .map(|cell| cell.column - layout.columns.attention)
                 .collect();
@@ -651,18 +690,23 @@ mod tests {
 
     #[test]
     fn cells_are_inside_the_window_and_do_not_overlap() {
-        for (made, model) in models() {
+        for (generated, model) in models() {
             for width in WIDTHS {
                 for line in &full_layout(model, width).lines {
                     let columns: Vec<u16> = line.cells.iter().map(|cell| cell.column).collect();
-                    let mut once = columns.clone();
-                    once.sort_unstable();
-                    once.dedup();
-                    assert_eq!(once.len(), columns.len(), "{} at {width}", made.label);
-                    assert!(
-                        once.iter().all(|column| *column < width),
+                    let mut unique = columns.clone();
+                    unique.sort_unstable();
+                    unique.dedup();
+                    assert_eq!(
+                        unique.len(),
+                        columns.len(),
                         "{} at {width}",
-                        made.label
+                        generated.label
+                    );
+                    assert!(
+                        unique.iter().all(|column| *column < width),
+                        "{} at {width}",
+                        generated.label
                     );
                 }
             }
@@ -689,7 +733,7 @@ mod tests {
             let experts: Vec<Vec<u32>> = line
                 .cells
                 .iter()
-                .filter(|cell| cell.part == Part::Experts)
+                .filter(|cell| cell.kind == CellKind::Experts)
                 .map(|cell| {
                     let number = |piece: &Piece| match piece {
                         Piece::Expert { expert, .. } => *expert,
@@ -708,13 +752,13 @@ mod tests {
     #[test]
     fn map_scrolls_if_not_all_layers_fit() {
         let high = model("many-layers");
-        let layers = |rows, top, halves| {
-            let layout = Layout::new(high, 80, rows, top, halves);
+        let layers = |rows, top, half_rows| {
+            let layout = Layout::new(high, 80, rows, top, half_rows);
             let rows_used = layout.lines.iter().map(|line| line.row).max().unwrap() + 1;
             assert!(rows_used <= rows, "{rows_used} rows of {rows}");
             // The tensors outside the layers are always visible.
-            assert_eq!(layout.lines.last().unwrap().about, About::End);
-            layout.seen
+            assert_eq!(layout.lines.last().unwrap().kind, LineKind::NonLayer);
+            layout.visible
         };
         assert_eq!(layers(21, 0, false), 0..20);
         assert_eq!(layers(21, 7, false), 7..27);
@@ -742,18 +786,22 @@ mod tests {
 
     #[test]
     fn each_layer_has_its_own_row() {
-        for (made, model) in models() {
+        for (generated, model) in models() {
             let layout = full_layout(model, 80);
             let mut rows: BTreeMap<u16, usize> = BTreeMap::new();
             for line in &layout.lines {
                 *rows.entry(line.row).or_default() += 1;
             }
-            assert!(rows.values().all(|lines| *lines == 1), "{}", made.label);
+            assert!(
+                rows.values().all(|lines| *lines == 1),
+                "{}",
+                generated.label
+            );
             let layers = layout
                 .lines
                 .iter()
-                .filter(|line| matches!(line.about, About::Layer(_)));
-            assert_eq!(layers.count(), model.layers().len(), "{}", made.label);
+                .filter(|line| matches!(line.kind, LineKind::Layer(_)));
+            assert_eq!(layers.count(), model.layers().len(), "{}", generated.label);
         }
     }
 }

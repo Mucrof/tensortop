@@ -5,48 +5,48 @@
 
 use std::io::{Read, Seek};
 
-use crate::error::shown;
+use crate::error::escape_name;
 use crate::input::Input;
-use crate::settings::{LEAST_SETTING_BYTES, LONGEST_NAME_BYTES, Settings};
+use crate::metadata::{MAX_STRING_BYTES, MIN_ENTRY_BYTES, Metadata};
 use crate::tensor_type::rows;
-use crate::{Error, FileNo, TableEntry, TensorType};
+use crate::{Error, FileIndex, TableEntry, TensorType};
 
 pub(crate) struct Header {
-    pub settings: Settings,
+    pub metadata: Metadata,
     /// Sorted by offset. The file number is always 0, and `read::join` replaces it.
     pub tensors: Vec<TableEntry>,
 }
 
 /// Minimum size of a tensor info: name length, number of dimensions, type and offset.
-const LEAST_TENSOR_BYTES: u64 = 8 + 4 + 4 + 8;
+const MIN_TENSOR_INFO_BYTES: u64 = 8 + 4 + 4 + 8;
 
 /// Number of tensor infos and metadata entries in a file.
 pub(crate) struct Counts {
     pub tensors: u64,
-    pub settings: u64,
+    pub metadata: u64,
 }
 
 /// Reads the fixed part of the header: magic, version and counts. The metadata follows it.
 pub(crate) fn begin<R: Read + Seek>(input: &mut Input<R>) -> Result<Counts, Error> {
     check_version(input)?;
-    let tensors = input.count("tensors", LEAST_TENSOR_BYTES)?;
+    let tensors = input.count("tensors", MIN_TENSOR_INFO_BYTES)?;
     check_count(tensors)?;
-    let settings = input.count("settings", LEAST_SETTING_BYTES)?;
-    Ok(Counts { tensors, settings })
+    let metadata = input.count("metadata keys", MIN_ENTRY_BYTES)?;
+    Ok(Counts { tensors, metadata })
 }
 
 /// Reads the complete header. `size_bytes` is the size of the file.
 // ENGINE(llama.cpp b13710): ggml/src/gguf.cpp gguf_init_from_reader
 pub(crate) fn read<R: Read + Seek>(from: R, size_bytes: u64) -> Result<Header, Error> {
     let mut input = Input::new(from, size_bytes);
-    let Counts { tensors, settings } = begin(&mut input)?;
-    let settings = Settings::read(&mut input, settings)?;
-    let mut listed = Vec::new();
+    let Counts { tensors, metadata } = begin(&mut input)?;
+    let metadata = Metadata::read(&mut input, metadata)?;
+    let mut infos = Vec::new();
     for _ in 0..tensors {
-        listed.push(Listed::read(&mut input)?);
+        infos.push(TensorInfo::read(&mut input)?);
     }
-    let tensors = place(listed, data_start(&settings, input.position())?, size_bytes)?;
-    Ok(Header { settings, tensors })
+    let tensors = locate_tensors(infos, data_start(&metadata, input.position())?, size_bytes)?;
+    Ok(Header { metadata, tensors })
 }
 
 /// Limits the number of tensors, so that a malicious file can't make us allocate huge amounts of
@@ -77,8 +77,8 @@ fn check_version<R: Read + Seek>(input: &mut Input<R>) -> Result<(), Error> {
 }
 
 /// Returns the start of the tensor data. The offsets in the tensor infos are relative to it.
-fn data_start(settings: &Settings, header_end: u64) -> Result<u64, Error> {
-    let alignment = settings.number("general.alignment")?.unwrap_or(32);
+fn data_start(metadata: &Metadata, header_end: u64) -> Result<u64, Error> {
+    let alignment = metadata.number("general.alignment")?.unwrap_or(32);
     Some(alignment)
         .filter(|alignment| alignment.is_power_of_two())
         .and_then(|alignment| header_end.checked_next_multiple_of(alignment))
@@ -90,7 +90,7 @@ fn data_start(settings: &Settings, header_end: u64) -> Result<u64, Error> {
 }
 
 /// A tensor info as stored in the file.
-struct Listed {
+struct TensorInfo {
     name: String,
     ty: TensorType,
     shape: Vec<u64>,
@@ -100,12 +100,12 @@ struct Listed {
     size_bytes: Option<u64>,
 }
 
-impl Listed {
-    fn read<R: Read + Seek>(input: &mut Input<R>) -> Result<Listed, Error> {
+impl TensorInfo {
+    fn read<R: Read + Seek>(input: &mut Input<R>) -> Result<TensorInfo, Error> {
         let name = input
-            .text(LONGEST_NAME_BYTES)?
+            .string(MAX_STRING_BYTES)?
             .ok_or_else(|| Error::new("a tensor name is too long"))?;
-        let wrong = |what: String| Error::new(format!("tensor {} {what}", shown(&name)));
+        let wrong = |what: String| Error::new(format!("tensor {} {what}", escape_name(&name)));
         let dimensions = input.u32()?;
         if dimensions > 4 {
             return Err(wrong(format!(
@@ -126,10 +126,10 @@ impl Listed {
         let size_bytes = match ty.block() {
             _ if shape.contains(&0) => Some(0),
             None => None,
-            Some(block) if !row.is_multiple_of(block.numbers) => {
+            Some(block) if !row.is_multiple_of(block.elements) => {
                 return Err(wrong(format!(
                     "has rows of {row} values, but {ty} uses blocks of {}",
-                    block.numbers
+                    block.elements
                 )));
             }
             Some(_) => Some(
@@ -137,7 +137,7 @@ impl Listed {
                     .ok_or_else(|| wrong("is too large".to_owned()))?,
             ),
         };
-        Ok(Listed {
+        Ok(TensorInfo {
             name,
             ty,
             shape,
@@ -148,26 +148,30 @@ impl Listed {
 }
 
 /// Computes the file offset of every tensor, and sorts the tensors by it.
-fn place(listed: Vec<Listed>, data_start: u64, file_bytes: u64) -> Result<Vec<TableEntry>, Error> {
+fn locate_tensors(
+    infos: Vec<TensorInfo>,
+    data_start: u64,
+    file_bytes: u64,
+) -> Result<Vec<TableEntry>, Error> {
     let mut starts = Vec::new();
-    for tensor in &listed {
+    for tensor in &infos {
         let start = data_start.checked_add(tensor.offset_bytes);
         starts.push(start.ok_or_else(|| {
-            let name = shown(&tensor.name);
+            let name = escape_name(&tensor.name);
             Error::new(format!("tensor {name} has an invalid offset"))
         })?);
     }
     let mut sorted = starts.clone();
     sorted.sort_unstable();
     let mut tensors = Vec::new();
-    for (tensor, start) in listed.into_iter().zip(starts) {
+    for (tensor, start) in infos.into_iter().zip(starts) {
         let size_bytes = match tensor.size_bytes {
             Some(size_bytes) => size_bytes,
             None => {
                 let next = sorted.partition_point(|other| *other <= start);
                 let end = sorted.get(next).copied().unwrap_or(file_bytes);
-                size_in(end.saturating_sub(start), &tensor.shape).ok_or_else(|| {
-                    let name = shown(&tensor.name);
+                estimate_size(end.saturating_sub(start), &tensor.shape).ok_or_else(|| {
+                    let name = escape_name(&tensor.name);
                     Error::new(format!("tensor {name} extends past the end of the file"))
                 })?
             }
@@ -176,7 +180,7 @@ fn place(listed: Vec<Listed>, data_start: u64, file_bytes: u64) -> Result<Vec<Ta
             name: tensor.name,
             ty: tensor.ty,
             shape: tensor.shape,
-            file: FileNo(0),
+            file: FileIndex(0),
             offset_bytes: start,
             size_bytes,
         });
@@ -191,7 +195,7 @@ fn place(listed: Vec<Listed>, data_start: u64, file_bytes: u64) -> Result<Vec<Ta
 /// That space can end with alignment padding. All rows have the same size, so whatever doesn't
 /// divide evenly among them must be padding. The result is exact if the tensor has more rows than
 /// there are padding bytes. `None` if there is less than one byte per row.
-fn size_in(room_bytes: u64, shape: &[u64]) -> Option<u64> {
+fn estimate_size(room_bytes: u64, shape: &[u64]) -> Option<u64> {
     let left_over = room_bytes.checked_rem(rows(shape)?)?;
     Some(room_bytes - left_over).filter(|size_bytes| *size_bytes > 0)
 }

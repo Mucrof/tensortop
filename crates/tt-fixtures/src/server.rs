@@ -78,11 +78,11 @@ impl Server {
     }
 
     fn is_ready(&self) -> bool {
-        self.ask("GET /health", "")
+        self.request("GET /health", "")
             .is_ok_and(|answer| answer.contains(" 200 "))
     }
 
-    fn ask(&self, what: &str, body: &str) -> Result<String> {
+    fn request(&self, what: &str, body: &str) -> Result<String> {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port))?;
         let length = body.len();
         write!(
@@ -106,7 +106,7 @@ impl Server {
         let body = format!(
             r#"{{"model":"{model}","prompt":{prompt:?},"n_predict":{tokens},"temperature":0,"cache_prompt":false,"ignore_eos":true}}"#
         );
-        let answer = self.ask("POST /completion", &body)?;
+        let answer = self.request("POST /completion", &body)?;
         Ok(answer.starts_with("HTTP/1.1 200 "))
     }
 
@@ -114,17 +114,17 @@ impl Server {
     /// Returns false if it isn't running.
     pub fn unload(&self, model: &str) -> Result<bool> {
         let body = format!(r#"{{"model":"{model}"}}"#);
-        let answer = self.ask("POST /models/unload", &body)?;
+        let answer = self.request("POST /models/unload", &body)?;
         Ok(answer.starts_with("HTTP/1.1 200 "))
     }
 
     /// Waits until the server has unloaded its idle model. It only does that if it was started with
     /// `--sleep-idle-seconds`. The next completion request loads the model again, but polling
     /// `/props` as done here doesn't.
-    pub fn falls_asleep(&self) -> Result<()> {
+    pub fn wait_until_asleep(&self) -> Result<()> {
         let started = Instant::now();
         while !self
-            .ask("GET /props", "")?
+            .request("GET /props", "")?
             .contains(r#""is_sleeping":true"#)
         {
             if started.elapsed() > Duration::from_secs(20) {
@@ -137,23 +137,27 @@ impl Server {
         Ok(())
     }
 
-    /// Keeps the server generating while `work` runs, and stops when `work` returns or panics.
-    pub fn busy_during<T>(&self, work: impl FnOnce() -> T) -> T {
+    /// Keeps the server generating while `callback` runs, and stops when `callback` returns or
+    /// panics.
+    pub fn busy_during<T>(&self, callback: impl FnOnce() -> T) -> T {
         let over = AtomicBool::new(false);
         thread::scope(|scope| {
             scope.spawn(|| {
                 while !over.load(Ordering::Relaxed) {
-                    assert!(self.complete(&[1, 2, 3], 100).is_ok_and(|did| did));
+                    assert!(
+                        self.complete(&[1, 2, 3], 100)
+                            .is_ok_and(|has_dropped| has_dropped)
+                    );
                 }
             });
-            let _over = SetAtEnd(&over);
-            work()
+            let _stop_on_drop = SetOnDrop(&over);
+            callback()
         })
     }
 
     /// Returns the bytes of the engine's code that differ between memory and file, for example the
     /// breakpoint of a uprobe. Needs root, because it reads `/proc/PID/mem`.
-    pub fn changed_code(&self) -> Result<Vec<String>> {
+    pub fn modified_code(&self) -> Result<Vec<String>> {
         let own = |name: &str| format!("/proc/{}/{name}", self.pid());
         let program = fs::read_link(own("exe"))?;
         let memory = File::open(own("mem"))?;
@@ -161,24 +165,24 @@ impl Server {
         let (mut changed, mut compared) = (Vec::new(), 0);
         for line in fs::read_to_string(own("maps"))?.lines() {
             let parts: Vec<&str> = line.split_whitespace().collect();
-            let [place, rights, offset, _, _, path] = parts[..] else {
+            let [range, mode, offset, _, _, path] = parts[..] else {
                 continue;
             };
             // llama.cpp's shared libraries are in the same directory as the program. A static build
             // has none.
-            if !rights.contains('x') || Path::new(path).parent() != program.parent() {
+            if !mode.contains('x') || Path::new(path).parent() != program.parent() {
                 continue;
             }
-            let (start, end) = place.split_once('-').unwrap_or_default();
+            let (start, end) = range.split_once('-').unwrap_or_default();
             let (start, end) = (number(start)?, number(end)?);
-            let mut there = vec![0; usize::try_from(end - start).unwrap_or(0)];
-            memory.read_exact_at(&mut there, start)?;
+            let mut in_memory = vec![0; usize::try_from(end - start).unwrap_or(0)];
+            memory.read_exact_at(&mut in_memory, start)?;
             // The last page of a mapping can extend past the end of the file.
-            let mut here = vec![0; there.len()];
-            let bytes = File::open(path)?.read_at(&mut here, number(offset)?)?;
-            let differs = |at: &usize| there[*at] != here[*at];
-            let told = |at| format!("{path} at {at:#x}: {:#x}", there[at]);
-            changed.extend((0..bytes).filter(differs).map(told));
+            let mut in_file = vec![0; in_memory.len()];
+            let bytes = File::open(path)?.read_at(&mut in_file, number(offset)?)?;
+            let differs = |at: &usize| in_memory[*at] != in_file[*at];
+            let describe = |at| format!("{path} at {at:#x}: {:#x}", in_memory[at]);
+            changed.extend((0..bytes).filter(differs).map(describe));
             compared += 1;
         }
         if compared == 0 {
@@ -190,9 +194,9 @@ impl Server {
     }
 }
 
-struct SetAtEnd<'a>(&'a AtomicBool);
+struct SetOnDrop<'a>(&'a AtomicBool);
 
-impl Drop for SetAtEnd<'_> {
+impl Drop for SetOnDrop<'_> {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
     }

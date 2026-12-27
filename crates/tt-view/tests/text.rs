@@ -7,16 +7,22 @@
 
 // Each test binary only uses part of this module.
 #[allow(dead_code)]
-mod made_up;
+mod synthetic;
 
-use made_up::{Like, ONE_TOKEN, Scene, scenes};
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::style::Modifier;
+use synthetic::{ONE_TOKEN, PassParams, Scene, scenes};
 use tt_session::{PassKind, Reason, Source, SourceState};
-use tt_view::{Colours, Look, Origin, Page, picture};
+use tt_view::{ColorSupport, Origin, Page, ViewSettings, draw};
 
-fn drawn(scene: &Scene, look: &mut Look, width: u16, height: u16) -> Buffer {
-    picture(&scene.moment(), look, Colours::Of16, width, height)
+fn drawn(scene: &Scene, settings: &mut ViewSettings, width: u16, height: u16) -> Buffer {
+    draw(
+        &scene.frame_data(),
+        settings,
+        ColorSupport::Ansi16,
+        width,
+        height,
+    )
 }
 
 fn rows(buffer: &Buffer) -> Vec<String> {
@@ -28,7 +34,7 @@ fn rows(buffer: &Buffer) -> Vec<String> {
 /// Returns the row where the text begins, and its lines without the label.
 fn text(rows: &[String]) -> Option<(usize, Vec<String>)> {
     let first = rows.iter().position(|row| row.starts_with(" text  "))?;
-    let is_text = |(no, row): &(usize, &String)| *no == 0 || row.starts_with("       ");
+    let is_text = |(index, row): &(usize, &String)| *index == 0 || row.starts_with("       ");
     let text = rows[first..].iter().enumerate().take_while(is_text);
     let text = text.map(|(_, row)| row.chars().skip(7).collect());
     Some((first, text.collect()))
@@ -46,24 +52,32 @@ fn highlighted(buffer: &Buffer) -> String {
 
 #[test]
 fn text_is_shown_if_available_and_can_be_hidden() {
-    let without = rows(&drawn(&scenes::low_memory(), &mut Look::default(), 80, 24));
+    let without = rows(&drawn(
+        &scenes::low_memory(),
+        &mut ViewSettings::default(),
+        80,
+        24,
+    ));
     assert_eq!(text(&without), None);
-    let mut look = Look::default();
-    let with = rows(&drawn(&scenes::text(), &mut look, 80, 24));
+    let mut settings = ViewSettings::default();
+    let with = rows(&drawn(&scenes::text(), &mut settings, 80, 24));
     // There is only room for one row, which also shows the text of earlier passes.
     let line = " text  …nd in the morning the river stood at the willow. The boat felt its rope";
     assert_eq!(with[22], line);
     assert_eq!(with[..22], without[..22]);
-    look.text = Some(false);
-    assert_eq!(rows(&drawn(&scenes::text(), &mut look, 80, 24)), without);
+    settings.show_text = Some(false);
+    assert_eq!(
+        rows(&drawn(&scenes::text(), &mut settings, 80, 24)),
+        without
+    );
 }
 
 /// If the text is enabled with the key but unavailable, its row says how to get it.
 #[test]
 fn reason_for_missing_text_is_shown() {
-    let mut look = Look::default();
-    look.text = Some(true);
-    let mut line = |scene: &Scene| rows(&drawn(scene, &mut look, 80, 24))[22].clone();
+    let mut settings = ViewSettings::default();
+    settings.show_text = Some(true);
+    let mut line = |scene: &Scene| rows(&drawn(scene, &mut settings, 80, 24))[22].clone();
     let mut scene = scenes::low_memory();
     let not_asked = " text  disabled. Start tensortop with --text to see it.";
     assert_eq!(line(&scene), not_asked);
@@ -72,7 +86,7 @@ fn reason_for_missing_text_is_shown() {
     scene.origin = Origin::Recording;
     let not_there = " text  not in this recording. Record with --text to include it.";
     assert_eq!(line(&scene), not_there);
-    let lost = SourceState::Missing(Reason::NeedsRoot);
+    let lost = SourceState::Unavailable(Reason::NeedsRoot);
     scene.sources.insert(Source::Text, lost);
     assert_eq!(line(&scene), " text  unavailable: root is required");
 }
@@ -82,12 +96,12 @@ fn reason_for_missing_text_is_shown() {
 #[test]
 fn lines_do_not_jump_while_the_text_grows() {
     let mut scene = scenes::prompt().with_text();
-    let mut look = Look::default();
+    let mut settings = ViewSettings::default();
     let mut before: Option<(Vec<String>, Vec<String>)> = None;
     let (mut same, mut moved) = (0, 0);
     for _ in 0..150 {
         scene = scene.run(1, ONE_TOKEN);
-        let buffer = drawn(&scene, &mut look, 80, 40);
+        let buffer = drawn(&scene, &mut settings, 80, 40);
         let mut rows = rows(&buffer);
         let (first, lines) = text(&rows).unwrap();
         assert_eq!((first, lines.len()), (23, 6), "{rows:#?}");
@@ -118,28 +132,28 @@ fn text_of_the_shown_pass_is_highlighted() {
     let mut scene = scenes::text();
     for width in [80, 200] {
         for height in [24, 40] {
-            let buffer = drawn(&scene, &mut Look::default(), width, height);
+            let buffer = drawn(&scene, &mut ViewSettings::default(), width, height);
             assert_eq!(highlighted(&buffer), " rope", "{width} {height}");
         }
     }
     // The story ends with two line breaks, and the second one is an empty line.
     let to_the_end = " grow tight. It had waited so long for this that it forgot to be afraid.";
-    for (words, expected) in [(17, to_the_end), (1, "¶¶"), (1, "Tell")] {
+    for (tokens, expected) in [(17, to_the_end), (1, "¶¶"), (1, "Tell")] {
         scene = scene.run(
             1,
-            Like {
-                tokens: words,
+            PassParams {
+                tokens,
                 ..ONE_TOKEN
             },
         );
         for height in [24, 40] {
-            let buffer = drawn(&scene, &mut Look::default(), 80, height);
+            let buffer = drawn(&scene, &mut ViewSettings::default(), 80, height);
             // Spaces at the end of a line aren't drawn.
             let shown = highlighted(&buffer).replace(' ', "");
             assert_eq!(shown, expected.replace(' ', ""), "{height}");
         }
     }
-    let lines = text(&rows(&drawn(&scene, &mut Look::default(), 80, 40)));
+    let lines = text(&rows(&drawn(&scene, &mut ViewSettings::default(), 80, 40)));
     let (_, lines) = lines.unwrap();
     assert_eq!(lines[4..], ["this that it forgot to be afraid.¶¶", "Tell"]);
 }
@@ -147,13 +161,13 @@ fn text_of_the_shown_pass_is_highlighted() {
 /// The answer continues the end of the prompt, so that's the part to show.
 #[test]
 fn end_of_a_long_prompt_is_shown() {
-    let of_a_prompt = Like {
+    let of_a_prompt = PassParams {
         tokens: 512,
         kind: PassKind::Prompt,
         ..ONE_TOKEN
     };
     let scene = scenes::text().run(1, of_a_prompt);
-    let buffer = drawn(&scene, &mut Look::default(), 80, 40);
+    let buffer = drawn(&scene, &mut ViewSettings::default(), 80, 40);
     let (_, lines) = text(&rows(&buffer)).unwrap();
     assert_eq!(lines.len(), 6);
     let all = lines.join("");
@@ -162,12 +176,12 @@ fn end_of_a_long_prompt_is_shown() {
     // A new prompt starts on its own line, even if the previous answer ended in the middle of one.
     let scene = scenes::text().run(
         1,
-        Like {
+        PassParams {
             tokens: 5,
             ..of_a_prompt
         },
     );
-    let (_, lines) = text(&rows(&drawn(&scene, &mut Look::default(), 80, 40))).unwrap();
+    let (_, lines) = text(&rows(&drawn(&scene, &mut ViewSettings::default(), 80, 40))).unwrap();
     assert_eq!(lines[5], " grow tight. It had");
     assert!(lines[4].ends_with(" boat felt its rope"), "{lines:#?}");
 }
@@ -175,45 +189,48 @@ fn end_of_a_long_prompt_is_shown() {
 /// The list shows the text of each pass, next to its time and disk reads.
 #[test]
 fn list_of_passes_shows_their_text() {
-    let of_a_prompt = Like {
+    let of_a_prompt = PassParams {
         tokens: 40,
         kind: PassKind::Prompt,
         ..ONE_TOKEN
     };
     let scene = scenes::text().run(1, of_a_prompt).run(2, ONE_TOKEN);
-    let mut look = Look::default();
-    look.page = Page::Passes;
-    let work = |scene: &Scene, look: &mut Look| -> Vec<String> {
-        let rows = rows(&drawn(scene, look, 80, 24));
+    let mut settings = ViewSettings::default();
+    settings.page = Page::Passes;
+    let work = |scene: &Scene, settings: &mut ViewSettings| -> Vec<String> {
+        let rows = rows(&drawn(scene, settings, 80, 24));
         let of_row = |row: &String| row.chars().skip(20).take(20).collect::<String>();
         let rows = rows[2..7].iter().map(of_row);
         rows.map(|row| row.trim_end().to_owned()).collect()
     };
     let listed = ["tokens", "1   lay", "1   It", "40 (prompt)", "1   rope"];
-    assert_eq!(work(&scene, &mut look), listed);
+    assert_eq!(work(&scene, &mut settings), listed);
     let mut lost = scene;
     lost.lose_text(2);
     let listed = ["tokens", "1  [?]", "1  [?]", "40 (prompt)", "1   rope"];
-    assert_eq!(work(&lost, &mut look), listed);
+    assert_eq!(work(&lost, &mut settings), listed);
     let without = ["tokens", "1", "1", "40 (prompt)", "1"];
     let scene = scenes::low_memory().run(1, of_a_prompt).run(2, ONE_TOKEN);
-    assert_eq!(work(&scene, &mut look), without);
+    assert_eq!(work(&scene, &mut settings), without);
     // Without --text nothing was recorded, so the list doesn't show the text as lost. The key can't
     // change that.
-    look.text = Some(true);
-    assert_eq!(work(&scene, &mut look), without);
+    settings.show_text = Some(true);
+    assert_eq!(work(&scene, &mut settings), without);
 }
 
 /// A pass that processes two tokens may belong to two requests, unless one of the tokens was
 /// proposed by a draft model.
 #[test]
 fn note_about_mixed_text_is_shown_for_parallel_requests() {
-    let two = Like {
+    let two = PassParams {
         tokens: 2,
         ..ONE_TOKEN
     };
-    let helped = Like { helpers: 3, ..two };
-    let of_a_prompt = Like {
+    let helped = PassParams {
+        draft_passes: 3,
+        ..two
+    };
+    let of_a_prompt = PassParams {
         kind: PassKind::Prompt,
         ..two
     };
@@ -225,19 +242,19 @@ fn note_about_mixed_text_is_shown_for_parallel_requests() {
     ] {
         let scene = scenes::text().run(3, like).run(2, ONE_TOKEN);
         for page in [Page::Map, Page::Passes] {
-            let mut look = Look::default();
-            look.page = page;
+            let mut settings = ViewSettings::default();
+            settings.page = page;
             let mut says_it = || {
-                let rows = rows(&drawn(&scene, &mut look, 80, 40));
-                let sentence =
+                let rows = rows(&drawn(&scene, &mut settings, 80, 40));
+                let message =
                     " If the engine processes several requests at once, their text is mixed.";
-                rows.iter().any(|row| row == sentence)
+                rows.iter().any(|row| row == message)
             };
             assert_eq!(says_it(), expected, "{page:?} {like:?}");
         }
-        let mut look = Look::default();
-        look.text = Some(false);
-        let rows = rows(&drawn(&scene, &mut look, 80, 40));
+        let mut settings = ViewSettings::default();
+        settings.show_text = Some(false);
+        let rows = rows(&drawn(&scene, &mut settings, 80, 40));
         assert!(!rows.iter().any(|row| row.ends_with("mixed.")), "{like:?}");
     }
 }
@@ -245,16 +262,16 @@ fn note_about_mixed_text_is_shown_for_parallel_requests() {
 /// The events of some passes were lost, so there is a gap in the text.
 #[test]
 fn lost_text_is_shown_as_a_single_gap() {
-    let mut scene = scenes::words_lost();
+    let mut scene = scenes::lost_text();
     let end = |scene: &Scene| {
-        let buffer = drawn(scene, &mut Look::default(), 80, 24);
+        let buffer = drawn(scene, &mut ViewSettings::default(), 80, 24);
         let rows = rows(&buffer);
-        let words: Vec<&str> = rows[22].rsplitn(3, ' ').collect();
-        (words[0].to_owned(), highlighted(&buffer))
+        let tokens: Vec<&str> = rows[22].rsplitn(3, ' ').collect();
+        (tokens[0].to_owned(), highlighted(&buffer))
     };
     assert_eq!(end(&scene), ("boat[?][?]".to_owned(), "[?]".to_owned()));
     scene = scene.run(1, ONE_TOKEN);
     assert_eq!(end(&scene), ("grow".to_owned(), " grow".to_owned()));
-    let rows = rows(&drawn(&scene, &mut Look::default(), 80, 24));
+    let rows = rows(&drawn(&scene, &mut ViewSettings::default(), 80, 24));
     assert!(rows[22].ends_with(" The boat[?] grow"), "{}", rows[22]);
 }

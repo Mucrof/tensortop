@@ -33,7 +33,7 @@ impl PageSize {
     }
 
     /// Returns the pages that contain at least one of these bytes.
-    pub fn touched(self, bytes: &ByteRange) -> PageRange {
+    pub fn overlapping(self, bytes: &ByteRange) -> PageRange {
         if bytes.is_empty() {
             let page = bytes.start / self.0;
             return PageRange {
@@ -48,7 +48,7 @@ impl PageSize {
     }
 
     /// Returns the pages that contain only these bytes.
-    pub fn filled(self, bytes: &ByteRange) -> PageRange {
+    pub fn contained(self, bytes: &ByteRange) -> PageRange {
         let start = bytes.start.div_ceil(self.0);
         PageRange {
             start,
@@ -67,10 +67,10 @@ impl PageSize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::FileNo;
+    use crate::FileIndex;
 
     fn bytes(start: u64, end: u64) -> ByteRange {
-        let file = FileNo(0);
+        let file = FileIndex(0);
         ByteRange { file, start, end }
     }
 
@@ -85,9 +85,9 @@ mod tests {
     }
 
     #[test]
-    fn touched_rounds_outward_and_filled_rounds_inward() {
+    fn overlapping_rounds_outward_and_contained_rounds_inward() {
         let size = PageSize::new(4096).unwrap();
-        // Byte range, touched pages, filled pages (`None` if there are none).
+        // Byte range, overlapping pages, contained pages (`None` if there are none).
         let table = [
             ((0, 4096), (0, 1), Some((0, 1))),
             ((0, 1), (0, 1), None),
@@ -97,23 +97,23 @@ mod tests {
             ((4096, 12287), (1, 3), Some((1, 2))),
             ((4096, 12289), (1, 4), Some((1, 3))),
         ];
-        for ((start, end), touched, filled) in table {
+        for ((start, end), overlapping, contained) in table {
             let bytes = bytes(start, end);
-            let pages = size.touched(&bytes);
-            assert_eq!((pages.start, pages.end), touched, "{bytes:?}");
-            let pages = size.filled(&bytes);
+            let pages = size.overlapping(&bytes);
+            assert_eq!((pages.start, pages.end), overlapping, "{bytes:?}");
+            let pages = size.contained(&bytes);
             let pages = (!pages.is_empty()).then_some((pages.start, pages.end));
-            assert_eq!(pages, filled, "{bytes:?}");
+            assert_eq!(pages, contained, "{bytes:?}");
         }
     }
 
     #[test]
     fn empty_range_covers_no_pages() {
         let size = PageSize::new(4096).unwrap();
-        for place in [0, 1, 4096, 5000, u64::MAX] {
-            let nothing = bytes(place, place);
-            assert!(size.touched(&nothing).is_empty(), "{place}");
-            assert!(size.filled(&nothing).is_empty(), "{place}");
+        for offset in [0, 1, 4096, 5000, u64::MAX] {
+            let nothing = bytes(offset, offset);
+            assert!(size.overlapping(&nothing).is_empty(), "{offset}");
+            assert!(size.contained(&nothing).is_empty(), "{offset}");
         }
     }
 
