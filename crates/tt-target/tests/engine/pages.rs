@@ -182,10 +182,12 @@ fn root_what_a_pass_reads_from_the_disk_is_known() {
     let file = [File::open(&made.file).unwrap()];
     // The engine leaves all tensors in the file.
     let server = Server::start(&made.file, &["--no-repack"], &[]).unwrap();
+    let before = read_bytes(server.pid());
     let mut read = 0;
     let mut seen = follow(&server, vec![engine(&server)], || {
         read = read_for_an_answer(&server, &file, &[TOKEN], 1);
     });
+    let beside = read_bytes(server.pid()) - before - read;
     let seen = seen.remove(0);
     let lost = seen
         .all
@@ -193,7 +195,11 @@ fn root_what_a_pass_reads_from_the_disk_is_known() {
         .find(|o| matches!(o, Observation::Lost { source, .. } if *source == Source::Disk));
     assert_eq!(lost, None);
     assert!(read > 0);
-    assert_eq!((told_as_read(&seen), told_beside(&seen)), (read, (0, 0)));
+    let (again, elsewhere) = told_beside(&seen);
+    assert_eq!((told_as_read(&seen), again), (read, 0));
+    // The engine can need a part of its own code for the first time at any moment, and some kernels
+    // count that. Most often it is nothing.
+    assert!(elsewhere <= beside, "{elsewhere} of {beside}");
 
     let session = session(&seen);
     assert_same_as_kernel(&session, &file);
@@ -230,6 +236,7 @@ fn root_what_the_engine_reads_elsewhere_is_told_apart() {
     let path = made.file.with_file_name("another-file");
     let file = File::create(&path).unwrap();
     let server = start_with(&made, ("READ_FILE", path.to_str().unwrap()));
+    let start = read_bytes(server.pid());
     let mut read = 0;
     let seen = follow(&server, vec![engine(&server)], || {
         // It was empty for the passes before the work.
@@ -241,13 +248,15 @@ fn root_what_the_engine_reads_elsewhere_is_told_apart() {
         assert!(server.complete(&[4, 5, 6], 10).unwrap());
         read = read_bytes(server.pid()) - before;
     });
+    let all = read_bytes(server.pid()) - start;
     let passes = seen[0].passes().len() as u64;
     assert!(passes >= 10);
-    assert_eq!(read, passes * BYTES);
-    assert_eq!(
-        (told_as_read(&seen[0]), told_beside(&seen[0])),
-        (0, (0, read))
-    );
+    // What else it reads is a part of its own code that it needs for the first time. That can also
+    // happen while nobody asks it anything.
+    assert!((passes * BYTES..(passes + 1) * BYTES).contains(&read));
+    let (again, elsewhere) = told_beside(&seen[0]);
+    assert_eq!((told_as_read(&seen[0]), again), (0, 0));
+    assert!((read..=all).contains(&elsewhere), "{elsewhere} of {all}");
 }
 
 /// The engine has made its own copy of most tensors, and the pages of the file are not needed any
