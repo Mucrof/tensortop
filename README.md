@@ -4,8 +4,9 @@ Watch a language model work. tensortop shows which parts of the model file
 llama.cpp uses for every piece of text it writes, live, and whether those parts
 are in memory or have to come from the disk.
 
-**Status: planned.** There is nothing to run yet. This page says what the tool
-is meant to do, how, and what it cannot do.
+**Status: early.** It works with llama.cpp on the processor of an x86-64 machine
+with Linux, and there is no release yet. With a graphics card, and with Ollama,
+it has not been tried.
 
 ## What it shows
 
@@ -15,58 +16,53 @@ through the model once. Which tensors does it use on the way? Are their bytes in
 memory, or do they have to come from the disk first? How much of the model is
 used over a hundred such passes?
 
-tensortop attaches to an engine that is already running and draws the answer
-in the terminal. The model is a map with one row per layer. The map shows:
-
-- which tensors the engine used in this pass, and, in models that have them,
-  which experts (explained below);
-- which of their bytes are in memory;
-- which bytes were read from the disk during this pass. That can be far more
-  than the pass used, because the kernel reads ahead;
-- how much of the model the last passes used in total (*used* in the picture),
-  and how much memory the kernel has to keep for that (*held*). The kernel keeps
-  memory in pieces. With small ones, as in the picture, that is about one
-  percent more. With pieces of 2 MiB it can be more than twice as much.
-
-To attach, tensortop needs no patch, no special build and no restart of the
-engine. Some of the views need an engine that was started with an option; the
-table further down says which. The map is drawn about five times a second. Pause
-it to go through the passes one by one.
-
-This is the picture it is meant to draw. The model has 16 layers with 64
-experts each. The engine was started with `--no-repack` and has less memory
-than it wants.
+tensortop attaches to an engine that is already running and draws the answer in
+the terminal, in colour. This engine has 2.5 GiB of memory for a model of 3.9:
 
 ```
- tensortop   llama-server 4711   OLMoE-1B-7B Q4_K_M   3.92 GiB            LIVE
- pass 122    0.40 s   2.5 tokens/s  used 0.69 GiB 18 %    in RAM 2.10 GiB 54 %
- from disk   100 MiB, 90 MiB of it used    ▂▁▃▂▆▄▅▁▂▁▄▂▂▃▆█▃▄▂▂▂▅▆▄▂▅▂▄▂▂▄▅█▄▄▂
- last 64 passes   used 3.16 GiB 81 %  held 3.19 GiB 81 %    K/V cache 0.12 GiB
+ llama-server 4711     Olmoe Instruct Hf Q4_K_M   3.92 GiB
+ pass 40     0.23 s   4.4 tokens/s   used 0.69 GiB 18 %    in RAM 2.32 GiB 59 %
+ from disk   79 MiB, 69 MiB of it used   ██▇▄▆▄▄▅█▆▄▃▄▃▃▃▂▃▂▃▄▃▄▂▄█▅▅▄▃▄▄▃▃▃▃▃▃
+ last 39 passes   used 3.24 GiB 83 %  held 3.26 GiB 83 %      K/V cache 128 MiB
      n qkvo 0               16              32              48            63
-   0 █ ████ --▒█· ▒▒ -▒-·  ▒  -▒▒▒·-·▒-▒-●▒●█·-▒▒  █▒·  -█·-·  -●▒ -●-····-▒
-   1 █ ████ █ █▒ -█▒-·█   ·    ·   -▒-●-█-···▒··-·▒▒   █-·▒     -·-▒█   ·▒▒▒
-   2 █ ████ ▒● -●- ▒-   ▒▒▒·-  -█·▒█·-·-▒-   ▒·    ▒-▒▒█-█ -▒█ -●▒  ·▒·    ▒
-   3 █ ████ -··█-█▒--▒--▒-   -·▒··--▒-   -▒·█·█--▒-  -█--▒··- -▒- ▒-█-··-█●·
-   4 █ ████ -▒    ·-·- ▒     -█- ▒█▒ -▒- -●- -·-·-███-▒▒-·     -· █  ·-▒  ·█
+   0 █ ████ -▒-  ▒█●·▒--▒▒--- -█-▒█· ▒-▒▒-●- - -█▒▒--▒-·●-▒-▒·▒- - -▒▒--●▒·-
+   1 █ ████ -·-▒▒▒--●▒ -▒·· -▒-▒··▒█- -█- --▒█-▒▒▒-▒--▒- -●-▒--▒●▒-●- --- █-
+   2 █ ████ -▒-█-  ▒  -█-●▒▒●--▒-▒█·--▒▒-▒··-▒▒█▒▒--▒-●-▒▒- --▒- - ---▒▒▒--█
+   3 █ ████ - ▒  ---▒--·●-    · ▒▒--▒----●█·▒-▒- █▒-▒-●- █-▒▒▒▒-▒-█ -▒▒▒-·-●
+   4 █ ████ ▒█- -█--▒▒----▒--- -▒-▒█▒-▒---    -· ▒▒  -█●--   -··▒●--█-·█- ▒-
+   5 █ ████ -▒-▒▒--·-█▒▒-█▒   ▒▒--█▒-  ▒- █--·█----     █--▒-▒--█-▒--▒●-  -·
+   6 █ ████ ▒ ▒-█ - -   ▒▒-█▒-▒ -·-●●█▒-▒-·--█--- ---   ----▒-▒-   ●▒- -▒-●·
+   7 █ ████ -▒  -▒  -▒-   -▒█ -·--▒█  ▒--●█-▒-· -▒▒--● █--▒ █-·-·▒-·●▒-▒-▒ -
    :
- end █ █    token table    -      ●          -      -       -      -
+  14 █ ████ --·█-█ -█--- --▒·▒·-·--▒-   -·-· -▒▒-·█--█-█▒●▒-▒·---·  ·▒-█- -▒
+  15 █ ████ - ▒- ▒- -▒-- -█·-  -▒█-▒- █---  █▒-·--▒●▒-   ▒-█·█- - ·█·-- -··▒
+ end █ █    token table  1 row looked up, 2 % in RAM
  █ used  ● used, from disk  ▒ used lately  · in RAM  - partly  blank: not in RAM
- ↑↓ layer  enter open  space pause  ←→ pass  w window  s sources  ? help  q quit
 ```
 
-`n` stands for the small tensors of a layer, `q k v o` for its attention
-matrices, `0` to `63` for its experts. `end` is the output matrix, and beside it
-the table with one row per token. The bars show how much came from the disk in
-each of the last passes. The K/V cache is what the engine remembers of the text
-so far.
+The model is a map with one row per layer. `n` stands for the small tensors of a
+layer, `q k v o` for its attention matrices, and `0` to `63` for its experts,
+which are explained below. `end` is the output matrix. The lines above the map
+say:
 
-It is a drawing, not a run of tensortop. Which experts were used comes from a
-run of the real model that [moepager](https://github.com/shreshth006/moepager)
-published, and where their bytes lie comes from the model's file. What was in
-memory is simulated. The time per pass is moepager's measurement with 2.5 GB of
-memory and with the kernel's read-ahead switched off. With that laptop's own
-setting, which reads 32 times as much ahead as the kernel's default, a pass took
-more than a second and read more than a gigabyte.
+- **used**: how much of the model this pass has used, and the last passes
+  together. This model uses a sixth of itself for a token, and most of itself
+  within forty.
+- **in RAM**: how much of the model is in memory.
+- **from disk**: how much was read for this pass, and how much of it the pass
+  has used. The rest was read because the kernel reads ahead. Each bar is one
+  pass.
+- **held**: how much memory the kernel has to keep for the bytes that were used,
+  because it keeps memory in pieces.
+- **K/V cache**: what the engine remembers of the text so far.
+
+You can pause, go back through the passes one by one, open a layer to see its
+tensors, and open a tensor to see which of its pages are in memory. Press `?`
+for the keys, and `s` to see where each kind of value comes from.
+
+tensortop needs no patch, no special build and no restart of the engine. Some of
+the views need an engine that was started with an option; the table further down
+says which.
 
 ## When it is interesting
 
@@ -76,10 +72,41 @@ the whole map lights up. That is the truth, but there is little to see in it.
 Mixture-of-experts models are different, for example gpt-oss, Qwen3-30B-A3B or
 OLMoE. Each layer holds many alternative blocks, the experts, and picks a few of
 them for each token. The model in the picture uses 8 of its 64 experts per
-layer. Together with the parts that every pass reads, one pass uses about 18
-percent of the file. Such a model can run in less memory than its size, if the
-right parts are there at the right time. tensortop shows which parts those are,
-and what it costs when they are missing.
+layer. Such a model can run in less memory than its size, if the right parts are
+there at the right time. tensortop shows which parts those are, and what it
+costs when they are missing.
+
+## Try it
+
+To build it you need Rust 1.89 or newer, clang, make, pkg-config, a C compiler,
+and the headers of zlib and libelf. On Ubuntu and Debian the packages are
+`clang`, `build-essential`, `pkgconf`, `zlib1g-dev` and `libelf-dev`.
+
+    cargo build --release
+    cd target/release
+    ./tensortop model FILE.gguf   # the map of a model file, and how much of it
+                                  # one token uses. Needs no engine and no root
+    sudo ./tensortop doctor       # what this machine lets tensortop see
+
+Then start an engine, follow it from a second terminal, and ask it something:
+
+    llama-server -m FILE.gguf --no-repack
+    sudo ./tensortop attach
+
+| Command | What it does |
+|---|---|
+| `tensortop` | Lists the engines that run |
+| `tensortop model FILE` | Draws the map of a model file |
+| `tensortop attach [ENGINE]` | Follows a running engine. `ENGINE` is a process number or a name, and can be left out when only one runs |
+| `tensortop show [ENGINE]` | Prints one line per tensor: its size, how much of it is in memory, and whether the engine reads it from the file or from a copy |
+| `tensortop record -o FILE [ENGINE]` | Records without a screen. `attach` records too, with `--record FILE` |
+| `tensortop replay FILE` | Plays a recording |
+| `tensortop doctor` | Says what works on this machine, and what is missing |
+
+`attach`, `show` and `record` need root. `model` and `replay` need neither root
+nor an engine. A recording holds no text of the conversation. Treat it as
+private all the same: from the experts that were used, somebody can work out a
+part of what was written.
 
 ## How it works
 
@@ -95,9 +122,8 @@ the functions that handle this list, and tensortop reads it from outside.
 every part that is read into its file cache or dropped from it.
 
 Before it draws anything, tensortop compares what it read from the engine with
-the model file. If the two do not agree, it says so and shows less. One key
-shows where each kind of value comes from. What tensortop cannot find out is
-shown as unknown. It is never guessed.
+the model file. If the two do not agree, it says so and shows less. What
+tensortop cannot find out is shown as unknown. It is never guessed.
 
 ## What you will see in each case
 
@@ -109,16 +135,16 @@ shown as unknown. It is never guessed.
 | llama.cpp or Ollama, the whole model on a graphics card | as the engine lists them | no | only that they are on the card | only while loading |
 | llama.cpp, an expert model too large for the card. By itself it leaves the experts of some layers on the processor | yes | in those layers, while an answer is written | for those experts | for those experts |
 | llama.cpp with `--cpu-moe`: all experts on the processor, the rest on a card | yes | while an answer is written | for the experts | for the experts, with `--load-mode mmap` |
-| Any other program that has a model file open | no | no | yes | yes |
 
-The rows about graphics cards have not been tried. They rest on the source code
-of llama.cpp and of AMD's driver. Other drivers were not looked at.
+The first two rows have been tried, with four builds of llama.cpp: one from
+source, one that is linked statically, the official release, and the package of
+Ubuntu. The other rows rest on the source code of llama.cpp, of Ollama and of
+AMD's driver. Other drivers were not looked at.
 
 ## What it cannot show
 
-- **Engines that do not compute with llama.cpp's library.** Passes and
-  tensors can be seen in programs that use its library, ggml. llama.cpp's own
-  tools come first, then Ollama.
+- **Engines that do not compute with llama.cpp's library**, ggml. tensortop
+  refuses to follow them.
 - **What a graphics processor reads.** AMD's driver has no interface that shows
   this to a monitor. When the GPU computes the experts, tensortop cannot see
   which ones ran. llama.cpp has an option that computes them on the processor
@@ -143,37 +169,27 @@ of llama.cpp and of AMD's driver. Other drivers were not looked at.
 ## What it needs, and what it does to the engine
 
 It needs root, because it reads another process's memory and loads programs
-into the kernel. It needs Linux on an x86-64 processor, and will be tested from
-Linux 6.12 on.
+into the kernel. It needs Linux on an x86-64 processor, and has been tested on
+Linux 6.12, 7.0 and 7.4.
 
 It never changes the engine's data and never stops the engine. While
 tensortop is attached, the kernel keeps breakpoints in a few pages of the
 engine's code. They are gone when tensortop ends. One small page that the kernel
-adds for them stays until the engine ends. The aim is that the engine loses less
-than one percent of its speed. This has not been measured yet.
+adds for them stays until the engine ends.
 
-A recording holds no text unless you ask for it. Treat it as private all the
-same: from the experts that were used, somebody can work out a part of what was
-written.
+It costs the engine a little time in every pass. In a virtual machine with seven
+processors, a pass of the model in the picture takes 53 milliseconds when all of
+it is in memory. Following it made no difference that could be seen, and most
+likely less than 0.7 percent. What tensortop does in a pass takes as long on a
+faster machine, so there the percentage is higher. In a model with 48 layers of
+experts it was 0.46 milliseconds per pass, and most of that is for seeing which
+experts are used. The option `--no-experts` leaves them out, and 0.1
+milliseconds remain.
 
-## Planned commands
+## What comes next
 
-    tensortop model FILE                    # the map of a model file, and how
-                                            # much of it one token uses
-    sudo tensortop                          # list the engines that run
-    sudo tensortop attach llama-server      # follow a running engine
-    sudo tensortop run -- llama-server ...  # start an engine and follow it
-    sudo tensortop record -o FILE llama-server   # record without a screen
-    tensortop replay FILE                   # play a recording
-    tensortop report FILE                   # tables from a recording
-
-`attach` and `run` record as well, with `--record FILE`. `model`, `replay` and
-`report` need neither root nor an engine.
-
-## Stages
-
-1. **Observe.** The live map, and a recording of a real model lighting up
-   pass by pass.
+1. **Observe.** The text that the engine writes, below the map. Starting an
+   engine and watching it load. A real graphics card, and Ollama.
 2. **Measure.** From recordings: how much of a model is used over time. From
    series of test runs: how fast it runs with less memory than it wants.
 3. **Act.** Take the data to the developers of the engines.
