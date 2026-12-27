@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use tt_model::{Model, SetNo, TensorNo, TensorType, Words};
+use tt_model::{Model, SetNo, TensorNo, TensorType};
 use tt_probe::Taken;
 use tt_session::{
     CallNo, ChosenExperts, DiskPeriod, ExpertProduct, Home, How, InRam, ListNo, ModelNo,
@@ -54,9 +54,6 @@ struct Running {
 pub struct Story<T> {
     process: Process,
     files: Files,
-    /// Those of each model that was found, for a model that has them. Empty unless somebody has asked
-    /// for the text.
-    words: Vec<Option<Words>>,
     /// The beginning of a letter with which the words of a scheduler ended. The next word goes on
     /// with it.
     unfinished: HashMap<Address, Vec<u8>>,
@@ -92,7 +89,7 @@ pub struct Story<T> {
 impl<T: FnMut(Observation)> Story<T> {
     pub fn new(
         process: Process,
-        (files, words): (Files, Vec<Option<Words>>),
+        files: Files,
         ram: Option<Ram>,
         began_ns: u64,
         tell: T,
@@ -100,7 +97,6 @@ impl<T: FnMut(Observation)> Story<T> {
         Story {
             process,
             files,
-            words,
             unfinished: HashMap::new(),
             tell,
             began_ns,
@@ -311,10 +307,6 @@ impl<T: FnMut(Observation)> Story<T> {
         }
         self.maps = self.process.mappings().unwrap_or_default();
         self.files.look(&self.maps);
-        if !self.words.is_empty() {
-            let new = self.files.found.iter().skip(self.words.len());
-            self.words.extend(new.map(|model| model.words().ok()));
-        }
         for weight in news.weights {
             let home = home(&weight, &self.maps, &self.files);
             self.weights.push((weight, home));
@@ -381,7 +373,7 @@ impl<T: FnMut(Observation)> Story<T> {
         // Without the words of this pass, nobody knows how the letter goes on.
         let mut bytes = self.unfinished.remove(&scheduler).unwrap_or_default();
         let on_disk = self.schedulers.get(&scheduler)?.on_disk;
-        let of = self.words.get(on_disk)?.as_ref()?;
+        let of = self.files.found.get(on_disk)?.words.as_ref()?;
         for word in words? {
             bytes.extend(of.get(*word).unwrap_or("\u{fffd}".as_bytes()));
         }
@@ -719,7 +711,6 @@ fn home(weight: &Weight, maps: &Mappings, files: &Files) -> Home {
 mod tests {
     use std::{
         fs::{self, File},
-        iter,
         path::PathBuf,
         sync::mpsc::channel,
     };
@@ -808,15 +799,13 @@ mod tests {
 
     /// What is told after these messages. The session begins at 1000 on the clock of the events.
     fn told(messages: Vec<Message>) -> Vec<Observation> {
-        told_with(Vec::new(), messages)
+        told_of(Files::new(Process::own(), &[]).unwrap(), messages)
     }
 
-    /// The same when the text was asked for.
-    fn told_with(words: Vec<Option<Words>>, messages: Vec<Message>) -> Vec<Observation> {
-        let (process, mut told) = (Process::own(), Vec::new());
-        let files = Files::new(process, &[]).unwrap();
+    fn told_of(files: Files, messages: Vec<Message>) -> Vec<Observation> {
+        let mut told = Vec::new();
         let tell = |observation| told.push(observation);
-        let mut story = Story::new(process, (files, words), None, 1000, tell);
+        let mut story = Story::new(Process::own(), files, None, 1000, tell);
         for message in messages {
             story.take(message, 1000);
         }
@@ -1002,7 +991,8 @@ mod tests {
     fn a_letter_can_take_two_passes() {
         let loaded = Loaded::new("dense", "text");
         let words = [&b"caf\xc3"[..], b"\xa9", b" \xff!", b"\xe2\x82"];
-        let words = || Some(words.iter().map(|word| word.to_vec()).collect());
+        let mut files = Files::new(Process::own(), &loaded.made.files).unwrap();
+        files.found[0].words = Some(words.iter().map(|word| word.to_vec()).collect());
         let list = whole(&[0]);
         let mut messages = vec![news(vec![loaded.weight("blk.0.attn_q.weight")])];
         let passes: [(u64, Option<&[u32]>, _); 7] = [
@@ -1024,14 +1014,17 @@ mod tests {
                 words: words.map(<[u32]>::to_vec),
             });
         }
-        // Another test can have mapped its model before, and then this one is not the first.
-        let told = told_with(iter::repeat_with(words).take(100).collect(), messages);
+        let expected = passes.map(|(_, _, text)| text.map(str::to_owned));
+        assert_eq!(texts(&told_of(files, messages)), expected);
+    }
+
+    /// The text of every pass that has ended.
+    fn texts(told: &[Observation]) -> Vec<Option<String>> {
         let text = |o: &Observation| match o {
             Observation::PassEnded(end) => Some(end.text.clone()),
             _ => None,
         };
-        let expected = passes.map(|(_, _, text)| text.map(str::to_owned));
-        assert_eq!(told.iter().filter_map(text).collect::<Vec<_>>(), expected);
+        told.iter().filter_map(text).collect()
     }
 
     #[test]
@@ -1048,13 +1041,10 @@ mod tests {
                 words: Some(vec![20]),
             });
         }
-        // One model was there before and has no words. That can be one of these two, but not both.
-        let told = told_with(vec![None], messages);
-        let has_text = |o: &Observation| match o {
-            Observation::PassEnded(end) => end.text.as_deref() == Some("token 20"),
-            _ => false,
-        };
-        assert!(told.iter().any(has_text), "{told:?}");
+        let mut files = Files::new(Process::own(), &[]).unwrap();
+        files.read_words().unwrap();
+        let text = Some("token 20".to_owned());
+        assert_eq!(texts(&told_of(files, messages)), [text.clone(), text]);
     }
 
     /// A helper model has the same names as the model that it helps.
@@ -1157,7 +1147,7 @@ mod tests {
         let ram = Ram::new(files.found.iter().map(|f| &f.model), page, ask);
         let mut told = Vec::new();
         let tell = |observation| told.push(observation);
-        let mut story = Story::new(Process::own(), (files, Vec::new()), Some(ram), 1000, tell);
+        let mut story = Story::new(Process::own(), files, Some(ram), 1000, tell);
         story.begin(start(&[Source::Tensors, Source::Ram, Source::Disk]), 1000);
         for message in [
             news(vec![loaded.weight("blk.0.attn_q.weight")]),
@@ -1195,8 +1185,7 @@ mod tests {
         let (table, query) = ("token_embd.weight", "blk.0.attn_q.weight");
         let mut told = Vec::new();
         let tell = |observation| told.push(observation);
-        let of = (files, Vec::new());
-        let mut story = Story::new(Process::own(), of, Some(ram), 1000, tell);
+        let mut story = Story::new(Process::own(), files, Some(ram), 1000, tell);
         story.begin(start(&[Source::Tensors, Source::Ram, Source::Disk]), 1000);
 
         // Nothing is in RAM.
@@ -1326,8 +1315,7 @@ mod tests {
     fn a_pass_that_no_period_will_name_is_not_remembered() {
         let loaded = Loaded::new("dense", "forget");
         let files = Files::new(Process::own(), &loaded.made.files).unwrap();
-        let of = (files, Vec::new());
-        let mut story = Story::new(Process::own(), of, None, 1000, |_| {});
+        let mut story = Story::new(Process::own(), files, None, 1000, |_| {});
         story.take(news(vec![loaded.weight("blk.0.attn_q.weight")]), 1000);
         for call in 1..10 {
             story.take(began(call, 1, &whole(&[0])), 1000);

@@ -107,9 +107,9 @@ impl Engine {
             strides: offset(tensor::STRIDES)?,
             data: offset(tensor::DATA)?,
         };
-        let text = match self.words.is_empty() {
-            true => Text::Unread,
-            false => Text::Read,
+        let text = match self.files.reads_words {
+            true => Text::Read,
+            false => Text::Unread,
         };
         tt_probe::with(fields, text, ROOM_BYTES, |programs| {
             self.watch(programs, stop, tell)
@@ -132,7 +132,7 @@ impl Engine {
             }
         };
         let text = match &unseen {
-            _ if self.words.is_empty() => SourceState::Off,
+            _ if !self.files.reads_words => SourceState::Off,
             None => SourceState::Working,
             // One probe sees both.
             Some(why) => SourceState::Missing(why.clone()),
@@ -188,7 +188,6 @@ impl Engine {
             layout,
             places,
             mut files,
-            words,
             ..
         } = self;
         if let Some(pages) = &pages {
@@ -203,7 +202,7 @@ impl Engine {
         thread::scope(|scope| {
             // It goes away with this closure, whatever happens, and with it the end of the channel
             // on which the asking thread waits.
-            let mut story = Story::new(process, (files, words), ram, now_ns(), tell);
+            let mut story = Story::new(process, files, ram, now_ns(), tell);
             let live = Live {
                 lists: Lists::new(process, layout),
                 resets,

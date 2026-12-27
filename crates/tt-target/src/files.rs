@@ -37,6 +37,8 @@ pub struct OnDisk {
     /// So many bytes the kernel reads at once where a page is missing. None as long as nobody has
     /// asked the kernel.
     pub read_ahead_bytes: Option<u64>,
+    /// None when they cannot be read, and as long as nobody has asked for them.
+    pub words: Option<Words>,
 }
 
 /// One file of a model.
@@ -159,17 +161,19 @@ impl OnDisk {
             parts,
             first,
             read_ahead_bytes: None,
+            words: None,
         })
     }
 
-    /// The words of the model. They are read from the file that was found, whatever lies under its path
-    /// by now.
-    pub fn words(&self) -> Result<Words, String> {
+    /// Reads the words from the file that was found, whatever lies under its path by now.
+    fn read_words(&mut self) -> Result<(), String> {
         let words = match &self.first {
             Some(file) => Words::of_file(file).map_err(|why| why.to_string()),
             None => Err("too many other files are open".to_owned()),
         };
-        words.map_err(|why| format!("{}: {why}", self.path.display()))
+        let words = words.map_err(|why| format!("{}: {why}", self.path.display()))?;
+        self.words = Some(words);
+        Ok(())
     }
 
     /// Adds the tensors of a further file to the model. Gives the file back when they do not fit.
@@ -325,6 +329,8 @@ pub struct Files {
     kept: usize,
     /// How many more bytes of headers are read during this look.
     left_bytes: Cell<u64>,
+    /// Whether somebody has asked for the words of the models.
+    pub reads_words: bool,
     pub found: Vec<OnDisk>,
 }
 
@@ -339,6 +345,7 @@ impl Files {
             broken: Vec::new(),
             kept: 0,
             left_bytes: Cell::new(MOST_HEADER_BYTES),
+            reads_words: false,
             found: Vec::new(),
         };
         for path in named {
@@ -357,6 +364,21 @@ impl Files {
         }
         files.join();
         Ok(files)
+    }
+
+    /// Reads the words of all models, and from now on also of each one that is found. When models are
+    /// there and none has words, this says why. One with words is enough: that for the pictures has
+    /// none.
+    pub fn read_words(&mut self) -> Result<(), String> {
+        self.reads_words = true;
+        let mut why_not = None;
+        for on_disk in &mut self.found {
+            why_not = why_not.or(on_disk.read_words().err());
+        }
+        match why_not {
+            Some(why) if self.found.iter().all(|on_disk| on_disk.words.is_none()) => Err(why),
+            _ => Ok(()),
+        }
     }
 
     /// Looks for files that are new since the last time.
@@ -593,7 +615,13 @@ impl Files {
     fn make(&mut self, files: Vec<Loose>) {
         let named = files.iter().any(|file| file.named);
         match OnDisk::new(files) {
-            Ok(on_disk) => self.found.push(on_disk),
+            Ok(mut on_disk) => {
+                if self.reads_words {
+                    // Without them its text is told as unknown.
+                    let _ = on_disk.read_words();
+                }
+                self.found.push(on_disk);
+            }
             Err(why) => self.broken.push((named, why)),
         }
     }
@@ -1053,19 +1081,45 @@ mod tests {
         let (parts, _) = dir.split("split", ["c", "a", "b"]);
         let mut shell = Shell::new(&[]);
         shell.open(&[&whole, &parts[1], &parts[0], &parts[2]]);
-        let files = shell.files(&[]);
+        let mut files = shell.files(&[]);
         assert_eq!(files.found.len(), 2);
         // Now one of them has no path any more, and that of the other one leads to a file without words.
         fs::remove_file(&whole).unwrap();
         write_model(&dir.0.join("newer"), &["output.weight"]);
         fs::rename(dir.0.join("newer"), &parts[0]).unwrap();
-        for on_disk in &files.found {
-            // They can be read more than once.
-            for _ in 0..2 {
-                let words = on_disk.words().unwrap_or_else(|why| panic!("{why}"));
+        // They can be read more than once.
+        for _ in 0..2 {
+            files.read_words().unwrap();
+            for on_disk in &mut files.found {
+                let words = on_disk.words.take().unwrap();
                 assert_eq!(words.get(20), Some(&b"token 20"[..]));
             }
         }
+    }
+
+    #[test]
+    fn one_model_with_words_is_enough() {
+        let dir = Directory::new("some-words");
+        let whole = tt_fixtures::model(&dir.0, "dense").unwrap().files[0].clone();
+        let without = dir.0.join("without.gguf");
+        write_model(&without, &["output.weight"]);
+        let has_words = |files: &Files| -> Vec<bool> {
+            let of_model = |on_disk: &OnDisk| on_disk.words.is_some();
+            files.found.iter().map(of_model).collect()
+        };
+        let mut shell = Shell::new(&[]);
+        // Nobody knows yet which model comes.
+        let mut files = shell.files(&[]);
+        assert_eq!(files.read_words(), Ok(()));
+        shell.open(&[&without]);
+        files.look(&Mappings::default());
+        assert_eq!(has_words(&files), [false]);
+        let why = files.read_words().unwrap_err();
+        assert!(why.starts_with(without.to_str().unwrap()), "{why}");
+        shell.open_more(4, &[&whole]);
+        files.look(&Mappings::default());
+        assert_eq!(has_words(&files), [false, true]);
+        assert_eq!(files.read_words(), Ok(()));
     }
 
     /// Then only one of them lies where its name says, and the engine is told about the others.
