@@ -98,6 +98,7 @@ pub(crate) fn page(
     let mut sentences = sentences(moment, None);
     sentences.extend(layout.columns.several_in_a_cell().filter(|_| has_experts));
     let below = Below {
+        text: Vec::new(),
         legend: legend.unwrap_or_default(),
         sentences,
         hints: hints(moment, look, tensors(look, all.len()), colours),
@@ -187,6 +188,7 @@ pub(crate) fn of_a_file(paper: &mut Paper, model: &Model, look: &mut Look) {
     let mut hints = tensors(look, all.len());
     hints.extend(always());
     let below = Below {
+        text: Vec::new(),
         legend: Vec::new(),
         sentences: Vec::new(),
         hints,

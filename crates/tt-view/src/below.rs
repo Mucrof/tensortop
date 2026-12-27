@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
+use std::iter;
 
 use ratatui::text::{Line, Span};
 
@@ -80,6 +81,8 @@ fn open() -> Hint {
 }
 
 pub(crate) struct Below {
+    /// Stands before all others. It takes the same room for every pass.
+    pub text: Vec<Line<'static>>,
     /// What the signs and the colours mean, the most important line first.
     pub legend: Vec<Line<'static>>,
     /// The most important first. Each can stand alone.
@@ -94,13 +97,19 @@ impl Below {
     pub(crate) fn draw(&self, paper: &mut Paper, row: u16, width: u16) {
         let last = paper.height().saturating_sub(1);
         keys(paper, last, width, &self.hints);
-        let room = usize::from(last.saturating_sub(row));
+        let room = usize::from(last.saturating_sub(row)).saturating_sub(self.text.len());
         let (legend, sentences) = self.lines(room, width);
-        // When there is room, a blank row keeps the words apart from the map.
-        let apart = legend.len() + sentences.len() < room;
-        let rows = row + u16::from(apart)..last;
-        let sentences = sentences.into_iter().map(Line::from);
-        for (row, line) in rows.zip(legend.into_iter().cloned().chain(sentences)) {
+        // When there is room, a blank row keeps the words apart from the map, and one more the text
+        // from the words.
+        let left = room - legend.len() - sentences.len();
+        let rows = row + u16::from(left > 0)..last;
+        let below_the_text = usize::from(left > 1 && !self.text.is_empty());
+        let text = self.text.iter().cloned();
+        let lines = text
+            .chain(iter::repeat_n(Line::default(), below_the_text))
+            .chain(legend.into_iter().cloned())
+            .chain(sentences.into_iter().map(Line::from));
+        for (row, line) in rows.zip(lines) {
             paper.line(1, row, &line, width.saturating_sub(1));
         }
     }
@@ -131,7 +140,7 @@ impl Below {
 
     /// How many rows all of it takes, without the keys.
     pub(crate) fn rows(&self, width: u16) -> usize {
-        self.legend.len() + wrap_all(&self.sentences, width).len()
+        self.text.len() + self.legend.len() + wrap_all(&self.sentences, width).len()
     }
 }
 

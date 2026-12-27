@@ -37,6 +37,7 @@ mod state;
 mod strip;
 mod tensor;
 pub mod terminal;
+mod text;
 mod words;
 
 pub use live::{Look, Page, picture};

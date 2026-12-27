@@ -103,6 +103,13 @@ const DRAWINGS: &[Drawing] = &[
         "One token of OLMoE with less memory than it wants: which experts it used, and which of them had to come from the disk.",
         Of::Running(scenes::low_memory, map),
     ),
+    Drawing {
+        name: "the-text",
+        about: "The same model, and the text that it reads and writes. The word of this token stands out.",
+        of: Of::Running(scenes::text, map),
+        size: (80, 36),
+        colours: Colours::Full,
+    },
     small(
         "last-64-passes",
         "The same model: how many of the last 64 tokens used each expert.",

@@ -53,6 +53,7 @@ pub(crate) fn page(
     let width = layout.columns.width_of_words(paper.width());
     let mut row = above_a_part(paper, moment, loaded, colours, width);
     let mut below = Below {
+        text: Vec::new(),
         legend: Vec::new(),
         sentences: sentences(moment, None),
         hints: hints(moment, look, tensors(look, all.len()), colours),
@@ -157,6 +158,7 @@ pub(crate) fn of_a_file(paper: &mut Paper, model: &Model, look: &mut Look) {
     let mut hints = tensors(look, all.len());
     hints.extend(always());
     let below = Below {
+        text: Vec::new(),
         legend: Vec::new(),
         sentences: Vec::new(),
         hints,

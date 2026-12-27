@@ -27,6 +27,15 @@ const PARTS: u64 = 8;
 /// The passes that the view of the last passes counts.
 const WINDOW: usize = 64;
 
+/// What somebody asks the made-up engine, and what it answers. The passes read it word by word, and
+/// begin again when it is over.
+const STORY: &str = "Tell| me| a| story| about| a| boat|.|\n|Once| there| was| a| small| boat| that| \
+    had| never| seen| the| sea|.| It| lay| under| a| wil|low| at| the| river|,| and| every| evening| \
+    it| asked| the| water| where| it| was| going|.| \"|To| the| sea|,\"| said| the| water|,| \"|as| \
+    always|.\"|\n\n|One| night| the| rain| did| not| stop|,| and| in| the| morning| the| river| \
+    stood| at| the| wil|low|.| The| boat| felt| its| rope| grow| tight|.| It| had| waited| so| long| \
+    for| this| that| it| forgot| to| be| afraid|.|\n\n|";
+
 /// Numbers that look like chance and are the same in every run (splitmix64).
 pub struct Chance(pub u64);
 
@@ -97,6 +106,8 @@ pub struct Scene {
     chance: Chance,
     /// How much the text keeps to the common experts.
     common: u64,
+    /// So many words of the story were read.
+    words: usize,
 }
 
 /// What one more pass is like.
@@ -155,6 +166,7 @@ impl Scene {
             room_bytes,
             chance: Chance(1),
             common: 4,
+            words: 0,
             model,
         }
     }
@@ -179,6 +191,32 @@ impl Scene {
             self.homes[usize::try_from(no.0).unwrap()] = home;
         }
         self
+    }
+
+    /// Somebody has asked for the text.
+    pub fn with_text(mut self) -> Scene {
+        self.sources.insert(Source::Text, SourceState::Working);
+        self
+    }
+
+    /// The words of so many of the last passes are lost.
+    pub fn forget_the_words(&mut self, passes: usize) {
+        for done in self.done.iter_mut().rev().take(passes) {
+            done.pass.text = None;
+        }
+    }
+
+    /// The next words of the story.
+    fn read(&mut self, words: u32) -> String {
+        let begins = self.words;
+        let words = usize::try_from(words).unwrap();
+        self.words += words;
+        STORY
+            .split_terminator('|')
+            .cycle()
+            .skip(begins)
+            .take(words)
+            .collect()
     }
 
     /// Runs so many passes that are alike.
@@ -211,6 +249,7 @@ impl Scene {
         };
         let oldest = self.kept.map_or(no, |(oldest, _)| oldest);
         self.kept = Some((oldest, no));
+        let text = Some(self.read(like.tokens));
         self.done.push(Done {
             pass: Pass {
                 no: PassNo(no),
@@ -223,7 +262,7 @@ impl Scene {
                 outputs: 1,
                 helpers: like.helpers,
                 disk_shared_with: Vec::new(),
-                text: None,
+                text,
             },
             experts: used,
             used: Use::No,

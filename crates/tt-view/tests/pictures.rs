@@ -119,6 +119,8 @@ fn the_views_look_as_they_did() {
     let (low, copies, deepseek) = (scenes::low_memory(), scenes::copies(), scenes::deepseek());
     let gpu = map(&scenes::on_the_gpu(), of16, as_it_is);
     let halves = map(&deepseek, Colours::Of256, |look| look.halves = true);
+    let with_text = scenes::text();
+    let large = picture(&with_text.moment(), &mut Look::default(), of16, 80, 36);
     let mut file = FileScreen::new(of16);
     let of_file = file.picture(&models::olmoe(), 80, 24);
     let of_dense_file = file.picture(&models::dense(), 80, 24);
@@ -134,6 +136,8 @@ fn the_views_look_as_they_did() {
         ("head", map(&low, of16, as_it_is), 0..=3),
         ("map", map(&low, of16, as_it_is), 4..=9),
         ("below-the-map", map(&low, of16, as_it_is), 20..=23),
+        ("text", map(&with_text, of16, as_it_is), 21..=23),
+        ("text-in-a-large-window", large, 21..=35),
         ("copies", map(&copies, of16, as_it_is), 1..=7),
         ("no-colours", map(&copies, Colours::None, as_it_is), 4..=8),
         ("window", map(&low, of16, |look| look.window = true), 4..=8),

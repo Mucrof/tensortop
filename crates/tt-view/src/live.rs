@@ -17,7 +17,7 @@ use crate::paper::{PLAIN, Paper, in_window, wrap};
 use crate::seen::Seen;
 use crate::signs::Sign;
 use crate::state::{Found, sentences};
-use crate::{Colours, Key, help, layer, legend, passes, sources, tensor};
+use crate::{Colours, Key, help, layer, legend, passes, sources, tensor, text};
 
 /// What the screen remembers from one picture to the next.
 #[derive(Clone, Default, Debug)]
@@ -27,6 +27,8 @@ pub struct Look {
     pub window: bool,
     /// Two layers share a row.
     pub halves: bool,
+    /// The text stands under the map. None until a key says so or not.
+    pub text: Option<bool>,
     /// The place of the first layer that is wanted. A picture sets it to that of the first one that
     /// it has drawn.
     pub top: usize,
@@ -181,6 +183,7 @@ fn no_model(paper: &mut Paper, moment: &Moment, look: &Look, colours: Colours) {
     let window = paper.width();
     title(paper, moment, window);
     let below = Below {
+        text: Vec::new(),
         legend: Vec::new(),
         sentences: sentences(moment, None),
         hints: hints(moment, look, Vec::new(), colours),
@@ -233,7 +236,12 @@ fn map_page(
     let mut head = head(moment, loaded, &whole, colours, window);
     // Above the map stand the title and the letters, and the keys stand at the bottom.
     let room = paper.height().saturating_sub(head.rows() + 3);
-    let words = in_window(wrap_all(&moment.notes, window).len());
+    let mut words = in_window(wrap_all(&moment.notes, window).len());
+    // Before the first pass there is no text, and the row belongs to the words about that.
+    let shows_text = loaded.pass.is_some() && text::is_shown(look, moment.sources);
+    if words > 0 && shows_text {
+        words += 1;
+    }
     let rows = Layout::rows(loaded.model, window, room, words, look.halves);
     let layout = look.lay_out(loaded.model, window, rows);
     let seen = Seen::of(loaded, &layout, look.window);
@@ -278,7 +286,10 @@ fn map_page(
     };
     let mut sentences = sentences(moment, Some(found));
     sentences.extend(layout.columns.several_in_a_cell());
+    let room = paper.height().saturating_sub(map.end() + 1);
+    let text = shows_text.then(|| text::lines(moment, loaded, head.width, room));
     let below = Below {
+        text: text.unwrap_or_default(),
         legend: legend::lines(
             &seen,
             look,
@@ -323,6 +334,11 @@ pub(crate) fn hints(
     hints.push(hint("s", "sources", 3));
     if has_passes {
         hints.push(hint("p", "passes", 4));
+    }
+    let shows_text = text::is_shown(look, moment.sources);
+    if has_passes && on_map && (shows_text || text::is_known(moment.sources)) {
+        let other = if shows_text { "hide text" } else { "text" };
+        hints.push(hint("t", other, 5));
     }
     if on_map && model.is_some() && matches!(colours, Colours::Full | Colours::Of256) {
         let other = if look.halves {

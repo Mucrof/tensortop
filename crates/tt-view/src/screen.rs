@@ -8,7 +8,7 @@ use crate::file;
 use crate::live::{Look, Page, picture};
 use crate::moment::{Around, Choice, Moment, Told, find};
 use crate::notes::Notes;
-use crate::passes;
+use crate::{passes, text};
 
 /// How many colours the terminal has.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -104,6 +104,10 @@ impl Screen {
             Key::Up | Key::Down | Key::Enter | Key::Escape => self.look.go(key),
             _ if self.look.page != Page::Map => {}
             Key::Character('w') => self.look.window = !self.look.window,
+            Key::Character('t') => {
+                let is_shown = text::is_shown(&self.look, session.sources());
+                self.look.text = Some(!is_shown);
+            }
             Key::Character('m') => self.next_model(session),
             Key::Character('h') if self.has_halves() => self.look.halves = !self.look.halves,
             Key::Character(_) => {}
@@ -116,6 +120,10 @@ impl Screen {
     pub fn picture(&mut self, session: &Session, width: u16, height: u16) -> Buffer {
         let around = match self.look.page {
             Page::Passes => passes::around(height),
+            Page::Map if text::is_shown(&self.look, session.sources()) => Around {
+                before: text::PASSES_BEFORE,
+                behind: 0,
+            },
             _ => Around::for_bars(width),
         };
         let moment = Moment::of(

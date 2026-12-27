@@ -11,7 +11,7 @@ use crate::file;
 use crate::head::title;
 use crate::moment::Moment;
 use crate::palette::{Light, PAINTS, Place, of_sign};
-use crate::paper::{FAINT, PLAIN, Paper, STRONG, columns};
+use crate::paper::{FAINT, PLAIN, Paper, STRONG, columns, in_window};
 use crate::signs::{SIGNS, WINDOW};
 
 /// The page takes no more than this of a wide window.
@@ -79,6 +79,7 @@ pub(crate) fn page(paper: &mut Paper, moment: &Moment, colours: Colours) {
         ("space", "pause, and go on"),
         ("End", "the latest pass"),
         ("w", window.as_str()),
+        ("t", "the text under the map"),
         ("p", "the list of passes"),
         ("s", "where all this comes from"),
         ("m", "the other model, if any"),
@@ -98,7 +99,10 @@ pub(crate) fn page(paper: &mut Paper, moment: &Moment, colours: Colours) {
             "what has to stay in RAM for that: the kernel keeps whole units",
         ),
     ];
-    lines(paper, 1, left.max(right) + 1, &plain(&words));
+    // Where the lists are long, no blank row is left before these.
+    let keys = paper.height().saturating_sub(1);
+    let row = (left.max(right) + 1).min(keys.saturating_sub(in_window(words.len())));
+    lines(paper, 1, row, &plain(&words));
     leave(paper);
 }
 
@@ -162,5 +166,5 @@ fn lines(paper: &mut Paper, column: u16, row: u16, entries: &[(String, Style, St
         paper.text(column, row, name, *style);
         paper.text(words, row, text, PLAIN);
     }
-    row.saturating_add(crate::paper::in_window(entries.len()))
+    row.saturating_add(in_window(entries.len()))
 }

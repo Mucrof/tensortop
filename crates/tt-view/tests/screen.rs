@@ -5,10 +5,11 @@
 #![allow(clippy::unwrap_used)]
 
 use ratatui::buffer::Buffer;
+use ratatui::style::Modifier;
 use tt_fixtures::{Answer, InMemory, MadePass, MadeRecording, OfNoPiece, Part, Used, recordings};
 use tt_model::Reading;
 use tt_session::recording::Reader;
-use tt_session::{Observation, PassNo, Session};
+use tt_session::{Observation, PassNo, Session, Source, SourceState};
 use tt_view::{Colours, Key, Origin, Screen, Wish};
 
 fn observations(recording: &MadeRecording) -> Vec<Observation> {
@@ -281,6 +282,49 @@ fn the_list_of_passes_says_what_is_known_from_the_recording() {
         compared > 10 && so_far > 0,
         "{compared} passes were compared, {so_far} of them told so far"
     );
+}
+
+/// The text of a recording can hold every character. What stands out in the picture are the words of
+/// the pass, as far as a terminal has something to show for them.
+#[test]
+fn the_words_of_every_pass_are_those_of_the_recording() {
+    let mut compared = 0;
+    for made in recordings() {
+        let session = played(&made);
+        let sources = session.sources();
+        let is_there = sources.get(&Source::Text) == Some(&SourceState::Working);
+        for answer in &made.answers {
+            if answer.part != Part::Everything || Some(&answer.model) != made.models.first() {
+                continue;
+            }
+            let pass = pass_of(&made, answer);
+            let mut screen = live();
+            screen.stay_at(PassNo(pass.pass));
+            let buffer = screen.picture(&session, 80, 40);
+            let what = format!("{}, pass {}: {:#?}", made.label, pass.pass, rows(&buffer));
+            let named = rows(&buffer).iter().any(|row| row.starts_with(" text  "));
+            assert_eq!(named, is_there, "{what}");
+            let cells = buffer.content.iter();
+            let words = cells.filter(|cell| cell.modifier.contains(Modifier::UNDERLINED));
+            let words: String = words.map(|cell| cell.symbol()).collect();
+            let shown = |character| match character {
+                '\n' => Some('¶'),
+                '\t' => Some(' '),
+                _ if character.is_control() => None,
+                _ if character.is_whitespace() => Some(' '),
+                _ => Some(character),
+            };
+            let expected = match &pass.text {
+                _ if !is_there => String::new(),
+                Some(text) => text.chars().filter_map(shown).collect(),
+                None => "[?]".to_owned(),
+            };
+            // A letter that takes two columns has a blank in the second one.
+            assert_eq!(words.replace(' ', ""), expected.replace(' ', ""), "{what}");
+            compared += u32::from(is_there && pass.text.is_some());
+        }
+    }
+    assert!(compared > 3, "only {compared} passes were compared");
 }
 
 /// The kernel reads on beyond what somebody asked for. So pages of the file arrive of a tensor that

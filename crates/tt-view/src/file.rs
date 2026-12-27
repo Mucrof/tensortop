@@ -173,6 +173,7 @@ impl<'a> Sheet<'a> {
 
     fn below(&self, layout: &Layout, hints: Vec<Hint>) -> Below {
         Below {
+            text: Vec::new(),
             legend: vec![Line::from(self.legend())],
             sentences: self.sentences(layout),
             hints,

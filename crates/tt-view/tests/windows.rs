@@ -57,6 +57,9 @@ fn looks() -> Vec<(Look, Colours)> {
         look.page = page;
         looks.push((look, Colours::None));
     }
+    let mut text = Look::default();
+    text.text = Some(true);
+    looks.push((text, Colours::Of16));
     let mut window = Look::default();
     window.window = true;
     looks.push((window.clone(), Colours::Of16));
@@ -99,7 +102,7 @@ fn a_window_of_any_size_has_a_picture_or_says_that_it_is_too_small() {
     let large = [(80, 24), (81, 25), (120, 100), (300, 24), (300, 100)];
     let sizes = [too_small.as_flattened(), &too_low, &large].concat();
     for (made, model) in generated("sizes") {
-        let scene = Scene::new(model, 1 << 20).run(2, ONE_TOKEN);
+        let scene = Scene::new(model, 1 << 20).with_text().run(2, ONE_TOKEN);
         let mut file = FileScreen::new(Colours::None);
         for (width, height) in sizes.iter().copied() {
             let what = format!("{} at {width} by {height}", made.label);

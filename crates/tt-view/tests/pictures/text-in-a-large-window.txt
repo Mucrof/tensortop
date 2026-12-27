@@ -1,0 +1,37 @@
+ end █ █    token table  1 row looked up, 33 % in RAM
+
+ text  Once there was a small boat that had never seen the sea. It lay under a
+       willow at the river, and every evening it asked the water where it was
+       going. "To the sea," said the water, "as always."¶¶
+       One night the rain did not stop, and in the morning the river stood at
+       the willow. The boat felt its rope
+
+ █ used  ● from disk  ○ unused  ▒ lately  · in RAM  - partly  blank: not in RAM
+ █ in RAM, from the file  █ from the disk in this pass  █ not in RAM
+
+
+
+
+ ↑↓ layer  space pause  ←→ pass  w window  s sources  p passes  ? help  q quit
+--------------------------------------------------------------------------------
+ ... a a    bbbbb bbbbb  . ... ...... ... .. . .. ...
+
+ bbbb  .... ..... ... . ..... .... .... ... ..... .... ... .... .. ... ..... .
+       ...... .. ... ...... ... ..... ....... .. ..... ... ..... ..... .. ...
+       ...... ... ... ..... .... ... ...... ... ..........
+       ... ..... ... .... ... ... ..... ... .. ... ....... ... ..... ..... ..
+       ... ....... ... .... .... ... cccc
+
+ . bbbb  . bbbb bbbb  . bbbbbb  . bbbbbb  . bb bbb  . bbbbbb  bbbbbb bbb bb bbb
+ a bb bbbb bbbb bbb bbbb  d bbbb bbb bbbb bb bbbb bbbb  e bbb bb bbb
+
+
+
+
+ cc bbbbb  ccccc bbbbb  cc bbbb  c bbbbbb  c bbbbbbb  c bbbbbb  c bbbb  c bbbb
+--------------------------------------------------------------------------------
+a: LightBlue
+b: faint
+c: bold
+d: LightYellow
+e: DarkGray

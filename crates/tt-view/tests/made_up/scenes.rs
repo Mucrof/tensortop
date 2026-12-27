@@ -10,8 +10,10 @@ const MIB: u64 = 1 << 20;
 
 /// Every scene of this file. The example that draws them names one after the other.
 #[allow(dead_code)]
-pub const ALL: [fn() -> Scene; 23] = [
+pub const ALL: [fn() -> Scene; 25] = [
     low_memory,
+    text,
+    words_lost,
     copies,
     dense,
     on_the_gpu,
@@ -39,6 +41,18 @@ pub const ALL: [fn() -> Scene; 23] = [
 /// A model that is larger than the memory. The engine reads all of it from the file.
 pub fn low_memory() -> Scene {
     olmoe().run(83, ONE_TOKEN)
+}
+
+/// The same, and somebody has asked for the text.
+pub fn text() -> Scene {
+    low_memory().with_text()
+}
+
+/// The records of the last passes are lost, and with them their words.
+pub fn words_lost() -> Scene {
+    let mut scene = text();
+    scene.forget_the_words(3);
+    scene
 }
 
 fn olmoe() -> Scene {
