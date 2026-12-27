@@ -108,9 +108,12 @@ pub struct Homes {
     pub copied: AtHome,
     pub gpu: AtHome,
     pub unknown: AtHome,
-    /// So many bytes count at the file only because no work list has named their tensors yet.
-    /// Nobody knows where the engine will read them, if it ever does.
+    /// So many bytes count at the file only because nobody knows yet where the engine keeps their
+    /// tensors.
     pub unnamed_bytes: u64,
+    /// So many bytes count where somebody has seen their tensors in the engine's memory. No work list
+    /// has named these yet, so nobody knows whether the engine ever reads them.
+    pub only_placed_bytes: u64,
 }
 
 impl Homes {

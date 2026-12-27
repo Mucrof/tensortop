@@ -56,6 +56,7 @@ pub enum Observation {
         at: Time,
     },
     List(WorkList),
+    Placed(Placed),
     InRam(InRam),
     PassBegan(PassBegan),
     PassEnded(PassEnded),
@@ -229,6 +230,18 @@ pub enum How {
     Experts,
 }
 
+/// Where the engine keeps tensors of a model that is loaded. Somebody has seen that in its memory,
+/// without a pass, so nobody knows yet how it reads them, or whether it ever does. For a tensor that a
+/// work list names after the model was loaded, only the list counts, whichever came first.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Placed {
+    pub model: ModelNo,
+    pub at: Time,
+    /// One entry for each place, so a tensor can stand here twice. This replaces what was told of the
+    /// same tensors before.
+    pub tensors: Vec<(TensorNo, Home)>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ExpertProduct {
     /// Any tensor of the set.
@@ -247,7 +260,7 @@ pub struct PageRun {
 }
 
 /// The answer of a query: everything of this model that is in RAM at this moment. What is not
-/// listed is not in RAM. For a copy this holds only when a work list had named it before.
+/// listed is not in RAM. For a copy this holds only when a work list or [`Placed`] had named it before.
 ///
 /// Which rows of a table were read is the text itself. So the pages that lie wholly in a table, or
 /// in a tensor of which nobody knows how it is read, are not listed, here and in [`DiskPeriod`].

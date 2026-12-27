@@ -175,6 +175,7 @@ impl<R: Read> Player<R> {
             | Observation::Lost { at, .. }
             | Observation::SourceChanged { at, .. }
             | Observation::TargetGone { at } => *at,
+            Observation::Placed(placed) => placed.at,
             Observation::InRam(ram) => ram.at,
             Observation::PassBegan(pass) => pass.at,
             Observation::PassEnded(pass) => match self.began.get(&pass.call) {

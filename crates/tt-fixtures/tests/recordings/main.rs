@@ -9,6 +9,7 @@ mod contexts;
 mod example;
 mod first;
 mod homes;
+mod idle;
 mod long;
 mod models;
 mod passes;

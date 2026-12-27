@@ -759,6 +759,7 @@ fn without_ram(homes: Homes) -> Homes {
         gpu: homes.gpu,
         unknown: homes.unknown,
         unnamed_bytes: homes.unnamed_bytes,
+        only_placed_bytes: homes.only_placed_bytes,
     }
 }
 

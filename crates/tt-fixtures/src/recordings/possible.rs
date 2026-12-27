@@ -56,6 +56,8 @@ struct SoFar<'a> {
     loading: BTreeSet<u32>,
     gone: BTreeSet<u32>,
     lists: BTreeMap<u32, &'a List>,
+    /// The tensors of each model of which a line has named a copy.
+    copies: BTreeSet<(u32, usize)>,
     /// What is in RAM of each model: listed pages, and for a tensor whose pages are hidden, bytes.
     memory: BTreeMap<u32, (BTreeSet<Page>, BTreeMap<usize, u64>)>,
     begun: BTreeMap<u64, &'a Begin>,
@@ -108,10 +110,22 @@ impl<'a> SoFar<'a> {
             }
             Event::List(list) => {
                 self.sound_list(list)?;
+                let read = list.reads.iter().map(|read| (read.tensor, read.home));
+                self.copies_of(list.model, read);
                 must(
                     self.lists.insert(list.number, list).is_none(),
                     "an old number",
                 )?;
+            }
+            Event::Placed(placed) => {
+                self.clock(placed.at)?;
+                let model = self.there(placed.model)?;
+                let is_loaded = !self.loading.contains(&placed.model);
+                must(is_loaded, "it has no place while it loads")?;
+                let mut tensors = placed.tensors.iter();
+                let is_there = tensors.all(|(tensor, _)| *tensor < model.tensors.len());
+                must(is_there, "no such tensor")?;
+                self.copies_of(placed.model, placed.tensors.iter().copied());
             }
             Event::Begin(begin) => {
                 self.clock(begin.at)?;
@@ -180,6 +194,12 @@ impl<'a> SoFar<'a> {
     fn there(&self, model: u32) -> Result<&'a Model, String> {
         must(!self.gone.contains(&model), "this model is gone")?;
         self.known(model)
+    }
+
+    fn copies_of(&mut self, model: u32, tensors: impl Iterator<Item = (usize, Home)>) {
+        let copies = tensors.filter(|(_, home)| matches!(home, Home::Converted | Home::Copied));
+        self.copies
+            .extend(copies.map(|(tensor, _)| (model, tensor)));
     }
 
     fn sound_list(&self, list: &List) -> Result<(), String> {
@@ -298,15 +318,8 @@ impl<'a> SoFar<'a> {
         self.counted.insert(ram.model, self.to_count(model));
         let pages = self.told(model, &ram.pages)?;
         for (tensor, start, end) in &ram.copies {
-            let is_copy = |list: &&List| {
-                let mut reads = list.reads.iter().filter(|read| read.tensor == *tensor);
-                list.model == ram.model
-                    && reads.any(|read| matches!(read.home, Home::Converted | Home::Copied))
-            };
-            must(
-                self.lists.values().copied().any(|list| is_copy(&list)),
-                "no such copy",
-            )?;
+            let is_known = self.copies.contains(&(ram.model, *tensor));
+            must(is_known, "no such copy")?;
             let size_bytes = model.tensors[*tensor].size_bytes;
             must(start < end && *end <= size_bytes, "bytes outside of a copy")?;
         }

@@ -6,9 +6,9 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use tt_model::Model;
+use tt_model::{Model, TensorNo};
 
-use crate::list::{EXPERTS, List, ROWS, WHOLE, at};
+use crate::list::{COPY, EXPERTS, List, ONLY_PLACED, ROWS, WHOLE, at};
 use crate::numbers::place;
 use crate::passes::Passes;
 use crate::past::{Line, Past};
@@ -36,7 +36,7 @@ pub(crate) struct Known {
     /// What a list has named: the tensor, and rows of it.
     is_named: bool,
     by_row: bool,
-    /// A list has named a copy of it since the model came.
+    /// Somebody has told of a copy of it since the model came.
     has_copy: bool,
 }
 
@@ -104,7 +104,8 @@ pub(crate) struct Loaded {
     rank: Option<Rank>,
     pub tensors: Vec<Known>,
     /// For every tensor how the engine reads it now, and from where. For each way, the latest list that
-    /// names it counts. A pass keeps the one of its time.
+    /// names it counts. Where none does, it is noted where the tensor was seen. A pass keeps the one of
+    /// its time.
     pub ways: Arc<[u16]>,
     /// The list that was told or used last. None before the first one since the model came.
     named: Option<usize>,
@@ -318,20 +319,52 @@ impl Loaded {
             return;
         }
         for (known, ways) in self.tensors.iter_mut().zip(&named.ways) {
-            known.has_copy |= ways & (at(Home::Converted) | at(Home::Copied)) != 0;
+            known.has_copy |= ways & COPY != 0;
         }
         let after = |(before, named): (&u16, &u16)| {
+            if before & ONLY_PLACED != 0 && *named != 0 {
+                return *named;
+            }
             let of = |way: u16| match named & way {
                 0 => before & way,
                 named => named,
             };
-            of(WHOLE) | of(ROWS) | of(EXPERTS)
+            of(WHOLE) | of(ROWS) | of(EXPERTS) | before & ONLY_PLACED
         };
         let ways: Arc<[u16]> = self.ways.iter().zip(&named.ways).map(after).collect();
         // Passes that read everything from the same places share them.
         if ways != self.ways {
             self.ways = ways;
         }
+    }
+
+    /// The engine keeps these tensors there. Fails when the model does not have one of them.
+    pub(crate) fn place(&mut self, told: &[(TensorNo, Home)]) -> Result<(), &'static str> {
+        let mut placed: BTreeMap<usize, u16> = BTreeMap::new();
+        for (tensor, home) in told {
+            let tensor = place(tensor.0);
+            if tensor >= self.tensors.len() {
+                return Err("no such tensor");
+            }
+            *placed.entry(tensor).or_insert(ONLY_PLACED) |= at(*home) & WHOLE;
+        }
+        for (tensor, placed) in &placed {
+            self.tensors[*tensor].has_copy |= placed & COPY != 0;
+        }
+        // What a list has said counts more.
+        placed.retain(|tensor, _| {
+            let ways = self.ways[*tensor];
+            ways == 0 || ways & ONLY_PLACED != 0
+        });
+        if placed.is_empty() {
+            return Ok(());
+        }
+        let mut ways = self.ways.to_vec();
+        for (tensor, placed) in placed {
+            ways[tensor] = placed;
+        }
+        self.ways = ways.into();
+        Ok(())
     }
 
     // What is in RAM.

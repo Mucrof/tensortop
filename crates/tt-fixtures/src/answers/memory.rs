@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::asked::{Asked, Page};
 use crate::InMemory;
-use crate::story::{Disk, Event, Home, How, List, Model, Ram, Run, Tensor};
+use crate::story::{Disk, Event, Home, How, List, Model, Placed, Ram, Run, Tensor};
 
 /// What is in RAM of one model.
 pub(super) struct Memory {
@@ -13,7 +13,7 @@ pub(super) struct Memory {
     unlisted: BTreeMap<usize, u64>,
     /// Tensors, and bytes of their copies.
     copies: Vec<(usize, u64, u64)>,
-    /// The tensors that had a copy in a work list when somebody last looked.
+    /// The tensors of which a copy was known when somebody last looked.
     looked_for: BTreeSet<usize>,
     /// Those with rows, as far as somebody knew it then. Of a copy of one the bytes are told as if
     /// they lay at its start.
@@ -69,12 +69,16 @@ impl Memory {
             pages: ram.pages.iter().flat_map(pages_in).collect(),
             unlisted: ram.tables.iter().copied().collect(),
             copies: ram.copies.clone(),
-            looked_for: since_it_came(before, ram.model)
-                .into_iter()
-                .flat_map(|list| &list.reads)
-                .filter(|read| matches!(read.home, Home::Converted | Home::Copied))
-                .map(|read| read.tensor)
-                .collect(),
+            looked_for: {
+                let (lists, placed) = since_it_came(before, ram.model);
+                let read = lists.iter().flat_map(|list| &list.reads);
+                let read = read.map(|read| (read.tensor, read.home));
+                let seen = placed.iter().flat_map(|placed| &placed.tensors);
+                read.chain(seen.copied())
+                    .filter(|(_, home)| matches!(home, Home::Converted | Home::Copied))
+                    .map(|(tensor, _)| tensor)
+                    .collect()
+            },
         }
     }
 
@@ -174,11 +178,21 @@ pub(super) fn all_in_ram(asked: &Asked) -> InMemory {
     }
 }
 
-/// Where the engine reads a tensor, each place once. For each way of reading it, the latest list that
+/// Who says where the engine has a tensor.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum From {
+    Lists,
+    /// Somebody has looked into the memory of the engine.
+    Memory,
+    Nobody,
+}
+
+/// Where the engine has a tensor, each place once. For each way of reading it, the latest list that
 /// names it says where. A pass without an output does not read the output matrix, so its list says
-/// nothing about it. No place at all as long as no list names the tensor.
-pub(super) fn homes_of(lines: &[Event], model: u32, tensor: usize) -> Vec<Home> {
-    let since = since_it_came(lines, model);
+/// nothing about it. As long as no list names the tensor, it is where somebody has seen it last. When
+/// nobody has, it counts at the file.
+pub(super) fn homes_of(lines: &[Event], model: u32, tensor: usize) -> (From, Vec<Home>) {
+    let (since, placed) = since_it_came(lines, model);
     let mut homes = Vec::new();
     for how in [How::Whole, How::Rows, How::Experts] {
         let named = |list: &List| -> Vec<Home> {
@@ -196,14 +210,25 @@ pub(super) fn homes_of(lines: &[Event], model: u32, tensor: usize) -> Vec<Home> 
             }
         }
     }
-    homes
+    if !homes.is_empty() {
+        return (From::Lists, homes);
+    }
+    let seen = placed.iter().rev().map(|placed| -> Vec<Home> {
+        let of_it = placed.tensors.iter().filter(|(no, _)| *no == tensor);
+        of_it.map(|(_, home)| *home).collect()
+    });
+    match seen.into_iter().find(|homes| !homes.is_empty()) {
+        Some(homes) => (From::Memory, homes),
+        None => (From::Nobody, vec![Home::File]),
+    }
 }
 
-/// The lists of a model that were told or used since it was loaded last, in this order. Those from
-/// before say nothing about its places now.
-fn since_it_came(lines: &[Event], model: u32) -> Vec<&List> {
+/// The lists of a model that were told or used since it was loaded last, and where its tensors were
+/// seen since then, in this order. What was said before says nothing about its places now.
+fn since_it_came(lines: &[Event], model: u32) -> (Vec<&List>, Vec<&Placed>) {
     let mut told = BTreeMap::new();
     let mut since: Vec<&List> = Vec::new();
+    let mut placed = Vec::new();
     for event in lines {
         let list = match event {
             Event::List(list) if list.model == model => {
@@ -215,6 +240,11 @@ fn since_it_came(lines: &[Event], model: u32) -> Vec<&List> {
                 if *of == model =>
             {
                 since.clear();
+                placed.clear();
+                None
+            }
+            Event::Placed(of) if of.model == model => {
+                placed.push(of);
                 None
             }
             _ => None,
@@ -222,7 +252,7 @@ fn since_it_came(lines: &[Event], model: u32) -> Vec<&List> {
         let is_new = |list: &&List| since.last().is_none_or(|last| last.number != list.number);
         since.extend(list.filter(is_new));
     }
-    since
+    (since, placed)
 }
 
 fn lists(lines: &[Event], model: u32) -> impl Iterator<Item = &List> + Clone {

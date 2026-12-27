@@ -7,7 +7,7 @@ use tt_model::{
 };
 use tt_session::{
     Alive, CallNo, ChosenExperts, Copied, DiskPeriod, ExpertProduct, Home, How, InRam, ListNo,
-    ModelNo, Observation, PageRun, PassBegan, PassEnded, Read, Reason, SchedulerNo, Source,
+    ModelNo, Observation, PageRun, PassBegan, PassEnded, Placed, Read, Reason, SchedulerNo, Source,
     SourceState, Start, TableBytes, TableRows, TableTraffic, Time, WorkList,
 };
 
@@ -134,14 +134,20 @@ impl Maker {
         }
         let newest = self.models.last().unwrap().no;
         if !self.lists.iter().any(|list| list.model == newest) {
-            return self.list();
+            // The engine can wait for a while before its first pass.
+            return match self.numbers.below(6) {
+                0 => self.placed(),
+                1 => self.look(),
+                _ => self.list(),
+            };
         }
         let made = match self.numbers.below(100) {
             0..=27 => self.begin(),
             28..=55 => self.end(),
             56..=77 => self.period(),
             78..=83 => self.look(),
-            84..=88 => self.list(),
+            84..=86 => self.list(),
+            87 | 88 => self.placed(),
             89 | 90 => self.presence(),
             91 if self.numbers.once_in(30) => Observation::TargetGone { at: Time(self.now) },
             92 => Observation::Lost {
@@ -336,6 +342,24 @@ impl Maker {
             reads,
             experts,
             cache_bytes: Some(numbers.below(999)).filter(|bytes| *bytes > 99),
+        })
+    }
+
+    /// Somebody has looked into the engine's memory. Now and then the model is not loaded.
+    fn placed(&mut self) -> Observation {
+        let place = self.any_model();
+        let numbers = &mut self.numbers;
+        let loaded = &self.models[place];
+        let mut tensors = Vec::new();
+        for (tensor, _) in loaded.model.tensors() {
+            for _ in 0..*numbers.pick(&[0, 0, 1, 1, 1, 2]) {
+                tensors.push((tensor, *numbers.pick(&HOMES)));
+            }
+        }
+        Observation::Placed(Placed {
+            model: loaded.no,
+            at: Time(self.now),
+            tensors,
         })
     }
 
@@ -600,6 +624,13 @@ impl Maker {
                     how: *numbers.pick(&[How::Whole, How::Rows, How::Experts]),
                     home: Home::File,
                 }),
+            },
+            Observation::Placed(placed) => match numbers.below(2) {
+                0 => placed.model.0 = numbers.small(5),
+                _ => {
+                    let tensor = TensorNo(numbers.small(12));
+                    placed.tensors.push((tensor, Home::Copied));
+                }
             },
             Observation::PassBegan(pass) => match numbers.below(3) {
                 0 => pass.list.0 += 90,

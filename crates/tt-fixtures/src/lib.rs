@@ -243,8 +243,11 @@ pub struct Answer {
     pub size_bytes: u64,
     /// At the file, converted, copied, in a buffer of the GPU, and at an unknown place.
     pub homes: [InMemory; 5],
-    /// So many of the bytes at the file belong to tensors that no work list has named yet.
+    /// So many of the bytes at the file belong to tensors of which nobody knows yet where they are.
     pub unnamed_bytes: u64,
+    /// So many bytes belong to tensors that somebody has seen in the engine's memory, and that no work
+    /// list has named yet.
+    pub only_placed_bytes: u64,
     /// Bytes of the file that are in RAM although the engine reads a copy instead.
     pub beside_copy_bytes: u64,
     /// There can be more of them: nobody knows whether some pages are in RAM, or whether the engine

@@ -131,6 +131,7 @@ fn answer(after: &After<'_>, wanted: &Answer) -> Answer {
             unknown_bytes: home.unknown_bytes,
         }),
         unnamed_bytes: facts.homes.unnamed_bytes,
+        only_placed_bytes: facts.homes.only_placed_bytes,
         beside_copy_bytes: facts.beside_copy.bytes(),
         beside_at_least: matches!(facts.beside_copy, Amount::AtLeast(_)),
         used: match &facts.used {

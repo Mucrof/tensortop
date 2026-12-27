@@ -1,6 +1,6 @@
 //! Tells a story line by line, and keeps the clock and the count of the compute calls.
 
-use crate::story::{Begin, Chosen, Disk, End, Event, List, Model, Ram};
+use crate::story::{Begin, Chosen, Disk, End, Event, Home, List, Model, Placed, Ram};
 use crate::{Doing, MadeEngine, MadeState, Why};
 
 /// The time from the start of a pass to the start of the next one.
@@ -54,6 +54,13 @@ impl Teller {
 
     pub(super) fn list(&mut self, list: List) {
         self.story.push(Event::List(list));
+    }
+
+    /// Somebody sees where the engine keeps these tensors.
+    pub(super) fn placed(&mut self, model: u32, tensors: &[(usize, Home)]) {
+        let (at, tensors) = (self.now(), tensors.to_vec());
+        self.story
+            .push(Event::Placed(Placed { model, at, tensors }));
     }
 
     pub(super) fn ram(&mut self, ram: Ram) {

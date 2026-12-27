@@ -13,7 +13,7 @@ mod passes;
 mod used;
 
 use asked::{Asked, asked};
-use memory::{Memory, Units, homes_of};
+use memory::{From, Memory, Units, homes_of};
 use passes::Seen;
 
 pub(crate) const PAGE: u64 = 4096;
@@ -112,7 +112,14 @@ impl<'a> Past<'a> {
 
     fn answer(&self, part: &Part) -> Answer {
         let question = asked(self.model, part);
-        let (homes, unnamed_bytes) = self.homes(&question);
+        let homes = self.homes(&question);
+        // The bytes of those tensors whose places are known in this way.
+        let known = |wanted| {
+            let of = question
+                .iter()
+                .filter(|asked| self.places(asked).0 == wanted);
+            of.map(Asked::bytes).sum()
+        };
         let (beside_copy_bytes, beside_at_least) = self.beside_copies(&question);
         // None of them when there was no pass yet.
         let this = &self.passes[self.passes.len().saturating_sub(1)..];
@@ -122,7 +129,8 @@ impl<'a> Past<'a> {
             part: part.clone(),
             size_bytes: question.iter().map(Asked::bytes).sum(),
             homes,
-            unnamed_bytes,
+            unnamed_bytes: known(From::Nobody),
+            only_placed_bytes: known(From::Memory),
             beside_copy_bytes,
             beside_at_least,
             used: used::used(&question, this),
@@ -133,16 +141,16 @@ impl<'a> Past<'a> {
         }
     }
 
-    /// The bytes at every home. Those that no list has named count at the file, and once more alone.
-    fn homes(&self, question: &[Asked]) -> ([InMemory; 5], u64) {
-        let (mut homes, mut unnamed_bytes) = ([InMemory::default(); 5], 0);
+    /// Where the engine has a tensor.
+    fn places(&self, asked: &Asked) -> (From, Vec<Home>) {
+        homes_of(self.lists, self.model.number, asked.number)
+    }
+
+    /// The bytes at every home. A tensor of which nobody knows it counts at the file.
+    fn homes(&self, question: &[Asked]) -> [InMemory; 5] {
+        let mut homes = [InMemory::default(); 5];
         for asked in question {
-            let mut named = homes_of(self.lists, self.model.number, asked.number);
-            if named.is_empty() {
-                named.push(Home::File);
-                unnamed_bytes += asked.bytes();
-            }
-            for home in named {
+            for home in self.places(asked).1 {
                 let found = match (home, &self.memory) {
                     (Home::Gpu, _) => memory::all_in_ram(asked),
                     (Home::Unknown, _) | (_, None) => memory::unknown(asked),
@@ -155,7 +163,7 @@ impl<'a> Past<'a> {
                 sum.unknown_bytes += found.unknown_bytes;
             }
         }
-        (homes, unnamed_bytes)
+        homes
     }
 
     /// The bytes in RAM at the file, of the tensors that the engine reads elsewhere, and whether there
@@ -163,8 +171,8 @@ impl<'a> Past<'a> {
     fn beside_copies(&self, question: &[Asked]) -> (u64, bool) {
         let (mut bytes, mut at_least) = (0, false);
         for asked in question {
-            let homes = homes_of(self.lists, self.model.number, asked.number);
-            if homes.is_empty() || homes.contains(&Home::File) {
+            let (_, homes) = self.places(asked);
+            if homes.contains(&Home::File) {
                 continue;
             }
             let at_the_file = match &self.memory {

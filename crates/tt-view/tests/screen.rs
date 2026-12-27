@@ -870,7 +870,9 @@ fn the_strip_of_a_tensor_shows_what_is_known_from_the_recording() {
             let hidden = unknown > 0 && sum(|at| at.unknown_bytes) == 0;
             assert_eq!(says(ROWS_NOT_TOLD), hidden && table, "{what}");
             assert_eq!(says("Only the sum is told"), hidden && !table, "{what}");
-            if partly == 0 && unknown == 0 {
+            // A tensor in two places counts at both, but the strip shows it once.
+            let at_homes = sum(|at| at.in_ram_bytes + at.not_in_ram_bytes + at.unknown_bytes);
+            if partly == 0 && unknown == 0 && at_homes == answer.size_bytes {
                 assert_eq!(in_ram, sum(|at| at.in_ram_bytes), "{what}");
                 assert_eq!(not_in_ram, sum(|at| at.not_in_ram_bytes), "{what}");
                 partly_in_ram += u32::from(in_ram > 0 && not_in_ram > 0);

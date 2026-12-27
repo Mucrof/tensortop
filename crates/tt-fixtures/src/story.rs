@@ -21,6 +21,7 @@ pub(crate) enum Event {
         at: u64,
     },
     List(List),
+    Placed(Placed),
     Begin(Begin),
     End(End),
     Ram(Ram),
@@ -105,6 +106,14 @@ pub(crate) struct List {
     pub reads: Vec<Read>,
     pub sets: Vec<Set>,
     pub cache_bytes: Option<u64>,
+}
+
+/// Somebody has seen in the engine's memory where it keeps these tensors.
+#[derive(Clone, Debug)]
+pub(crate) struct Placed {
+    pub model: u32,
+    pub at: u64,
+    pub tensors: Vec<(usize, Home)>,
 }
 
 /// One way in which a pass reads a tensor, which is named by its place in the model.
@@ -216,6 +225,14 @@ impl Event {
             }
             Event::ModelGone { model, at } => format!(r#"{{"model_gone":{model},"at":{at}}}"#),
             Event::List(list) => list.line(),
+            Event::Placed(placed) => format!(
+                r#"{{"placed":{},"at":{},"tensors":{}}}"#,
+                placed.model,
+                placed.at,
+                list(&placed.tensors, |(tensor, home)| {
+                    format!(r#"[{tensor},"{}"]"#, home.word())
+                }),
+            ),
             Event::Begin(begin) => format!(
                 r#"{{"begin":{},"at":{},"list":{},"tokens":{},"outputs":{}}}"#,
                 begin.call, begin.at, begin.list, begin.tokens, begin.outputs,
@@ -242,6 +259,18 @@ impl Event {
             }
             Event::TargetGone { at } => format!(r#"{{"ended":{at}}}"#),
             Event::Strange(line) => (*line).to_owned(),
+        }
+    }
+}
+
+impl Home {
+    fn word(self) -> &'static str {
+        match self {
+            Home::File => "file",
+            Home::Converted => "converted",
+            Home::Copied => "copied",
+            Home::Gpu => "gpu",
+            Home::Unknown => "unknown",
         }
     }
 }
@@ -286,14 +315,7 @@ impl List {
                 How::Rows => "rows",
                 How::Experts => "experts",
             };
-            let home = match read.home {
-                Home::File => "file",
-                Home::Converted => "converted",
-                Home::Copied => "copied",
-                Home::Gpu => "gpu",
-                Home::Unknown => "unknown",
-            };
-            format!(r#"[{},"{how}","{home}"]"#, read.tensor)
+            format!(r#"[{},"{how}","{}"]"#, read.tensor, read.home.word())
         });
         // One tensor stands for its set. Any of them can, so it is not the first.
         let sets = list(&self.sets, |set| {

@@ -9,8 +9,8 @@ use tt_model::{Model, Piece, TensorNo};
 use tt_session::{
     Alive, Amount, AtHome, CallNo, ChosenExperts, DiskPeriod, Engine, EngineState, Facts, FromDisk,
     Home, Homes, How, InRam, ListNo, Matched, ModelNo, Observation, OfNoPiece, PageRun, Pass,
-    PassBegan, PassEnd, PassEnded, PassKind, PassNo, Presence, Read, Reason, SchedulerNo, Start,
-    TableTraffic, Time, Use, Uses, WorkList, WorkingSet,
+    PassBegan, PassEnd, PassEnded, PassKind, PassNo, Placed, Presence, Read, Reason, SchedulerNo,
+    Start, TableTraffic, Time, Use, Uses, WorkList, WorkingSet,
 };
 
 const SOME_SECONDS: u64 = 3_000_000_000;
@@ -30,6 +30,7 @@ pub struct Slow {
     /// Every change of whether a model was there, with its line and its time.
     presences: Vec<(usize, ModelNo, Presence, Time)>,
     lists: BTreeMap<ListNo, (usize, WorkList)>,
+    placed: Vec<(usize, Placed)>,
     rams: Vec<(usize, InRam)>,
     begins: Vec<(usize, PassBegan)>,
     /// The schedulers whose passes count or have counted, each with the line of the pass since which
@@ -130,6 +131,10 @@ impl Slow {
             Observation::List(list) => {
                 self.lists.entry(list.list).or_insert((line, list));
             }
+            Observation::Placed(placed) => {
+                time = placed.at;
+                self.placed.push((line, placed));
+            }
             Observation::InRam(ram) => {
                 time = ram.at;
                 self.rams.push((line, ram));
@@ -207,6 +212,17 @@ impl Slow {
                 _ => Ok(()),
             },
             Observation::List(list) => self.check_list(list),
+            Observation::Placed(placed) => {
+                let model = self.known(placed.model)?;
+                if self.presence(placed.model) != Some(Presence::Loaded) {
+                    return Err("it is not loaded".to_owned());
+                }
+                let mut tensors = placed.tensors.iter();
+                match tensors.all(|(tensor, _)| model.tensor(*tensor).is_some()) {
+                    true => Ok(()),
+                    false => Err("no such tensor".to_owned()),
+                }
+            }
             Observation::InRam(ram) => self.check_ram(ram),
             Observation::PassBegan(pass) => self.check_begin(pass),
             Observation::PassEnded(pass) => self.check_end(pass),
@@ -921,13 +937,41 @@ impl Slow {
         named
     }
 
+    /// Where somebody has seen tensors of the model since it came, before this line.
+    fn placed_before(
+        &self,
+        model: ModelNo,
+        line: usize,
+    ) -> impl DoubleEndedIterator<Item = &Placed> {
+        let left = self.left(model, line).0;
+        let of_it = self.placed.iter();
+        let of_it = of_it.filter(move |(at, of)| of.model == model && left < *at && *at < line);
+        of_it.map(|(_, placed)| placed)
+    }
+
     fn copies_named_before(&self, model: ModelNo, line: usize) -> BTreeSet<TensorNo> {
         let lists = self.named_before(model, line).into_iter();
         let reads = lists.flat_map(|(_, list)| &list.reads);
-        reads
-            .filter(|read| is_copy(read.home))
-            .map(|read| read.tensor)
+        let read = reads.map(|read| (read.tensor, read.home));
+        let placed = self.placed_before(model, line);
+        let seen = placed.flat_map(|placed| placed.tensors.iter().copied());
+        read.chain(seen)
+            .filter(|(_, home)| is_copy(*home))
+            .map(|(tensor, _)| tensor)
             .collect()
+    }
+
+    /// Where somebody has seen a tensor that no list names up to this line.
+    fn only_placed(&self, model: ModelNo, tensor: TensorNo, line: usize) -> Option<BTreeSet<Home>> {
+        if self.homes(model, tensor, line).is_some() {
+            return None;
+        }
+        let seen = |placed: &Placed| -> BTreeSet<Home> {
+            let of_it = placed.tensors.iter().filter(|(no, _)| *no == tensor);
+            of_it.map(|(_, home)| *home).collect()
+        };
+        let mut seen = self.placed_before(model, line + 1).rev().map(seen);
+        seen.find(|homes| !homes.is_empty())
     }
 
     /// Where the engine reads a tensor: for each way of reading it, as the latest list says that
@@ -1265,10 +1309,14 @@ impl Slow {
             };
             let (in_ram, unknown) = self.of_file(model, &memory, *tensor, ranges);
             let named = self.homes(moment.model, *tensor, moment.home_line);
-            if named.is_none() {
-                homes.unnamed_bytes += all;
+            let seen = self.only_placed(moment.model, *tensor, moment.home_line);
+            match (&named, &seen) {
+                (Some(_), _) => {}
+                (None, Some(_)) => homes.only_placed_bytes += all,
+                (None, None) => homes.unnamed_bytes += all,
             }
-            let at = named.unwrap_or_else(|| BTreeSet::from([Home::File]));
+            let at = named.or(seen);
+            let at = at.unwrap_or_else(|| BTreeSet::from([Home::File]));
             for home in &at {
                 let (sum, part) = match home {
                     Home::File => (&mut homes.file, known(in_ram, unknown)),

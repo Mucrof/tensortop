@@ -11,6 +11,7 @@ mod contexts;
 mod example;
 mod first;
 mod homes;
+mod idle;
 mod long;
 mod models;
 mod passes;
@@ -38,6 +39,8 @@ fn stories() -> Vec<Story> {
         states::states(),
         sleep::sleep(),
         homes::homes(),
+        idle::idle(),
+        idle::asked(),
         reasons::reasons(),
         passes::passes(),
         units::units(),

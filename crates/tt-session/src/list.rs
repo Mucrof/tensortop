@@ -10,9 +10,15 @@ use crate::{Home, How, Matched, Read, WorkList};
 pub(crate) const WHOLE: u16 = 0b11111;
 pub(crate) const ROWS: u16 = WHOLE << 5;
 pub(crate) const EXPERTS: u16 = WHOLE << 10;
+/// Beside these bits it says that no list has named the tensor. Somebody has seen where it is, and that
+/// is noted as if it were read whole.
+pub(crate) const ONLY_PLACED: u16 = 1 << 15;
+
+/// The bits of both kinds of copies in all ways.
+pub(crate) const COPY: u16 = at(Home::Converted) | at(Home::Copied);
 
 /// The bits of one home in all ways.
-pub(crate) fn at(home: Home) -> u16 {
+pub(crate) const fn at(home: Home) -> u16 {
     let nth = match home {
         Home::File => 0,
         Home::Converted => 1,

@@ -30,7 +30,7 @@ pub use facts::{
 };
 pub use observation::{
     About, Alive, CallNo, ChosenExperts, Copied, DiskPeriod, ExpertProduct, Home, How, InRam,
-    ListNo, Machine, ModelNo, Observation, PageRun, PassBegan, PassEnded, Read, Reason,
+    ListNo, Machine, ModelNo, Observation, PageRun, PassBegan, PassEnded, Placed, Read, Reason,
     SchedulerNo, Source, SourceState, Start, TableBytes, TableRows, TableTraffic, Target, Time,
     WorkList,
 };

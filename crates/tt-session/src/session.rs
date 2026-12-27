@@ -186,6 +186,15 @@ impl Session {
                 self.list(line, &list)?;
                 Time(0)
             }
+            Observation::Placed(placed) => {
+                let model = self.models.get_mut(&placed.model);
+                let model = model.ok_or("nobody knows the model")?;
+                if model.presence != Presence::Loaded {
+                    return Err("tensors of a model that is not loaded".into());
+                }
+                model.place(&placed.tensors)?;
+                placed.at
+            }
             Observation::InRam(ram) => self.in_ram(line, &ram)?,
             Observation::PassBegan(pass) => self.pass_began(line, &pass)?,
             Observation::PassEnded(pass) => self.pass_ended(line, pass)?,
@@ -550,6 +559,7 @@ impl Session {
     fn about_an_old_model(&mut self, told: &Observation) -> Option<Time> {
         let (model, time) = match told {
             Observation::List(list) => (list.model, Time(0)),
+            Observation::Placed(placed) => (placed.model, placed.at),
             Observation::InRam(ram) => (ram.model, ram.at),
             Observation::PassBegan(pass) => (self.lists.get(&pass.list)?.model, pass.at),
             Observation::Disk(period) => (period.model, period.at),

@@ -284,5 +284,5 @@ fn the_examples_in_the_description_are_right() {
             panic!("{line}: {why}");
         }
     }
-    assert_eq!(kinds.len(), 14, "every kind of line has an example");
+    assert_eq!(kinds.len(), 15, "every kind of line has an example");
 }

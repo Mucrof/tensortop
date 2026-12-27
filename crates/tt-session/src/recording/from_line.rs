@@ -10,7 +10,7 @@ use super::to_line::source_word;
 use super::{LineError, VERSION};
 use crate::{
     About, Alive, CallNo, ChosenExperts, Copied, DiskPeriod, ExpertProduct, Home, How, InRam,
-    ListNo, Machine, ModelNo, Observation, PageRun, PassBegan, PassEnded, Read, Reason,
+    ListNo, Machine, ModelNo, Observation, PageRun, PassBegan, PassEnded, Placed, Read, Reason,
     SchedulerNo, Source, SourceState, Start, TableBytes, TableRows, TableTraffic, Target, Time,
     WorkList,
 };
@@ -26,6 +26,7 @@ pub fn from_line(line: &str) -> Result<Option<Observation>> {
         "model" => read_model(&mut json),
         "model_loading" | "model_loaded" | "model_gone" => read_presence(&mut json, &kind),
         "list" => read_list(&mut json).map(Observation::List),
+        "placed" => read_placed(&mut json).map(Observation::Placed),
         "ram" => read_ram(&mut json).map(Observation::InRam),
         "begin" => read_begin(&mut json).map(Observation::PassBegan),
         "pass" => read_end(&mut json).map(Observation::PassEnded),
@@ -300,7 +301,13 @@ fn read_read(json: &mut Json) -> Result<Read> {
         })
     })?;
     json.comma()?;
-    let home = json.word(|word| {
+    let home = read_home(json)?;
+    json.close()?;
+    Ok(Read { tensor, how, home })
+}
+
+fn read_home(json: &mut Json) -> Result<Home> {
+    json.word(|word| {
         Some(match word {
             "file" => Home::File,
             "converted" => Home::Converted,
@@ -309,9 +316,34 @@ fn read_read(json: &mut Json) -> Result<Read> {
             "unknown" => Home::Unknown,
             _ => return None,
         })
+    })
+}
+
+fn read_placed(json: &mut Json) -> Result<Placed> {
+    let (mut model, mut at, mut tensors) = (None, None, None);
+    json.object(|json, key| {
+        match key {
+            "placed" => model = Some(ModelNo(json.small()?)),
+            "at" => at = Some(Time(json.number()?)),
+            "tensors" => tensors = Some(json.list(read_placed_tensor)?),
+            _ => json.skip()?,
+        }
+        Ok(())
     })?;
+    Ok(Placed {
+        model: need(model, "placed")?,
+        at: need(at, "at")?,
+        tensors: need(tensors, "tensors")?,
+    })
+}
+
+fn read_placed_tensor(json: &mut Json) -> Result<(TensorNo, Home)> {
+    json.open()?;
+    let tensor = TensorNo(json.small()?);
+    json.comma()?;
+    let home = read_home(json)?;
     json.close()?;
-    Ok(Read { tensor, how, home })
+    Ok((tensor, home))
 }
 
 fn read_product(json: &mut Json) -> Result<ExpertProduct> {

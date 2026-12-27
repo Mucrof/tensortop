@@ -7,7 +7,7 @@ use tt_model::Table;
 use super::VERSION;
 use crate::{
     About, Alive, ChosenExperts, DiskPeriod, Home, How, InRam, Machine, Observation, PageRun,
-    PassBegan, PassEnded, Reason, Source, SourceState, Start, Target, WorkList,
+    PassBegan, PassEnded, Placed, Reason, Source, SourceState, Start, Target, WorkList,
 };
 
 /// The line for an observation, without a line break.
@@ -41,6 +41,7 @@ pub fn to_line(observation: &Observation) -> String {
             line.number("at", at.0);
         }
         Observation::List(list) => write_list(&mut line, list),
+        Observation::Placed(placed) => write_placed(&mut line, placed),
         Observation::InRam(ram) => write_ram(&mut line, ram),
         Observation::PassBegan(pass) => write_begin(&mut line, pass),
         Observation::PassEnded(pass) => write_end(&mut line, pass),
@@ -152,6 +153,15 @@ fn write_list(line: &mut Object, list: &WorkList) {
     if let Some(bytes) = list.cache_bytes {
         line.number("cache", bytes);
     }
+}
+
+fn write_placed(line: &mut Object, placed: &Placed) {
+    line.number("placed", placed.model.0);
+    line.number("at", placed.at.0);
+    line.list("tensors", &placed.tensors, |text, (tensor, home)| {
+        let home = home_word(*home);
+        push(text, format_args!("[{},\"{home}\"]", tensor.0));
+    });
 }
 
 fn write_ram(line: &mut Object, ram: &InRam) {

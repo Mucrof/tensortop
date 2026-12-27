@@ -36,6 +36,49 @@ fn everything() -> Vec<Piece> {
     (0..4).map(|no| Piece::Tensor(TensorNo(no))).collect()
 }
 
+/// What a list has said since the load counts more than what somebody sees in the engine's memory, also
+/// when that comes later. A model that is not loaded lies nowhere.
+#[test]
+fn only_tensors_that_no_list_names_are_where_they_were_seen() {
+    let mut session = after(&[
+        START,
+        MODEL,
+        r#"{"list":7,"model":1,"scheduler":1,"reads":[[1,"whole","copied"]],"experts":[],"matched":1}"#,
+        r#"{"placed":1,"at":1000,"tensors":[[1,"file"],[3,"copied"]]}"#,
+        r#"{"ram":1,"at":2000,"pages":[],"copies":[[3,0,256]],"tables":[]}"#,
+    ]);
+    let homes = |session: &Session, tensor| {
+        let facts = session
+            .now(THIS)
+            .unwrap()
+            .facts(&[Piece::Tensor(TensorNo(tensor))]);
+        let bytes = facts.homes.all().map(|(_, at)| at.bytes());
+        (
+            bytes,
+            facts.homes.only_placed_bytes,
+            facts.homes.copied.in_ram_bytes,
+        )
+    };
+    assert_eq!(homes(&session, 1), ([0, 0, 1024, 0, 0], 0, 0));
+    assert_eq!(homes(&session, 3), ([0, 0, 256, 0, 0], 256, 256));
+    for wrong in [
+        r#"{"placed":2,"at":3000,"tensors":[]}"#,
+        r#"{"placed":1,"at":3000,"tensors":[[4,"file"]]}"#,
+    ] {
+        let told = from_line(wrong).unwrap().unwrap();
+        assert!(session.observe(told).is_err(), "{wrong}");
+    }
+    for without in ["model_loading", "model_gone"] {
+        play(&mut session, &format!(r#"{{"{without}":1,"at":4000}}"#));
+        assert_eq!(homes(&session, 3), ([256, 0, 0, 0, 0], 0, 0));
+        let told = from_line(r#"{"placed":1,"at":5000,"tensors":[[3,"file"]]}"#);
+        assert!(
+            session.observe(told.unwrap().unwrap()).is_err(),
+            "{without}"
+        );
+    }
+}
+
 /// A pass of five seconds has a period that ends after three. The other one is told when the next
 /// pass has begun.
 #[test]

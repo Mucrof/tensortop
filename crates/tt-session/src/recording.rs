@@ -70,6 +70,7 @@
 //! {"model_gone":1,"at":20000000000}
 //! {"model_loading":1,"at":48000000000}
 //! {"model_loaded":1,"at":49500000000}
+//! {"placed":1,"at":49600000000,"tensors":[[0,"file"],[0,"converted"],[1,"file"],[2,"file"],[3,"file"]]}
 //! ```
 //!
 //! A `model` line stands before everything else that names the model, and says that the engine has
@@ -101,6 +102,12 @@
 //! number and needs no new line, also when the model was loaded again meanwhile. After each
 //! `model_gone` and `model_loading`, nobody knows where the engine reads the model. The next lists
 //! say it, new ones or those of the passes that begin.
+//!
+//! `placed` names a model that is loaded, and says where the engine keeps some of its tensors: one
+//! entry `[tensor, home]` for each place. Somebody has seen that in the memory of an engine that has
+//! computed nothing since. So nobody knows how these tensors are read, or whether they ever are. When a
+//! list names one of them after the model was loaded, only the list counts, whichever line came first.
+//! A later `placed` line replaces what an earlier one said of the same tensors.
 //!
 //! ## Passes
 //!
@@ -136,11 +143,11 @@
 //! bytes `[tensor, start, end]` of copies in ordinary memory, counted from the start of the tensor,
 //! and bytes of tables. What is not listed is not in RAM. Until the first `ram` line of a model,
 //! nobody knows what is, and a `disk` line does not change that. Copies are found through the work
-//! lists. So when a `ram` line does not list a copy, it is not in RAM if a list had named it before.
-//! Otherwise nobody knows it until the next `ram` line. After a `model_gone` or `model_loading` line
-//! nobody knows anything about copies, and the lists from before it do not count here. Before a
-//! recorder looks, it ends the period. So all periods that led to this state have their `disk` lines
-//! before the `ram` line.
+//! lists and the `placed` lines. So when a `ram` line does not list a copy, it is not in RAM if such a
+//! line had named it before. Otherwise nobody knows it until the next `ram` line. After a `model_gone`
+//! or `model_loading` line nobody knows anything about copies, and the lines from before it do not
+//! count here. Before a recorder looks, it ends the period. So all periods that led to this state have
+//! their `disk` lines before the `ram` line.
 //!
 //! Which rows of a table were read is the text itself, and so is which of its bytes are in RAM. A
 //! **table** is a tensor that a `list` line before reads by row, or whose name says that engines do,
