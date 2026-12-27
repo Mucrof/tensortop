@@ -34,6 +34,9 @@ pub struct OnDisk {
     parts: Vec<Part>,
     /// Its first file, which has the words. None when too many files were kept open before.
     first: Option<File>,
+    /// So many bytes the kernel reads at once where a page is missing. None as long as nobody has
+    /// asked the kernel.
+    pub read_ahead_bytes: Option<u64>,
 }
 
 /// One file of a model.
@@ -155,6 +158,7 @@ impl OnDisk {
             model,
             parts,
             first,
+            read_ahead_bytes: None,
         })
     }
 

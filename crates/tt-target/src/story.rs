@@ -551,12 +551,13 @@ impl<T: FnMut(Observation)> Story<T> {
         let model = ModelNo(self.next_model);
         self.next_model += 1;
         self.models.insert(on_disk, model);
-        let table = self.files.found[on_disk].model.table().clone();
+        let found = &self.files.found[on_disk];
+        let (table, read_ahead_bytes) = (found.model.table().clone(), found.read_ahead_bytes);
         self.tell(Observation::ModelLoaded {
             model,
             at,
             table,
-            read_ahead_bytes: None,
+            read_ahead_bytes,
         });
         model
     }

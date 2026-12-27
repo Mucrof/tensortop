@@ -200,6 +200,7 @@ fn root_what_a_pass_reads_from_the_disk_is_known() {
     let no = session.models()[0];
     let pass = session.passes(no).next_back().unwrap().no;
     let after = session.after(no, pass).unwrap();
+    assert!(after.read_ahead_bytes().unwrap() >= PAGE);
     let mut used_bytes = 0;
     for of_layer in 0..made.layers {
         // One set for each layer.
@@ -302,6 +303,9 @@ fn root_a_file_in_memory_is_never_read_from_a_disk() {
     let state = |source| session.sources().get(&source).cloned();
     assert_eq!(state(Source::Ram), Some(SourceState::Working));
     assert!(matches!(state(Source::Disk), Some(SourceState::Missing(_))));
+    // There is nothing to read ahead of.
+    let model = session.models()[0];
+    assert_eq!(session.now(model).unwrap().read_ahead_bytes(), Some(0));
     let strange = |o: &&Observation| match o {
         Observation::Lost { source, .. } => *source == Source::Disk,
         o => matches!(o, Observation::Disk(_)),

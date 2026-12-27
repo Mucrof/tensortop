@@ -186,10 +186,17 @@ impl Engine {
             end,
             layout,
             places,
-            files,
+            mut files,
             words,
             ..
         } = self;
+        if let Some(pages) = &pages {
+            let mut all = (0..mapped.len()).map(|file| pages.read_ahead_pages(file) * page_bytes);
+            for model in &mut files.found {
+                let parts = model.mapped(page_bytes).count();
+                model.read_ahead_bytes = all.by_ref().take(parts).max();
+            }
+        }
 
         thread::scope(|scope| {
             // It goes away with this closure, whatever happens, and with it the end of the channel
