@@ -32,6 +32,7 @@ fn no_change_of_a_good_file_confuses_the_reader() {
             for _ in 0..CHANGES {
                 part.write(&random.change(&part.header));
                 seen.check(tt_model::open(&part.path));
+                consistent::check_words(&part.path);
             }
             part.write(&part.header);
         }

@@ -47,6 +47,7 @@ fn check(path: &Path) {
         Ok(model) => consistent::check(&model),
         Err(why) => consistent::check_sentence(&why),
     }
+    consistent::check_words(path);
 }
 
 /// Holds the second part, which never changes.

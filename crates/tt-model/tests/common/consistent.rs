@@ -1,6 +1,10 @@
 //! What holds for every model that opens, also when its file was made to do harm.
 
-use tt_model::{ByteRange, Error, Kind, Model, PageSize, Piece, Reading, SetNo, Tensor, TensorNo};
+use std::path::Path;
+
+use tt_model::{
+    ByteRange, Error, Kind, Model, PageSize, Piece, Reading, SetNo, Tensor, TensorNo, Words,
+};
 
 /// Asks the model everything that one can ask, and compares the answers with each other.
 pub fn check(model: &Model) {
@@ -134,6 +138,19 @@ fn check_pages(range: &ByteRange) {
         assert!(touched.start <= filled.start && filled.end <= touched.end);
         let bytes = (filled.end - filled.start) * size.bytes();
         assert_eq!(size.shared_bytes(filled, range), bytes);
+    }
+}
+
+/// Reads the words of a file. Each of its bytes stands for at most three: a wrong one becomes the
+/// sign for a letter that nobody can read.
+pub fn check_words(path: &Path) {
+    match Words::read(path) {
+        Ok(words) => {
+            let all = (0..).map_while(|no| words.get(no));
+            let bytes = all.map(<[u8]>::len).sum::<usize>();
+            assert!(u64::try_from(bytes).unwrap() <= 3 * path.metadata().unwrap().len());
+        }
+        Err(why) => check_sentence(&why),
     }
 }
 
