@@ -31,11 +31,11 @@ pub(crate) fn lines(
 ) -> Vec<Line<'static>> {
     let first = match (look.halves, look.window) {
         (true, window) => brightness(seen, window, colours),
-        (false, true) => bars(passes, seen.uses_unknown()),
+        (false, true) => bars(passes, seen.uses_unknown(), width),
         (false, false) => signs(&look.shown, width),
     };
     let second = match colours {
-        Colours::None => places_by_letter(letters),
+        Colours::None => places_by_letter(letters, width),
         Colours::Full | Colours::Of256 | Colours::Of16 => {
             places(&seen.places(), look.window, colours, width)
         }
@@ -126,7 +126,7 @@ fn one_line(entries: &[Entry], width: u16) -> Line<'static> {
 }
 
 /// `passes that used it:  ▁ 1  ▂ 2  ▃ 4  ▄ 8  ▅ 16  ▆ 32  █ all 64  blank: none`
-fn bars(passes: u32, unknown: bool) -> Line<'static> {
+fn bars(passes: u32, unknown: bool, width: u16) -> Line<'static> {
     let mut line = Line::from(Span::styled("passes that used it:", FAINT));
     let mut add = |sign: char, words: String| {
         line.push_span(Span::styled(format!("  {sign} "), PLAIN));
@@ -142,7 +142,10 @@ fn bars(passes: u32, unknown: bool) -> Line<'static> {
     if unknown {
         add('?', "not known".to_owned());
     }
-    line.push_span(Span::styled("  blank: none", FAINT));
+    let blank = Span::styled("  blank: none", FAINT);
+    if line.width() + blank.width() <= usize::from(width) {
+        line.push_span(blank);
+    }
     line
 }
 
@@ -192,17 +195,30 @@ fn block(place: Place, light: Light, colours: Colours) -> Span<'static> {
     Span::styled("█ ", Style::new().fg(shade(place, light, colours)))
 }
 
-fn places_by_letter(letters: &[Letter]) -> Line<'static> {
-    let mut line = Line::default();
-    for letter in letters {
-        let (letter, words) = match letter {
-            Letter::Copy => ("c ", "the engine reads most of this row from a copy  "),
-            Letter::Gpu => ("g ", "most of this row is in the GPU's memory  "),
+fn places_by_letter(letters: &[Letter], width: u16) -> Line<'static> {
+    let entries = letters.iter().map(|letter| {
+        let (mark, words) = match letter {
+            Letter::Copy => (
+                "c ",
+                [
+                    "the engine reads most of this row from a copy",
+                    "mostly read from a copy",
+                ],
+            ),
+            Letter::Gpu => (
+                "g ",
+                [
+                    "most of this row is in the GPU's memory",
+                    "mostly in the GPU's memory",
+                ],
+            ),
         };
-        line.push_span(Span::styled(letter, PLAIN));
-        line.push_span(Span::styled(words, FAINT));
-    }
-    line
+        Entry {
+            mark: Span::styled(mark, PLAIN),
+            words,
+        }
+    });
+    one_line(&entries.collect::<Vec<_>>(), width)
 }
 
 #[cfg(test)]
@@ -258,7 +274,7 @@ mod tests {
 
     #[test]
     fn the_bars_are_explained_as_far_as_there_are_passes() {
-        let text = |passes, unknown| bars(passes, unknown).to_string();
+        let text = |passes, unknown| bars(passes, unknown, WIDTH).to_string();
         assert_eq!(
             text(64, false),
             "passes that used it:  ▁ 1  ▂ 2  ▃ 4  ▄ 8  ▅ 16  ▆ 32  █ all 64  blank: none"
@@ -267,6 +283,22 @@ mod tests {
             text(5, true),
             "passes that used it:  ▁ 1  ▂ 2  ▃ 4  ? not known  blank: none"
         );
-        assert!(bars(64, true).width() <= 100);
+        // A reader can guess what a blank means.
+        assert_eq!(
+            text(64, true),
+            "passes that used it:  ▁ 1  ▂ 2  ▃ 4  ▄ 8  ▅ 16  ▆ 32  █ all 64  ? not known"
+        );
+    }
+
+    /// Without colours, letters say from where a row is read.
+    #[test]
+    fn the_words_about_the_letters_fit_the_smallest_window() {
+        let text = |letters: &[Letter]| places_by_letter(letters, WIDTH).to_string();
+        let copy = "c the engine reads most of this row from a copy";
+        assert_eq!(text(&[Letter::Copy]), copy);
+        assert_eq!(
+            text(&[Letter::Copy, Letter::Gpu]),
+            format!("{copy}  g mostly in the GPU's memory")
+        );
     }
 }
