@@ -52,9 +52,13 @@ struct SoFar<'a> {
     memory: BTreeMap<u32, (BTreeSet<Page>, BTreeMap<usize, u64>)>,
     begun: BTreeMap<u64, &'a Begin>,
     ended: BTreeMap<u64, &'a End>,
+    /// The tensors of each model whose pages the last look only counted.
+    counted: BTreeMap<u32, BTreeSet<usize>>,
     /// The pages that were in RAM when a pass began or came while it ran. A pass whose period
     /// nobody saw does not stand here.
     there: BTreeMap<u64, BTreeSet<Page>>,
+    /// The tensors of whose pages only the sum was told meanwhile.
+    unsure: BTreeMap<u64, BTreeSet<usize>>,
     /// The pages that a line reads although they are in RAM.
     again: Vec<Page>,
     over: bool,
@@ -197,21 +201,34 @@ impl<'a> SoFar<'a> {
         must(end.rows.iter().all(one_each), "not one row for each token")
     }
 
+    /// The tensors whose pages a look would only count now: those with rows, and those that no list
+    /// has named.
+    fn to_count(&self, model: &Model) -> BTreeSet<usize> {
+        let lists = self.lists.values();
+        let reads = lists
+            .filter(|list| list.model == model.number)
+            .flat_map(|list| &list.reads);
+        let by_row = reads.clone().filter(|read| read.how == How::Rows);
+        let tables: BTreeSet<usize> = by_row.map(|read| read.tensor).collect();
+        let named: BTreeSet<usize> = reads.map(|read| read.tensor).collect();
+        let is_counted = |tensor: &usize| {
+            let has_rows = model.tensors[*tensor].name == "token_embd.weight";
+            has_rows || tables.contains(tensor) || !named.contains(tensor)
+        };
+        (0..model.tensors.len()).filter(is_counted).collect()
+    }
+
+    /// Those that the last look counted. Before the first one, those that it would count.
+    fn counted(&self, model: &Model) -> BTreeSet<usize> {
+        let counted = self.counted.get(&model.number).cloned();
+        counted.unwrap_or_else(|| self.to_count(model))
+    }
+
     /// Whether the lines count this page instead of listing it.
     fn is_hidden(&self, model: &Model, page: Page) -> bool {
-        let lists = || {
-            self.lists
-                .values()
-                .filter(|list| list.model == model.number)
-        };
-        model.tensors.iter().enumerate().any(|(number, tensor)| {
-            let reads = || lists().flat_map(|list| &list.reads);
-            let mut hows = reads()
-                .filter(|read| read.tensor == number)
-                .map(|read| read.how);
-            let is_known =
-                hows.next().is_some_and(|how| how != How::Rows) && hows.all(|how| how != How::Rows);
-            !is_known && tensor.file == page.0 && whole_pages(tensor).contains(&page.1)
+        self.counted(model).iter().any(|number| {
+            let tensor = &model.tensors[*number];
+            tensor.file == page.0 && whole_pages(tensor).contains(&page.1)
         })
     }
 
@@ -245,6 +262,7 @@ impl<'a> SoFar<'a> {
 
     fn look(&mut self, ram: &Ram) -> Result<(), String> {
         let model = self.loaded(ram.model)?;
+        self.counted.insert(ram.model, self.to_count(model));
         let pages = self.told(model, &ram.pages)?;
         for (tensor, start, end) in &ram.copies {
             let is_copy = |list: &&List| {
@@ -289,10 +307,12 @@ impl<'a> SoFar<'a> {
             must(self.begun.contains_key(call), "a pass that never began")?;
         }
         let (mut pages, mut hidden) = self.memory.remove(&disk.model).unwrap_or_default();
+        let counted = self.counted(model);
         for call in &disk.calls {
             if self.lists[&self.begun[call].list].model == disk.model {
                 let there = self.there.entry(*call).or_insert_with(|| pages.clone());
                 there.extend(&read);
+                self.unsure.entry(*call).or_default().extend(&counted);
             }
         }
         self.again.extend(pages.intersection(&read));
@@ -342,7 +362,11 @@ impl<'a> SoFar<'a> {
                             .collect()
                     }
                 };
-                needed.retain(|page| !there.contains(page) && !self.is_hidden(model, *page));
+                let own_pages = match self.unsure[call].contains(&read.tensor) {
+                    true => whole_pages(tensor),
+                    false => 0..0,
+                };
+                needed.retain(|page| !there.contains(page) && !own_pages.contains(&page.1));
                 must(
                     needed.is_empty(),
                     &format!("call {call} used {needed:?} of {}, not in RAM", tensor.name),

@@ -99,6 +99,14 @@ pub(super) fn passes() -> Story {
         tables: vec![(0, 4096, 0)],
         ..quiet(1, &[two])
     });
+    // The list names two more tensors. From this look on, their pages are listed as well.
+    tell.ram(Ram {
+        model: 1,
+        at: 0,
+        pages: vec![pages(0, 1), pages(5, 10), pages(15, 4)],
+        copies: Vec::new(),
+        tables: vec![(0, 16384)],
+    });
     tell.wait();
     tell.disk(Disk {
         read: vec![pages(19, 5)],

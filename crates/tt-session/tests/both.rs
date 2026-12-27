@@ -245,9 +245,11 @@ fn both_say_whose_passes_count() {
     assert!(changes > 20, "only {changes} times another one counted");
 }
 
+/// There is room for the last passes, which always stay, and for few others. With less, answers about
+/// these would become "not known" as well, and the slow session does not know when.
 #[test]
 fn both_answer_alike_when_passes_are_forgotten() {
-    let forgotten: u64 = (100..108).map(|seed| play(seed, 300, 30_000)).sum();
+    let forgotten: u64 = (101..112).map(|seed| play(seed, 300, 40_000)).sum();
     assert!(forgotten > 100, "only {forgotten} passes were forgotten");
 }
 

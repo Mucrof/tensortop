@@ -229,7 +229,7 @@ impl Session {
             },
         );
         let bytes = list.bytes;
-        model.add_list(line, list);
+        model.add_list(list);
         if model.names(stream, bytes) {
             self.rank_again(told.model);
         }

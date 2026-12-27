@@ -30,20 +30,29 @@ pub(crate) enum InCopy {
 /// What is known about one tensor.
 #[derive(Default, Debug)]
 pub(crate) struct Known {
-    /// How many bytes are in RAM of its pages that are not listed.
-    pub hidden: Past<u64>,
+    pub own: Past<Own>,
     pub copy: Past<InCopy>,
-    /// The line of the first list that reads it by row.
-    pub by_row: Option<Line>,
-    /// A list has named a copy of it.
+    /// What a list has named: the tensor, rows of it, and a copy.
+    is_named: bool,
+    by_row: bool,
     has_copy: bool,
+}
+
+/// What is told about the pages that hold nothing but one tensor.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub(crate) struct Own {
+    /// They are not listed. Which of them are in RAM would say which rows were read, or nobody knows
+    /// yet how the tensor is read.
+    pub is_counted: bool,
+    /// So many bytes of those that are not listed are in RAM.
+    pub bytes: u64,
 }
 
 /// Something that a newer value has replaced. It is there only for questions about the past.
 #[derive(Clone, Copy, Debug)]
 enum Old {
     Block(u32),
-    Hidden(usize),
+    Own(usize),
     Copy(usize),
 }
 
@@ -91,6 +100,8 @@ pub(crate) struct Loaded {
     /// The list that was told or used last.
     named: Option<usize>,
     pub ram: Ram,
+    /// The pages that the last look only counted, in ascending order.
+    counted: Vec<(u32, u32)>,
     /// The first line that told everything that is in RAM.
     pub told_ram: Option<Line>,
     /// The first line that told the unit of any page.
@@ -161,6 +172,7 @@ impl Loaded {
             helps: false,
             rank: None,
             named: None,
+            counted: Vec::new(),
             told_ram: None,
             told_units: None,
             periods: Periods::default(),
@@ -255,11 +267,10 @@ impl Loaded {
 
     // Work lists.
 
-    pub(crate) fn add_list(&mut self, line: Line, list: List) {
+    pub(crate) fn add_list(&mut self, list: List) {
         for (known, ways) in self.tensors.iter_mut().zip(&list.ways) {
-            if ways & ROWS != 0 {
-                known.by_row.get_or_insert(line);
-            }
+            known.is_named |= *ways != 0;
+            known.by_row |= ways & ROWS != 0;
             known.has_copy |= ways & (at(Home::Converted) | at(Home::Copied)) != 0;
         }
         self.lists.push(list);
@@ -364,14 +375,21 @@ impl Loaded {
         let old = &mut self.old;
         let over = |block| old.push_back((line, Old::Block(block)));
         self.ram.look(line, &look.pages, over);
-        for (no, known) in self.tensors.iter_mut().enumerate() {
-            let hidden = look.hidden.remove(&no).unwrap_or(0);
-            if known.hidden.now().copied().unwrap_or(0) != hidden && known.hidden.set(line, hidden)
-            {
-                self.old.push_back((line, Old::Hidden(no)));
+        self.counted.clear();
+        let tensors = self.tensors.iter_mut().zip(&self.places.tensors);
+        for (no, (known, of)) in tensors.enumerate() {
+            let is_table = of.has_rows || known.by_row;
+            let own = Own {
+                is_counted: is_table || !known.is_named,
+                bytes: look.hidden.remove(&no).unwrap_or(0),
+            };
+            let (start, end) = of.own_pages;
+            if own.is_counted && start < end {
+                self.counted.push(self.places.touched(of, start, end));
             }
-            let has_rows = self.places.tensors.get(no).is_some_and(|of| of.has_rows);
-            let is_table = has_rows || known.by_row.is_some();
+            if known.own.now().copied().unwrap_or_default() != own && known.own.set(line, own) {
+                self.old.push_back((line, Old::Own(no)));
+            }
             let copy = match look.copies.remove(&no) {
                 // Where no copy was named, nobody has looked for one.
                 None if !known.has_copy => InCopy::NotKnown,
@@ -399,6 +417,14 @@ impl Loaded {
     ) -> Result<(Period, Vec<Pages>, Vec<Pages>), &'static str> {
         let read = self.pages(&told.read)?;
         let gone = self.pages(&told.gone)?;
+        let is_counted = |run: &Pages| {
+            let next = self.counted.partition_point(|(_, end)| *end <= run.first);
+            let next = self.counted.get(next);
+            next.is_some_and(|(first, _)| *first < run.end)
+        };
+        if read.iter().chain(&gone).any(is_counted) {
+            return Err("listed pages of a tensor that is only counted");
+        }
         let mut tables: BTreeMap<usize, Moved> = BTreeMap::new();
         for table in &told.tables {
             let tensor = place(table.tensor.0);
@@ -469,11 +495,12 @@ impl Loaded {
             let (Some(known), Some(of)) = (known, of) else {
                 continue;
             };
-            let before = known.hidden.now().copied().unwrap_or(0);
-            let after = (before + moved.read_bytes).saturating_sub(moved.gone_bytes);
-            let after = after.min(of.own_pages.1 - of.own_pages.0);
-            if after != before && known.hidden.set(line, after) {
-                self.old.push_back((line, Old::Hidden(moved.tensor)));
+            let before = known.own.now().copied().unwrap_or_default();
+            let bytes = (before.bytes + moved.read_bytes).saturating_sub(moved.gone_bytes);
+            let bytes = bytes.min(of.own_pages.1 - of.own_pages.0);
+            let after = Own { bytes, ..before };
+            if after != before && known.own.set(line, after) {
+                self.old.push_back((line, Old::Own(moved.tensor)));
             }
         }
         if self.says_nothing_new(&period) {
@@ -559,7 +586,7 @@ impl Loaded {
             self.old.pop_front();
             match old {
                 Old::Block(block) => self.ram.forget_part(block),
-                Old::Hidden(no) => _ = self.tensors[no].hidden.forget_oldest(),
+                Old::Own(no) => _ = self.tensors[no].own.forget_oldest(),
                 Old::Copy(no) => {
                     let copy = self.tensors[no].copy.forget_oldest();
                     self.old_bytes -= copy.as_ref().map_or(0, copy_bytes);

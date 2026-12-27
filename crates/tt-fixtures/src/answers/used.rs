@@ -163,13 +163,13 @@ pub(super) fn used(question: &[Asked], passes: &[Seen]) -> Used {
     }
 }
 
-/// The units of the file that hold a used byte. Where nobody knows the unit, and outside of the
-/// file, the bytes themselves count. A tensor that is read in two places counts at both.
+/// The units of the file that hold a used byte. Of a tensor whose pages are only counted, and outside
+/// of the file, the bytes themselves count. A tensor that is read in two places counts at both.
 pub(super) fn held(
     question: &[Asked],
     passes: &[Seen],
     units: &Units,
-    is_listed: impl Fn(usize) -> bool,
+    is_counted: impl Fn(usize) -> bool,
 ) -> Option<u64> {
     if !units.are_told() {
         return None;
@@ -186,7 +186,7 @@ pub(super) fn held(
     for asked in question {
         for home in homes {
             let used = use_of(asked, passes, Some(home));
-            if home == Home::File && is_listed(asked.number) {
+            if home == Home::File && !is_counted(asked.number) {
                 for piece in &used.pieces {
                     held.extend(
                         asked
@@ -195,7 +195,8 @@ pub(super) fn held(
                             .map(|(page, _)| units.around(*page)),
                     );
                 }
-                bytes += used.unseen_bytes;
+                // Nobody knows where these lie.
+                bytes += used.unseen_bytes + used.rows_bytes;
             } else {
                 bytes += used.bytes();
             }

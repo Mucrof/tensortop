@@ -89,6 +89,9 @@ pub(super) fn models() -> Story {
     tell.wait();
     tell.model(main_model(3, 3));
     tell.list(list(3, 3, 3, &[1, 2, 3]));
+    // The list of the head stands before the look as well. So its pages are listed, and not only
+    // counted.
+    tell.list(list(4, 3, 4, &[3, 4]));
     tell.ram(Ram {
         model: 3,
         at: 0,
@@ -100,7 +103,6 @@ pub(super) fn models() -> Story {
     tell.end(again, Vec::new(), vec![(0, 2)]);
     tell.text("\"\\ \u{1}\r\n\t\u{7f}/ µ \u{2028}\u{1f600}");
     // What the head reads cannot be told apart from what the pass before it reads.
-    tell.list(list(4, 3, 4, &[3, 4]));
     let head = tell.begin(4, 1, 1);
     tell.end(head, Vec::new(), vec![(0, 1)]);
     let both = tell.begin(3, 2, 2);

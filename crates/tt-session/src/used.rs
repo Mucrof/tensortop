@@ -144,8 +144,8 @@ impl Loaded {
                 }
                 let read = self.read_by(&shares, &tensor, at(home));
                 let known = self.tensors.get(tensor.no);
-                let by_row = known.and_then(|known| known.by_row);
-                if home != Home::File || by_row.is_some_and(|from| from <= line) {
+                let own = known.and_then(|known| known.own.at(line));
+                if home != Home::File || own.is_some_and(|own| own.is_counted) {
                     held_bytes += read.bytes(&tensor);
                     continue;
                 }
@@ -157,8 +157,8 @@ impl Loaded {
                         .for_each(|part| hold(part.start, part.end));
                 } else {
                     seen_parts(&tensor, &read.seen, hold);
-                    // Nobody knows where the others lie.
-                    held_bytes += read.unseen_bytes(&tensor);
+                    // Nobody knows where the other experts lie, and the rows.
+                    held_bytes += read.bytes(&tensor) - seen_bytes(&tensor, &read.seen);
                 }
             }
         }

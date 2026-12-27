@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::asked::{Asked, Page};
 use crate::InMemory;
-use crate::story::{Disk, Event, Home, How, List, Ram, Run};
+use crate::story::{Disk, Event, Home, How, List, Model, Ram, Run, Tensor};
 
 /// What is in RAM of one model.
 pub(super) struct Memory {
@@ -15,20 +15,23 @@ pub(super) struct Memory {
     copies: Vec<(usize, u64, u64)>,
     /// The tensors that had a copy in a work list when somebody last looked.
     looked_for: BTreeSet<usize>,
-    /// Those that were read by row by then. Of a copy of one the bytes are told as if they lay at its
-    /// start.
+    /// Those with rows, as far as somebody knew it then. Of a copy of one the bytes are told as if
+    /// they lay at its start.
     tables: BTreeSet<usize>,
+    /// Those of whose pages only the sum is told: the ones with rows, and the ones that no list had
+    /// named when somebody last looked.
+    counted: BTreeSet<usize>,
 }
 
 impl Memory {
-    pub(super) fn after(lines: &[Event], model: u32) -> Option<Memory> {
+    pub(super) fn after(lines: &[Event], model: &Model) -> Option<Memory> {
         let mut memory = None;
         for (number, event) in lines.iter().enumerate() {
             match event {
-                Event::Ram(ram) if ram.model == model => {
-                    memory = Some(Memory::told_by(ram, &lines[..number]));
+                Event::Ram(ram) if ram.model == model.number => {
+                    memory = Some(Memory::told_by(ram, &lines[..number], model));
                 }
-                Event::Disk(disk) if disk.model == model => {
+                Event::Disk(disk) if disk.model == model.number => {
                     if let Some(memory) = &mut memory {
                         memory.change(disk);
                     }
@@ -39,11 +42,17 @@ impl Memory {
         memory
     }
 
-    fn told_by(ram: &Ram, before: &[Event]) -> Memory {
+    fn told_by(ram: &Ram, before: &[Event], model: &Model) -> Memory {
         let reads = lists(before, ram.model).flat_map(|list| &list.reads);
         let by_row = reads.clone().filter(|read| read.how == How::Rows);
+        let mut tables: BTreeSet<usize> = by_row.map(|read| read.tensor).collect();
+        let is_token_table = |tensor: &Tensor| tensor.name == "token_embd.weight";
+        tables.extend(model.tensors.iter().position(is_token_table));
+        let named: BTreeSet<usize> = reads.clone().map(|read| read.tensor).collect();
+        let is_counted = |tensor: &usize| tables.contains(tensor) || !named.contains(tensor);
         Memory {
-            tables: by_row.map(|read| read.tensor).collect(),
+            counted: (0..model.tensors.len()).filter(is_counted).collect(),
+            tables,
             pages: ram.pages.iter().flat_map(pages_in).collect(),
             unlisted: ram.tables.iter().copied().collect(),
             copies: ram.copies.clone(),
@@ -65,11 +74,18 @@ impl Memory {
         }
     }
 
-    pub(super) fn in_file(&self, asked: &Asked, listed: bool) -> InMemory {
+    /// Whether only the sum is told of the pages that lie wholly in this tensor.
+    pub(super) fn counts(&self, tensor: usize) -> bool {
+        self.counted.contains(&tensor)
+    }
+
+    pub(super) fn in_file(&self, asked: &Asked) -> InMemory {
         let start = asked.tensor.offset_bytes;
         let end = start + asked.tensor.size_bytes;
-        let is_hidden =
-            |page: u64| !listed && start <= page * super::PAGE && (page + 1) * super::PAGE <= end;
+        let is_counted = self.counts(asked.number);
+        let is_hidden = |page: u64| {
+            is_counted && start <= page * super::PAGE && (page + 1) * super::PAGE <= end
+        };
         let mut found = InMemory::default();
         let mut hidden_bytes = 0;
         for (page, bytes) in asked.pieces.iter().flat_map(|piece| asked.pages(piece)) {
@@ -170,17 +186,6 @@ pub(super) fn homes_of(lines: &[Event], model: u32, tensor: usize) -> Vec<Home> 
         homes.push(Home::File);
     }
     homes
-}
-
-/// Whether the lines list the pages that lie wholly in this tensor. They only count those of a
-/// table and of a tensor that no list names.
-pub(super) fn is_listed(lines: &[Event], model: u32, tensor: usize) -> bool {
-    let reads: Vec<How> = lists(lines, model)
-        .flat_map(|list| &list.reads)
-        .filter(|read| read.tensor == tensor)
-        .map(|read| read.how)
-        .collect();
-    !reads.is_empty() && !reads.contains(&How::Rows)
 }
 
 fn lists(lines: &[Event], model: u32) -> impl Iterator<Item = &List> + Clone {

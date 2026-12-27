@@ -202,3 +202,53 @@ fn a_pass_that_is_kept_keeps_the_places_of_its_time() {
         }
     }
 }
+
+/// The first look came before any list, so it only counted the pages of the stack. That stays so until
+/// the next look, also when a list has named the stack meanwhile.
+#[test]
+fn pages_that_are_only_counted_cannot_be_listed() {
+    let mut session = after(&[
+        START,
+        MODEL,
+        r#"{"ram":1,"at":0,"pages":[[0,9,1,0]],"copies":[],"tables":[[2,16384]]}"#,
+        LIST,
+        r#"{"begin":1,"at":1000,"list":7,"tokens":1,"outputs":1}"#,
+    ]);
+    let line = |read: &str, gone: &str| {
+        format!(r#"{{"disk":[1],"at":2000,"model":1,"read":[{read}],"gone":[{gone}],"tables":[]}}"#)
+    };
+    let is_refused = |session: &mut Session, read: &str, gone: &str| {
+        let told = from_line(&line(read, gone)).unwrap().unwrap();
+        let why = session.observe(told).unwrap_err().to_string();
+        assert_eq!(why, "listed pages of a tensor that is only counted");
+    };
+    let in_ram = |session: &Session| {
+        let stack = [Piece::Tensor(TensorNo(2))];
+        let file = session.now(THIS).unwrap().facts(&stack).homes.file;
+        assert_eq!(file.unknown_bytes, 0);
+        file.in_ram_bytes
+    };
+    // Pages 10 to 16 hold nothing but the stack.
+    for (read, gone) in [
+        ("[0,10,1,0]", ""),
+        ("", "[0,10,7,0]"),
+        ("[0,9,2,0]", ""),
+        ("", "[0,16,2,1]"),
+        ("[0,0,18,0]", "[0,9,1,0]"),
+    ] {
+        is_refused(&mut session, read, gone);
+        assert_eq!(in_ram(&session), 3072 + 16384);
+    }
+    // Pages 9 and 17 belong to others as well.
+    play(&mut session, &line("[0,17,1,0]", "[0,9,1,0]"));
+    assert_eq!(in_ram(&session), 16384 + 1024);
+    // The next look knows how the stack is read. The token table is still only counted.
+    play(
+        &mut session,
+        r#"{"ram":1,"at":2000,"pages":[[0,9,3,0]],"copies":[],"tables":[]}"#,
+    );
+    assert_eq!(in_ram(&session), 3072 + 2 * 4096);
+    play(&mut session, &line("[0,16,1,0]", "[0,10,1,0]"));
+    assert_eq!(in_ram(&session), 3072 + 2 * 4096);
+    is_refused(&mut session, "[0,8,1,0]", "");
+}

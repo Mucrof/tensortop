@@ -84,6 +84,8 @@ struct Memory {
     copies: BTreeMap<TensorNo, Vec<(u64, u64)>>,
     /// The tensors with rows. Of their copies only the number of bytes was told.
     tables: BTreeSet<TensorNo>,
+    /// The tensors of whose pages only the sum was told.
+    counted: BTreeSet<TensorNo>,
 }
 
 impl Slow {
@@ -338,6 +340,24 @@ impl Slow {
         }
         self.check_runs(model, &period.read)?;
         self.check_runs(model, &period.gone)?;
+        let looks = self
+            .rams
+            .iter()
+            .filter(|(_, ram)| ram.model == period.model);
+        if let Some(look) = looks.map(|(line, _)| *line).max() {
+            let mut listed = self.pages(model, &period.read);
+            listed.extend(self.pages(model, &period.gone));
+            for tensor in self.counted_by(period.model, model, look) {
+                let bytes = model.tensor(tensor).expect("it has a number").range;
+                let lies_in_it = |page: u64| {
+                    bytes.start <= page * self.page() && (page + 1) * self.page() <= bytes.end
+                };
+                let mut pages = listed.keys();
+                if pages.any(|(file, page)| *file == bytes.file.0 && lies_in_it(*page)) {
+                    return Err("a page that must not be listed".to_owned());
+                }
+            }
+        }
         for table in &period.tables {
             size_of(model, table.tensor).ok_or("no such tensor")?;
         }
@@ -706,6 +726,7 @@ impl Slow {
                     *memory.hidden.entry(table.tensor).or_default() += table.bytes;
                 }
                 memory.tables = self.tables_before(model, of, at);
+                memory.counted = self.counted_by(model, of, at);
                 memory.copies.clear();
                 for tensor in self.copies_named_before(model, at) {
                     memory.copies.insert(tensor, Vec::new());
@@ -765,6 +786,21 @@ impl Slow {
             }
         }
         tables
+    }
+
+    /// The tensors of which a `ram` line at this place lists no page that lies wholly in them: those
+    /// with rows, and those that no list has named by then.
+    fn counted_by(&self, model: ModelNo, of: &Model, line: usize) -> BTreeSet<TensorNo> {
+        let mut counted: BTreeSet<TensorNo> = of.tensors().map(|(no, _)| no).collect();
+        for (at, list) in self.lists.values() {
+            if *at < line && list.model == model {
+                list.reads
+                    .iter()
+                    .for_each(|read| _ = counted.remove(&read.tensor));
+            }
+        }
+        counted.extend(self.tables_before(model, of, line));
+        counted
     }
 
     /// The bytes in RAM of a part of a copy, and those of which nobody knows it.
@@ -1319,10 +1355,6 @@ impl Slow {
             let all = self.together(model, run, tensor, &ranges, None);
             used_bytes += all.bytes();
             more |= all.more && all.bytes() < length(&ranges);
-            let by_row = self.lists.values().any(|(line, list)| {
-                let of = |read: &Read| read.tensor == tensor && read.how == How::Rows;
-                *line <= moment.ram_line && list.model == moment.model && list.reads.iter().any(of)
-            });
             for home in [
                 Home::File,
                 Home::Converted,
@@ -1331,9 +1363,9 @@ impl Slow {
                 Home::Unknown,
             ] {
                 let there = self.together(model, run, tensor, &ranges, Some(home));
-                if home == Home::File && !by_row {
+                if home == Home::File && !memory.counted.contains(&tensor) {
                     pages.extend(self.units(model, &memory, tensor, &there.parts));
-                    other_bytes += there.unseen_bytes;
+                    other_bytes += there.bytes() - length(&there.parts);
                 } else {
                     other_bytes += there.bytes();
                 }

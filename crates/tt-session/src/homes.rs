@@ -62,9 +62,8 @@ impl Loaded {
         let all = listed(&mut tensor.parts.iter().map(|part| (part.start, part.end)));
         let known = self.tensors.get(tensor.no);
         let hidden = known
-            .and_then(|known| known.hidden.at(line))
-            .copied()
-            .unwrap_or(0);
+            .and_then(|known| known.own.at(line))
+            .map_or(0, |own| own.bytes);
         if hidden == 0 {
             return (all, 0);
         }

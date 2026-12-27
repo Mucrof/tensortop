@@ -32,6 +32,7 @@ fn stories() -> Vec<Story> {
     vec![
         first::first(),
         waiting::waiting(),
+        waiting::attached(),
         homes::homes(),
         reasons::reasons(),
         passes::passes(),

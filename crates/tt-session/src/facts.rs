@@ -198,9 +198,9 @@ pub struct WorkingSet {
     pub used: Amount,
     /// The size of the kernel's units in which the used bytes of the file lie, and of the used
     /// bytes elsewhere: what they really take in RAM. A unit is the one in which its pages were
-    /// last seen, and no page counts twice. A table counts with the bytes that were used, because
-    /// nobody says in which units they lie. None when no source told the size of the units. When
-    /// `used` is a lower bound, this is one too.
+    /// last seen, and no page counts twice. A table counts with the bytes that were used, and so does
+    /// a tensor whose pages are not listed yet, because nobody says in which units they lie. None when
+    /// no source told the size of the units. When `used` is a lower bound, this is one too.
     pub held_bytes: Option<u64>,
 }
 

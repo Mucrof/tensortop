@@ -46,6 +46,8 @@ struct Loaded {
     is_gone: bool,
     /// The scheduler of the first list, which reads all of the model.
     scheduler: SchedulerNo,
+    /// The pages that the last look only counted.
+    counted: Vec<(FileNo, PageRange)>,
 }
 
 struct Pass {
@@ -168,7 +170,13 @@ impl Maker {
                 model: Model::new(table.clone()).unwrap(),
                 is_gone: false,
                 scheduler: SchedulerNo(model.0 * 10),
+                counted: Vec::new(),
             }),
+            Observation::InRam(ram) => {
+                let place = self.models.iter().position(|of| of.no == ram.model);
+                let place = place.unwrap();
+                self.models[place].counted = self.to_count(place);
+            }
             Observation::ModelGone { model, .. } => {
                 for loaded in &mut self.models {
                     loaded.is_gone |= loaded.no == *model;
@@ -436,6 +444,43 @@ impl Maker {
         runs
     }
 
+    /// The pages that a look only counts now. They lie wholly in the token table, in another tensor
+    /// that a list has read by row, or in one that no list has named.
+    fn to_count(&self, place: usize) -> Vec<(FileNo, PageRange)> {
+        let of = &self.models[place];
+        let lists = self.lists.iter().filter(|list| list.model == of.no);
+        let reads: Vec<&Read> = lists.flat_map(|list| &list.reads).collect();
+        let is_counted = |tensor: TensorNo| {
+            let mut hows = reads.iter().filter(|read| read.tensor == tensor);
+            let is_named = hows.clone().next().is_some();
+            tensor == TensorNo(0) || !is_named || hows.any(|read| read.how == How::Rows)
+        };
+        let tensors = of.model.tensors().filter(|(no, _)| is_counted(*no));
+        let pages = tensors.map(|(_, tensor)| (tensor.range.file, self.page.filled(&tensor.range)));
+        pages.filter(|(_, pages)| !pages.is_empty()).collect()
+    }
+
+    /// These runs without the pages that are only counted.
+    fn listed(runs: Vec<PageRun>, counted: &[(FileNo, PageRange)]) -> Vec<PageRun> {
+        let mut listed = Vec::new();
+        for run in runs {
+            let mut add = |start: u64, end: u64| {
+                if start < end {
+                    let pages = PageRange { start, end };
+                    listed.push(PageRun { pages, ..run });
+                }
+            };
+            let mut start = run.pages.start;
+            // They stand in ascending order.
+            for (_, pages) in counted.iter().filter(|(file, _)| *file == run.file) {
+                add(start, pages.start.min(run.pages.end));
+                start = start.max(pages.end);
+            }
+            add(start, run.pages.end);
+        }
+        listed
+    }
+
     /// The tensors that have pages of their own, with the bytes of these pages.
     fn own_pages(&self, place: usize) -> Vec<(TensorNo, u64)> {
         let tensors = self.models[place].model.tensors().map(|(no, tensor)| {
@@ -451,6 +496,12 @@ impl Maker {
             true => (Vec::new(), Vec::new()),
             false => (self.runs(place, 5), self.runs(place, 5)),
         };
+        // Now and then a line lists what it must not list.
+        let counted = match self.numbers.once_in(20) {
+            true => &[],
+            false => &self.models[place].counted[..],
+        };
+        let (read, gone) = (Maker::listed(read, counted), Maker::listed(gone, counted));
         let mut tables = Vec::new();
         for (tensor, bytes) in self.own_pages(place) {
             if self.numbers.once_in(5) {
@@ -487,7 +538,10 @@ impl Maker {
 
     fn look(&mut self) -> Observation {
         let place = self.any_model();
-        let pages = self.runs(place, 9);
+        let mut pages = self.runs(place, 9);
+        if !self.numbers.once_in(5) {
+            pages = Maker::listed(pages, &self.to_count(place));
+        }
         let mut tables = Vec::new();
         for (tensor, own_bytes) in self.own_pages(place) {
             let bytes = *self.numbers.pick(&[0, 0, own_bytes, own_bytes / 2]);

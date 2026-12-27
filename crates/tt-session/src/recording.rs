@@ -113,8 +113,8 @@
 //! and bytes of tables. What is not listed is not in RAM. Until the first `ram` line of a model,
 //! nobody knows what is, and a `disk` line does not change that. Copies are found through the work
 //! lists. So when a `ram` line does not list a copy, it is not in RAM if a `list` line had named it
-//! before. Otherwise nobody knows it until the next `ram` line. The periods that led to this state
-//! have their `disk` lines before the `ram` line.
+//! before. Otherwise nobody knows it until the next `ram` line. Before a recorder looks, it ends the
+//! period. So all periods that led to this state have their `disk` lines before the `ram` line.
 //!
 //! Which rows of a table were read is the text itself, and so is which of its bytes are in RAM. A
 //! **table** is a tensor that a `list` line before reads by row, or whose name says that engines do,
@@ -135,13 +135,19 @@
 //! 1,000 passes.
 //!
 //! Which rows of a table were read is the text itself. So pages that lie wholly in a table never
-//! stand in one of these lines, and neither do those of a tensor of which nobody knows how it is
-//! read. `tables` counts the bytes in the pages that are left out for this reason. (The first and
-//! the last page of a table often hold bytes of a neighbour as well. Such a page stands in the
-//! lists, and does not count here.) In a `ram` line an entry is `[tensor, bytes in RAM]`, and in a
-//! `disk` line `[tensor, bytes read, bytes gone]`: what was in RAM before, plus the bytes read, less
-//! the bytes gone, is in RAM afterwards. So a page that was dropped and read again within a period
-//! counts in both numbers.
+//! stand in one of these lines, and neither do those of a tensor that no `list` line has named yet,
+//! because nobody knows how it is read. `tables` counts the bytes in the pages that are left out for
+//! this reason. (The first and the last page of a table often hold bytes of a neighbour as well. Such
+//! a page stands in the lists, and does not count here.) In a `ram` line an entry is `[tensor, bytes
+//! in RAM]`, and in a `disk` line `[tensor, bytes read, bytes gone]`: what was in RAM before, plus the
+//! bytes read, less the bytes gone, is in RAM afterwards. So a page that was dropped and read again
+//! within a period counts in both numbers.
+//!
+//! For which tensors the pages are only counted is decided by each `ram` line, from the `list` lines
+//! before it, and holds until the next `ram` line. A `list` line in between changes nothing. So a
+//! `disk` line that lists pages of a tensor which the last `ram` line only counted is wrong. How much
+//! of such a tensor is in RAM follows from its first and its last page and the sum of the others.
+//! About a part of it nobody knows it, unless all of the others are in RAM or none of them.
 //!
 //! ## The rest
 //!

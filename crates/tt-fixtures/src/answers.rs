@@ -13,7 +13,7 @@ mod passes;
 mod used;
 
 use asked::{Asked, asked};
-use memory::{Memory, Units, homes_of, is_listed};
+use memory::{Memory, Units, homes_of};
 use passes::Seen;
 
 pub(crate) const PAGE: u64 = 4096;
@@ -25,8 +25,6 @@ struct Past<'a> {
     /// The recording up to the start of the pass. A list that stands behind it belongs to a later
     /// one.
     lists: &'a [Event],
-    /// The recording up to the last period in which the pass ran.
-    lines: &'a [Event],
     /// The recording as far as it says something about these passes.
     told: &'a [Event],
     /// The passes up to this one.
@@ -58,10 +56,9 @@ pub(crate) fn at_the_end(story: &[Event], model: &Model, parts: &[Part]) -> Vec<
     let past = Past {
         model,
         lists: story,
-        lines: story,
         told: story,
         passes: passes::of(story, model),
-        memory: Memory::after(story, model.number),
+        memory: Memory::after(story, model),
         units: Units::after(story, model.number),
     };
     parts.iter().map(|part| past.answer(part)).collect()
@@ -106,10 +103,9 @@ impl<'a> Past<'a> {
         Past {
             model,
             lists: &story[..start.unwrap_or(story.len())],
-            lines,
             told: all_about(story, model, &passes),
             passes,
-            memory: Memory::after(lines, model.number),
+            memory: Memory::after(lines, model),
             units: Units::after(lines, model.number),
         }
     }
@@ -140,9 +136,7 @@ impl<'a> Past<'a> {
                 let found = match (home, &self.memory) {
                     (Home::Gpu, _) => memory::all_in_ram(asked),
                     (Home::Unknown, _) | (_, None) => memory::unknown(asked),
-                    (Home::File, Some(memory)) => {
-                        memory.in_file(asked, self.is_listed(asked.number))
-                    }
+                    (Home::File, Some(memory)) => memory.in_file(asked),
                     (Home::Converted | Home::Copied, Some(memory)) => memory.in_copy(asked),
                 };
                 let sum = &mut homes[place(home)];
@@ -163,16 +157,8 @@ impl<'a> Past<'a> {
             !homes_of(self.lists, self.model.number, asked.number).contains(&Home::File)
         });
         elsewhere
-            .map(|asked| {
-                let listed = self.is_listed(asked.number);
-                memory.in_file(asked, listed).in_ram_bytes
-            })
+            .map(|asked| memory.in_file(asked).in_ram_bytes)
             .sum()
-    }
-
-    /// Whether the lines list the pages that lie wholly in this tensor.
-    fn is_listed(&self, tensor: usize) -> bool {
-        is_listed(self.lines, self.model.number, tensor)
     }
 
     fn last_use(&self, question: &[Asked]) -> Option<u64> {
@@ -200,7 +186,8 @@ impl<'a> Past<'a> {
         let mut run = PassRun {
             traffic: self.traffic(question, passes),
             held_bytes: used::held(question, passes, &self.units, |tensor| {
-                self.is_listed(tensor)
+                let memory = self.memory.as_ref();
+                memory.is_some_and(|memory| memory.counts(tensor))
             }),
             ..PassRun::default()
         };
