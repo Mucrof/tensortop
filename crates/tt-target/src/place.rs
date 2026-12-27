@@ -4,7 +4,10 @@
 
 use std::{fs::File, os::unix::fs::FileExt, path::PathBuf};
 
-use crate::memory::{Address, Mapping, Mappings, Process};
+use crate::{
+    memory::{Address, Mapping, Mappings, Process},
+    system::open_file,
+};
 
 /// A checked place for a probe.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -34,7 +37,7 @@ fn library(
         "map_files/{:x}-{:x}",
         mapping.start.0, mapping.end.0
     ));
-    let file = File::open(&link).map_err(|why| format!("{}: {why}", link.display()))?;
+    let file = open_file(&link).map_err(|why| format!("{}: {why}", link.display()))?;
     Ok((mapping, link, file))
 }
 

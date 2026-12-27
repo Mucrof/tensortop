@@ -7,7 +7,10 @@
 
 use std::{fs, fs::File, io, os::unix::fs::FileExt};
 
-use crate::memory::{Address, Mapping, Mappings, Process};
+use crate::{
+    memory::{Address, Mapping, Mappings, Process},
+    system::open_file,
+};
 
 /// A library or program as it lies in memory.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -138,7 +141,7 @@ impl Image {
         // The path of a program that was replaced says so in the same words here and there.
         if fs::read_link(&program)?.as_os_str() == self.path.as_str() {
             let bias = self.bias;
-            let found = functions(&File::open(program)?, |name| name.starts_with(beginning))?;
+            let found = functions(&open_file(&program)?, |name| name.starts_with(beginning))?;
             let in_memory = |(name, address)| (name, Address(address).plus(bias));
             self.others = found.into_iter().map(in_memory).collect();
         }

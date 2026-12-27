@@ -94,8 +94,7 @@ fn runs_an_engine(process: Process, maps: &Mappings) -> bool {
     let code = maps.iter().filter(|m| m.executable && m.file.is_some());
     code.filter(|m| seen.insert(&m.path)).any(|m| {
         let path = process.file("root").join(m.path.trim_start_matches('/'));
-        let is_file = fs::metadata(&path).is_ok_and(|about| about.is_file());
-        is_file && File::open(path).is_ok_and(|file| holds(file, COMPUTE, 1 << 20).unwrap_or(false))
+        system::open_file(&path).is_ok_and(|file| holds(file, COMPUTE, 1 << 20).unwrap_or(false))
     })
 }
 

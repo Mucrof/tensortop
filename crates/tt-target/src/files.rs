@@ -9,12 +9,9 @@ use std::{
     ffi::OsStr,
     fs::{self, File, Metadata},
     io, mem,
-    os::{
-        fd::AsRawFd,
-        unix::{
-            ffi::OsStrExt,
-            fs::{FileExt, MetadataExt},
-        },
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{FileExt, MetadataExt},
     },
     path::{Path, PathBuf},
 };
@@ -24,7 +21,7 @@ use tt_probe::MappedFile;
 
 use crate::{
     memory::{FileId, Mapping, Mappings, Process},
-    system::{self, Mapped},
+    system::{self, Mapped, link_to, open_file},
 };
 
 /// A model on the disk.
@@ -179,8 +176,7 @@ fn own_path(path: &Path) -> (PathBuf, bool) {
 
 /// The path that an open file had, in the words that the kernel has for those of the engine.
 fn path_of(file: &File) -> io::Result<PathBuf> {
-    let link = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
-    Ok(own_path(&link).0)
+    Ok(own_path(&fs::read_link(link_to(file))?).0)
 }
 
 /// What `stat` says about a file, in the form of the mappings. There, the device can be another one.
@@ -202,16 +198,6 @@ fn id_at(mapped: &Mapped) -> io::Result<FileId> {
     let maps = fs::read_to_string("/proc/self/maps").map(|text| Mappings::parse(&text))?;
     let mapping = maps.at(mapped.address()).and_then(|m| m.file.clone());
     mapping.ok_or_else(|| io::ErrorKind::NotFound.into())
-}
-
-/// Opens an ordinary file, and nothing else: a pipe would hold us up for ever, and a device can do
-/// something when it is opened.
-fn open(path: &Path) -> io::Result<File> {
-    if fs::metadata(path)?.is_file() {
-        File::open(path)
-    } else {
-        Err(io::Error::other("it is no ordinary file"))
-    }
 }
 
 /// Why a file could not be opened, in words that go on after its name.
@@ -255,7 +241,7 @@ impl Files {
             found: Vec::new(),
         };
         for path in named {
-            let file = open(path).map_err(|why| reason(&why));
+            let file = open_file(path).map_err(|why| reason(&why));
             let loose = file.and_then(|file| Loose::read(path, &file, true));
             let loose = loose.map_err(|why| format!("{}: {why}", path.display()))?;
             // Somebody can name a file twice, also under two names.
@@ -315,11 +301,11 @@ impl Files {
         }
         // Only root can follow the link of a mapping. The path can lead to another file by now.
         let by_path = || {
-            let file = open(&self.path_here(&path)).ok();
+            let file = open_file(&self.path_here(&path)).ok();
             let file = file.filter(begins_like_a_model)?;
             (id_of(&file).ok()? == *id).then_some(file)
         };
-        if let Some(file) = open(link).ok().or_else(by_path) {
+        if let Some(file) = open_file(link).ok().or_else(by_path) {
             self.take(&path, deleted, &file);
         }
     }
@@ -338,7 +324,7 @@ impl Files {
 
     /// Opens what lies at this path of the engine now, unless the engine has an older file from there.
     fn open_there(&self, path: &Path) -> Result<File, String> {
-        let file = open(&self.path_here(path)).map_err(|why| reason(&why))?;
+        let file = open_file(&self.path_here(path)).map_err(|why| reason(&why))?;
         let is_held = path_of(&file).is_ok_and(|path| self.held.contains(&path));
         if is_held && !id_of(&file).is_ok_and(|id| self.knows(&id)) {
             return Err("the engine has loaded the file that was there before".to_owned());
@@ -471,7 +457,7 @@ impl Files {
                     .to_owned(),
             )
         } else if one.named {
-            open(&path).map_err(|why| reason(&why))
+            open_file(&path).map_err(|why| reason(&why))
         } else {
             self.open_there(&path)
         };
@@ -653,8 +639,8 @@ mod tests {
         let maps = Process::own().mappings().unwrap();
         let mapped = maps.iter().find(|m| Path::new(&m.path) == own).unwrap();
         assert_eq!(id_of(&File::open(&own).unwrap()).ok(), mapped.file);
-        assert!(!begins_like_a_model(&open(&own).unwrap()));
-        assert!(open(Path::new("/dev/zero")).is_err());
+        assert!(!begins_like_a_model(&open_file(&own).unwrap()));
+        assert!(open_file(Path::new("/dev/zero")).is_err());
     }
 
     /// An engine that has downloaded a model has its files under names that are made of numbers.

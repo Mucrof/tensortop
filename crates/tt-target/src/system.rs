@@ -5,7 +5,11 @@
 use std::{
     fs::File,
     io::{self, Read, Write},
-    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, RawFd},
+    os::{
+        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, RawFd},
+        unix::fs::OpenOptionsExt,
+    },
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -104,6 +108,32 @@ pub fn grace_period() -> io::Result<()> {
     // SAFETY: the call takes three numbers.
     let done = unsafe { libc::syscall(libc::SYS_membarrier, libc::MEMBARRIER_CMD_GLOBAL, 0, 0) };
     checked(i32::try_from(done).unwrap_or(-1)).map(drop)
+}
+
+/// Opens an ordinary file, and nothing else: a pipe would hold us up for ever, and a device can do
+/// something when it is opened. Whoever has made the path can change what lies there at any moment, so
+/// it is followed only once.
+pub fn open_file(path: &Path) -> io::Result<File> {
+    // This finds a file without opening it.
+    let found = File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(path)?;
+    if !found.metadata()?.is_file() {
+        return Err(io::Error::other("it is no ordinary file"));
+    }
+    // The owner of a file can let everybody wait for up to 45 seconds who opens it, unless they say
+    // that they do not wait. KERNEL(7.0, 7.4): fs/locks.c __break_lease
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(link_to(&found))
+}
+
+/// The link of the kernel to a file that we have. It leads to this very file, whatever lies under its
+/// path by now.
+pub fn link_to(file: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
 /// Whether the file system of this file keeps its files in memory only. False when it does not say
@@ -236,4 +266,85 @@ pub fn read_memory(pid: i32, pieces: &[(u64, usize)], into: &mut [u8]) -> io::Re
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        os::unix::fs::symlink,
+        process::Command,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread,
+    };
+
+    use super::*;
+
+    /// A new directory with an ordinary file in it.
+    fn directory(name: &str) -> (PathBuf, PathBuf) {
+        let name = format!("tensortop-system-{}-{name}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("file");
+        fs::write(&file, "GGUF").unwrap();
+        (dir, file)
+    }
+
+    /// Opens this so many times and says how often it could. That must not take long.
+    fn opened(path: PathBuf, times: usize) -> usize {
+        let (done, count) = mpsc::channel();
+        thread::spawn(move || {
+            let could = (0..times).filter(|_| open_file(&path).is_ok()).count();
+            done.send(could).unwrap();
+        });
+        let count = count.recv_timeout(Duration::from_secs(20));
+        count.expect("it waits for ever")
+    }
+
+    /// Whoever has made the path can change what lies there at any moment.
+    #[test]
+    fn a_pipe_is_never_opened_in_the_place_of_a_file() {
+        const TIMES: usize = 50_000;
+        let (dir, _) = directory("pipe");
+        let made = Command::new("mkfifo").arg(dir.join("pipe")).status();
+        assert!(made.unwrap().success());
+        let (path, next) = (dir.join("path"), dir.join("next"));
+        symlink("file", &path).unwrap();
+        let over = Arc::new(AtomicBool::new(false));
+        let changes = thread::spawn({
+            let (path, over) = (path.clone(), over.clone());
+            move || {
+                for target in ["pipe", "file"].iter().cycle() {
+                    symlink(target, &next).unwrap();
+                    fs::rename(&next, &path).unwrap();
+                    if over.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+            }
+        });
+        let count = opened(path, TIMES);
+        over.store(true, Ordering::Relaxed);
+        changes.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(0 < count && count < TIMES, "{count} of {TIMES}");
+    }
+
+    /// The owner of a file can ask the kernel to let everybody wait who opens it.
+    #[test]
+    fn a_file_that_others_have_to_wait_for_is_not_opened() {
+        let (dir, path) = directory("lease");
+        let file = File::options().read(true).write(true).open(&path).unwrap();
+        // SAFETY: the kernel tells the owner by a signal when somebody waits, and we do not need it.
+        unsafe { libc::signal(libc::SIGIO, libc::SIG_IGN) };
+        // SAFETY: the descriptor is open, and the rest are numbers.
+        let asked = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) };
+        assert_eq!(asked, 0, "{}", io::Error::last_os_error());
+        assert_eq!(opened(path, 1), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
