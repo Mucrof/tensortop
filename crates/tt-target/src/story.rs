@@ -318,6 +318,9 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
             && let Some((_, first)) = gone.first_key_value()
         {
             self.models.remove(first);
+            if let Some(ram) = &mut self.ram {
+                ram.forget_lists(*first);
+            }
         }
     }
 
@@ -1720,6 +1723,29 @@ mod tests {
         assert_eq!(presence(&told), expected);
     }
 
+    /// The same, when somebody also asks what is in RAM. The answer is always that nothing is.
+    fn told_with_ram(messages: Vec<Message>) -> Vec<Observation> {
+        let (ask, questions) = channel();
+        let ram = Ram::new(PageSize::new(4096).unwrap(), ask);
+        let files = Files::new(Process::own(), &[]).unwrap();
+        let mut told = Vec::new();
+        let story = Story::new(Process::own(), files, 1000, |o| told.push(o));
+        let mut story = story.watching(ram, &|_| Ok(1000));
+        for message in messages {
+            story.take(message, 1000);
+            while let Ok(question) = questions.try_recv() {
+                let Question::Pages { blocks, .. } = question else {
+                    panic!("there are no copies");
+                };
+                let nothing = blocks.into_iter().map(|at| (at, [Seen::default(); 64]));
+                story.take(Message::Answer(Answer::Pages(nothing.collect())), 1000);
+                story.take(Message::Settled, 1000);
+            }
+        }
+        drop(story);
+        told
+    }
+
     /// The session forgets the one that went away first, and refuses its old number from then on.
     #[test]
     fn a_model_that_went_away_long_ago_gets_a_new_number() {
@@ -1737,14 +1763,17 @@ mod tests {
         }
         let last = u64::try_from(most).unwrap() + 1;
         messages.push(began(last, last, &whole(&[0])));
-        let told = told(messages);
+        let told = told_with_ram(messages);
         let found = models(&told).iter().map(|model| model.0.0).max();
         assert_eq!(found, u32::try_from(most + 1).ok());
         let session = session(&told);
-        assert_eq!(
-            session.models(),
-            [ModelNo(u32::try_from(most + 1).unwrap())]
-        );
+        let last = ModelNo(u32::try_from(most + 1).unwrap());
+        assert_eq!(session.models(), [last]);
+        // Everything about it is told once more.
+        let model = session.model(last).unwrap();
+        let query = Piece::Tensor(model.find(name).unwrap());
+        let file = session.now(last).unwrap().facts(&[query]).homes.file;
+        assert!(file.unknown_bytes == 0 && file.not_in_ram_bytes > 0);
     }
 
     /// Writes a model with one tensor of so many bytes, which take no room on the disk.

@@ -26,8 +26,18 @@ struct Tensor {
     size_bytes: u64,
     /// The file or a work list says so. Which rows were read is the text itself.
     by_row: bool,
-    /// A work list has named it. Before that, nobody knows how it is read.
+    has_experts: bool,
+    /// A work list has named it at some time.
     named: bool,
+}
+
+impl Tensor {
+    /// Whether it can be told which of its pages are in RAM. For a table that would say which rows were
+    /// read. As long as nobody knows how a tensor is read, it can be a table, but no stack of experts
+    /// is one.
+    fn is_listed(&self) -> bool {
+        (self.named || self.has_experts) && !self.by_row
+    }
 }
 
 /// A tensor that the engine has copied into ordinary memory.
@@ -117,6 +127,7 @@ impl Ram {
                 tensor.reading,
                 Reading::ByRow { .. } | Reading::ByRowAndWhole { .. }
             ),
+            has_experts: tensor.expert_set.is_some(),
             named: false,
         };
         self.cache.add(model);
@@ -306,15 +317,22 @@ impl Ram {
     /// The engine has given back the memory of this model. The pages of its files stay as they are.
     pub fn forget(&mut self, model: usize) {
         if let Some(of) = self.models.get_mut(model) {
-            of.tensors
-                .iter_mut()
-                .for_each(|tensor| tensor.named = false);
             of.copies.clear();
             (of.due, of.quiet) = (true, false);
         }
         // An answer that is on its way still counts its copies.
         if let Some(since_ns) = self.looking_ns {
             self.look(since_ns);
+        }
+    }
+
+    /// Whoever is told has forgotten this model, and with it what the lists have named.
+    pub fn forget_lists(&mut self, model: usize) {
+        if let Some(of) = self.models.get_mut(model) {
+            of.tensors
+                .iter_mut()
+                .for_each(|tensor| tensor.named = false);
+            of.due = true;
         }
     }
 
@@ -361,9 +379,8 @@ impl Ram {
         of.due = false;
         let tensors = &of.tensors;
         let tensor = |no: TensorNo| place(no).and_then(|no| tensors.get(no));
-        self.cache.list(model, |no| {
-            tensor(no).is_some_and(|tensor| tensor.named && !tensor.by_row)
-        });
+        let is_listed = |no: TensorNo| tensor(no).is_some_and(Tensor::is_listed);
+        self.cache.list(model, is_listed);
         let (pages, tables) = self.cache.in_ram(model);
         let mut copies = Vec::new();
         for (no, in_ram) in found {
@@ -535,10 +552,60 @@ mod tests {
         let expected = [(TABLE, 0, 16), (SCORES, 50, 100), (SCORES, 200, 250)];
         assert_eq!(copied.collect::<Vec<_>>(), expected);
 
-        // The engine throws the model away. Nothing is known about its tensors then.
+        // The engine throws the model away, and the copies with it.
         ram.forget(0);
         let told = ram.due(0).unwrap();
         assert_eq!((pages(&told), told.1), (vec![(0, 1)], vec![]));
+    }
+
+    /// Of 200 pages only the one with this number is in RAM.
+    fn only(page: u32) -> Answer {
+        let mut seen = [Seen::default(); 64];
+        let bit = 1 << (page % 64);
+        seen[usize::try_from(page / 64).unwrap()] = Seen {
+            ram: bit,
+            present: bit,
+            ready: bit,
+            first: bit,
+        };
+        Answer::Pages(vec![((0, 0), seen)])
+    }
+
+    /// The pages that are listed, and the bytes that are only counted.
+    fn listed(ram: &mut Ram) -> (Vec<(u64, u64)>, u64) {
+        let told = ram.due(0).unwrap();
+        (pages(&told), told.2.iter().map(|table| table.bytes).sum())
+    }
+
+    #[test]
+    fn how_a_tensor_is_read_is_known_until_the_model_is_forgotten() {
+        let (mut ram, questions) = ram();
+        ram.ask_all(true, 0);
+        questions.recv().unwrap();
+        ram.answered(only(80), 0);
+        ram.settled(0);
+        assert_eq!(listed(&mut ram), (vec![], PAGE), "it can be a table");
+        ram.named(0, iter_of(MATRIX, How::Whole, None), 0);
+        assert_eq!(listed(&mut ram), (vec![(80, 81)], 0));
+        ram.forget(0);
+        assert_eq!(listed(&mut ram), (vec![(80, 81)], 0), "after the next load");
+        ram.forget_lists(0);
+        assert_eq!(listed(&mut ram), (vec![], PAGE));
+    }
+
+    #[test]
+    fn no_list_has_to_say_that_experts_are_no_table() {
+        let mut table = model().table().clone();
+        table.entries[1].name = "blk.0.ffn_up_exps.weight".to_owned();
+        table.entries[1].shape = vec![64, 240, 4];
+        let (ask, questions) = channel();
+        let mut ram = Ram::new(PageSize::new(PAGE).unwrap(), ask);
+        ram.add(&Model::new(table).unwrap());
+        ram.ask_all(true, 0);
+        questions.recv().unwrap();
+        ram.answered(only(80), 0);
+        ram.settled(0);
+        assert_eq!(listed(&mut ram), (vec![(80, 81)], 0));
     }
 
     fn iter_of(
