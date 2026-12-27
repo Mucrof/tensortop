@@ -8,7 +8,7 @@ use crate::Origin;
 use crate::live::SMALLEST;
 use crate::moment::{Loaded, Moment};
 use crate::paper::columns;
-use crate::words::{self, count, plain, several};
+use crate::words::{self, bytes, count, plain, several};
 
 /// The words at the right of the first line. An engine that waits must not look like a source that
 /// went silent, so every state has a word of its own. That something was lost stands here as well,
@@ -69,6 +69,20 @@ pub(crate) struct Found<'a> {
     pub window: bool,
 }
 
+/// So far the kernel reads ahead when a disk asks for nothing else.
+/// KERNEL(7.0, 7.4): include/linux/pagemap.h VM_READAHEAD_PAGES
+const USUAL: u64 = 128 << 10;
+
+/// How far the kernel reads ahead decides how much comes from the disk that no pass uses.
+pub(crate) fn read_ahead(ahead: u64) -> String {
+    let (what, usual) = (bytes(ahead), bytes(USUAL));
+    match ahead {
+        USUAL => format!("The disk is set to read {usual} ahead, as usual."),
+        0 => format!("The disk is set to read nothing ahead. The usual value is {usual}."),
+        _ => format!("The disk is set to read {what} ahead. The usual value is {usual}."),
+    }
+}
+
 /// The sentences, the most important first. Each can stand alone and fits the smallest window,
 /// because there can be room for one line only. No two of them are about the same thing.
 pub(crate) fn sentences(moment: &Moment, found: Option<Found>) -> Vec<String> {
@@ -111,6 +125,10 @@ pub(crate) fn sentences(moment: &Moment, found: Option<Found>) -> Vec<String> {
         lines.push(format!(
             "Model {place} of {several}. Press m to see {other}."
         ));
+    }
+    if found.whole.disk.is_some_and(|disk| disk.read_bytes > 0) {
+        let ahead = loaded.read_ahead_bytes;
+        lines.extend(ahead.filter(|bytes| *bytes != USUAL).map(read_ahead));
     }
     let used = loaded
         .pass

@@ -305,6 +305,36 @@ fn sentences_come_in_the_order_of_their_weight() {
     );
 }
 
+/// A setting of the disk decides how much is read that no pass uses. It is named below the map when it
+/// is another one than most have and the pass that is shown read something, and always among the
+/// sources.
+#[test]
+fn how_far_the_kernel_reads_ahead_is_named_when_it_explains_something() {
+    let usual = "The disk is set to read 128 KiB ahead, as usual.";
+    let far = "The disk is set to read 8 MiB ahead. The usual value is 128 KiB.";
+    let not = "The disk is set to read nothing ahead. The usual value is 128 KiB.";
+    let told = |scene: &Scene, page| {
+        let mut look = Look::default();
+        look.page = page;
+        let text = shown(scene, &mut look, 100, 40);
+        let words: Vec<&str> = text.iter().flat_map(|row| row.split_whitespace()).collect();
+        words.join(" ")
+    };
+    for (bytes, sentence) in [(128 << 10, usual), (8 << 20, far), (0, not)] {
+        let mut scene = scenes::low_memory();
+        scene.read_ahead_bytes = Some(bytes);
+        let below = told(&scene, Page::Map).contains(sentence);
+        assert_eq!(below, sentence != usual, "{bytes}");
+        assert!(told(&scene, Page::Sources).contains(sentence), "{bytes}");
+    }
+    // Everything is in RAM, and nothing was read.
+    let mut scene = scenes::copies();
+    scene.read_ahead_bytes = Some(8 << 20);
+    assert!(!told(&scene, Page::Map).contains("ahead"));
+    scene.read_ahead_bytes = None;
+    assert!(!told(&scene, Page::Sources).contains("ahead"));
+}
+
 #[test]
 fn a_note_stands_on_every_page_that_can_hide_the_map() {
     let scene = scenes::not_followed();

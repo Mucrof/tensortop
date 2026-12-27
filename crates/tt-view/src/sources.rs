@@ -9,7 +9,7 @@ use crate::below::{Hint, always, end_of_page};
 use crate::head::title;
 use crate::moment::{Loaded, Moment, everything};
 use crate::paper::{FAINT, PLAIN, Paper, STRONG, wrap};
-use crate::state::why;
+use crate::state::{read_ahead, why};
 use crate::words::{bytes, count, like, list, plain};
 
 /// The columns of what is said about each source.
@@ -131,10 +131,17 @@ fn works(source: Source, moment: &Moment, whole: Option<&Facts>) -> String {
         },
         Source::Disk => match whole.map(|whole| whole.homes.file.bytes()) {
             Some(0) => "The engine reads nothing from the file any more.".to_owned(),
-            Some(file) => format!(
-                "For the {} that the engine reads in the file.",
-                like(file, whole.map_or(file, |whole| whole.size_bytes))
-            ),
+            Some(file) => {
+                let ahead = moment
+                    .model
+                    .as_ref()
+                    .and_then(|loaded| loaded.read_ahead_bytes);
+                format!(
+                    "For the {} that the engine reads in the file.{}",
+                    like(file, whole.map_or(file, |whole| whole.size_bytes)),
+                    ahead.map_or(String::new(), |ahead| format!(" {}", read_ahead(ahead)))
+                )
+            }
             None => "The kernel says which pages it reads and drops.".to_owned(),
         },
         Source::Touched => "The processor marks the memory that it touches.".to_owned(),

@@ -52,6 +52,9 @@ pub struct Loaded<'a> {
     /// The passes that read the same prompt, when this one reads a prompt.
     pub prompt: Option<Total>,
     pub cache_bytes: Option<u64>,
+    /// So many bytes the kernel reads at once where a page of the model's files is missing. None when
+    /// nobody knows it.
+    pub read_ahead_bytes: Option<u64>,
     /// How far the work list of the pass agrees with the model file.
     pub matched: Option<Matched>,
     /// About these pieces together, as it was after the pass that is shown.
@@ -240,6 +243,7 @@ impl<'a> Loaded<'a> {
             window: total(window.clone()),
             prompt: reads_prompt.then(|| total(after.prompt())),
             cache_bytes: after.cache_bytes(),
+            read_ahead_bytes: after.read_ahead_bytes(),
             matched: after.matched(),
             facts: Box::new(move |pieces| after.facts(pieces)),
             uses: Box::new(move |pieces| window.uses(pieces)),

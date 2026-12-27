@@ -86,6 +86,7 @@ pub struct Scene {
     /// The oldest pass that is kept, and the latest.
     pub kept: Option<(u64, u64)>,
     pub cache_bytes: Option<u64>,
+    pub read_ahead_bytes: Option<u64>,
     /// Why nobody knows which experts were used.
     pub experts_hidden: Option<Reason>,
     pub disk_uncertain: bool,
@@ -153,6 +154,7 @@ impl Scene {
             loaded: true,
             kept: None,
             cache_bytes: Some(123 << 20),
+            read_ahead_bytes: Some(128 << 10),
             experts_hidden: None,
             disk_uncertain: false,
             disk_so_far: false,
@@ -439,6 +441,7 @@ impl Scene {
             window: self.total(self.window()),
             prompt: prompt.map(|done| self.total(done)),
             cache_bytes: self.cache_bytes,
+            read_ahead_bytes: self.read_ahead_bytes,
             matched: latest.map(|_| Matched {
                 tensors: 190,
                 matched: 190,

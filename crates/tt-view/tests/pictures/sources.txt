@@ -4,13 +4,13 @@
  used experts   yes  Read from the engine while each layer runs.
  in RAM         yes  The engine reads 0.99 GiB in the file and 2.94 GiB in
                      converted copies.
- from disk      yes  For the 0.99 GiB that the engine reads in the file.
+ from disk      yes  For the 0.99 GiB that the engine reads in the file. The
+                     disk is set to read 128 KiB ahead, as usual.
  lost           0
 
  engine         llama.cpp b13710
  its options    none
  machine        a processor with 7 cores, Linux 7.0.0-48-generic
- its memory     12 GiB installed
 --------------------------------------------------------------------------------
  aaaa aaaaaaaaa aaa aaa aa aaaa aaaaaa
  bbbb bbbbbbb   ...  .... ... .... .... .. .......... ... .. ... ....... .. ..
@@ -18,13 +18,13 @@
  bbbb bbbbbbb   ...  .... .... ... ...... ..... .... ..... .....
  bb bbb         ...  ... ...... ..... .... ... .. ... .... ... .... ... ..
                      ......... .......
- bbbb bbbb      ...  ... ... .... ... .... ... ...... ..... .. ... .....
+ bbbb bbbb      ...  ... ... .... ... .... ... ...... ..... .. ... ..... ...
+                     .... .. ... .. .... ... ... ...... .. ......
  bbbb           .
 
  bbbbbb         ......... ......
  bbb bbbbbbb    ....
  bbbbbbb        . ......... .... . ...... ..... ................
- bbb bbbbbb     .. ... .........
 --------------------------------------------------------------------------------
 a: bold
 b: faint
