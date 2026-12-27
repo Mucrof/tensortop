@@ -5,10 +5,12 @@
 //! be anything. They only lead to parts that the engine has neither mapped nor open.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, HashSet},
     ffi::OsStr,
     fs::{self, File, Metadata},
-    io, iter, mem,
+    io::{self, Seek},
+    iter, mem,
     os::unix::{
         ffi::OsStrExt,
         fs::{FileExt, MetadataExt},
@@ -75,16 +77,16 @@ struct Loose {
 }
 
 impl Loose {
-    fn read(path: &Path, file: File, named: bool) -> Result<Loose, String> {
+    fn read(path: &Path, file: &File, named: bool) -> Result<Loose, String> {
         let name = path.file_name().unwrap_or_default();
-        let header = tt_model::Part::read(name, &file).map_err(|why| why.to_string())?;
+        let header = tt_model::Part::read(name, file).map_err(|why| why.to_string())?;
         Ok(Loose {
             path: path.to_owned(),
             path_is_ours: named,
             named,
             deleted: false,
-            part: Part::new(&file, header.size_bytes()).map_err(|why| why.to_string())?,
-            file: (header.no() == 0).then_some(file),
+            part: Part::new(file, header.size_bytes()).map_err(|why| why.to_string())?,
+            file: None,
             header,
         })
     }
@@ -216,6 +218,13 @@ impl OnDisk {
 /// program that looks like one.
 const MOST_PATHS: usize = 1000;
 
+/// So many bytes are read of the headers of an engine's files, where each file counts for at least the
+/// second number. The largest vocabulary among the examples of llama.cpp takes 16 MB, and beside it
+/// there is room for a model in four hundred parts. But anybody can start a program that looks like an
+/// engine and has thousands of files with endless headers, and nobody should have to wait for that.
+const MOST_HEADER_BYTES: u64 = 128 << 20;
+const LEAST_HEADER_BYTES: u64 = 256 << 10;
+
 /// So many files are kept open for one engine. It has a few models, and a process may open only a
 /// limited number of files.
 const MOST_KEPT: usize = 32;
@@ -295,6 +304,8 @@ pub struct Files {
     broken: Vec<(bool, String)>,
     /// How many files were kept open.
     kept: usize,
+    /// How many more bytes of headers are read during this look.
+    left_bytes: Cell<u64>,
     pub found: Vec<OnDisk>,
 }
 
@@ -308,11 +319,12 @@ impl Files {
             loose: Vec::new(),
             broken: Vec::new(),
             kept: 0,
+            left_bytes: Cell::new(MOST_HEADER_BYTES),
             found: Vec::new(),
         };
         for path in named {
             let file = open_file(path).map_err(|why| reason(&why));
-            let loose = file.and_then(|file| Loose::read(path, file, true));
+            let loose = file.and_then(|file| files.read(path, file, true));
             let is_model = |loose: Loose| match loose.header.is_adapter() {
                 true => Err("it is an adapter, and no model".to_owned()),
                 false => Ok(loose),
@@ -332,6 +344,7 @@ impl Files {
     pub fn look(&mut self, maps: &Mappings) {
         let is_first = self.seen.is_empty();
         self.held.clear();
+        self.left_bytes.set(MOST_HEADER_BYTES);
         for mapping in maps.iter() {
             if let Some(id) = &mapping.file {
                 let link = format!("map_files/{:x}-{:x}", mapping.start.0, mapping.end.0);
@@ -460,11 +473,27 @@ impl Files {
         Ok(file)
     }
 
+    /// Reads the header of a file, unless those before it were too long.
+    fn read(&self, path: &Path, file: File, named: bool) -> Result<Loose, String> {
+        let left_bytes = self.left_bytes.get();
+        if left_bytes == 0 && !named {
+            return Err("the engine has too many model files with long headers".to_owned());
+        }
+        let one = Loose::read(path, &file, named);
+        // This says how far it was read, also when it is broken.
+        let read_bytes = (&file).stream_position().unwrap_or(u64::MAX);
+        let left_bytes = left_bytes.saturating_sub(read_bytes.max(LEAST_HEADER_BYTES));
+        self.left_bytes.set(left_bytes);
+        let one = one?;
+        let file = (one.header.no() == 0).then_some(file);
+        Ok(Loose { file, ..one })
+    }
+
     fn take(&mut self, path: &Path, deleted: bool, file: File) {
         if !begins_like_a_model(&file) || id_of(&file).is_ok_and(|id| self.has(&id)) {
             return;
         }
-        match Loose::read(path, file, false) {
+        match self.read(path, file, false) {
             Ok(one) if one.header.is_adapter() => {}
             Ok(one) => self.add(Loose { deleted, ..one }),
             Err(why) => self
@@ -593,7 +622,7 @@ impl Files {
         } else {
             self.open_there(&path)
         };
-        let other = file.and_then(|file| Loose::read(&path, file, one.named));
+        let other = file.and_then(|file| self.read(&path, file, one.named));
         let why = match other {
             Ok(other) if other.header.no() == no && other.header.count() == one.header.count() => {
                 let path_is_ours = one.path_is_ours;
@@ -679,7 +708,10 @@ mod tests {
                 .spawn()
                 .unwrap();
             let answers = BufReader::new(program.stdout.take().unwrap());
-            Shell { program, answers }
+            let mut shell = Shell { program, answers };
+            // The kernel does not know its arguments before it runs.
+            shell.run(String::new());
+            shell
         }
 
         /// Opens these files and closes the ones from before. There is room for seven.
@@ -881,6 +913,37 @@ mod tests {
             why.starts_with(&format!("{first} is part 1 of 3, and part 2 of 3")),
             "{why}"
         );
+    }
+
+    /// Only little is read of it.
+    #[test]
+    fn a_large_file_that_is_broken_hides_no_model() {
+        let dir = Directory::new("large");
+        let broken = dir.0.join("broken");
+        fs::write(&broken, "GGUF of some other kind").unwrap();
+        let file = File::options().write(true).open(&broken).unwrap();
+        file.set_len(1 << 30).unwrap();
+        let good = tt_fixtures::model(&dir.0, "dense").unwrap().files[0].clone();
+        let shell = Shell::new(&[&broken, &good].map(|path| path.to_str().unwrap()));
+        assert_eq!(names(&shell.files(&[])), [["dense.gguf"]]);
+    }
+
+    /// Anybody can start a program that looks like an engine with thousands of such files.
+    #[test]
+    fn files_with_endless_headers_are_not_all_read() {
+        let dir = Directory::new("endless");
+        let paths = ["1", "2", "3", "4"].map(|name| dir.0.join(name));
+        for path in &paths {
+            // No tensors, and one setting without a name, which is a text of 64 MiB.
+            let numbers = [3, 0, 0, 1, 0, 0, 0, 8, 1 << 26, 0_u32].map(u32::to_le_bytes);
+            fs::write(path, [&b"GGUF"[..], numbers.as_flattened()].concat()).unwrap();
+            let file = File::options().write(true).open(path).unwrap();
+            file.set_len((1 << 26) + 64).unwrap();
+        }
+        let shell = Shell::new(&paths.each_ref().map(|path| path.to_str().unwrap()));
+        assert_eq!(names(&shell.files(&[])), [["1"], ["2"]]);
+        // The user can name them all the same.
+        assert_eq!(shell.files(&[&paths[3], &paths[2]]).found.len(), 4);
     }
 
     /// For the kernel a name is a row of bytes, and need not be text.
