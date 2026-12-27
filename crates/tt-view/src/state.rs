@@ -58,17 +58,19 @@ fn lost_sight(moment: &Moment) -> bool {
     moment.over && moment.engine.state != EngineState::Ended
 }
 
-/// What was found out while the map was drawn.
+/// What was found out while a page about a model was drawn.
 pub(crate) struct Found<'a> {
-    /// About all tensors together.
+    /// About all tensors together. The lines above every such page say it.
     pub whole: &'a Facts,
-    /// Why it is not known of some cells whether they were used.
+    /// Why it is not known of something on this page whether it was used.
     pub unknown_use: &'a [Reason],
-    /// No layer has experts.
-    pub dense: bool,
-    /// The map shows the last passes together.
-    pub window: bool,
+    /// The page counts how many of the last passes used something.
+    pub counts: bool,
 }
+
+/// About bytes from the disk that are not certain. Another program read the file meanwhile, or passes
+/// ran of which nobody knows what they read. The numbers do not say which of the two it was.
+const UNCERTAIN: &str = "Some of what came from the disk may have been read for something else.";
 
 /// So far the kernel reads ahead when a disk asks for nothing else.
 /// KERNEL(7.0, 7.4): include/linux/pagemap.h VM_READAHEAD_PAGES
@@ -101,30 +103,33 @@ pub(crate) fn sentences(moment: &Moment, found: Option<Found>) -> Vec<String> {
         _ if lost_sight(moment) => {}
         _ => lines.extend(about_engine(moment)),
     }
-    let (Some(loaded), Some(found)) = (&moment.model, found) else {
+    let model = moment.model.as_ref();
+    let passes = model.map(|loaded| loaded.window.passes);
+    if passes == Some(0) && found.as_ref().is_some_and(|found| found.counts) {
+        lines.push("No pass has generated a token yet, so there is nothing to count.".to_owned());
+    }
+    lines.extend(losses(moment));
+    let Some(found) = found else {
         return lines;
     };
-    if found.window && loaded.window.passes == 0 {
-        lines.push("No pass has generated a token yet, so this view is empty.".to_owned());
-    }
-    let lost = moment.losses.values();
-    let lost = lost.fold(0_u64, |sum, lost| sum.saturating_add(*lost));
-    if lost > 0 {
-        let lost = several(lost, "observation is", "observations are");
-        let press = press(moment, "s to see of what");
-        lines.push(format!("{lost} missing.{press}"));
-    }
     if found.whole.disk.is_some_and(|disk| disk.uncertain) {
-        // Another program read the file meanwhile, or passes ran of which nobody knows what they
-        // read. The numbers do not say which of the two it was.
-        let sentence = "Some of what came from the disk may have been read for something else.";
-        lines.push(sentence.to_owned());
+        lines.push(UNCERTAIN.to_owned());
     }
     let unknown = found.unknown_use.iter();
     lines.extend(unknown.flat_map(|reason| unknown_experts(moment, reason)));
-    if let Some(SourceState::Missing(why)) = moment.sources.get(&Source::Ram) {
-        lines.push(because(moment, "What is in RAM is not known", why));
-    }
+    lines.extend(unknown_pages(moment));
+    lines
+}
+
+/// The sentences that stand on the map alone. No other page shows all of the model, and none of them
+/// is needed to read a number right.
+pub(crate) fn about_the_model(
+    moment: &Moment,
+    loaded: &Loaded,
+    whole: &Facts,
+    dense: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
     if let (Some(place), several @ 2..) = (loaded.place, loaded.models) {
         let other = if several == 2 {
             "m to see the other"
@@ -134,17 +139,42 @@ pub(crate) fn sentences(moment: &Moment, found: Option<Found>) -> Vec<String> {
         let press = press(moment, other);
         lines.push(format!("Model {place} of {several}.{press}"));
     }
-    if found.whole.disk.is_some_and(|disk| disk.read_bytes > 0) {
+    if whole.disk.is_some_and(|disk| disk.read_bytes > 0) {
         let ahead = loaded.read_ahead_bytes;
         lines.extend(ahead.filter(|bytes| *bytes != USUAL).map(read_ahead));
     }
     let used = loaded
         .pass
         .is_some_and(|pass| matches!(pass.end, PassEnd::Took { .. }));
-    if found.dense && used {
+    if dense && used {
         lines.push("This model has no experts. Every token uses all of its layers.".to_owned());
     }
     lines
+}
+
+/// The word at the top says that numbers are missing, and this says how to find out which.
+pub(crate) fn losses(moment: &Moment) -> Option<String> {
+    let lost = moment.losses.values();
+    let lost = lost.fold(0_u64, |sum, lost| sum.saturating_add(*lost));
+    let press = press(moment, "s to see of what");
+    let sentence = || several(lost, "observation is", "observations are");
+    (lost > 0).then(|| format!("{} missing.{press}", sentence()))
+}
+
+/// The same source tells both, so most of the time one reason stands for the two of them.
+fn unknown_pages(moment: &Moment) -> Vec<String> {
+    let why = |source| match moment.sources.get(&source) {
+        Some(SourceState::Missing(why)) => Some(why),
+        _ => None,
+    };
+    let [ram, disk] = [Source::Ram, Source::Disk].map(why);
+    let say = |what: &str, why| because(moment, &format!("{what} is not known"), why);
+    if let Some(why) = ram.filter(|_| ram == disk) {
+        return vec![say("What is in RAM and what comes from the disk", why)];
+    }
+    let ram = ram.map(|why| say("What is in RAM", why));
+    let disk = disk.map(|why| say("What comes from the disk", why));
+    ram.into_iter().chain(disk).collect()
 }
 
 fn looking_back(loaded: &Loaded) -> String {

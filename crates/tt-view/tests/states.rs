@@ -336,6 +336,35 @@ fn a_reason_that_is_too_long_for_the_smallest_window_is_looked_up() {
     );
 }
 
+/// The kernel tells about both in the same way, so one reason is the usual case.
+#[test]
+fn every_page_about_a_model_says_why_nobody_knows_what_is_in_ram_or_comes_from_the_disk() {
+    let root = || SourceState::Missing(Reason::NeedsRoot);
+    let kernel = || SourceState::Missing(Reason::KernelLacks("cachestat".into()));
+    let both = "What is in RAM and what comes from the disk is not known: that needs root.";
+    let ram = "What is in RAM is not known: that needs root.";
+    let disk = "What comes from the disk is not known: this kernel has no cachestat.";
+    for (in_ram, from_disk, expected) in [
+        (root(), root(), vec![both]),
+        (root(), SourceState::Working, vec![ram]),
+        (SourceState::Working, kernel(), vec![disk]),
+        (root(), kernel(), vec![ram, disk]),
+        (SourceState::Working, SourceState::Working, vec![]),
+    ] {
+        let mut scene = scenes::low_memory();
+        scene.sources.insert(Source::Ram, in_ram);
+        scene.sources.insert(Source::Disk, from_disk);
+        for page in [Page::Map, Page::Layer, Page::Tensor] {
+            let mut look = Look::default();
+            look.page = page;
+            let rows = shown(&scene, &mut look, 100, 40);
+            let about = rows.iter().map(|row| row.trim());
+            let about: Vec<&str> = about.filter(|row| row.starts_with("What ")).collect();
+            assert_eq!(about, expected, "{page:?}: {rows:#?}");
+        }
+    }
+}
+
 #[test]
 fn without_the_right_to_look_a_waiting_engine_is_not_said_to_be_ready() {
     let mut scene = scenes::waiting();

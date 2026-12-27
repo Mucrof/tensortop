@@ -220,11 +220,44 @@ fn the_head_says_about_a_pass_what_is_known_from_the_recording() {
     );
 }
 
+/// Some numbers of a pass can be wrong. Whoever looks at them on another page than the map has to
+/// know it as well.
+#[test]
+fn every_page_about_a_pass_says_which_of_its_numbers_are_in_doubt() {
+    let (mut uncertain, mut incomplete, mut compared) = (0, 0, 0);
+    for made in recordings() {
+        let session = played(&made);
+        let lost: u64 = made.lost.iter().map(|(_, lost)| lost).sum();
+        for answer in made.answers.iter().filter(|answer| answer.pass > 0) {
+            if answer.part != Part::Everything {
+                continue;
+            }
+            let mut screen = live();
+            screen.stay_at(ModelNo(answer.model), PassNo(answer.pass));
+            let in_doubt = answer.traffic.is_some_and(|read| read.uncertain);
+            for page in ["map", "layer", "tensor"] {
+                let text = rows(&screen.picture(&session, 120, 60)).join("\n");
+                let what = format!("{}, pass {}, {page}: {text}", made.label, answer.pass);
+                let doubt = " may have been read for something else.";
+                assert_eq!(text.contains(doubt), in_doubt, "{what}");
+                let missing = " missing. Press s to see of what.";
+                assert_eq!(text.contains(missing), lost > 0, "{what}");
+                screen.press(Key::Enter, &session);
+            }
+            uncertain += u32::from(in_doubt);
+            incomplete += u32::from(lost > 0);
+            compared += 1;
+        }
+    }
+    assert!((1..compared).contains(&uncertain) && (1..compared).contains(&incomplete));
+}
+
 /// The columns of the list have the same places in every picture. What a pass read can still grow,
 /// also after its end, and nobody may take such a number for the whole of it.
 #[test]
 fn the_list_of_passes_says_what_is_known_from_the_recording() {
     let (mut compared, mut so_far, mut bounds, mut between) = (0, 0, 0, 0);
+    let mut uncertain = 0;
     for made in recordings() {
         let session = played(&made);
         let answers = made.answers.iter();
@@ -244,17 +277,16 @@ fn the_list_of_passes_says_what_is_known_from_the_recording() {
             let column = |from, to| of_row(&rows[chosen], from, to);
 
             // The latest pass is the first one, so what was read after a pass stands above it.
-            let traffic = pass.read_afterwards.map_or(0, |read| read.read_bytes);
+            let traffic = pass.read_afterwards.unwrap_or_default();
             let again = pass.of_no_piece_afterwards.map_or(0, |of| of.again_bytes);
+            let read = traffic.read_bytes + again;
             let above = &rows[chosen - 1];
-            assert_eq!(
-                above.contains("between passes"),
-                traffic + again > 0,
-                "{what}"
-            );
-            if traffic + again > 0 {
-                let read = of_row(above, 60, 70);
-                assert!(stands_for(&read, Some(traffic + again)), "{what}");
+            assert_eq!(above.contains("between passes"), read > 0, "{what}");
+            if read > 0 {
+                let shown = of_row(above, 60, 70);
+                assert_eq!(shown.starts_with("≤ "), traffic.uncertain, "{what}");
+                let shown = shown.trim_start_matches("≤ ");
+                assert!(stands_for(shown, Some(read)), "{what}");
                 between += u32::from(again > 0);
             }
 
@@ -281,8 +313,10 @@ fn the_list_of_passes_says_what_is_known_from_the_recording() {
                 }
                 (None, None) => assert_eq!([&*disk, &*share], ["?", ""], "{what}"),
                 (None, Some((read, _))) => {
-                    assert!(stands_for(&disk, Some(read)), "{what}");
                     let traffic = answer.traffic.unwrap();
+                    assert_eq!(disk.starts_with("≤ "), traffic.uncertain, "{what}");
+                    let disk = disk.trim_start_matches("≤ ");
+                    assert!(stands_for(disk, Some(read)), "{what}");
                     let part = percent(traffic.used_bytes, used_bytes.max(1));
                     let expected = match (traffic.at_least, least.is_empty()) {
                         _ if traffic.so_far => "so far".to_owned(),
@@ -299,11 +333,24 @@ fn the_list_of_passes_says_what_is_known_from_the_recording() {
                     assert_eq!(share, expected, "{what}");
                 }
             }
+            // The sign stands in the last column as well, with another meaning.
+            let signs = rows[3..]
+                .iter()
+                .filter(|row| !row.contains("something else"));
+            let marked = signs
+                .map(|row| of_row(row, 60, 70))
+                .any(|disk| disk.starts_with('≤'));
+            let explained = rows
+                .iter()
+                .any(|row| row.starts_with(" Where \"from disk\" says ≤"));
+            assert_eq!(explained, marked, "{what}");
+            uncertain += u32::from(marked);
             compared += 1;
         }
     }
     assert!(compared > 10, "only {compared} passes were compared");
-    assert!([so_far, bounds, between].iter().all(|seen| *seen > 0));
+    let seen = [so_far, bounds, between, uncertain];
+    assert!(seen.iter().all(|seen| *seen > 0), "{seen:?}");
 }
 
 /// The text of a recording can hold every character. What stands out in the picture are the words of

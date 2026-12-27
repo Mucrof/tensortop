@@ -13,10 +13,10 @@ use crate::file;
 use crate::layout::{Layout, Part};
 use crate::live::{Look, SMALLEST, above_a_part, hints};
 use crate::map::{CHOSEN, Map};
-use crate::moment::{Loaded, Moment};
+use crate::moment::{Loaded, Moment, everything};
 use crate::paper::{FAINT, PLAIN, Paper, STRONG, columns, cut, first_row, in_window};
 use crate::seen::Seen;
-use crate::state::sentences;
+use crate::state::{Found, sentences};
 use crate::words::{bytes, count, plain};
 use crate::{Colours, legend};
 
@@ -83,7 +83,8 @@ pub(crate) fn page(
     let (place, all) = look.open_layer(model);
     let layout = Layout::of_layer(model, paper.width(), place);
     let width = layout.columns.width_of_words(paper.width());
-    let top = above_a_part(paper, moment, loaded, colours, width);
+    let whole = (loaded.facts)(&everything(model));
+    let top = above_a_part(paper, moment, loaded, &whole, colours, width);
 
     let cells = || layout.lines.iter().flat_map(|line| &line.cells);
     let has_experts = cells().any(|cell| cell.part == Part::Experts);
@@ -103,7 +104,12 @@ pub(crate) fn page(
             moment.printed,
         )
     });
-    let mut sentences = sentences(moment, None);
+    let found = Found {
+        whole: &whole,
+        unknown_use: bars.as_ref().map_or(&[], |bars| &bars.unknown_use),
+        counts: true,
+    };
+    let mut sentences = sentences(moment, Some(found));
     sentences.extend(layout.columns.several_in_a_cell().filter(|_| has_experts));
     let below = Below {
         text: Vec::new(),

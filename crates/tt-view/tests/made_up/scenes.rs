@@ -286,7 +286,7 @@ pub fn sources_missing() -> Scene {
         (Source::Tensors, SourceState::Working),
         (Source::Experts, SourceState::Missing(why)),
         (Source::Ram, SourceState::Missing(Reason::NeedsRoot)),
-        (Source::Disk, SourceState::Off),
+        (Source::Disk, SourceState::Missing(Reason::NeedsRoot)),
     ]
     .into();
     scene.run(20, ONE_TOKEN)

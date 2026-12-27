@@ -5,12 +5,13 @@ use std::borrow::Cow;
 use ratatui::style::Style;
 use tt_session::{Amount, Pass, PassEnd, PassKind, Use};
 
-use crate::below::{Hint, always, end_of_page};
+use crate::below::{Hint, always, end_of_page, wrap_all};
 use crate::head::title;
 use crate::live::Look;
 use crate::map::CHOSEN;
-use crate::moment::{Around, Loaded, Moment};
+use crate::moment::{Around, Loaded, Moment, ReadByPass};
 use crate::paper::{FAINT, PLAIN, Paper, STRONG, first_row};
+use crate::state::losses;
 use crate::text;
 use crate::words::{bytes, count, duration, like, percent, several};
 
@@ -26,8 +27,13 @@ const OF_USED: u16 = 79;
 /// The words of a pass end before the longest number of the next column begins.
 const WORDS_END: u16 = 38;
 
-/// The row of the names of the columns.
+/// The row of the names of the columns, and the first one of the list.
 const HEADING: u16 = 2;
+const ROWS: u16 = HEADING + 1;
+
+/// Another program read the file at the same time, or a pass that nobody knows.
+const AT_MOST: &str =
+    "Where \"from disk\" says ≤, some of it may have been read for something else.";
 
 /// So many passes can be needed to fill the list, wherever the chosen one stands in it.
 pub(crate) fn around(height: u16) -> Around {
@@ -51,28 +57,49 @@ pub(crate) fn page(paper: &mut Paper, moment: &Moment, look: &Look) {
     }
     hints.push(hint("s", "sources", 2));
     hints.extend(always());
-    let end = end_of_page(paper, &moment.notes, width, &hints);
-    match &moment.model {
-        Some(loaded) if !loaded.around.is_empty() => {
-            let list = List {
-                loaded,
-                whole: whole(loaded),
-                words: text::is_shown(look, moment.sources),
-            };
-            list.draw(paper, end.saturating_sub(1));
-        }
-        _ => _ = paper.text(1, HEADING, "No pass was seen yet.", PLAIN),
+    let mut sentences = moment.notes.clone();
+    sentences.extend(losses(moment));
+    let model = moment.model.as_ref();
+    let Some(loaded) = model.filter(|loaded| !loaded.around.is_empty()) else {
+        end_of_page(paper, &sentences, width, &hints);
+        paper.text(1, HEADING, "No pass was seen yet.", PLAIN);
+        return;
+    };
+    let list = List {
+        loaded,
+        whole: whole(loaded),
+        words: text::is_shown(look, moment.sources),
+        listed: listed(loaded),
+    };
+    // Above the list stand the title and the names of the columns, and below it a blank row, the
+    // sentences and the keys.
+    let taken = usize::from(ROWS) + wrap_all(&sentences, width).len() + 2;
+    let mut shown = list.shown(usize::from(paper.height()).saturating_sub(taken));
+    if shown.any(|(_, listed)| list.is_uncertain(listed)) {
+        sentences.push(AT_MOST.to_owned());
     }
+    let end = end_of_page(paper, &sentences, width, &hints);
+    list.draw(paper, end.saturating_sub(1));
 }
 
 /// What stands in a row of the list.
 #[derive(Clone, Copy)]
 enum Listed<'a> {
     Pass(&'a Pass),
-    /// So much was read before the pass above it began, and after the one below it had ended.
-    Between {
-        read_bytes: u64,
-    },
+    /// This was read before the pass above it began, and after the one below it had ended.
+    Between(ReadByPass),
+}
+
+/// The passes around the chosen one, the latest first.
+fn listed<'a>(loaded: &'a Loaded) -> Vec<Listed<'a>> {
+    let mut listed = Vec::new();
+    for pass in loaded.around.iter().rev() {
+        let afterwards = (loaded.afterwards)(pass.no);
+        let some = afterwards.filter(|read| read.of_model_bytes() > 0);
+        listed.extend(some.map(Listed::Between));
+        listed.push(Listed::Pass(pass));
+    }
+    listed
 }
 
 /// The bytes of all tensors. The files hold more than these, and no pass uses the rest.
@@ -87,12 +114,32 @@ struct List<'a> {
     whole: u64,
     /// Whether the words of each pass stand beside their number.
     words: bool,
+    listed: Vec<Listed<'a>>,
 }
 
 impl List<'_> {
+    /// What finds room in so many rows, the chosen pass among them, each with whether it is that one.
+    fn shown(&self, room: usize) -> impl Iterator<Item = (bool, &Listed<'_>)> {
+        let chosen = self.loaded.pass.map(|pass| pass.no);
+        let is_chosen =
+            move |listed: &Listed| matches!(listed, Listed::Pass(pass) if Some(pass.no) == chosen);
+        let place = self.listed.iter().position(is_chosen);
+        let above = first_row(place.unwrap_or(0), self.listed.len(), room);
+        let shown = self.listed.iter().skip(above).take(room);
+        shown.map(move |listed| (is_chosen(listed), listed))
+    }
+
+    /// Not all that was read in this time has to have been read for it.
+    fn is_uncertain(&self, listed: &Listed) -> bool {
+        let read = match listed {
+            Listed::Pass(pass) => (self.loaded.disk)(pass.no),
+            Listed::Between(read) => Some(*read),
+        };
+        read.is_some_and(|read| read.of_tensors.uncertain)
+    }
+
     /// `end` is the first row that is not free.
     fn draw(&self, paper: &mut Paper, end: u16) {
-        let loaded = self.loaded;
         for (end, name) in [
             (PASS, "pass"),
             (TIME, "time"),
@@ -105,33 +152,17 @@ impl List<'_> {
         }
         paper.text(WORK, HEADING, "tokens", FAINT);
 
-        let mut listed = Vec::new();
-        let mut chosen = 0;
-        for pass in loaded.around.iter().rev() {
-            let afterwards = (loaded.afterwards)(pass.no);
-            let read_bytes = afterwards.map_or(0, |read| read.of_model_bytes());
-            if read_bytes > 0 {
-                listed.push(Listed::Between { read_bytes });
-            }
-            if Some(pass.no) == loaded.pass.map(|pass| pass.no) {
-                chosen = listed.len();
-            }
-            listed.push(Listed::Pass(pass));
-        }
-
-        let rows = HEADING + 1..end;
-        let room = rows.len();
-        let above = first_row(chosen, listed.len(), room);
-        for (row, (place, listed)) in rows.zip(listed.iter().enumerate().skip(above)) {
+        let rows = ROWS..end;
+        for (row, (is_chosen, listed)) in rows.clone().zip(self.shown(rows.len())) {
             match listed {
-                Listed::Pass(pass) if place == chosen => {
+                Listed::Pass(pass) if is_chosen => {
                     paper.text(0, row, CHOSEN, STRONG);
                     self.line(paper, row, pass, STRONG);
                 }
                 Listed::Pass(pass) => self.line(paper, row, pass, PLAIN),
-                Listed::Between { read_bytes } => {
+                Listed::Between(read) => {
                     paper.text(WORK, row, "between passes", FAINT);
-                    paper.text_before(DISK, row, &bytes(*read_bytes), PLAIN);
+                    paper.text_before(DISK, row, &from_disk(read), PLAIN);
                 }
             }
         }
@@ -174,7 +205,7 @@ impl List<'_> {
             (_, Some(with)) => number(DISK, &format!("with {}", with.0)),
             (None, None) => number(DISK, "?"),
             (Some(read), None) => {
-                number(DISK, &bytes(read.of_model_bytes()));
+                number(DISK, &from_disk(&read));
                 match used {
                     // Nobody knows the share of a number that can still grow.
                     _ if read.of_tensors.so_far => number(OF_USED, "so far"),
@@ -192,6 +223,15 @@ impl List<'_> {
             paper.text(words, row, &text, PLAIN);
         }
     }
+}
+
+fn from_disk(read: &ReadByPass) -> String {
+    let at_most = if read.of_tensors.uncertain {
+        "≤ "
+    } else {
+        ""
+    };
+    format!("{at_most}{}", bytes(read.of_model_bytes()))
 }
 
 /// How much of what a pass used came from the disk. When both numbers can be larger, nobody knows

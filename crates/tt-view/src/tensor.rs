@@ -1,6 +1,7 @@
 //! One tensor of a model: where its bytes are, and which of its pages are in RAM.
 
 use std::collections::BTreeSet;
+use std::slice;
 
 use ratatui::style::Style;
 use ratatui::text::Line;
@@ -12,11 +13,11 @@ use crate::beside::{homes, in_ram};
 use crate::layer::{heading, short};
 use crate::layout::Layout;
 use crate::live::{Look, above_a_part, hints};
-use crate::moment::{Loaded, Moment};
+use crate::moment::{Loaded, Moment, everything};
 use crate::palette::{Light, Place, of_sign};
 use crate::paper::{FAINT, Paper, Part, STRONG, cut};
 use crate::signs::{Sign, of_place, place_of};
-use crate::state::sentences;
+use crate::state::{Found, sentences};
 use crate::strip::Strip;
 use crate::words::{self, bytes, count, plain, several};
 use crate::{Colours, file, legend};
@@ -51,20 +52,32 @@ pub(crate) fn page(
     let (place, all) = look.open_layer(model);
     let layout = Layout::of_layer(model, paper.width(), place);
     let width = layout.columns.width_of_words(paper.width());
-    let mut row = above_a_part(paper, moment, loaded, colours, width);
+    let whole = (loaded.facts)(&everything(model));
+    let mut row = above_a_part(paper, moment, loaded, &whole, colours, width);
+    let chosen = all.get(look.tensor).copied();
+    let chosen = chosen.and_then(|no| Some((no, model.tensor(no)?)));
+    let facts = (loaded.facts)(&chosen.map_or(Vec::new(), |(no, _)| vec![Piece::Tensor(no)]));
+    let unknown = match &facts.used {
+        Use::Unknown(why) => slice::from_ref(why),
+        Use::Yes(_) | Use::No => &[],
+    };
+    let found = Found {
+        whole: &whole,
+        unknown_use: unknown,
+        // The numbers of this page stand in sentences of their own.
+        counts: false,
+    };
     let mut below = Below {
         text: Vec::new(),
         legend: Vec::new(),
-        sentences: sentences(moment, None),
+        sentences: sentences(moment, Some(found)),
         hints: hints(moment, look, tensors(look, all.len()), colours),
     };
-    let chosen = all.get(look.tensor).copied();
-    let Some((no, tensor)) = chosen.and_then(|no| Some((no, model.tensor(no)?))) else {
+    let Some((no, tensor)) = chosen else {
         return below.draw(paper, row, width);
     };
 
     title(paper, row, width, tensor, &heading(model, place));
-    let facts = (loaded.facts)(&[Piece::Tensor(no)]);
     let mut said = in_file(model, tensor);
     said.extend([
         ("read from", read_from(loaded, &facts.homes, colours)),

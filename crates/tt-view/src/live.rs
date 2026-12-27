@@ -17,7 +17,7 @@ use crate::moment::{Loaded, Moment, everything};
 use crate::paper::{PLAIN, Paper, in_window, wrap};
 use crate::seen::Seen;
 use crate::signs::Sign;
-use crate::state::{Found, sentences};
+use crate::state::{Found, about_the_model, sentences};
 use crate::{Colours, Key, help, layer, legend, passes, sources, tensor, text};
 
 /// What the screen remembers from one picture to the next.
@@ -233,11 +233,11 @@ pub(crate) fn above_a_part(
     paper: &mut Paper,
     moment: &Moment,
     loaded: &Loaded,
+    whole: &Facts,
     colours: Colours,
     width: u16,
 ) -> u16 {
-    let whole = (loaded.facts)(&everything(loaded.model));
-    let head = head(moment, loaded, &whole, colours, width);
+    let head = head(moment, loaded, whole, colours, width);
     title(paper, moment, width);
     head.draw(paper, 1);
     1 + head.rows()
@@ -300,10 +300,10 @@ fn map_page(
     let found = Found {
         whole: &whole,
         unknown_use: &seen.unknown_use,
-        dense,
-        window: look.window,
+        counts: look.window,
     };
     let mut sentences = sentences(moment, Some(found));
+    sentences.extend(about_the_model(moment, loaded, &whole, dense));
     sentences.extend(layout.columns.several_in_a_cell());
     let room = paper.height().saturating_sub(map.end() + 1);
     let text = shows_text.then(|| text::lines(moment, loaded, head.width, room));

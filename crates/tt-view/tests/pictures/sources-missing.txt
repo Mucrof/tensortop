@@ -4,7 +4,7 @@
  used experts   no   The engine's structures are not the known ones
                      (ggml_compute_params).
  in RAM         no   That needs root.
- from disk      off  It was not asked for.
+ from disk      no   That needs root.
 --------------------------------------------------------------------------------
  aaaa aaaaaaaaa aaa aaa aa aaaa aaaaaa
  bbbb bbbbbbb   ...  .... ... .... .... .. .......... ... .. ... ....... .. ..
@@ -12,7 +12,7 @@
  bbbb bbbbbbb   ..   ... ........ .......... ... ... ... ..... ....
                      ......................
  bb bbb         ..   .... ..... .....
- bbbb bbbb      ...  .. ... ... ..... ....
+ bbbb bbbb      ..   .... ..... .....
 --------------------------------------------------------------------------------
 a: bold
 b: faint
