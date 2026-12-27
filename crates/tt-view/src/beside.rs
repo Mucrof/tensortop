@@ -133,10 +133,10 @@ impl Beside<'_> {
 /// `113 MiB converted, 29 MiB file`
 pub(crate) fn homes(homes: &Homes, colours: Colours) -> Line<'static> {
     let mut line = Line::default();
-    for (home, at) in largest_first(homes) {
+    for (home, at_home) in largest_first(homes, colours) {
         let gap = if line.spans.is_empty() { "" } else { ", " };
-        line.push_span(format!("{gap}{} ", bytes(at.bytes())));
-        line.push_span(home_name(home, colours));
+        line.push_span(format!("{gap}{} ", bytes(at_home)));
+        line.push_span(home);
     }
     line
 }
@@ -144,21 +144,34 @@ pub(crate) fn homes(homes: &Homes, colours: Colours) -> Line<'static> {
 /// `converted, file`
 pub(crate) fn names_of(homes: &Homes, colours: Colours) -> Line<'static> {
     let mut line = Line::default();
-    for (home, _) in largest_first(homes) {
+    for (home, _) in largest_first(homes, colours) {
         if !line.spans.is_empty() {
             line.push_span(", ");
         }
-        line.push_span(home_name(home, colours));
+        line.push_span(home);
     }
     line
 }
 
-/// The homes that hold anything.
-fn largest_first(homes: &Homes) -> Vec<(Home, AtHome)> {
-    let mut homes = homes.all().to_vec();
-    homes.retain(|(_, at)| at.bytes() > 0);
-    homes.sort_by_key(|(_, at)| Reverse(at.bytes()));
-    homes
+/// The names of the homes that hold anything. What no pass has used has no home yet.
+fn largest_first(homes: &Homes, colours: Colours) -> Vec<(Span<'static>, u64)> {
+    let of_home = |(home, at): (Home, AtHome)| {
+        let bytes = match home {
+            Home::File => read_at_the_file(homes),
+            _ => at.bytes(),
+        };
+        (home_name(home, colours), bytes)
+    };
+    let mut parts: Vec<_> = homes.all().map(of_home).into();
+    parts.push((Span::from("not yet"), homes.unnamed_bytes));
+    parts.retain(|(_, bytes)| *bytes > 0);
+    parts.sort_by_key(|(_, bytes)| Reverse(*bytes));
+    parts
+}
+
+/// The bytes of which a work list says that the engine reads them there.
+pub(crate) fn read_at_the_file(homes: &Homes) -> u64 {
+    homes.file.bytes().saturating_sub(homes.unnamed_bytes)
 }
 
 fn home_name(home: Home, colours: Colours) -> Span<'static> {

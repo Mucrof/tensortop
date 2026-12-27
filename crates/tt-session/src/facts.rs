@@ -100,8 +100,7 @@ impl AtHome {
     }
 }
 
-/// The bytes at every home. A tensor that the engine reads in two places counts at both. One that
-/// no work list has named yet counts at the file.
+/// The bytes at every home. A tensor that the engine reads in two places counts at both.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct Homes {
     pub file: AtHome,
@@ -109,6 +108,9 @@ pub struct Homes {
     pub copied: AtHome,
     pub gpu: AtHome,
     pub unknown: AtHome,
+    /// So many bytes count at the file only because no work list has named their tensors yet.
+    /// Nobody knows where the engine will read them, if it ever does.
+    pub unnamed_bytes: u64,
 }
 
 impl Homes {

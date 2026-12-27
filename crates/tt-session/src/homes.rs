@@ -14,10 +14,11 @@ impl Loaded {
         let (mut homes, mut beside_copy_bytes) = (Homes::default(), 0);
         let mut may_be_more = false;
         for tensor in asked.tensors(&self.places) {
-            let ways = match ways.get(tensor.no).copied() {
-                None | Some(0) => at(Home::File) & WHOLE,
-                Some(ways) => ways,
-            };
+            let named = ways.get(tensor.no).copied().filter(|ways| *ways != 0);
+            if named.is_none() {
+                homes.unnamed_bytes += tensor.bytes;
+            }
+            let ways = named.unwrap_or(at(Home::File) & WHOLE);
             let is_at = |home: Home| ways & at(home) != 0;
             let split = |in_ram_bytes: u64, unknown_bytes: u64| AtHome {
                 in_ram_bytes,

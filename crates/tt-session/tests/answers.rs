@@ -128,6 +128,7 @@ fn answer(after: &After<'_>, wanted: &Answer) -> Answer {
             not_in_ram_bytes: home.not_in_ram_bytes,
             unknown_bytes: home.unknown_bytes,
         }),
+        unnamed_bytes: facts.homes.unnamed_bytes,
         beside_copy_bytes: facts.beside_copy.bytes(),
         beside_at_least: matches!(facts.beside_copy, Amount::AtLeast(_)),
         used: match &facts.used {

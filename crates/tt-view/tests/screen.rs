@@ -632,13 +632,13 @@ fn the_page_of_a_layer_says_of_every_tensor_what_is_known_from_the_recording() {
             assert!(stands_for(&column(58, 69), read), "{what}");
             let at =
                 |home: &InMemory| home.in_ram_bytes + home.not_in_ram_bytes + home.unknown_bytes;
-            let names = ["file", "converted", "copied", "GPU", "not known"];
-            for (name, home) in names.iter().zip(&answer.homes) {
-                assert_eq!(
-                    column(70, 120).contains(name),
-                    at(home) > 0,
-                    "{name}: {what}"
-                );
+            let names = ["file", "converted", "copied", "GPU", "not known", "not yet"];
+            let mut bytes: Vec<u64> = answer.homes.iter().map(at).collect();
+            // What no list has named counts at the file, but nobody has seen it read there.
+            bytes[0] -= answer.unnamed_bytes;
+            bytes.push(answer.unnamed_bytes);
+            for (name, bytes) in names.iter().zip(bytes) {
+                assert_eq!(column(70, 120).contains(name), bytes > 0, "{name}: {what}");
             }
             compared += 1;
         }
@@ -730,6 +730,9 @@ fn the_strip_of_a_tensor_shows_what_is_known_from_the_recording() {
                 rows.iter().any(|row| row.starts_with(&format!(" {name} "))),
                 "{what}"
             );
+            let unnamed = " read from   not known, because no pass has used it so far";
+            let is_unnamed = rows.iter().any(|row| row == unnamed);
+            assert_eq!(is_unnamed, answer.unnamed_bytes > 0, "{what}");
             let strip: Vec<&String> = rows.iter().filter(|row| row.ends_with('|')).collect();
             if matches!(tensor.reading, Reading::ByRow { .. }) {
                 assert!(strip.is_empty(), "{what}");
@@ -782,6 +785,79 @@ fn the_strip_of_a_tensor_shows_what_is_known_from_the_recording() {
         enough,
         "{compared} compared, {partly_in_ram} of them partly in RAM"
     );
+}
+
+/// A file can hold tensors that the engine does not even load. They count at the file, but nobody has
+/// seen the engine read them there.
+#[test]
+fn the_sources_say_where_the_engine_reads_the_model_and_what_no_pass_has_used() {
+    let (mut whole, mut with_more) = (0, 0);
+    for made in recordings() {
+        let session = played(&made);
+        let everything = |answer: &&Answer| answer.part == Part::Everything && answer.pass > 0;
+        for answer in made.answers.iter().filter(everything) {
+            let mut screen = live();
+            screen.stay_at(ModelNo(answer.model), PassNo(answer.pass));
+            screen.press(Key::Character('s'), &session);
+            let rows = rows(&screen.picture(&session, 100, 40));
+            let what = format!("{}, pass {}: {rows:#?}", made.label, answer.pass);
+            let text = rows.iter().map(|row| row.trim()).collect::<Vec<_>>();
+            let text = text.join(" ");
+            if !text.contains("The engine reads ") {
+                // Nobody can say it when nobody knows what is in RAM.
+                assert!(
+                    rows.iter().any(|row| row.starts_with(" in RAM         no")),
+                    "{what}"
+                );
+                continue;
+            }
+            // `The engine reads 88 KiB in the file and 16 KiB in plain copies.`
+            let told = text.split("The engine reads ").nth(1).unwrap();
+            let told = told.split(". ").next().unwrap();
+            let at =
+                |home: &InMemory| home.in_ram_bytes + home.not_in_ram_bytes + home.unknown_bytes;
+            let [file, copies @ ..] = answer.homes.each_ref().map(at);
+            let words = [
+                ("in the file", file - answer.unnamed_bytes),
+                ("in converted copies", copies[0]),
+                ("in plain copies", copies[1]),
+                ("in the GPU's memory", copies[2]),
+                ("at an unknown place", copies[3]),
+            ];
+            for (words, bytes) in words {
+                assert_eq!(told.contains(words), bytes > 0, "{words}: {what}");
+            }
+            let more = text.contains("No pass has used the other ");
+            assert_eq!(more, answer.unnamed_bytes > 0, "{what}");
+            whole += u32::from(!more);
+            with_more += u32::from(more);
+        }
+    }
+    assert!(whole > 5 && with_more > 5, "{whole} and {with_more}");
+}
+
+/// Before the first pass there is no work list, so nothing may look as if somebody knew it.
+#[test]
+fn before_the_first_pass_nobody_knows_where_the_engine_reads_a_tensor() {
+    let session = played(&recording("waiting"));
+    let mut screen = live();
+    let [down, enter] = [Key::Down, Key::Enter];
+    let page = |screen: &mut Screen, keys: &[Key]| {
+        for key in keys {
+            screen.press(*key, &session);
+        }
+        drawn(screen, &session)
+    };
+    let layer = page(&mut screen, &[down, enter]);
+    let of_it = layer.iter().filter(|row| row.contains(" F32 "));
+    let columns: Vec<char> = of_it.filter_map(|row| row.chars().nth(71)).collect();
+    assert!(!columns.is_empty(), "{layer:#?}");
+    assert!(columns.iter().all(|sign| *sign == '?'), "{layer:#?}");
+    let tensor = page(&mut screen, &[enter]);
+    let said = " read from   not known yet";
+    assert!(tensor.iter().any(|row| row == said), "{tensor:#?}");
+    let sources = page(&mut screen, &[Key::Character('s')]);
+    assert!(!sources.join(" ").contains("engine reads"), "{sources:#?}");
 }
 
 /// Another page is a look aside.

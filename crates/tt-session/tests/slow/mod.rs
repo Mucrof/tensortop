@@ -838,8 +838,8 @@ impl Slow {
     }
 
     /// Where the engine reads a tensor: for each way of reading it, as the latest list says that
-    /// was used or came up to this line.
-    fn homes(&self, model: ModelNo, tensor: TensorNo, line: usize) -> BTreeSet<Home> {
+    /// was used or came up to this line. None as long as no list names it.
+    fn homes(&self, model: ModelNo, tensor: TensorNo, line: usize) -> Option<BTreeSet<Home>> {
         let lists = self
             .lists
             .values()
@@ -863,10 +863,7 @@ impl Slow {
                 homes.extend(list.reads.iter().filter(of).map(|read| read.home));
             }
         }
-        if homes.is_empty() {
-            homes.insert(Home::File);
-        }
-        homes
+        (!homes.is_empty()).then_some(homes)
     }
 
     /// Bytes of a tensor that are in RAM from the file, and bytes of which nobody knows it.
@@ -1185,7 +1182,11 @@ impl Slow {
                 unknown_bytes,
             };
             let (in_ram, unknown) = self.of_file(model, &memory, *tensor, ranges);
-            let at = self.homes(moment.model, *tensor, moment.home_line);
+            let named = self.homes(moment.model, *tensor, moment.home_line);
+            if named.is_none() {
+                homes.unnamed_bytes += all;
+            }
+            let at = named.unwrap_or_else(|| BTreeSet::from([Home::File]));
             for home in &at {
                 let (sum, part) = match home {
                     Home::File => (&mut homes.file, known(in_ram, unknown)),

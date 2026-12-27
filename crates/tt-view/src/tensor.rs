@@ -222,9 +222,10 @@ fn in_file(model: &Model, tensor: &Tensor) -> Vec<(&'static str, Line<'static>)>
 
 /// The work list of a pass says where the engine reads a tensor.
 fn read_from(loaded: &Loaded, at: &Homes, colours: Colours) -> Line<'static> {
-    match loaded.pass {
-        Some(_) => homes(at, colours),
-        None => Line::from("not known yet"),
+    match (at.unnamed_bytes, loaded.pass) {
+        (0, _) => homes(at, colours),
+        (_, Some(_)) => Line::from("not known, because no pass has used it so far"),
+        (_, None) => Line::from("not known yet"),
     }
 }
 

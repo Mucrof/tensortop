@@ -4,9 +4,7 @@
 //! line up.
 
 use tt_model::{Piece, TensorNo};
-use tt_session::{
-    After, Amount, EngineState, Facts, Home, Homes, Session, Source, SourceState, Use,
-};
+use tt_session::{After, Amount, EngineState, Facts, Home, Homes, Session, Source, SourceState};
 
 use crate::beside::{home_word, in_ram};
 use crate::state::{name, why};
@@ -76,7 +74,8 @@ fn of(model: &After, tensor: TensorNo) -> Facts {
 /// Where the engine reads a tensor, and how many bytes it has there. One that it reads in two places
 /// has them twice.
 fn homes(facts: &Facts) -> Vec<(&'static str, u64)> {
-    if !was_named(facts) {
+    // Until a pass says where the engine reads something, it counts at the file.
+    if facts.homes.unnamed_bytes > 0 {
         return vec![(UNKNOWN, facts.size_bytes)];
     }
     let homes = facts.homes.all().into_iter();
@@ -87,11 +86,6 @@ fn homes(facts: &Facts) -> Vec<(&'static str, u64)> {
             home => (home_word(home), at.bytes()),
         })
         .collect()
-}
-
-/// Whether a pass said where the engine reads this. Until then it counts at the file.
-fn was_named(facts: &Facts) -> bool {
-    facts.used != Use::No || facts.last_use.is_some()
 }
 
 fn bytes_in_ram(facts: &Facts) -> String {
@@ -139,7 +133,7 @@ pub fn known(session: &Session) -> Known {
     for model in models(session) {
         for (no, _) in model.model().tensors() {
             let facts = of(&model, no);
-            known.homes &= was_named(&facts);
+            known.homes &= facts.homes.unnamed_bytes == 0;
             let Homes {
                 file,
                 converted,

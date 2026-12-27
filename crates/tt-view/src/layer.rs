@@ -142,10 +142,10 @@ pub(crate) fn page(
             }),
             Line::from(used_by((loaded.uses)(&piece), passes)),
             Line::from(disk.unwrap_or_else(|| "?".to_owned())),
-            match loaded.pass {
-                Some(_) => names_of(&facts.homes, colours),
+            match (facts.homes.unnamed_bytes, loaded.pass) {
                 // The work list of a pass says it.
-                None => Line::from("?"),
+                (1.., None) => Line::from("?"),
+                _ => names_of(&facts.homes, colours),
             },
         ]
     });

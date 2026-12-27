@@ -3,7 +3,7 @@
 // The setting that lets tests unwrap does not reach the functions beside them.
 #![allow(clippy::unwrap_used)]
 
-use tt_fixtures::{Answer, InMemory, MadeRecording, Part, Used, recordings};
+use tt_fixtures::{Answer, InMemory, MadeRecording, Part, recordings};
 use tt_session::recording::Reader;
 use tt_session::{ModelNo, PassNo, Session};
 use tt_view::show;
@@ -20,7 +20,7 @@ const HOMES: [&str; 5] = ["file", "converted", "copied", "GPU", "unknown"];
 
 /// The places that the answer names. Nobody knows where a tensor is read that no pass has used.
 fn homes(answer: &Answer) -> String {
-    if answer.last_use.is_none() && answer.used == Used::No {
+    if answer.unnamed_bytes > 0 {
         return "unknown".to_owned();
     }
     let bytes = |at: &InMemory| at.in_ram_bytes + at.not_in_ram_bytes + at.unknown_bytes;

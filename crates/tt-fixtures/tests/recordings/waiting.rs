@@ -31,6 +31,7 @@ fn before_the_first_pass_only_memory_is_known() {
                 NOWHERE,
                 NOWHERE
             ],
+            unnamed_bytes: 47360,
             beside_copy_bytes: 0,
             beside_at_least: false,
             used: Used::No,

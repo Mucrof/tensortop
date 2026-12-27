@@ -112,6 +112,7 @@ impl<'a> Past<'a> {
 
     fn answer(&self, part: &Part) -> Answer {
         let question = asked(self.model, part);
+        let (homes, unnamed_bytes) = self.homes(&question);
         let (beside_copy_bytes, beside_at_least) = self.beside_copies(&question);
         // None of them when there was no pass yet.
         let this = &self.passes[self.passes.len().saturating_sub(1)..];
@@ -120,7 +121,8 @@ impl<'a> Past<'a> {
             pass: u64::try_from(self.passes.len()).unwrap_or(u64::MAX),
             part: part.clone(),
             size_bytes: question.iter().map(Asked::bytes).sum(),
-            homes: self.homes(&question),
+            homes,
+            unnamed_bytes,
             beside_copy_bytes,
             beside_at_least,
             used: used::used(&question, this),
@@ -131,10 +133,16 @@ impl<'a> Past<'a> {
         }
     }
 
-    fn homes(&self, question: &[Asked]) -> [InMemory; 5] {
-        let mut homes = [InMemory::default(); 5];
+    /// The bytes at every home. Those that no list has named count at the file, and once more alone.
+    fn homes(&self, question: &[Asked]) -> ([InMemory; 5], u64) {
+        let (mut homes, mut unnamed_bytes) = ([InMemory::default(); 5], 0);
         for asked in question {
-            for home in homes_of(self.lists, self.model.number, asked.number) {
+            let mut named = homes_of(self.lists, self.model.number, asked.number);
+            if named.is_empty() {
+                named.push(Home::File);
+                unnamed_bytes += asked.bytes();
+            }
+            for home in named {
                 let found = match (home, &self.memory) {
                     (Home::Gpu, _) => memory::all_in_ram(asked),
                     (Home::Unknown, _) | (_, None) => memory::unknown(asked),
@@ -147,7 +155,7 @@ impl<'a> Past<'a> {
                 sum.unknown_bytes += found.unknown_bytes;
             }
         }
-        homes
+        (homes, unnamed_bytes)
     }
 
     /// The bytes in RAM at the file, of the tensors that the engine reads elsewhere, and whether there
@@ -156,7 +164,7 @@ impl<'a> Past<'a> {
         let (mut bytes, mut at_least) = (0, false);
         for asked in question {
             let homes = homes_of(self.lists, self.model.number, asked.number);
-            if homes.contains(&Home::File) {
+            if homes.is_empty() || homes.contains(&Home::File) {
                 continue;
             }
             let at_the_file = match &self.memory {

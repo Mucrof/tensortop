@@ -25,6 +25,7 @@ fn bytes_of_neighbouring_experts_are_counted_apart() {
             part: expert(3),
             size_bytes: 12288,
             homes: [in_ram(8192, 4096), NOWHERE, NOWHERE, NOWHERE, NOWHERE],
+            unnamed_bytes: 0,
             beside_copy_bytes: 0,
             beside_at_least: false,
             used: Used::No,
@@ -47,6 +48,7 @@ fn bytes_of_neighbouring_experts_are_counted_apart() {
             part: expert(1),
             size_bytes: 12288,
             homes: [in_ram(12288, 0), NOWHERE, NOWHERE, NOWHERE, NOWHERE],
+            unnamed_bytes: 0,
             beside_copy_bytes: 0,
             beside_at_least: false,
             used: exactly(12288),
@@ -94,6 +96,7 @@ fn the_whole_model_adds_up() {
             size_bytes: 94464,
             // One page of the table, all of the attention, half of each stack, and the output.
             homes: [in_ram(57600, 36864), NOWHERE, NOWHERE, NOWHERE, NOWHERE],
+            unnamed_bytes: 0,
             beside_copy_bytes: 0,
             beside_at_least: false,
             used: exactly(used_bytes),

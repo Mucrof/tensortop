@@ -161,7 +161,7 @@ pub(super) fn all_in_ram(asked: &Asked) -> InMemory {
 
 /// Where the engine reads a tensor, each place once. For each way of reading it, the latest list that
 /// names it says where. A pass without an output does not read the output matrix, so its list says
-/// nothing about it. At the file, as long as no list names the tensor.
+/// nothing about it. No place at all as long as no list names the tensor.
 pub(super) fn homes_of(lines: &[Event], model: u32, tensor: usize) -> Vec<Home> {
     let mut homes = Vec::new();
     for how in [How::Whole, How::Rows, How::Experts] {
@@ -181,9 +181,6 @@ pub(super) fn homes_of(lines: &[Event], model: u32, tensor: usize) -> Vec<Home> 
                 homes.push(home);
             }
         }
-    }
-    if homes.is_empty() {
-        homes.push(Home::File);
     }
     homes
 }

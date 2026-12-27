@@ -41,6 +41,7 @@ fn every_byte_counts_at_its_home() {
                 in_ram(12288, 0),
                 NOWHERE,
             ],
+            unnamed_bytes: 3840 + 8192 + 4096 + 256,
             // Half of page 8, page 10, and pages 25 to 30.
             beside_copy_bytes: 2048 + 4096 + 6 * 4096,
             beside_at_least: false,
@@ -88,6 +89,7 @@ fn an_expert_can_lie_at_two_homes() {
             part: expert(&stacks, 1),
             size_bytes: 12288,
             homes: [in_ram(6144, 0), in_ram(0, 6144), NOWHERE, NOWHERE, NOWHERE],
+            unnamed_bytes: 0,
             // Page 14 is in RAM, the first half of page 15 is not.
             beside_copy_bytes: 4096,
             beside_at_least: false,

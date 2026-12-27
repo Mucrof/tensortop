@@ -750,6 +750,7 @@ fn without_ram(homes: Homes) -> Homes {
         copied: unknown(homes.copied),
         gpu: homes.gpu,
         unknown: homes.unknown,
+        unnamed_bytes: homes.unnamed_bytes,
     }
 }
 

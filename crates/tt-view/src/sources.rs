@@ -6,6 +6,7 @@ use tt_session::{Facts, Machine, Matched, Source, SourceState, Start};
 
 use crate::Origin;
 use crate::below::{Hint, always, end_of_page};
+use crate::beside::read_at_the_file;
 use crate::head::title;
 use crate::moment::{Loaded, Moment, everything};
 use crate::paper::{FAINT, PLAIN, Paper, STRONG, wrap};
@@ -125,13 +126,15 @@ fn works(source: Source, moment: &Moment, whole: Option<&Facts>) -> String {
             Some(why) => why,
             None => "Read from the engine while each layer runs.".to_owned(),
         },
-        Source::Ram => match whole {
-            Some(whole) => homes(whole),
+        Source::Ram => match whole.and_then(homes) {
+            Some(homes) => homes,
             None => "The kernel says which pages it holds.".to_owned(),
         },
-        Source::Disk => match whole.map(|whole| whole.homes.file.bytes()) {
-            Some(0) => "The engine reads nothing from the file any more.".to_owned(),
-            Some(file) => {
+        Source::Disk => match whole.map(|whole| read_at_the_file(&whole.homes)) {
+            Some(0) if whole.is_some_and(|whole| whole.homes.unnamed_bytes == 0) => {
+                "The engine reads nothing from the file any more.".to_owned()
+            }
+            Some(file @ 1..) => {
                 let ahead = moment
                     .model
                     .as_ref()
@@ -142,7 +145,7 @@ fn works(source: Source, moment: &Moment, whole: Option<&Facts>) -> String {
                     ahead.map_or(String::new(), |ahead| format!(" {}", read_ahead(ahead)))
                 )
             }
-            None => "The kernel says which pages it reads and drops.".to_owned(),
+            _ => "The kernel says which pages it reads and drops.".to_owned(),
         },
         Source::Touched => "The processor marks the memory that it touches.".to_owned(),
         Source::Text => "The words that go into each pass.".to_owned(),
@@ -159,21 +162,27 @@ fn unseen_experts(loaded: &Loaded) -> Option<String> {
     None
 }
 
-/// `0.98 GiB in the file, 2.94 GiB in converted copies`
-fn homes(whole: &Facts) -> String {
+/// `The engine reads 0.98 GiB in the file and 2.94 GiB in converted copies.` None before the first
+/// pass, which shows it.
+fn homes(whole: &Facts) -> Option<String> {
     let homes = &whole.homes;
+    let of_all = |bytes| like(bytes, whole.size_bytes);
     let parts: Vec<String> = [
-        (homes.file, "in the file"),
-        (homes.converted, "in converted copies"),
-        (homes.copied, "in plain copies"),
-        (homes.gpu, "in the GPU's memory"),
-        (homes.unknown, "at an unknown place"),
+        (read_at_the_file(homes), "in the file"),
+        (homes.converted.bytes(), "in converted copies"),
+        (homes.copied.bytes(), "in plain copies"),
+        (homes.gpu.bytes(), "in the GPU's memory"),
+        (homes.unknown.bytes(), "at an unknown place"),
     ]
-    .iter()
-    .filter(|(at, _)| at.bytes() > 0)
-    .map(|(at, place)| format!("{} {place}", like(at.bytes(), whole.size_bytes)))
+    .into_iter()
+    .filter(|(bytes, _)| *bytes > 0)
+    .map(|(bytes, place)| format!("{} {place}", of_all(bytes)))
     .collect();
-    format!("The engine reads {}.", list(&parts))
+    let unnamed = match homes.unnamed_bytes {
+        0 => String::new(),
+        bytes => format!(" No pass has used the other {} so far.", of_all(bytes)),
+    };
+    (!parts.is_empty()).then(|| format!("The engine reads {}.{unnamed}", list(&parts)))
 }
 
 /// The engine, the machine, and who wrote a recording.
