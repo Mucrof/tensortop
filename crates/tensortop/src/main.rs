@@ -68,7 +68,7 @@ fn finish(result: anyhow::Result<End>) -> ExitCode {
         // The reader of a pipe has seen enough, as in `tensortop model FILE | head`.
         Err(error) if is_closed_pipe(&error) => ExitCode::SUCCESS,
         Err(error) => {
-            let sentence = format!("{error:#}");
+            let sentence = say::without_numbers(&format!("{error:#}"));
             say::say(&format!("{}.", sentence.trim_end_matches('.')));
             ExitCode::FAILURE
         }

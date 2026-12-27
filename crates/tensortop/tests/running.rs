@@ -41,18 +41,32 @@ struct Recording {
 
 impl Recording {
     fn start(place: &Path, arguments: &[&str]) -> Recording {
-        let mut program = Command::new(PROGRAM)
+        let (recording, before) = Recording::by(&mut Command::new(PROGRAM), place, arguments);
+        assert_eq!(before, "");
+        recording
+    }
+
+    /// Through a command that starts it. The answer is also what was said before it began.
+    fn by(command: &mut Command, place: &Path, arguments: &[&str]) -> (Recording, String) {
+        let mut program = command
             .current_dir(place)
             .args([&["record", "--out", "recording"], arguments].concat())
             .stdin(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut said = BufReader::new(program.stderr.take().unwrap());
-        let mut line = String::new();
-        said.read_line(&mut line).unwrap();
-        assert!(line.starts_with("Recording process "), "{line}");
-        Recording { program, said }
+        let said = BufReader::new(program.stderr.take().unwrap());
+        let mut recording = Recording { program, said };
+        let mut before = String::new();
+        loop {
+            let mut line = String::new();
+            let read = recording.said.read_line(&mut line).unwrap();
+            assert!(read > 0, "{before}");
+            if line.starts_with("Recording process ") {
+                return (recording, before);
+            }
+            before += &line;
+        }
     }
 
     fn signal(&self, signal: &str) {
@@ -194,8 +208,33 @@ fn root_a_recording_is_whole_however_it_ends() {
         .unwrap();
     assert_eq!(again.status.code(), Some(1));
     let said = String::from_utf8(again.stderr).unwrap();
-    assert!(said.starts_with("recording cannot be written: "), "{said}");
+    let why = "there is a file of this name already";
+    assert_eq!(said, format!("recording cannot be written: {why}.\n"));
     assert_eq!(fs::read(place.join("recording")).unwrap(), before);
+}
+
+/// As on a disk that knows no owners. There the kernel refuses it in the same way.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_a_recording_begins_also_when_it_cannot_be_given_to_the_user() {
+    let place = place("record_no_owner");
+    let (_, server) = engine(&place);
+    let mut command = Command::new("setpriv");
+    command.args(["--bounding-set=-chown", PROGRAM]);
+    command.env("SUDO_UID", "1234").env("SUDO_GID", "1234");
+    let pid = server.pid().to_string();
+    let (recording, before) = Recording::by(&mut command, &place, &["--passes", "1", &pid]);
+    let refused = "recording cannot be given to you: Operation not permitted.\n";
+    assert_eq!(before, refused);
+    assert!(server.complete(&[1, 2, 3], PASSES).unwrap());
+    let (status, said) = recording.ended();
+    assert_eq!(
+        (status.code(), &*said),
+        (Some(0), "recording holds 1 passes.\n")
+    );
+    assert_eq!(ends(&recorded(&place)).len(), 1);
+    let file = fs::metadata(place.join("recording")).unwrap();
+    assert_eq!((file.uid(), file.mode() & 0o777), (0, 0o600));
 }
 
 /// Everything may be looked at, and no program may be loaded.

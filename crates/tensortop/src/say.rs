@@ -38,11 +38,19 @@ pub fn why(error: &io::Error) -> String {
     }
 }
 
-/// What the system says about an error. The standard library adds a number that helps nobody.
+/// What the system says about an error.
 pub fn reason(error: &io::Error) -> String {
-    let text = error.to_string();
-    let end = text.find(" (os error").unwrap_or(text.len());
-    text.get(..end).unwrap_or(&text).to_owned()
+    without_numbers(&error.to_string())
+}
+
+/// The standard library puts a number behind what the system says, and it helps nobody.
+pub fn without_numbers(text: &str) -> String {
+    let mut parts = text.split(" (os error ");
+    let mut words = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        words.push_str(part.split_once(')').map_or("", |(_, behind)| behind));
+    }
+    words
 }
 
 #[cfg(test)]
@@ -68,5 +76,13 @@ mod tests {
     fn a_reason_has_no_number_in_it() {
         let why = why(&io::Error::from_raw_os_error(5));
         assert_eq!(why, "it cannot be read: Input/output error");
+        for (text, words) in [
+            ("a: b (os error 5)", "a: b"),
+            ("a (os error 5): b (os error 28), c", "a: b, c"),
+            ("a (b)", "a (b)"),
+            ("", ""),
+        ] {
+            assert_eq!(without_numbers(text), words);
+        }
     }
 }

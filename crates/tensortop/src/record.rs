@@ -1,8 +1,8 @@
 //! Writes what is observed into a file.
 
 use std::fs::{self, File, OpenOptions};
-use std::io;
-use std::os::unix::fs::{OpenOptionsExt, fchown};
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, fchown};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
@@ -45,24 +45,39 @@ impl Recording {
     /// The file belongs to the user who has called `sudo`, and nobody else can read it. An older
     /// file of this name is not written over.
     pub fn create(path: &Path) -> anyhow::Result<Recording> {
-        let new = || {
-            let file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)?;
-            let id = |name: &str| std::env::var(name).ok()?.parse::<u32>().ok();
-            if let (Some(user), Some(group)) = (id("SUDO_UID"), id("SUDO_GID")) {
-                fchown(&file, Some(user), Some(group))?;
-            }
-            Writer::new(file)
+        let name = say::name(path);
+        let cannot = |why: io::Error| {
+            let why = match why.kind() {
+                ErrorKind::AlreadyExists => "there is a file of this name already".to_owned(),
+                ErrorKind::NotFound => "there is no such directory".to_owned(),
+                ErrorKind::PermissionDenied => "you are not allowed to write there".to_owned(),
+                _ => say::reason(&why),
+            };
+            anyhow!("{name} cannot be written: {why}")
         };
-        let out = new().map_err(|why| anyhow!("{} cannot be written: {why}", say::name(path)))?;
+        let mut new = OpenOptions::new();
+        let new = new.write(true).create_new(true).mode(0o600);
+        let file = new.open(path).map_err(cannot)?;
+        // From now on the file goes away again when something fails.
+        let empty = Empty(Some(path.to_owned()));
+        let id = |name: &str| std::env::var(name).ok()?.parse::<u32>().ok();
+        // Not every disk keeps owners and rights, and that is no reason to record nothing.
+        if let (Some(user), Some(group)) = (id("SUDO_UID"), id("SUDO_GID"))
+            && let Err(why) = fchown(&file, Some(user), Some(group))
+        {
+            let why = say::reason(&why);
+            say::say(&format!("{name} cannot be given to you: {why}."));
+        }
+        if file.metadata().is_ok_and(|file| file.mode() & 0o077 != 0) {
+            say::say(&format!(
+                "Others can read {name}, because its disk keeps no rights for single files."
+            ));
+        }
         Ok(Recording {
             path: path.to_owned(),
-            out,
+            out: Writer::new(file).map_err(cannot)?,
             written: Instant::now(),
-            empty: Empty(Some(path.to_owned())),
+            empty,
         })
     }
 
@@ -226,6 +241,27 @@ mod tests {
         recording.take(&line).unwrap();
         recording.finish().unwrap();
         fs::remove_file(&path).expect("what was observed stays");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_written_is_answered_with_a_reason() {
+        let place = env::temp_dir().join(format!("tensortop-reasons-{}", process::id()));
+        fs::create_dir(&place).unwrap();
+        let taken = place.join("taken");
+        fs::write(&taken, "an older recording").unwrap();
+        for (path, why) in [
+            (taken.clone(), "there is a file of this name already"),
+            (place.join("none/a"), "there is no such directory"),
+            (taken.join("a"), "Not a directory"),
+        ] {
+            let error = Recording::create(&path).err().unwrap().to_string();
+            assert_eq!(
+                error,
+                format!("{} cannot be written: {why}", path.display())
+            );
+        }
+        assert_eq!(fs::read(&taken).unwrap(), b"an older recording");
+        fs::remove_dir_all(&place).unwrap();
     }
 
     #[test]
