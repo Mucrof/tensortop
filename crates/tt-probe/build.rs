@@ -24,7 +24,9 @@ fn main() {
         builder
             .source(format!("src/bpf/{name}.bpf.c"))
             .obj(out.join(format!("{name}.o")))
-            .clang_args(arguments);
+            .clang_args(arguments)
+            // Nobody reads what is generated, and not every installation of Rust has rustfmt.
+            .rustfmt("");
         builder
     };
     let built = builder("engine")
