@@ -1,4 +1,4 @@
-//! What the page cache did with the files of a model, period by period.
+//! Page cache activity for the files of a model, by interval.
 
 use std::collections::VecDeque;
 
@@ -9,19 +9,19 @@ use crate::past::Line;
 #[derive(Debug)]
 pub(crate) struct Period {
     pub line: Line,
-    /// When it ended.
+    /// End of the interval.
     pub at: Time,
     pub uncertain: bool,
-    /// Pages in ascending order, each once.
+    /// Page ranges in ascending order, without overlaps.
     pub read: Box<[(u32, u32)]>,
     pub gone: Box<[(u32, u32)]>,
-    /// Bytes read and dropped in the pages of a table that are not listed, by tensor in ascending
-    /// order.
+    /// Bytes that were read and evicted in unlisted pages, for each embedding table. Sorted by
+    /// tensor.
     pub tables: Box<[Moved]>,
-    /// Bytes that belong to no piece of the model.
+    /// Bytes that can't be assigned to a piece of the model.
     pub again_bytes: u64,
     pub other_bytes: u64,
-    /// The passes of this model that ran in it, in the order in which they began.
+    /// The passes of this model that ran during the interval, in the order in which they began.
     pub passes: Box<[PassOf]>,
 }
 
@@ -32,7 +32,7 @@ pub(crate) struct Moved {
     pub gone_bytes: u64,
 }
 
-/// A pass, as the place of its scheduler in the model and its own place among the passes there.
+/// Identifies a pass by the index of its scheduler in the model and its index in that scheduler.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) struct PassOf {
     pub stream: usize,
@@ -40,7 +40,7 @@ pub(crate) struct PassOf {
 }
 
 impl Period {
-    /// Nothing of the model came or went.
+    /// Whether nothing of the model was read or evicted.
     pub(crate) fn is_quiet(&self) -> bool {
         self.read.is_empty() && self.gone.is_empty() && self.tables.is_empty()
     }
@@ -55,10 +55,10 @@ impl Period {
     }
 }
 
-/// The periods of a model, counted from 0.
+/// The intervals of a model, numbered from 0.
 #[derive(Default, Debug)]
 pub(crate) struct Periods {
-    /// Each at a place of its own, so that not all of them have to move when the list grows.
+    /// Boxed, so that growing the deque doesn't move the intervals themselves.
     all: VecDeque<Box<Period>>,
     forgotten: u64,
     bytes: usize,
@@ -77,7 +77,7 @@ impl Periods {
         self.all.front().map(|period| period.line)
     }
 
-    /// Gives the number of the period.
+    /// Adds an interval and returns its number.
     pub(crate) fn push(&mut self, period: Period) -> u64 {
         self.bytes += period.bytes();
         self.all.push_back(Box::new(period));
@@ -89,7 +89,7 @@ impl Periods {
         self.all.get(place).map(|period| &**period)
     }
 
-    /// The periods from one number to another. None when some of them are forgotten.
+    /// Returns the intervals with these numbers. `None` if any of them has been dropped.
     pub(crate) fn between(
         &self,
         first: u64,
@@ -104,7 +104,7 @@ impl Periods {
         Some((first..).zip(periods.map(|period| &**period)))
     }
 
-    /// The periods that ended later than one time, and not later than the other.
+    /// Returns the intervals that ended after `after` and no later than `up_to`.
     pub(crate) fn ended(
         &self,
         after: Option<Time>,
@@ -119,7 +119,7 @@ impl Periods {
         self.all.range(from..to.max(from)).map(|period| &**period)
     }
 
-    /// Forgets the periods that were told before this line.
+    /// Drops the intervals that were reported before this line.
     pub(crate) fn forget(&mut self, line: Line) {
         while self.all.front().is_some_and(|period| period.line < line) {
             if let Some(period) = self.all.pop_front() {
@@ -129,7 +129,7 @@ impl Periods {
         }
     }
 
-    /// The memory of all periods, counted again.
+    /// Same as `bytes`, but recomputed from scratch.
     #[cfg(test)]
     pub(crate) fn counted(&self) -> usize {
         self.all.iter().map(|period| period.bytes()).sum()

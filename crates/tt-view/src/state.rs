@@ -1,5 +1,5 @@
-//! What the engine does, and what a reader has to know to read the map right: a word at the top,
-//! and sentences below the map.
+//! The state of the engine: a short label in the title line, and messages below the map that help
+//! to interpret it.
 
 use tt_model::Model;
 use tt_session::{
@@ -12,15 +12,15 @@ use crate::moment::{Loaded, Moment};
 use crate::paper::columns;
 use crate::words::{self, bytes, count, plain, several};
 
-/// The words at the right of the first line. An engine that waits must not look like a source that
-/// went silent, so every state has a word of its own. That something was lost stands here as well,
-/// because this line is on every page, and the sentence about it does not always find room.
+/// Returns the label at the right end of the title line. Every engine state has its own, so that an
+/// idle engine doesn't look like a broken source. Lost observations are mentioned here too, because
+/// the title is on every page, while the message about them doesn't always fit.
 pub(crate) fn word(moment: &Moment) -> String {
     let engine = moment.engine;
     let lasts = words::since(engine.now.0.saturating_sub(engine.since.0));
     let state = match engine.state {
-        // What it did last is no answer to what it does now.
-        _ if lost_sight(moment) => "NOT FOLLOWED".to_owned(),
+        // The last known state says nothing about the present.
+        _ if lost_sight(moment) => "DETACHED".to_owned(),
         EngineState::Waiting => "WAITING".to_owned(),
         EngineState::Live => "LIVE".to_owned(),
         EngineState::Working => format!("WORKING {lasts}"),
@@ -32,7 +32,7 @@ pub(crate) fn word(moment: &Moment) -> String {
     };
     let mut words = Vec::new();
     if moment.start.is_some_and(|start| start.made_up) {
-        words.push("MADE UP");
+        words.push("SYNTHETIC");
     }
     if moment.origin == Origin::Recording {
         words.push("REPLAY");
@@ -40,8 +40,8 @@ pub(crate) fn word(moment: &Moment) -> String {
     if moment.paused && !moment.printed {
         words.push("PAUSED");
     }
-    // Passes that arrive are the usual case, and the other words say more. A recording that is over
-    // is one all the same. Beside one pass that is printed, no word is about what came after it.
+    // LIVE and DETACHED are left out if REPLAY or PAUSED is shown, because that says enough. If
+    // a single pass is printed, the state of the engine after that pass is irrelevant.
     let usual = engine.state == EngineState::Live || lost_sight(moment);
     let is_past = moment.paused && moment.printed;
     if !is_past && (!usual || (moment.origin == Origin::Live && !moment.paused)) {
@@ -49,78 +49,79 @@ pub(crate) fn word(moment: &Moment) -> String {
     }
     let words = words.join(" ");
     if moment.losses.values().any(|lost| *lost > 0) {
-        format!("{words}, NUMBERS MISSING")
+        format!("{words}, DATA LOST")
     } else {
         words
     }
 }
 
-/// Nothing is observed any more, and the engine had not ended when it last was.
+/// Whether tracing has stopped while the engine was still running.
 fn lost_sight(moment: &Moment) -> bool {
     moment.over && moment.engine.state != EngineState::Ended
 }
 
-/// What was found out while a page about a model was drawn.
+/// Results of drawing a page about a model. The messages below the page depend on them.
 pub(crate) struct Found<'a> {
-    /// About all tensors together. The lines above every such page say it.
+    /// Facts about all tensors, taken together, as shown at the top of the page.
     pub whole: &'a Facts,
-    /// Why it is not known of something on this page whether it was used.
+    /// Why it's unknown for some parts of the page whether they were used.
     pub unknown_use: &'a [Reason],
-    /// The page counts how many of the last passes used something.
+    /// The page shows how many of the last passes used something.
     pub counts: bool,
 }
 
-/// About bytes from the disk that are not certain. Another program read the file meanwhile, or passes
-/// ran of which nobody knows what they read. The numbers do not say which of the two it was.
-const UNCERTAIN: &str = "Some of what came from the disk may have been read for something else.";
+/// Shown if some of the disk reads may not belong to the passes. Either another process read the
+/// file at the same time, or there were passes that we know nothing about. The data doesn't show
+/// which of the two it was.
+const UNCERTAIN: &str = "Some of these disk reads may belong to other passes or programs.";
 
-const SEES_NOTHING: &str = "tensortop cannot see what the engine uses";
+const SEES_NOTHING: &str = "Tensor usage is unavailable";
 
-/// Why nobody can see what the engine uses, for those who follow it without a screen.
+/// Explains why tensor usage can't be observed, for commands that have no screen.
 pub fn sees_nothing(reason: &Reason) -> String {
     match reason {
-        // This one has a remedy.
-        Reason::NoFile => {
-            "The file of the engine's model was not found. Name it with --model.".to_owned()
-        }
+        // The user can fix this one.
+        Reason::NoFile => "The model file was not found. Pass its path with --model.".to_owned(),
         reason => format!("{SEES_NOTHING}: {}.", why(reason)),
     }
 }
 
-/// So far the kernel reads ahead when a disk asks for nothing else.
+/// The kernel's default read-ahead, which applies unless a disk has its own setting.
 /// KERNEL(7.0, 7.4): include/linux/pagemap.h VM_READAHEAD_PAGES
 const USUAL: u64 = 128 << 10;
 
-/// How far the kernel reads ahead decides how much comes from the disk that no pass uses.
+/// Describes the read-ahead setting of the disk. It determines how much data is read from disk that
+/// no pass uses.
 pub(crate) fn read_ahead(ahead: u64) -> String {
     let (what, usual) = (bytes(ahead), bytes(USUAL));
     match ahead {
-        USUAL => format!("The disk is set to read {usual} ahead, as usual."),
-        0 => format!("The disk is set to read nothing ahead. The usual value is {usual}."),
-        _ => format!("The disk is set to read {what} ahead. The usual value is {usual}."),
+        USUAL => format!("The disk read-ahead is {usual}, the default."),
+        0 => format!("The disk read-ahead is off. The default is {usual}."),
+        _ => format!("The disk read-ahead is {what}. The default is {usual}."),
     }
 }
 
-/// The sentences that belong on every page, the most important first.
+/// Messages that belong on every page, most important first.
 pub(crate) fn notes(moment: &Moment) -> Vec<String> {
-    let next = "Another engine has come. Press End to see it.";
+    let next = "Another engine is active. Press End to switch to it.";
     let next = moment.has_next.then(|| next.to_owned());
     let notes = moment.notes.iter().cloned();
     next.into_iter().chain(notes).collect()
 }
 
-/// The sentences, the most important first. Each can stand alone and fits the smallest window,
-/// because there can be room for one line only. No two of them are about the same thing.
+/// All messages for a page, most important first. Each one is self-contained and fits into the
+/// smallest window, because there may only be room for a single line. No two of them are about the
+/// same thing.
 pub(crate) fn sentences(moment: &Moment, found: Option<Found>) -> Vec<String> {
     let mut lines = notes(moment);
     match (&moment.model, moment.paused) {
         (Some(loaded), true) => {
-            // One sentence about the End key is enough.
+            // The message about the next engine already mentions the End key.
             if !moment.printed && !moment.has_next {
-                lines.push(looking_back(moment, loaded));
+                lines.push(looking_back(loaded));
             }
             if loaded.presence == Presence::Gone {
-                lines.push("This model is not loaded any more.".to_owned());
+                lines.push("This model has been unloaded.".to_owned());
             }
             lines.extend(loaded.pass.and_then(end_not_seen));
         }
@@ -130,7 +131,7 @@ pub(crate) fn sentences(moment: &Moment, found: Option<Found>) -> Vec<String> {
     let model = moment.model.as_ref();
     let passes = model.map(|loaded| loaded.window.passes);
     if passes == Some(0) && found.as_ref().is_some_and(|found| found.counts) {
-        lines.push("No pass has generated a token yet, so there is nothing to count.".to_owned());
+        lines.push("No token has been generated yet, so there are no counts.".to_owned());
     }
     lines.extend(losses(moment));
     let Some(found) = found else {
@@ -145,8 +146,8 @@ pub(crate) fn sentences(moment: &Moment, found: Option<Found>) -> Vec<String> {
     lines
 }
 
-/// The sentences that stand on the map alone. No other page shows all of the model, and none of them
-/// is needed to read a number right.
+/// Messages that are only shown on the map, because it's the only page about the whole model. None
+/// of them is needed to interpret the numbers.
 pub(crate) fn about_the_model(
     moment: &Moment,
     loaded: &Loaded,
@@ -155,12 +156,7 @@ pub(crate) fn about_the_model(
 ) -> Vec<String> {
     let mut lines = Vec::new();
     if let (Some(place), several @ 2..) = (loaded.place, loaded.models) {
-        let other = if several == 2 {
-            "m to see the other"
-        } else {
-            "m to see the next"
-        };
-        let press = press(moment, other);
+        let press = press(moment, "m to switch");
         lines.push(format!("Model {place} of {several}.{press}"));
     }
     if whole.disk.is_some_and(|disk| disk.read_bytes > 0) {
@@ -171,51 +167,45 @@ pub(crate) fn about_the_model(
         .pass
         .is_some_and(|pass| matches!(pass.end, PassEnd::Took { .. }));
     if dense && used {
-        lines.push("This model has no experts. Every token uses all of its layers.".to_owned());
+        lines.push("This model is dense, so every token uses all of its layers.".to_owned());
     }
     lines
 }
 
-/// The word at the top says that numbers are missing, and this says how to find out which.
+/// Returns how many observations were lost and which page has the details. The title only says that
+/// numbers are missing.
 pub(crate) fn losses(moment: &Moment) -> Option<String> {
     let lost = moment.losses.values();
     let lost = lost.fold(0_u64, |sum, lost| sum.saturating_add(*lost));
-    let press = press(moment, "s to see of what");
-    let sentence = || several(lost, "observation is", "observations are");
-    (lost > 0).then(|| format!("{} missing.{press}", sentence()))
+    let press = press(moment, "s for details");
+    (lost > 0).then(|| format!("{} lost.{press}", several(lost, "event was", "events were")))
 }
 
-/// The same source tells both, so most of the time one reason stands for the two of them.
+/// Both sources usually fail for the same reason, which is then only mentioned once.
 fn unknown_pages(moment: &Moment) -> Vec<String> {
     let why = |source| match moment.sources.get(&source) {
         Some(SourceState::Missing(why)) => Some(why),
         _ => None,
     };
     let [ram, disk] = [Source::Ram, Source::Disk].map(why);
-    let say = |what: &str, why| because(moment, &format!("{what} is not known"), why);
+    let say = |what: &str, why| because(moment, &format!("{what} unknown"), why);
     if let Some(why) = ram.filter(|_| ram == disk) {
-        return vec![say("What is in RAM and what comes from the disk", why)];
+        return vec![say("RAM usage and disk reads are", why)];
     }
-    let ram = ram.map(|why| say("What is in RAM", why));
-    let disk = disk.map(|why| say("What comes from the disk", why));
+    let ram = ram.map(|why| say("RAM usage is", why));
+    let disk = disk.map(|why| say("Disk reads are", why));
     ram.into_iter().chain(disk).collect()
 }
 
-fn looking_back(moment: &Moment, loaded: &Loaded) -> String {
+fn looking_back(loaded: &Loaded) -> String {
     let (Some(pass), Some((oldest, latest))) = (loaded.pass, loaded.kept) else {
-        return "No pass is kept. Press End to return.".to_owned();
+        return "There are no passes to show. Press End to return.".to_owned();
     };
     match latest.0.saturating_sub(pass.no.0) {
-        0 => {
-            let go_on = match moment.origin {
-                Origin::Live => "to follow the engine again",
-                Origin::Recording => "to go on",
-            };
-            format!("This is the latest pass. Press End {go_on}.")
-        }
+        0 => "This is the latest pass. Press End to resume.".to_owned(),
         back if pass.no == oldest && oldest != PassNo(1) => {
             let back = several(back, "pass", "passes");
-            format!("{back} back, and no earlier one is kept. Press End to return.")
+            format!("{back} back, the oldest pass in memory. Press End to return.")
         }
         back => format!(
             "{} back. Press End to return.",
@@ -228,7 +218,7 @@ fn about_engine(moment: &Moment) -> Option<String> {
     let loaded = moment.model.as_ref();
     let pass = loaded.and_then(|loaded| loaded.pass);
     let recorded = moment.origin == Origin::Recording;
-    // Its passes say nothing about the model that the engine computes now.
+    // The passes of an unloaded model say nothing about what the engine is running now.
     let is_gone = loaded.is_some_and(|loaded| loaded.presence == Presence::Gone);
     let blind = match moment.sources.get(&Source::Tensors) {
         Some(SourceState::Missing(why)) if pass.is_none() || is_gone => Some(match why {
@@ -242,20 +232,20 @@ fn about_engine(moment: &Moment) -> Option<String> {
         EngineState::Waiting | EngineState::NoPasses | EngineState::NoModel if blind.is_some() => {
             return blind;
         }
-        // The model can have passes from before it was loaded again.
+        // A model that was loaded again can already have passes from before.
         EngineState::Waiting | EngineState::Idle => match pass {
             Some(pass) => match end_not_seen(pass) {
                 Some(sentence) => sentence,
-                None => "The engine waits for a request. The map shows the last pass.".to_owned(),
+                None => "Waiting for a request. The map shows the last pass.".to_owned(),
             },
-            None if recorded => "No pass has begun yet.".to_owned(),
-            None => "Attached. Send the engine a request and the map fills.".to_owned(),
+            None if recorded => "No passes yet.".to_owned(),
+            None => "Attached. Send a request to the engine to see its passes.".to_owned(),
         },
         EngineState::Working => {
-            "This pass still runs, and its numbers grow until it ends.".to_owned()
+            "This pass is still running, so its numbers are incomplete.".to_owned()
         }
         EngineState::NoPasses => {
-            "The engine is busy, but tensortop sees no pass. It may be loading a model.".to_owned()
+            "The engine is busy, but no pass was detected. It may be loading a model.".to_owned()
         }
         EngineState::NoModel => {
             let target = moment.start.and_then(|start| start.target.as_ref());
@@ -263,9 +253,9 @@ fn about_engine(moment: &Moment) -> Option<String> {
             let program = program.unwrap_or_else(|| "The engine".to_owned());
             let map = match loaded {
                 Some(_) => " The map shows the last one.",
-                // Nobody can ask an engine of which only a recording is left.
+                // The engine of a recording can't be sent a request.
                 None if recorded => "",
-                None => " Ask it something and the map appears.",
+                None => " Send it a request to load one.",
             };
             format!("{program} has no model loaded.{map}")
         }
@@ -274,28 +264,29 @@ fn about_engine(moment: &Moment) -> Option<String> {
     })
 }
 
-/// How far the load has come is seen by what is in RAM of the model.
+/// The map shows the progress of a load, because it shows which parts of the model are in RAM.
 fn loads(moment: &Moment, loaded: Option<&Loaded>) -> String {
     let ram_known = moment.sources.get(&Source::Ram) == Some(&SourceState::Working);
     let sentence = match loaded.map(|loaded| (loaded.presence, loaded.pass)) {
         Some((Presence::Loading, Some(_))) => {
-            "The engine loads the model again. The map shows the last pass."
+            "The engine is reloading the model. The map shows the last pass."
         }
         Some((Presence::Loading, None)) if ram_known => {
-            "The engine loads the model. The map shows what is in RAM so far."
+            "The engine is loading the model. The map shows what is in RAM so far."
         }
-        Some((Presence::Loading, None)) => "The engine loads the model.",
-        Some((Presence::Loaded | Presence::Gone, _)) => "The engine loads another model.",
-        None => "The engine loads a model.",
+        Some((Presence::Loading, None)) => "The engine is loading the model.",
+        Some((Presence::Loaded | Presence::Gone, _)) => "The engine is loading another model.",
+        None => "The engine is loading a model.",
     };
     sentence.to_owned()
 }
 
-/// An error in the engine can have ended the pass. The first passes after attaching can also have
-/// ended before anybody looked for it, so no reason is given.
+/// Doesn't give a reason, because it's unknown: the pass may have failed, or it may have ended
+/// before the probe for its end was attached. The address for that probe is only known after the
+/// first compute call.
 fn end_not_seen(pass: &Pass) -> Option<String> {
     (pass.end == PassEnd::BrokenOff)
-        .then(|| "Nobody saw the end of this pass, so what it used is not known.".to_owned())
+        .then(|| "The end of this pass was not recorded, so its usage is unknown.".to_owned())
 }
 
 fn ended(moment: &Moment) -> String {
@@ -303,22 +294,22 @@ fn ended(moment: &Moment) -> String {
     let ended = match kept {
         Some((_, latest)) => {
             let passes = several(latest.0, "pass", "passes");
-            format!("The engine ended after {passes}.")
+            format!("The engine exited after {passes}.")
         }
-        None => "The engine ended.".to_owned(),
+        None => "The engine exited.".to_owned(),
     };
     if moment.awaits_next {
-        return format!("{ended} The map goes on with the next one.");
+        return format!("{ended} Waiting for the next one.");
     }
     let Some((oldest, _)) = kept else {
         return ended;
     };
     match oldest {
         _ if moment.printed => ended,
-        PassNo(1) => format!("{ended} You can go back to the first one."),
+        PassNo(1) => format!("{ended} All passes are still available."),
         PassNo(oldest) => {
             let oldest = count(oldest);
-            format!("{ended} You can go back as far as pass {oldest}.")
+            format!("{ended} Passes from {oldest} on are still available.")
         }
     }
 }
@@ -326,27 +317,28 @@ fn ended(moment: &Moment) -> String {
 fn unknown_experts(moment: &Moment, reason: &Reason) -> Vec<String> {
     match reason {
         Reason::ComputedOnGpu => vec![
-            "The GPU computes the experts, so tensortop cannot see which ones ran.".to_owned(),
-            "To see them, start the engine with --cpu-moe. That changes its speed.".to_owned(),
+            "The GPU computes the experts, so their usage is unknown.".to_owned(),
+            "Start the engine with --cpu-moe to see it. This changes the speed.".to_owned(),
         ],
-        // The state of the engine or of the pass says it already, and the words beside a table do.
+        // Already covered by the message about the pass, or by the text next to the embedding
+        // table.
         Reason::NotEnded | Reason::RowsAreText => Vec::new(),
-        _ => vec![because(moment, "Which experts ran is not known", reason)],
+        _ => vec![because(moment, "Expert usage is unknown", reason)],
     }
 }
 
-/// A sentence with its reason. When that is long, it has to be looked up, because the smallest
-/// window can have a single line for all of it. What is printed has room for any.
+/// Adds the reason to a sentence. If the result doesn't fit into one line of the smallest window,
+/// it refers to the sources page instead. Printed output has no such limit.
 fn because(moment: &Moment, sentence: &str, reason: &Reason) -> String {
     let full = format!("{sentence}: {}.", why(reason));
     if moment.printed || columns(&full) + 2 <= SMALLEST.0 {
         full
     } else {
-        format!("{sentence}. Press s to see why.")
+        format!("{sentence}. Press s for details.")
     }
 }
 
-/// What a key does, to follow another sentence. Empty when nobody can press it.
+/// A hint about a key, to be appended to a message. Empty for printed output.
 fn press(moment: &Moment, what: &str) -> String {
     if moment.printed {
         String::new()
@@ -355,47 +347,47 @@ fn press(moment: &Moment, what: &str) -> String {
     }
 }
 
-/// Why something is not known, as the end of a sentence.
+/// Why something is unknown, worded as the end of a sentence.
 pub(crate) fn why(reason: &Reason) -> String {
     match reason {
-        Reason::NeedsRoot => "that needs root".to_owned(),
+        Reason::NeedsRoot => "root is required".to_owned(),
         Reason::KernelLacks(what) => format!("this kernel has no {}", plain(what)),
-        Reason::KernelRefused(what) => format!("the kernel refused {}", plain(what)),
+        Reason::KernelRefused(what) => format!("the kernel rejected {}", plain(what)),
         Reason::EngineLacks(what) => format!("this engine has no {}", plain(what)),
         Reason::UnknownLayout(what) => {
             format!(
-                "the engine's structures are not the known ones ({})",
+                "unknown layout of the engine's data structures ({})",
                 plain(what)
             )
         }
         Reason::OtherFile(name) => {
             format!(
-                "the engine reads the model from another file, {}",
+                "the engine reads the model from a different file, {}",
                 plain(name)
             )
         }
-        Reason::NoFile => "its model file was not found".to_owned(),
+        Reason::NoFile => "the model file was not found".to_owned(),
         Reason::BadFile(what) => {
-            format!("its model file cannot be read ({})", plain(what))
+            format!("the model file can't be read ({})", plain(what))
         }
-        Reason::ComputedOnGpu => "the GPU computes them".to_owned(),
+        Reason::ComputedOnGpu => "they are computed on the GPU".to_owned(),
         Reason::LongPass { followed } => {
             let tokens = several((*followed).into(), "token", "tokens");
-            format!("tensortop follows only the first {tokens} of a pass")
+            format!("only the first {tokens} of a pass are traced")
         }
         Reason::Lost { records } => {
-            format!("{} lost", several(*records, "record was", "records were"))
+            format!("{} lost", several(*records, "event was", "events were"))
         }
-        Reason::NotEnded => "nobody has seen the end of the pass".to_owned(),
-        Reason::RowsAreText => "the rows are the text itself".to_owned(),
-        Reason::NotAsked => "they were left out with --no-experts".to_owned(),
+        Reason::NotEnded => "the end of the pass was not recorded".to_owned(),
+        Reason::RowsAreText => "the row numbers would reveal the text".to_owned(),
+        Reason::NotAsked => "disabled by --no-experts".to_owned(),
     }
 }
 
-/// The name of a model, which a file or a recording states.
+/// Returns the name of a model for display. It comes from a file, so it has to be escaped.
 pub(crate) fn name(model: &Model) -> String {
     match model.name() {
-        "" => "a model without a name".to_owned(),
+        "" => "unnamed model".to_owned(),
         name => plain(name),
     }
 }

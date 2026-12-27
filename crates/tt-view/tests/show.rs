@@ -1,6 +1,7 @@
-//! What `tensortop show` prints, compared with the right answers of the made recordings.
+//! Compares the output of `tensortop show` with the known answers of the synthetic recordings.
 
-// The setting that lets tests unwrap does not reach the functions beside them.
+// The clippy option that allows unwrap in tests only covers functions marked `#[test]`, not the
+// helpers in this file.
 #![allow(clippy::unwrap_used)]
 
 use tt_fixtures::{Answer, InMemory, MadeRecording, Part, recordings};
@@ -30,8 +31,8 @@ fn unloaded_models_are_not_shown() {
                 let known = show::known(&session);
                 assert!(known.homes && known.in_ram);
                 let begin = match session.models().is_empty() {
-                    true => "No model was found in the engine. If it has one, name the file",
-                    false => "The engine has no model loaded. An engine can give its model back",
+                    true => "No model was found in the engine. If it has one, pass its path",
+                    false => "The engine has no model loaded. Some servers unload the model",
                 };
                 let why = show::no_model(&session);
                 assert!(why.starts_with(begin), "{why}");
@@ -76,7 +77,7 @@ fn unknown_values_are_explained() {
     }
 }
 
-const HOMES: [&str; 5] = ["file", "converted", "copied", "GPU", "unknown"];
+const HOMES: [&str; 5] = ["file", "repacked", "copied", "GPU", "unknown"];
 
 /// The expected locations. Unknown if no pass has used the tensor and no search has found it.
 fn homes(answer: &Answer) -> String {
@@ -102,8 +103,8 @@ fn number(word: &str) -> u64 {
     word.parse().unwrap()
 }
 
-/// The recordings have answers for single tensors, except for stacked expert tensors, and for the whole
-/// model.
+/// The recordings contain answers for the whole model and for single tensors, except stacked expert
+/// tensors.
 #[test]
 fn table_matches_the_expected_answers() {
     let (mut tables, mut compared) = (0, 0);
@@ -174,7 +175,7 @@ fn table_matches_the_expected_answers() {
                 said[HOMES.iter().position(|known| *known == home).unwrap()] = number(bytes);
             }
             assert_eq!(said, sums, "{what}");
-            // The answers count tensors with an unknown location at the file.
+            // The answers count tensors with an unknown location as part of the file.
             let [file, converted, copied, gpu, unknown] = said;
             let [in_file, in_converted, in_copied, in_gpu, elsewhere] = whole
                 .homes

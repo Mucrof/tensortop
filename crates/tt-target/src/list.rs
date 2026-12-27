@@ -1,9 +1,10 @@
-//! Reads the engine's work list out of its memory: which weights a pass reads, and how.
+//! Copies compute graphs out of the engine's memory and determines which weights a pass reads, and
+//! how.
 //!
-//! The engine goes on computing meanwhile. It makes the records of a list one after the other in
-//! memory of its own, so they are read in one piece. What they name outside of it belongs to the
-//! model or to the cache, and is the same record in every list. So each of these is looked at only
-//! once.
+//! The engine keeps computing in the meantime. The `ggml_tensor` structs of a graph are allocated
+//! one after the other, so we can copy them with a single read. Structs outside of that block
+//! belong to the model or the KV cache. They are the same in every graph, so each of them is only
+//! read once.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -19,69 +20,75 @@ use crate::{
     record::{Record, Weight, small},
 };
 
-/// The inputs of a pass are made before its first operation. A record that lies at most so many
-/// bytes before it is one of them.
+/// The inputs of a graph are allocated right before its nodes. Leafs at most this far before the
+/// first node are taken for inputs and copied together with the nodes.
 const NEAR_BYTES: u64 = 64 << 10;
-/// Records that lie closer together than this are read in one piece, with what lies between them.
+/// Structs that are closer together than this are read in one piece, including the gap between
+/// them.
 const JOIN_BYTES: u64 = 1024;
-/// Bounds for what a list may claim, because any process can pretend to be an engine. A real list
-/// has a few thousand records.
+/// Size limits for a graph, because any process can pretend to be an engine. Real graphs have a few
+/// thousand nodes.
 const MOST_RECORDS: usize = 1 << 17;
 const MOST_BYTES: usize = 64 << 20;
-/// The records outside of the lists: those of the model and of the cache. A model file may list half
-/// as many tensors.
+/// Maximum number of structs to remember outside of the graphs, for the model and the KV cache.
+/// This is twice the maximum number of tensors in a model file.
 const MOST_KNOWN: usize = 1 << 17;
-/// A view leads to the record that owns the memory, and in a real list one step does it.
+/// Maximum number of steps from a view to the tensor that owns the memory. In a real graph, one
+/// step is enough.
 /// ENGINE(llama.cpp b13710): ggml/src/ggml.c ggml_new_tensor_impl
 const MOST_VIEWS: usize = 8;
 
-/// The number of a weight, in the order in which they were first seen.
+/// Number of a weight, in the order in which the weights were first seen.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct WeightNo(pub usize);
 
-/// The experts that a list multiplies with the numbers in one record. Usually these are the experts
-/// of one layer.
+/// The stacked expert tensors of a graph that are used with the same choice of experts, usually
+/// those of one layer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Product {
-    /// The record that holds the numbers.
+    /// Address of the tensor that contains the numbers of the chosen experts (`ids` in
+    /// `ggml_mul_mat_id`).
     pub numbers: Address,
-    /// The first weight that is multiplied.
+    /// The first weight that is used with this choice.
     pub weight: WeightNo,
-    /// How many experts one token uses, and how many there are.
+    /// Number of experts that each token uses.
     pub used: u32,
+    /// Total number of experts.
     pub experts: u32,
-    /// For how many tokens of the pass.
+    /// Number of tokens that experts are chosen for.
     pub tokens: u32,
 }
 
-/// What a list says about the pass that computes it.
+/// The information about a pass that we extract from its compute graph.
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub struct List {
-    /// Each weight that is read, once for each way, in the order of the list.
+    /// The weights that are read, in graph order. A weight that is read in two ways has two
+    /// entries.
     pub reads: Vec<(WeightNo, How)>,
     pub products: Vec<Product>,
-    /// How many rows of each table are looked up.
+    /// Number of rows that `GET_ROWS` reads from each embedding table.
     pub rows: Vec<(WeightNo, u64)>,
-    /// The record with the numbers of the words that go in.
+    /// The tensor with the input token IDs (`inp_tokens`).
     pub words: Option<Address>,
-    /// How many tokens go in, and for how many a score is asked. None when there is no such input.
+    /// Number of input tokens. `None` if the graph doesn't have this input.
     pub tokens: Option<u32>,
+    /// Number of tokens that request logits. `None` if the graph doesn't have this input.
     pub outputs: Option<u32>,
 }
 
-/// What came to light when a list was read.
+/// What was learned while reading a graph.
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub struct News {
-    /// The engine has given back the memory that these weights were described in. There is one for each
-    /// buffer. When there is any, nothing holds that was known, and the numbers begin again.
+    /// Weights whose structs are gone, one for each buffer that was freed. If there are any,
+    /// everything that was known before is invalid, and the numbers start from 0 again.
     pub gone: Vec<WeightNo>,
-    /// Weights that no list has named before, in the order of their numbers.
+    /// Weights that no graph contained before, in the order of their numbers.
     pub weights: Vec<Weight>,
-    /// The size of the engine's memory of the text, when it was seen.
+    /// Size of the KV cache, if it was determined.
     pub cache_bytes: Option<u64>,
 }
 
-/// Addresses are far apart, and well spread after one multiplication.
+/// Cheap hasher for struct addresses. One multiplication spreads them well enough.
 #[derive(Default)]
 struct AddressHasher(u64);
 
@@ -102,38 +109,40 @@ impl Hasher for AddressHasher {
     }
 }
 
-/// The record of a weight, as it was.
+/// Copy of a weight's struct, to notice when the engine changes it.
 struct Sample {
     weight: WeightNo,
     at: Address,
     record: Vec<u8>,
 }
 
-/// What is known about records outside of the lists.
+/// What is known about the structs outside of the graphs.
 #[derive(Default)]
 struct Known {
-    /// The weight that a record is or shows a part of. None for a part of the cache.
+    /// The weight that a struct describes or is a view of. `None` if it isn't a weight, for example
+    /// part of the KV cache.
     records: HashMap<Address, Option<WeightNo>, BuildHasherDefault<AddressHasher>>,
-    /// How many experts each weight holds.
+    /// Number of experts in each weight, indexed by `WeightNo`.
     experts: Vec<u32>,
-    /// One weight of each buffer. While their records are unchanged, so are the models.
+    /// One weight per buffer. As long as these structs don't change, the same models are loaded.
     samples: Vec<Sample>,
-    /// The buffers that hold the cache, and their sizes.
+    /// The buffers of the KV cache and their sizes.
     cache: HashMap<Address, u64>,
-    /// The buffers that hold inputs.
+    /// The buffers that contain graph inputs.
     inputs: HashSet<Address>,
 }
 
-/// Reads the lists of one engine, and remembers what they name.
+/// Reads the compute graphs of an engine and remembers the structs that they refer to.
 pub struct Lists {
     process: Process,
     layout: Layout,
-    /// Room for the records as they arrive. It is kept, so that no copy waits for fresh memory.
+    /// Buffer for the structs of a graph. It is reused, so that copying a graph doesn't have to
+    /// wait for page faults.
     room: Vec<u8>,
     known: Known,
 }
 
-/// The records of one list, in one piece.
+/// Contiguous copy of the structs of one graph.
 struct Block<'a> {
     low: Address,
     bytes: &'a [u8],
@@ -151,7 +160,8 @@ impl<'a> Block<'a> {
 
 impl Lists {
     pub fn new(process: Process, layout: Layout) -> Lists {
-        // Written once, so that the memory is there. A list of 48 layers has 1.3 MB.
+        // Fill the buffer with a non-zero value, so that its memory is allocated now. A graph with
+        // 48 layers takes 1.3 MB.
         Lists {
             process,
             layout,
@@ -160,12 +170,12 @@ impl Lists {
         }
     }
 
-    /// Reads the list at this address. `whole` is asked as soon as there is a copy of it, and says
-    /// whether the engine has left the list alone so far. All that follows can take its time,
-    /// because the model stays as it is.
+    /// Reads the compute graph at this address. `whole` is called right after copying it and
+    /// returns whether the engine has left the graph alone until then. The rest isn't
+    /// time-critical, because the structs of the model don't change.
     ///
-    /// An error means that some of the list could not be read, or makes no sense. That happens when
-    /// the engine is writing a new one. What came to light about the model is true all the same.
+    /// Returns an error if the graph can't be read or is inconsistent, which happens if the engine
+    /// is already writing the next one. The returned [`News`] is valid even then.
     pub fn read(
         &mut self,
         at: Address,
@@ -184,7 +194,7 @@ impl Lists {
         let (nodes, leafs) = self.head(at)?;
         let bytes = self.layout.tensor_bytes;
         let (Some(first), Some(last)) = (nodes.iter().min(), nodes.iter().max()) else {
-            return Err("the list is empty".into());
+            return Err("the graph is empty".into());
         };
         let near = |a: &&Address| **a < *first && first.0 - a.0 < NEAR_BYTES;
         let low = *leafs.iter().filter(near).min().unwrap_or(first);
@@ -193,16 +203,16 @@ impl Lists {
             .and_then(|s| s.checked_add(bytes));
         let size = size
             .filter(|s| *s <= MOST_BYTES)
-            .ok_or("the records do not lie side by side")?;
+            .ok_or("the tensor structs are not contiguous")?;
         if self.room.len() < size {
             self.room.resize(size, 0);
         }
         let mut room = std::mem::take(&mut self.room);
         let read = self.process.read_pieces(&[(low, size)], &mut room[..size]);
-        let read = read.map_err(|why| format!("the records of the list: {why}"));
+        let read = read.map_err(|why| format!("cannot read the graph's tensors: {why}"));
         let list = read.and_then(|()| {
             if !whole() {
-                return Err("the engine has begun a new one".into());
+                return Err("the engine has started a new graph".into());
             }
             news.gone = self.forget_what_is_gone();
             let block = Block {
@@ -226,14 +236,14 @@ impl Lists {
         let record = |at: &Address| {
             let record = block
                 .record(*at)
-                .ok_or("an operation lies outside of the list")?;
-            // The engine has not prepared a record that has no address yet.
+                .ok_or("an operation is outside of the copied memory")?;
+            // A node without a data address hasn't been allocated yet.
             let sound = record.operation() < self.layout.operations.count;
             let ready = record.address(tensor::DATA) != Address::NONE;
             if sound && ready {
                 Ok(record)
             } else {
-                Err("an operation is not ready yet")
+                Err("an operation is not allocated yet")
             }
         };
         let nodes: Vec<Record<'_>> = nodes.iter().map(record).collect::<Result<_, _>>()?;
@@ -255,30 +265,30 @@ impl Lists {
         Ok(list)
     }
 
-    /// The addresses of the operations of a list and of its inputs.
+    /// Reads the addresses of a graph's nodes and leafs.
     fn head(&self, at: Address) -> Result<(Vec<Address>, Vec<Address>), String> {
         let head: [u8; graph::BYTES] = self
             .process
             .read(at)
-            .map_err(|why| format!("the head of the list: {why}"))?;
+            .map_err(|why| format!("cannot read the graph: {why}"))?;
         let head = Record(&head);
         let number = |at: usize| usize::try_from(head.u32(at)).unwrap_or(usize::MAX);
         let (room, n_nodes) = (number(graph::ROOM), number(graph::N_NODES));
         let n_leafs = number(graph::N_LEAFS);
-        // The engine clears the head before it does anything else to a list. Every list that is
-        // whole has operations and something that they work on.
+        // llama.cpp clears the graph before it builds a new one at the same address. A complete
+        // graph always has nodes and leafs.
         let empty = n_nodes == 0 || n_leafs == 0;
         let most = room.min(MOST_RECORDS);
         if empty || n_nodes > most || n_leafs > most {
             return Err(format!(
-                "the list claims {n_nodes} operations and {n_leafs} inputs"
+                "invalid graph with {n_nodes} nodes and {n_leafs} leafs"
             ));
         }
         let read = |at: Address, count: usize| {
             let mut bytes = vec![0; 8 * count];
             self.process
                 .read_pieces(&[(at, 8 * count)], &mut bytes)
-                .map_err(|why| format!("the addresses in the list: {why}"))?;
+                .map_err(|why| format!("cannot read the graph's nodes: {why}"))?;
             let address = |b: &[u8; 8]| Address(u64::from_le_bytes(*b));
             Ok::<Vec<Address>, String>(bytes.as_chunks().0.iter().map(address).collect())
         };
@@ -288,17 +298,18 @@ impl Lists {
         ))
     }
 
-    /// What these operations read, and the records outside of the list that are not known yet.
+    /// Returns what these nodes read, and the addresses of structs outside of the graph that are
+    /// still unknown.
     fn reads(&self, block: &Block<'_>, nodes: &[Record<'_>]) -> (List, Vec<Address>) {
         let operations = &self.layout.operations;
         let (mut list, mut strange) = (List::default(), Vec::new());
-        // Which weights have been named so far, one bit for each way.
+        // The kinds of access found so far for each weight, one bit per kind.
         let mut named = vec![0_u8; self.known.experts.len()];
         let marked = nodes.iter().any(Record::switched_on);
         for node in nodes {
             let operation = node.operation();
-            // The engine skips an operation that is switched off, and one whose result is empty, as
-            // in the last layer of a pass in which no token needs an output.
+            // ggml skips nodes without the compute flag, and nodes with an empty result, as in the
+            // last layer if no token requests logits.
             // ENGINE(llama.cpp b13710): ggml/src/ggml-cpu/ggml-cpu.c ggml_graph_compute_thread,
             // ggml_compute_forward
             let off = marked && !node.switched_on();
@@ -306,7 +317,8 @@ impl Lists {
                 continue;
             }
             for (i, source) in node.sources().enumerate().filter(|(_, s)| !s.is_none()) {
-                // A view inside of the list leads straight to the record that owns the memory.
+                // If the source is a view in the graph, its `view_src` is the tensor that owns the
+                // memory.
                 let inside = block.record(source);
                 let base = inside
                     .map(|r| r.view_of())
@@ -370,15 +382,15 @@ impl Lists {
         (list, strange)
     }
 
-    /// The records of the model can lie right before those of a list, and then the first of the
-    /// inputs that are looked for there is a weight.
+    /// Returns whether a struct in the block can be a weight. The model's structs can be right
+    /// before those of the graph, and then some of them are taken for graph inputs.
     fn may_be_weight(&self, inside: &Record<'_>) -> bool {
         let buffer = inside.address(tensor::BUFFER);
         let is_input = buffer.is_none() || self.known.inputs.contains(&buffer);
         inside.operation() == self.layout.operations.none && !is_input
     }
 
-    /// Looks up what these records are, which no operation of the list has made.
+    /// Reads the unknown structs that a graph refers to, and finds out which of them are weights.
     fn learn(
         &mut self,
         block: &Block<'_>,
@@ -392,14 +404,14 @@ impl Lists {
         let asked = strange.clone();
         let mut known = self.known.records.len() + self.known.inputs.len();
         if known + strange.len() > MOST_KNOWN {
-            // What is no weight can be looked up again. An engine that goes on making caches leaves
-            // the records of old ones behind.
+            // Forget everything that isn't a weight, because it can be looked up again. An engine
+            // that keeps creating KV caches leaves many outdated entries behind.
             self.known.records.retain(|_, weight| weight.is_some());
             self.known.inputs.clear();
             self.known.cache.clear();
             known = self.known.records.len();
         }
-        // A view names the record that it shows a part of.
+        // Also read the tensors that these structs are views of.
         for _ in 0..MOST_VIEWS {
             strange.retain(|a| !a.is_none() && !found.contains_key(a));
             strange.sort_unstable();
@@ -408,11 +420,11 @@ impl Lists {
                 break;
             }
             if known + found.len() + strange.len() > MOST_KNOWN {
-                return Err("it names more records than any model has".to_owned());
+                return Err("too many tensors".to_owned());
             }
             let read = self
                 .records(&strange)
-                .map_err(|why| format!("the weights: {why}"))?;
+                .map_err(|why| format!("cannot read the weights: {why}"))?;
             let records = strange
                 .iter()
                 .copied()
@@ -422,11 +434,11 @@ impl Lists {
         }
         let buffers = self
             .buffers(&found)
-            .map_err(|why| format!("the buffers of the model: {why}"))?;
+            .map_err(|why| format!("cannot read the buffers: {why}"))?;
 
         for at in asked {
             let mut base = at;
-            // No longer than above: the records of a made-up list can lead in a circle.
+            // Limited like the loop above, because the views of an invalid graph can form a cycle.
             for _ in 0..MOST_VIEWS {
                 let view_of = found.get(&base).map(|r| Record(r).view_of());
                 let Some(next) = view_of.filter(|v| !v.is_none()) else {
@@ -442,7 +454,8 @@ impl Lists {
             if weight.is_none()
                 && let Some(input) = block.record(at)
             {
-                // The next list can have something else at this place, but not in this buffer.
+                // The next graph can have another struct at this address, so remember the buffer
+                // instead.
                 self.known.inputs.insert(input.address(tensor::BUFFER));
                 continue;
             }
@@ -454,7 +467,7 @@ impl Lists {
         Ok(())
     }
 
-    /// Gives a number to this record when it is a weight.
+    /// Assigns a number to the tensor if it is a weight.
     fn new_weight(
         &mut self,
         at: Address,
@@ -466,7 +479,8 @@ impl Lists {
         let buffer = record.address(tensor::BUFFER);
         let (usage, size_bytes) = buffers.get(&buffer).copied().unwrap_or_default();
         let name = record.name();
-        // The weights of an adapter lie in a buffer that is not marked, and are known by their names.
+        // The buffers of LoRA adapters don't have the usage flag, so their weights are recognized
+        // by name.
         // ENGINE(llama.cpp b13710): src/llama-adapter.cpp llama_adapter_lora_init_impl
         let adapter = name.ends_with(b".lora_a") || name.ends_with(b".lora_b");
         let marked = usage == HOLDS_WEIGHTS || adapter;
@@ -492,8 +506,9 @@ impl Lists {
         Some(number)
     }
 
-    /// An engine can throw a model away and load another one at the same addresses. Then nothing that
-    /// is known about addresses holds any more. The answer names the weights that show it.
+    /// Checks whether a model was unloaded since the last graph. The engine may have loaded another
+    /// one at the same addresses, so everything that is known about addresses is discarded then.
+    /// Returns the sampled weights whose structs have changed.
     fn forget_what_is_gone(&mut self) -> Vec<WeightNo> {
         let samples = &self.known.samples;
         if samples.is_empty() {
@@ -505,7 +520,8 @@ impl Lists {
         let whole = self.process.read_pieces(&pieces, &mut now);
         let bytes = self.layout.tensor_bytes;
         if whole.is_err() {
-            // One of them lies in memory that is not there any more, and the others may be as they were.
+            // At least one of the structs is no longer mapped. Read them one by one, because the
+            // others may be unchanged.
             for (piece, now) in pieces.iter().zip(now.chunks_exact_mut(bytes)) {
                 if self.process.read_pieces(&[*piece], now).is_err() {
                     now.fill(0);
@@ -522,7 +538,8 @@ impl Lists {
         gone
     }
 
-    /// Reads whole records, one behind the other. The addresses are in ascending order.
+    /// Reads the structs at these addresses and returns them one after the other. The addresses
+    /// must be in ascending order.
     fn records(&self, addresses: &[Address]) -> io::Result<Vec<u8>> {
         let bytes = self.layout.tensor_bytes;
         let mut pieces: Vec<Piece> = Vec::new();
@@ -538,7 +555,7 @@ impl Lists {
         }
         let mut joined = vec![0; pieces.iter().map(|p| p.1).sum()];
         if self.process.read_pieces(&pieces, &mut joined).is_err() {
-            // What lies between two records need not be readable. Each record alone has to be.
+            // The gap between two structs may not be mapped, so read each one on its own.
             let alone: Vec<Piece> = addresses.iter().map(|at| (*at, bytes)).collect();
             let mut records = vec![0; bytes * addresses.len()];
             self.process.read_pieces(&alone, &mut records)?;
@@ -562,7 +579,7 @@ impl Lists {
         Ok(records)
     }
 
-    /// What the buffers of these records are used for, and how many bytes they have.
+    /// Returns the usage flag and the size of the buffers that these structs refer to.
     fn buffers(
         &self,
         records: &HashMap<Address, Vec<u8>>,
@@ -598,7 +615,7 @@ mod tests {
     const ADD_EXPERTS: u32 = 3;
     const VIEW: u32 = 4;
     const MULTIPLY: u32 = 5;
-    /// In the record of a buffer.
+    /// Field offsets in the buffer struct that the tests use.
     const SIZE: usize = 0;
     const USAGE: usize = 8;
 
@@ -621,7 +638,7 @@ mod tests {
         Lists::new(Process::own(), layout)
     }
 
-    /// A record as a test describes it.
+    /// Fields of a `ggml_tensor` for a test.
     #[derive(Clone, Default)]
     struct New<'a> {
         name: &'a str,
@@ -633,7 +650,7 @@ mod tests {
         sources: &'a [Address],
     }
 
-    /// The memory of an engine. Here it is a part of our own.
+    /// Memory of the test process that plays the role of the engine's memory.
     struct Memory {
         bytes: Vec<u8>,
         used: usize,
@@ -715,7 +732,8 @@ mod tests {
         }
     }
 
-    /// One weight, and right behind it a list with one operation that multiplies it with the tokens.
+    /// A weight, directly followed by a graph with a single node that multiplies it with the
+    /// tokens.
     struct Small {
         memory: Memory,
         weight: Address,
@@ -756,7 +774,7 @@ mod tests {
     }
 
     #[test]
-    fn every_weight_is_named_once_for_each_way_of_reading_it() {
+    fn weights_are_listed_once_per_kind_of_access() {
         let mut m = Memory::new();
         let (model, cache) = (m.buffer(1 << 20, HOLDS_WEIGHTS), m.buffer(4096, 0));
         let weight = |m: &mut Memory, name, sizes| {
@@ -787,7 +805,7 @@ mod tests {
             view_of: kept,
             ..New::default()
         });
-        // The list lies away from what it names.
+        // The graph isn't next to the structs that it refers to.
         m.used += 8192;
         let one = [1, 1, 1, 1];
         let input = |m: &mut Memory, name, sizes| {
@@ -815,10 +833,10 @@ mod tests {
             node(EXPERTS, one, false, &[gate, tokens, numbers]),
             node(ADD_EXPERTS, one, false, &[tokens, bias, numbers]),
             node(EXPERTS, one, false, &[up, tokens, numbers]),
-            // The table once more, through a view, and as a matrix.
+            // The embedding table again, as a matrix and through a view.
             node(MULTIPLY, one, false, &[part, tokens]),
             node(MULTIPLY, one, false, &[part, tokens]),
-            // Three that the engine does not compute.
+            // The engine doesn't compute these three.
             node(MULTIPLY, one, true, &[unused, tokens]),
             node(MULTIPLY, [8, 0, 1, 1], false, &[unused, tokens]),
             node(VIEW, one, false, &[unused]),
@@ -852,22 +870,20 @@ mod tests {
         };
         assert_eq!(read.as_ref(), Ok(&expected));
         assert_eq!(news.weights[no("gate_exps").0].size_bytes, 4 * 8 * 4 * 16);
-        // The second time nothing is new.
+        // Nothing is new when the same graph is read again.
         assert_eq!(lists.read(list, || true), (Ok(expected), News::default()));
     }
 
     #[test]
-    fn a_list_that_is_being_written_is_refused() {
+    fn incomplete_graph_is_rejected() {
         type Spoil = fn(&mut Small);
         let refused: [(&str, Spoil); 6] = [
-            ("the engine has cleared it", |s| s.head(graph::N_NODES, 0)),
-            ("without inputs", |s| s.head(graph::N_LEAFS, 0)),
-            ("more operations than room", |s| s.head(graph::N_NODES, 65)),
-            ("an operation that does not exist", |s| {
-                s.of_node(tensor::OPERATION, 6)
-            }),
-            ("no address yet", |s| s.of_node(tensor::DATA, 0)),
-            ("a source that is no memory", |s| {
+            ("cleared by the engine", |s| s.head(graph::N_NODES, 0)),
+            ("no leafs", |s| s.head(graph::N_LEAFS, 0)),
+            ("more nodes than capacity", |s| s.head(graph::N_NODES, 65)),
+            ("unknown operation", |s| s.of_node(tensor::OPERATION, 6)),
+            ("no data address", |s| s.of_node(tensor::DATA, 0)),
+            ("unmapped source address", |s| {
                 s.of_node(tensor::SOURCES, 0x10)
             }),
         ];
@@ -877,14 +893,15 @@ mod tests {
             spoil(&mut small);
             assert!(lists().read(small.list, || true).0.is_err(), "{what}");
         }
-        // It looks right, but the engine has begun a new one before all of it was copied.
+        // The graph looks valid, but the engine started a new one while it was being copied.
         let (list, news) = lists().read(small_list().list, || false);
         assert!(list.is_err() && news == News::default());
     }
 
-    /// Any process can pretend to be an engine, and this one is read with the highest priority.
+    /// Any process can pretend to be an engine, and its memory is read by a thread with real-time
+    /// priority. Invalid data must not cause an endless loop or an overflow.
     #[test]
-    fn a_made_up_list_does_no_harm() {
+    fn graph_with_cycles_and_overflowing_sizes_is_handled() {
         let mut m = Memory::new();
         let model = m.buffer(1 << 20, HOLDS_WEIGHTS);
         let huge = m.buffer(u64::MAX, 0);
@@ -895,19 +912,19 @@ mod tests {
             view_of,
             ..New::default()
         };
-        // Two records that are views of each other.
+        // Two tensors that are views of each other.
         let one = m.record(&new("one", model, Address::NONE));
         let two = m.record(&new("two", model, one));
         let at = m.place(one) + tensor::VIEW_OF;
         m.write(at, &two.0.to_le_bytes());
-        // Buffers of the cache whose sizes do not fit into a number together.
+        // KV cache buffers whose total size overflows.
         let of_cache = ["cache_k_l0", "cache_v_l0"].map(|name| new(name, huge, Address::NONE));
         let of_cache = of_cache.map(|new| m.record(&new));
         let cache = m.buffer(1, 0);
         let more = m.record(&new("cache_k_l1", cache, Address::NONE));
-        // The list lies far away from all of them, as in every engine.
+        // The graph is far away from these structs, like in a real engine.
         m.used += 100 << 10;
-        // Numbers of rows that do not fit either.
+        // The number of rows overflows as well.
         let rows = m.record(&New::default());
         let at = m.place(rows) + tensor::SIZES;
         m.write(at, &[(1_u64 << 40).to_le_bytes(); 4].concat());
@@ -928,9 +945,9 @@ mod tests {
         assert_eq!(news.cache_bytes, Some(u64::MAX));
     }
 
-    /// Everything that a list names is looked at and remembered.
+    /// Every struct that a graph refers to is read and remembered, so their number is limited.
     #[test]
-    fn a_list_with_more_records_than_a_model_has_is_refused() {
+    fn graph_with_too_many_unknown_structs_is_rejected() {
         let mut m = Memory {
             bytes: vec![0; 8 << 20],
             used: 1 << 20,
@@ -949,8 +966,8 @@ mod tests {
         let (all, few) = (m.list(&nodes, input), m.list(input, input));
         assert!(lists().read(few, || true).0.is_ok());
         assert!(lists().read(all, || true).0.is_err());
-        // Together these are too many as well. But none of them is a weight, so the first ones are
-        // forgotten.
+        // These two graphs also exceed the limit together. But their structs aren't weights, so
+        // those of the first graph are forgotten.
         let most = nodes.split_at(nodes.len() / 3);
         let mut lists = lists();
         for nodes in [most.1, most.0] {
@@ -974,9 +991,10 @@ mod tests {
         }
     }
 
-    /// The addresses can be the same for the next model, so only the records themselves tell.
+    /// The next model can be loaded at the same addresses, so only the content of the structs shows
+    /// the change.
     #[test]
-    fn a_model_that_was_replaced_is_forgotten() {
+    fn replaced_model_is_detected_at_the_same_address() {
         let mut small = small_list();
         let mut lists = lists();
         let (list, first) = lists.read(small.list, || true);
@@ -989,9 +1007,9 @@ mod tests {
         assert_eq!(second.weights[0].name, "b.weight");
     }
 
-    /// An engine with two models gives one of them back. The memory of that one can be gone altogether.
+    /// The engine unloads one of two models, and the structs of that model may no longer be mapped.
     #[test]
-    fn of_two_models_the_one_that_is_gone_is_named() {
+    fn only_the_unloaded_model_is_reported_as_gone() {
         let mut m = Memory::new();
         let buffers = [m.buffer(64, HOLDS_WEIGHTS), m.buffer(64, HOLDS_WEIGHTS)];
         let weight = |buffer| New {

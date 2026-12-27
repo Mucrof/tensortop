@@ -1,6 +1,6 @@
-//! One model: its work lists, its passes, and what is in RAM of it. All of it can be asked for as it
-//! was after an earlier line, back to a line before which the past is forgotten. It stays when the
-//! engine gives the model back and loads it again.
+//! State of one model: its compute graphs, its passes and what is in RAM. It can be queried as of
+//! any earlier line that is still in the history. The state is kept when the engine unloads the
+//! model, so a model that is loaded again keeps its history.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -17,40 +17,42 @@ use crate::places::Places;
 use crate::ram::{Pages, Ram, in_order};
 use crate::{DiskPeriod, Home, InRam, ModelNo, PageRun, PassNo, Presence, SchedulerNo, Time};
 
-/// What is in RAM of a copy.
+/// Which part of a tensor's copy in anonymous memory is in RAM.
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub(crate) enum InCopy {
-    /// Nobody has looked for it.
+    /// Not checked yet.
     #[default]
     NotKnown,
     These(Box<[(u64, u64)]>),
-    /// So many bytes of a table. Which ones says which rows were read, so nobody tells it.
+    /// Total number of bytes, for a tensor that is or could be an embedding table. The ranges
+    /// aren't reported, because they would show which rows were read.
     SoMany(u64),
 }
 
-/// What is known about one tensor.
+/// What we know about one tensor.
 #[derive(Default, Debug)]
 pub(crate) struct Known {
     pub own: Past<Own>,
     pub copy: Past<InCopy>,
-    /// What a list has named: the tensor, and rows of it.
+    /// Whether a graph has named the tensor, and whether one has read it by row.
     is_named: bool,
     by_row: bool,
-    /// Somebody has told of a copy of it since the model came.
+    /// A copy of it was reported since the model was loaded.
     has_copy: bool,
 }
 
-/// What is told about the pages that hold nothing but one tensor.
+/// State of the pages that contain nothing but one tensor.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub(crate) struct Own {
-    /// They are not listed. Which of them are in RAM would say which rows were read, or nobody knows
-    /// yet how the tensor is read.
+    /// The pages aren't listed, only their total size is reported. That's the case for an embedding
+    /// table, because the pages would show which rows were read. It's also the case for a tensor
+    /// that could be one because no graph has named it yet.
     pub is_counted: bool,
-    /// So many bytes of those that are not listed are in RAM.
+    /// Total size of the unlisted pages that are in RAM.
     pub bytes: u64,
 }
 
-/// Something that a newer value has replaced. It is there only for questions about the past.
+/// Refers to a value that was replaced by a newer one. It's only kept for queries about the past.
 #[derive(Clone, Copy, Debug)]
 enum Old {
     Block(u32),
@@ -62,20 +64,21 @@ enum Old {
 #[derive(Debug)]
 pub(crate) struct Stream {
     pub scheduler: SchedulerNo,
-    /// The line of its first list.
+    /// Line of its first graph.
     pub line: Line,
-    /// The size of the tensors that its largest list names.
+    /// Total size of the tensors in its largest graph.
     pub most_bytes: u64,
-    /// So many passes of all schedulers had begun when its last one had.
+    /// The session's pass counter, which counts all schedulers, after its latest pass began.
     pub begun: Option<u64>,
-    /// So many of its passes have begun since a pass of the main scheduler, which is named as in
-    /// `begun`.
+    /// Number of its passes since the last pass of the main scheduler. The first field is that
+    /// pass's `begun`.
     in_a_row: (Option<u64>, u32),
     pub passes: Passes,
 }
 
-/// A scheduler that reads less than the main one works for it, as that of a prediction head does.
-/// But no helper has more passes than these before the next one of the main scheduler.
+/// A scheduler that reads less of the model than the main one is assumed to be a helper, such as a
+/// multi-token prediction head. No helper runs more passes than this between two passes of the main
+/// scheduler.
 const MOST_OF_A_HELPER: u32 = 64;
 
 #[derive(Debug)]
@@ -85,70 +88,74 @@ pub(crate) struct Loaded {
     pub read_ahead_bytes: Option<u64>,
     pub line: Line,
     pub presence: Presence,
-    /// Since when that is so.
+    /// When `presence` last changed.
     pub since: Time,
-    /// The line and the time at which it last went away or was loaded again. A pass that began before
-    /// cannot run any more, and no list from before says where the engine reads it now.
+    /// Line and time at which the model was last unloaded or started to load again. A pass that
+    /// began before that can't be running anymore, and locations from earlier graphs are outdated.
     pub left: (Line, Time),
-    /// The models that the engine had at the same time at some moment.
+    /// All models that have been loaded at the same time as this one.
     pub met: BTreeSet<ModelNo>,
-    /// So many passes of all schedulers had begun when `presence` changed last.
+    /// The session's pass counter when `presence` last changed.
     pub begun: u64,
     pub lists: Vec<List>,
     pub streams: Vec<Stream>,
-    /// The place of the scheduler whose passes count.
+    /// Index of the main scheduler, whose passes count.
     pub main: usize,
-    /// It works for another model, of which more is read.
+    /// Set if this is a draft model, that is, if the engine reads more of another model.
     pub helps: bool,
-    /// How much the scheduler reads that reads most of it, and the line of its first list.
+    /// Rank of the scheduler that reads the most of the model.
     rank: Option<Rank>,
     pub tensors: Vec<Known>,
-    /// For every tensor how the engine reads it now, and from where. For each way, the latest list that
-    /// names it counts. Where none does, it is noted where the tensor was seen. A pass keeps the one of
-    /// its time.
+    /// How the engine currently reads each tensor, and from which location. For each way of
+    /// reading, the latest graph that contains the tensor wins. If there is none, this is the
+    /// location found by a memory search. Each pass keeps the version from when it ran.
     pub ways: Arc<[u16]>,
-    /// The list that was told or used last. None before the first one since the model came.
+    /// The graph that was last reported or used. Reset when the model is unloaded or reloaded.
     named: Option<usize>,
     pub ram: Ram,
-    /// The pages that the last look only counted, in ascending order.
+    /// The pages for which the last snapshot only reported a total, in ascending order.
     counted: Vec<(u32, u32)>,
-    /// The first line that told everything that is in RAM.
+    /// Line of the first snapshot of what is in RAM.
     pub told_ram: Option<Line>,
-    /// The first line that told the unit of any page.
+    /// The first line that contained the folio size of any page.
     pub told_units: Option<Line>,
     pub periods: Periods,
-    /// When the last period ended.
+    /// End of the latest interval.
     watched: Time,
-    /// Each with the line that replaced it, oldest first.
+    /// Replaced values with the line that replaced them, oldest first.
     old: VecDeque<(Line, Old)>,
     old_bytes: usize,
-    /// Nothing is known any more about how it was before this line.
+    /// The state before this line is no longer available.
     pub forgotten: Line,
-    /// The last time at which a pass began or ended, and since when no pause was longer than some
-    /// seconds. None before the first pass since the model came.
+    /// Recent pass activity. `None` until the first pass after a load.
     pub sign: Option<Sign>,
 }
 
+/// Time of recent passes, used to determine whether the engine is active.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Sign {
+    /// Latest time at which a pass began or ended.
     pub last: u64,
+    /// Start of the current activity. All gaps between passes since then were shorter than
+    /// `SOME_SECONDS`.
     pub since: u64,
 }
 
-/// Bytes read and dropped twice over would not fit into a sum. No disk is so fast.
+/// Limit for the bytes read or evicted in one interval, so that sums can't overflow. No disk is
+/// fast enough to reach it.
 const MOST_BYTES: u64 = 1 << 50;
-/// Every pass of a period is told all the others.
+/// Maximum number of passes per interval. Each of them stores the numbers of all others.
 const MOST_PASSES: usize = 1_000;
 
-/// An answer of a query that fits this model.
+/// A snapshot that has been checked against the model.
 pub(crate) struct Look {
     pages: Vec<Pages>,
     copies: BTreeMap<usize, Vec<(u64, u64)>>,
     hidden: BTreeMap<usize, u64>,
 }
 
-/// What is read most comes first. Of two schedulers that read as much it is the one whose list came
-/// first.
+/// Sort key for schedulers. The one that reads the most comes first. If two read the same amount,
+/// it's the one whose first graph came earlier.
 pub(crate) type Rank = (Reverse<u64>, Line);
 
 impl Stream {
@@ -197,7 +204,7 @@ impl Loaded {
         }
     }
 
-    /// The passes that the numbers count.
+    /// The passes of the main scheduler.
     pub(crate) fn passes(&self) -> Option<&Passes> {
         self.streams.get(self.main).map(|stream| &stream.passes)
     }
@@ -206,13 +213,13 @@ impl Loaded {
         self.rank
     }
 
-    /// The size of the tensors that its largest list names.
+    /// Total size of the tensors in the largest graph of the model.
     pub(crate) fn most_bytes(&self) -> u64 {
         self.rank.map_or(0, |(Reverse(bytes), _)| bytes)
     }
 
-    /// A list of this scheduler names so many bytes. Says whether no list of the model has ever named
-    /// more.
+    /// Records the size of a graph of this scheduler. Returns whether that improved the rank of the
+    /// model.
     pub(crate) fn names(&mut self, stream: usize, bytes: u64) -> bool {
         let Some(stream) = self.streams.get_mut(stream) else {
             return false;
@@ -226,7 +233,7 @@ impl Loaded {
         is_first
     }
 
-    /// Whether it works for another model.
+    /// Sets whether this is a draft model.
     pub(crate) fn say_helps(&mut self, helps: bool) {
         if self.helps != helps {
             self.helps = helps;
@@ -236,20 +243,20 @@ impl Loaded {
         }
     }
 
-    /// How many passes of all schedulers had begun when the last one did that is no helper of this
-    /// scheduler: one of its own, or one of the main scheduler. What ran before the model came did not
-    /// help it.
+    /// Returns the value of the pass counter from which helper passes of this scheduler are
+    /// counted. That's the last pass of this scheduler or the main one, or the time at which the
+    /// model was loaded if that's later.
     pub(crate) fn begun_before(&self, stream: usize) -> u64 {
         let begun = |stream: usize| self.streams.get(stream)?.begun;
         let last = begun(stream).max(begun(self.main));
         last.map_or(self.begun, |last| last.max(self.begun))
     }
 
-    /// Decides whose passes count, when one of this scheduler begins.
+    /// Updates the main scheduler when a pass of the scheduler `stream` begins.
     ///
-    /// An engine can make a new context over the same model and never come back to the old one, as
-    /// `llama-bench` does for every test. The new one has a scheduler of its own, whose passes would
-    /// be taken for those of a helper. So it takes the place of the main one.
+    /// An engine can create a new context for the same model and never use the old one again, as
+    /// `llama-bench` does for every test. The new context has its own scheduler, and its passes
+    /// would be mistaken for helper passes if it didn't become the main one.
     pub(crate) fn choose_main(&mut self, stream: usize) {
         let main = self.streams.get(self.main);
         let (last, most_bytes) = main.map_or((None, 0), |main| (main.begun, main.most_bytes));
@@ -263,7 +270,7 @@ impl Loaded {
             this.in_a_row.1 += 1;
             let enough = match this.most_bytes.cmp(&most_bytes) {
                 Ordering::Greater => 1,
-                // Two contexts that read as much can work in turns.
+                // Two contexts that read the same amount may be taking turns.
                 Ordering::Equal => 2,
                 Ordering::Less => MOST_OF_A_HELPER + 1,
             };
@@ -274,14 +281,13 @@ impl Loaded {
         self.main = stream;
     }
 
-    /// The engine loads the model, has loaded it, or gives it back. `begun` passes of all schedulers
-    /// have begun so far.
+    /// Updates the load state. `begun` is the current value of the session's pass counter.
     pub(crate) fn becomes(&mut self, line: Line, presence: Presence, at: Time, begun: u64) {
         (self.presence, self.since, self.begun) = (presence, at, begun);
         if presence == Presence::Loaded {
             return;
         }
-        // Its memory is given back, and the next load can put everything elsewhere.
+        // The copies were freed, and the next load can put the tensors somewhere else.
         self.left = (line, at);
         self.sign = None;
         self.named = None;
@@ -292,13 +298,13 @@ impl Loaded {
         }
     }
 
-    /// Whether a pass that began at this time did so after the model last went away or was loaded
-    /// again.
+    /// Whether a pass that began at this time belongs to the current load of the model and not to
+    /// an earlier one.
     pub(crate) fn is_of_now(&self, began: Time) -> bool {
         began >= self.left.1
     }
 
-    // Work lists.
+    // Compute graphs.
 
     pub(crate) fn add_list(&mut self, list: List) {
         for (known, ways) in self.tensors.iter_mut().zip(&list.ways) {
@@ -309,12 +315,12 @@ impl Loaded {
         self.name(self.lists.len() - 1);
     }
 
-    /// From now on the engine reads what the list names from where it says.
+    /// Marks a graph as current: the engine now reads its tensors from the locations in it.
     pub(crate) fn name(&mut self, list: usize) {
         let Some(named) = self.lists.get(list) else {
             return;
         };
-        // Most passes use the list of the one before.
+        // Most passes use the same graph as the one before.
         if self.named.replace(list) == Some(list) {
             return;
         }
@@ -332,26 +338,27 @@ impl Loaded {
             of(WHOLE) | of(ROWS) | of(EXPERTS) | before & ONLY_PLACED
         };
         let ways: Arc<[u16]> = self.ways.iter().zip(&named.ways).map(after).collect();
-        // Passes that read everything from the same places share them.
+        // Keep the old array if nothing changed, so that passes can share it.
         if ways != self.ways {
             self.ways = ways;
         }
     }
 
-    /// The engine keeps these tensors there. Fails when the model does not have one of them.
+    /// Sets the locations found by a memory search. Fails if the model doesn't have one of the
+    /// tensors.
     pub(crate) fn place(&mut self, told: &[(TensorNo, Home)]) -> Result<(), &'static str> {
         let mut placed: BTreeMap<usize, u16> = BTreeMap::new();
         for (tensor, home) in told {
             let tensor = place(tensor.0);
             if tensor >= self.tensors.len() {
-                return Err("no such tensor");
+                return Err("unknown tensor");
             }
             *placed.entry(tensor).or_insert(ONLY_PLACED) |= at(*home) & WHOLE;
         }
         for (tensor, placed) in &placed {
             self.tensors[*tensor].has_copy |= placed & COPY != 0;
         }
-        // What a list has said counts more.
+        // The location in a graph takes precedence.
         placed.retain(|tensor, _| {
             let ways = self.ways[*tensor];
             ways == 0 || ways & ONLY_PLACED != 0
@@ -369,20 +376,21 @@ impl Loaded {
 
     // What is in RAM.
 
-    /// The pages of these runs, counted through all files.
+    /// Converts page runs, which are relative to a file, to page numbers that count through all
+    /// files.
     fn pages(&self, runs: &[PageRun]) -> Result<Vec<Pages>, &'static str> {
         let one = |run: &PageRun| {
             let file = self.places.files.get(place(run.file.0));
-            let (first, end) = file.ok_or("no such file")?;
+            let (first, end) = file.ok_or("unknown file")?;
             let pages = u64::from(end - first);
             let nothing = run.pages.start == run.pages.end;
             if run.pages.start > run.pages.end || (!nothing && run.pages.start >= pages) {
-                return Err("pages behind the end of the file");
+                return Err("pages past the end of the file");
             }
             if run.unit > 30 {
-                return Err("a unit that no kernel has");
+                return Err("invalid folio size");
             }
-            // The file ends the last run.
+            // The last folio can extend past the end of the file.
             let within = |page: u64| first + u32::try_from(page.min(pages)).unwrap_or(0);
             Ok(Pages {
                 first: within(run.pages.start),
@@ -394,15 +402,15 @@ impl Loaded {
         pages.map(in_order)
     }
 
-    /// Fails when the answer names something that the model does not have.
+    /// Checks a snapshot. Fails if it contains something that the model doesn't have.
     pub(crate) fn check_look(&self, told: &InRam) -> Result<Look, &'static str> {
         let pages = self.pages(&told.pages)?;
         let mut copies: BTreeMap<usize, Vec<(u64, u64)>> = BTreeMap::new();
         for copy in &told.copies {
             let tensor = self.places.tensors.get(place(copy.tensor.0));
-            let size_bytes = tensor.ok_or("no such tensor")?.size_bytes;
+            let size_bytes = tensor.ok_or("unknown tensor")?.size_bytes;
             if copy.start > copy.end || copy.end > size_bytes {
-                return Err("a copy larger than its tensor");
+                return Err("the copy is larger than its tensor");
             }
             let ranges = copies.entry(place(copy.tensor.0)).or_default();
             ranges.push((copy.start, copy.end));
@@ -420,11 +428,11 @@ impl Loaded {
         let mut hidden: BTreeMap<usize, u64> = BTreeMap::new();
         for table in &told.tables {
             let tensor = self.places.tensors.get(place(table.tensor.0));
-            let (start, end) = tensor.ok_or("no such tensor")?.own_pages;
+            let (start, end) = tensor.ok_or("unknown tensor")?.own_pages;
             let sum = hidden.entry(place(table.tensor.0)).or_default();
             *sum = sum.saturating_add(table.bytes);
             if *sum > end - start {
-                return Err("more of a table than there is");
+                return Err("more bytes than the table has");
             }
         }
         Ok(Look {
@@ -446,8 +454,8 @@ impl Loaded {
         let mut copies = Vec::with_capacity(self.tensors.len());
         let tensors = self.tensors.iter_mut().zip(&self.places.tensors);
         for (no, (known, of)) in tensors.enumerate() {
-            // A stack of experts is no table. Of anything else nobody knows it before a list says how it
-            // is read.
+            // A stacked expert tensor is never an embedding table. Anything else could be one until
+            // a graph shows how it's read.
             let may_be_table = !known.is_named && of.set.is_none();
             let own = Own {
                 is_counted: of.has_rows || known.by_row || may_be_table,
@@ -461,7 +469,7 @@ impl Loaded {
                 self.old.push_back((line, Old::Own(no)));
             }
             copies.push(match look.copies.remove(&no) {
-                // Where no copy was named, nobody has looked for one.
+                // No copy is known, so none was checked.
                 None if !known.has_copy => InCopy::NotKnown,
                 ranges if own.is_counted => {
                     let ranges = ranges.unwrap_or_default();
@@ -475,7 +483,7 @@ impl Loaded {
         }
     }
 
-    /// What is in RAM of the copy of a tensor from this line on.
+    /// Sets which part of a tensor's copy is in RAM from this line on.
     fn tell_copy(&mut self, line: Line, tensor: usize, copy: InCopy) {
         let told = &mut self.tensors[tensor].copy;
         if told.now().unwrap_or(&InCopy::NotKnown) == &copy {
@@ -487,7 +495,7 @@ impl Loaded {
         }
     }
 
-    /// Fails when the period names something that the model does not have.
+    /// Checks an interval. Fails if it contains something that the model doesn't have.
     pub(crate) fn check_period(
         &self,
         line: Line,
@@ -502,13 +510,13 @@ impl Loaded {
             next.is_some_and(|(first, _)| *first < run.end)
         };
         if read.iter().chain(&gone).any(is_counted) {
-            return Err("listed pages of a tensor that is only counted");
+            return Err("it lists pages of a tensor that may only have a total");
         }
         let mut tables: BTreeMap<usize, Moved> = BTreeMap::new();
         for table in &told.tables {
             let tensor = place(table.tensor.0);
             if tensor >= self.places.tensors.len() {
-                return Err("no such tensor");
+                return Err("unknown tensor");
             }
             let moved = tables.entry(tensor).or_insert(Moved {
                 tensor,
@@ -521,7 +529,7 @@ impl Loaded {
         }
         tables.retain(|_, moved| moved.read_bytes > 0 || moved.gone_bytes > 0);
         if told.at < self.watched {
-            return Err("a period that goes back");
+            return Err("the interval ends before the previous one");
         }
         let began = |of: &PassOf| {
             let stream = self.streams.get(of.stream);
@@ -532,10 +540,10 @@ impl Loaded {
         passes.sort_unstable_by_key(began);
         passes.dedup();
         if passes.len() > MOST_PASSES {
-            return Err("too many passes in one period");
+            return Err("too many passes in one interval");
         }
         let ends = |runs: &[Pages]| {
-            // Neighbours can differ in the size of their units only.
+            // Merge adjacent runs, which only differ in their folio size.
             let mut ends: Vec<(u32, u32)> = runs.iter().map(|run| (run.first, run.end)).collect();
             ends.dedup_by(|next, last| {
                 let joins = next.0 == last.1;
@@ -611,8 +619,9 @@ impl Loaded {
         }
     }
 
-    /// While the engine idles, every second brings a period in which nothing happens. The first one
-    /// after a pass says that nobody read anything since then, and the others say it again.
+    /// Whether an interval adds no information. While the engine is idle, an empty interval is
+    /// reported every second. The first one after a pass shows that nothing was read since, and the
+    /// others only repeat that.
     fn says_nothing_new(&self, period: &Period) -> bool {
         let Some(last) = self.periods.last().filter(|last| last.passes.is_empty()) else {
             return false;
@@ -625,9 +634,9 @@ impl Loaded {
         period.passes.is_empty() && period.is_quiet() && read_nothing && !began_since
     }
 
-    // The past.
+    // History.
 
-    /// The memory for everything that can be forgotten.
+    /// Memory used by everything that can be dropped.
     pub(crate) fn bytes(&self) -> usize {
         let passes: usize = self
             .streams
@@ -638,16 +647,17 @@ impl Loaded {
         passes + self.ram.bytes() + self.periods.bytes() + old
     }
 
-    /// Frees what is needed only for questions about passes that are forgotten.
+    /// Frees everything that is only needed for queries about dropped passes.
     pub(crate) fn free(&mut self) {
-        // Another scheduler can still take the place of the main one, with the passes that it had.
+        // Check all schedulers, because another one can still become the main one. Its earlier
+        // passes count then.
         let first = |stream: &Stream| Some(stream.passes.first()?.line);
         let first = self.streams.iter().filter_map(first).min();
         self.forget_before(first.unwrap_or(0));
     }
 
-    /// Forgets the oldest thing that happened, though a pass that is kept needs it. False when
-    /// there is none.
+    /// Drops the oldest change, even if a pass that is still kept needs it. Returns false if there
+    /// is nothing left to drop.
     pub(crate) fn forget_more(&mut self) -> bool {
         let oldest = self.old.front().map(|(line, _)| *line);
         let oldest = oldest.into_iter().chain(self.periods.first_line()).min();
@@ -680,7 +690,7 @@ impl Loaded {
         }
     }
 
-    /// The same as `bytes`, counted again.
+    /// Same as `bytes`, but recomputed from scratch.
     #[cfg(test)]
     pub(crate) fn counted(&self) -> usize {
         let passes: usize = self

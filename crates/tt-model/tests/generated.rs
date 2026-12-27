@@ -1,7 +1,7 @@
-//! The reader against the generator: every model file that it writes, compared with the table that
-//! it kept when it wrote the file.
+//! Opens all generated models and compares them with what the generator says it wrote.
 
-// The setting that lets tests unwrap does not reach the functions beside them.
+// The clippy option that allows unwrap in tests only covers functions marked `#[test]`, not their
+// helper functions.
 #![allow(clippy::unwrap_used)]
 
 mod common;
@@ -15,7 +15,7 @@ fn open(made: &Made) -> Model {
     tt_model::open(&made.files[0]).unwrap_or_else(|why| panic!("{}: {why}", made.label))
 }
 
-/// Calls `check` with every tensor of every model, as it was written and as it was read.
+/// Calls `check` for every tensor of every model, with the tensor as written and as read.
 fn each_tensor(mut check: impl FnMut(&str, &MadeTensor, TensorNo, &Tensor, &Model)) {
     for made in common::models() {
         let model = open(made);
@@ -29,7 +29,8 @@ fn each_tensor(mut check: impl FnMut(&str, &MadeTensor, TensorNo, &Tensor, &Mode
     }
 }
 
-/// The generator keeps the shape as it is stored, and some writers add ones at its end.
+/// Removes trailing dimensions of length 1. The generator reports them if it has written them, but
+/// the parser drops them.
 fn without_ones(shape: &[u64]) -> &[u64] {
     match shape {
         [first @ .., 1] if !first.is_empty() => without_ones(first),
@@ -45,7 +46,7 @@ fn layer(row: Row) -> Option<u32> {
 }
 
 #[test]
-fn every_tensor_is_where_the_generator_wrote_it() {
+fn types_shapes_and_ranges_match_the_generator() {
     each_tensor(|what, written, _, read, _| {
         assert_eq!(read.ty.0, written.type_number, "{what}");
         assert_eq!(read.shape, without_ones(&written.shape), "{what}");
@@ -59,7 +60,7 @@ fn every_tensor_is_where_the_generator_wrote_it() {
 }
 
 #[test]
-fn the_reader_finds_no_tensor_that_nobody_wrote() {
+fn tensor_names_and_file_sizes_match_the_generator() {
     for made in common::models() {
         let model = open(made);
         let read: Vec<&str> = model.tensors().map(|(_, t)| t.name.as_str()).collect();
@@ -75,8 +76,8 @@ fn the_reader_finds_no_tensor_that_nobody_wrote() {
 }
 
 #[test]
-fn the_words_are_in_the_first_file() {
-    // An engine loads no model without words.
+fn vocabulary_is_read_from_the_first_part() {
+    // Some of the files that llama.cpp can't load have no vocabulary.
     for made in common::models().iter().filter(|made| made.engine_loads) {
         let words =
             Words::read(&made.files[0]).unwrap_or_else(|why| panic!("{}: {why}", made.label));
@@ -86,13 +87,13 @@ fn the_words_are_in_the_first_file() {
         }
         for file in &made.files[1..] {
             let why = Words::read(file).err().unwrap();
-            assert_eq!(why.to_string(), "it has no words", "{}", made.label);
+            assert_eq!(why.to_string(), "it has no vocabulary", "{}", made.label);
         }
     }
 }
 
 #[test]
-fn layers_and_kinds_follow_from_the_names() {
+fn layers_and_kinds_match_the_generator() {
     each_tensor(|what, written, no, read, model| {
         assert_eq!(read.layer, layer(written.row), "{what}");
         let fits = match written.place {
@@ -106,7 +107,7 @@ fn layers_and_kinds_follow_from_the_names() {
         };
         assert!(
             fits,
-            "{what} is {:?} and not {:?}",
+            "{what} has kind {:?}, but was written as {:?}",
             read.kind, written.place
         );
         for layer in model.layers() {
@@ -117,13 +118,13 @@ fn layers_and_kinds_follow_from_the_names() {
 }
 
 #[test]
-fn a_tensor_is_read_the_way_that_the_generator_says() {
+fn access_patterns_and_skipped_tensors_match_the_generator() {
     each_tensor(|what, written, _, read, model| {
         let reading = match written.read {
             Read::Whole => Reading::Whole,
             Read::ByExpert { experts, used } => {
                 let set = read.expert_set.and_then(|set| model.expert_set(set));
-                let set = set.unwrap_or_else(|| panic!("{what} belongs to no set"));
+                let set = set.unwrap_or_else(|| panic!("{what} has no expert set"));
                 assert_eq!(set.experts, experts, "{what}");
                 assert_eq!(set.used_per_token, Some(used), "{what}");
                 Reading::ByExpert { experts }
@@ -137,10 +138,11 @@ fn a_tensor_is_read_the_way_that_the_generator_says() {
 }
 
 #[test]
-fn a_set_holds_the_stacks_that_share_their_expert_numbers() {
+fn expert_sets_contain_the_stacks_that_share_expert_ids() {
     for made in common::models() {
         let model = open(made);
-        // No layer of the generator has two sets with the same number of experts.
+        // No generated layer has two sets with the same number of experts, so that number is enough
+        // to tell them apart.
         let mut written: BTreeMap<(Option<u32>, u32), BTreeSet<&str>> = BTreeMap::new();
         for tensor in &made.tensors {
             if let Read::ByExpert { experts, .. } = tensor.read {
@@ -165,7 +167,7 @@ fn a_set_holds_the_stacks_that_share_their_expert_numbers() {
 }
 
 #[test]
-fn every_expert_is_one_slice_of_each_of_its_stacks() {
+fn expert_slices_are_where_the_generator_wrote_them() {
     each_tensor(|what, written, no, read, model| {
         let Read::ByExpert { experts, .. } = written.read else {
             return;
@@ -193,7 +195,7 @@ fn every_expert_is_one_slice_of_each_of_its_stacks() {
 }
 
 #[test]
-fn every_byte_of_a_set_belongs_to_one_expert() {
+fn expert_sizes_add_up_to_the_size_of_the_set() {
     for made in common::models() {
         let model = open(made);
         for (no, set) in (0..).map(SetNo).zip(model.expert_sets()) {
@@ -207,7 +209,7 @@ fn every_byte_of_a_set_belongs_to_one_expert() {
 }
 
 #[test]
-fn one_token_reads_as_much_as_the_generator_computed() {
+fn bytes_per_token_match_the_generator() {
     for made in common::models() {
         let token = open(made).one_token();
         assert_eq!(token.total_bytes(), made.one_token_bytes, "{}", made.label);
@@ -216,7 +218,7 @@ fn one_token_reads_as_much_as_the_generator_computed() {
 }
 
 #[test]
-fn any_part_of_a_split_model_opens_all_of_it() {
+fn split_model_opens_from_any_part() {
     let models = common::models();
     assert!(models.iter().any(|made| made.files.len() > 1));
     for made in models {
@@ -228,8 +230,8 @@ fn any_part_of_a_split_model_opens_all_of_it() {
 }
 
 #[test]
-fn a_recording_gives_the_same_model_as_the_file() {
-    // A recording keeps nothing but the table.
+fn model_can_be_rebuilt_from_its_table() {
+    // This is how a model is read from a recording, which only contains the table.
     for made in common::models() {
         let model = open(made);
         assert_eq!(Model::new(model.table().clone()).as_ref(), Ok(&model));

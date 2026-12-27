@@ -1,4 +1,4 @@
-//! What stands below a map: what the signs mean, sentences about what is shown, and the keys.
+//! The area below a map: the legend, messages and key hints.
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
@@ -10,15 +10,15 @@ use crate::layout::{About, Layout};
 use crate::live::{Look, Page};
 use crate::paper::{FAINT, PLAIN, Paper, Part, STRONG, in_window, wrap};
 
-/// A key that does something now, and what it does.
+/// A key that currently does something, and what it does.
 pub(crate) struct Hint {
     pub key: &'static str,
     pub short: Cow<'static, str>,
-    /// When there is no room for all, the hint with the highest number goes first.
+    /// If there isn't room for all hints, the one with the highest rank is dropped first.
     pub rank: u8,
 }
 
-/// The keys that do something in every view.
+/// Returns the hints for the keys that work on every page.
 pub(crate) fn always() -> [Hint; 2] {
     let hint = |key, short| Hint {
         key,
@@ -28,8 +28,8 @@ pub(crate) fn always() -> [Hint; 2] {
     [hint("?", "help"), hint("q", "quit")]
 }
 
-/// The keys that go through the layers on a map. Says which layers are drawn, unless all of them
-/// are.
+/// Returns the hints for selecting and opening a layer on the map. Unless all layers are visible,
+/// they include the range that is.
 pub(crate) fn layers(layout: &Layout, look: &Look) -> Vec<Hint> {
     let numbers = layout.lines.iter().filter_map(|line| match line.about {
         About::Layer(number) => Some(number),
@@ -52,7 +52,7 @@ pub(crate) fn layers(layout: &Layout, look: &Look) -> Vec<Hint> {
     hints
 }
 
-/// The keys that go through the tensors of a layer.
+/// Returns the hints for selecting and opening a tensor of a layer.
 pub(crate) fn tensors(look: &Look, tensors: usize) -> Vec<Hint> {
     let place = tensors.min(look.tensor + 1);
     let mut hints = vec![Hint {
@@ -71,7 +71,7 @@ pub(crate) fn tensors(look: &Look, tensors: usize) -> Vec<Hint> {
     hints
 }
 
-/// Goes into what is chosen.
+/// Hint for opening the selected layer or tensor.
 fn open() -> Hint {
     Hint {
         key: "enter",
@@ -81,26 +81,25 @@ fn open() -> Hint {
 }
 
 pub(crate) struct Below {
-    /// Stands before all others. It takes the same room for every pass.
+    /// Text of the last passes, shown above everything else. It has the same height for every pass.
     pub text: Vec<Line<'static>>,
-    /// What the signs and the colours mean, the most important line first.
+    /// Explains the symbols and colors, the most important line first.
     pub legend: Vec<Line<'static>>,
-    /// The most important first. Each can stand alone.
+    /// Messages, the most important one first. Each is understandable on its own.
     pub sentences: Vec<String>,
     pub hints: Vec<Hint>,
 }
 
 impl Below {
-    /// Fills the rows from this one to the bottom. The keys stand in the last one. A map can leave
-    /// room for one line above them, and then a sentence stands in the place of the legend. In a
-    /// larger window the legend comes first, so that it keeps its place when sentences come and go.
+    /// Fills the rows from `row` to the bottom of the window. The last one is for the key hints. If
+    /// there is only one row above it, a message has priority over the legend. Otherwise the legend
+    /// comes first, so that it doesn't move when messages appear or disappear.
     pub(crate) fn draw(&self, paper: &mut Paper, row: u16, width: u16) {
         let last = paper.height().saturating_sub(1);
         keys(paper, last, width, &self.hints);
         let room = usize::from(last.saturating_sub(row)).saturating_sub(self.text.len());
         let (legend, sentences) = self.lines(room, width);
-        // When there is room, a blank row keeps the words apart from the map, and one more the text
-        // from the words.
+        // If there is room, leave an empty row below the map, and another one below the text.
         let left = room - legend.len() - sentences.len();
         let rows = row + u16::from(left > 0)..last;
         let below_the_text = usize::from(left > 1 && !self.text.is_empty());
@@ -109,14 +108,14 @@ impl Below {
             .chain(iter::repeat_n(Line::default(), below_the_text))
             .chain(legend.into_iter().cloned())
             .chain(sentences.into_iter().map(Line::from));
-        // The sentences are broken at this width, and the legend can be wider than the map.
+        // The messages are wrapped to `width`, but the legend can be wider than the map.
         for (row, line) in rows.zip(lines) {
             paper.line(1, row, &line, paper.width().saturating_sub(1));
         }
     }
 
-    /// The lines that find room. A sentence stands there as a whole or not at all, except for the
-    /// first one.
+    /// Returns the lines of the legend and of the messages that fit into `room` rows. A message is
+    /// only cut off if it's the first one. Otherwise it's left out if it doesn't fit completely.
     fn lines(&self, room: usize, width: u16) -> (Vec<&Line<'static>>, Vec<String>) {
         let mut sentences = self.sentences.iter();
         let mut legend = self.legend.iter();
@@ -139,14 +138,14 @@ impl Below {
         }
     }
 
-    /// How many rows all of it takes, without the keys.
+    /// Returns the number of rows needed for everything except the key hints.
     pub(crate) fn rows(&self, width: u16) -> usize {
         self.text.len() + self.legend.len() + wrap_all(&self.sentences, width).len()
     }
 }
 
-/// The end of a page without a map: the keys, and above them what the user has to know wherever they
-/// look. Returns the first row that is taken.
+/// Draws the bottom of a page without a map: the key hints, and above them the messages that belong
+/// on every page. Returns the first row that is in use.
 pub(crate) fn end_of_page(paper: &mut Paper, notes: &[String], width: u16, hints: &[Hint]) -> u16 {
     let last = paper.height().saturating_sub(1);
     keys(paper, last, width, hints);
@@ -158,14 +157,14 @@ pub(crate) fn end_of_page(paper: &mut Paper, notes: &[String], width: u16, hints
     first
 }
 
-/// The lines of several sentences. Each begins a new one.
+/// Wraps several messages. Each one starts on a new line.
 pub(crate) fn wrap_all(sentences: &[String], width: u16) -> Vec<String> {
     let sentences = sentences.iter();
     let lines = sentences.flat_map(|sentence| wrap(sentence, width.saturating_sub(2)));
     lines.collect()
 }
 
-/// The names of the keys, as many as there is room for.
+/// Draws as many key hints as fit into the row.
 pub(crate) fn keys(paper: &mut Paper, row: u16, width: u16, hints: &[Hint]) {
     let parts: Vec<Part> = hints
         .iter()

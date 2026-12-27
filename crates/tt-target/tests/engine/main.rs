@@ -1,6 +1,6 @@
-//! Follows a real engine while it computes a model whose experts are known beforehand.
+//! Traces a real llama.cpp server that runs a model whose expert selection is known in advance.
 
-#![allow(clippy::unwrap_used, reason = "a test may stop where it stands")]
+#![allow(clippy::unwrap_used, reason = "panicking is fine in tests")]
 
 mod files;
 mod idle;
@@ -24,15 +24,15 @@ fn engine(server: &Server) -> Engine {
     Engine::open(server.pid(), &[]).unwrap()
 }
 
-/// What was observed, from the start on.
+/// The observations of one trace.
 struct Seen {
     all: Vec<Observation>,
-    /// How much of it came before the work of the test.
+    /// Number of observations before the test's own work started.
     before: usize,
 }
 
-/// Ends the following also when the work does not do what a test expects. The test would wait for its
-/// threads for ever, and never say what went wrong.
+/// Stops tracing on drop, even if the test panics. Otherwise the test would wait for its threads
+/// forever and never print the panic message.
 struct EndOfWork<'a>(&'a Stop);
 
 impl Drop for EndOfWork<'_> {
@@ -41,9 +41,9 @@ impl Drop for EndOfWork<'_> {
     }
 }
 
-/// Follows the engine once for each of `engines` while it works. A few passes go before the work: one
-/// of these small models is over in less than a millisecond, and that is not enough to read the
-/// first list, nor to see the end of the first pass.
+/// Traces the engine with all of `engines` at the same time while `work` runs. A short request
+/// comes first, because a pass of these small models takes less than a millisecond, which is too
+/// short to read the first compute graph or to catch the end of the first pass.
 fn follow(server: &Server, engines: Vec<Engine>, work: impl FnOnce()) -> Vec<Seen> {
     let stop = Stop::new().unwrap();
     let seen: Vec<Mutex<Vec<Observation>>> = engines.iter().map(|_| Mutex::default()).collect();
@@ -66,11 +66,11 @@ fn follow(server: &Server, engines: Vec<Engine>, work: impl FnOnce()) -> Vec<See
                 scope.spawn(move || engine.follow(stop, push))
             })
             .collect();
-        // The start is told when everything is attached.
+        // The start is reported once all probes are attached.
         while count().contains(&0) {
             assert!(
                 !followers.iter().any(|f| f.is_finished()),
-                "somebody could not follow"
+                "a trace ended early"
             );
             thread::sleep(Duration::from_millis(5));
         }
@@ -78,7 +78,7 @@ fn follow(server: &Server, engines: Vec<Engine>, work: impl FnOnce()) -> Vec<See
         thread::sleep(Duration::from_millis(100));
         let before = count();
         work();
-        // The end of the last pass is on its way.
+        // The end of the last pass may still be on its way.
         thread::sleep(Duration::from_millis(200));
         drop(end);
         for follower in followers {
@@ -97,7 +97,7 @@ impl Seen {
         &self.all[self.before..]
     }
 
-    /// The passes of the work: the list, the beginning and the end of each.
+    /// The compute graph, the begin and the end of each pass during `work`.
     fn passes(&self) -> Vec<(&WorkList, &PassBegan, Option<&PassEnded>)> {
         let list = |begin: &PassBegan| {
             self.all.iter().find_map(|o| match o {
@@ -121,14 +121,15 @@ impl Seen {
     }
 }
 
-/// A model with six layers, in a directory of this name.
+/// Creates a model with six layers in a directory with this name.
 fn made(name: &str) -> Routed {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("routed-{name}"));
     fs::create_dir_all(&dir).unwrap();
     routed(&dir, 6).unwrap()
 }
 
-/// Starts the engine with a library that does what this variable says in the middle of every pass.
+/// Starts the engine with a preloaded library that does something in the middle of every pass,
+/// depending on this environment variable.
 fn start_with(made: &Routed, variable: (&str, &str)) -> Server {
     let library = made.file.with_file_name("in_a_pass.so");
     let built = Command::new("c++")
@@ -141,8 +142,8 @@ fn start_with(made: &Routed, variable: (&str, &str)) -> Server {
     Server::start(&made.file, &[], &variables).unwrap()
 }
 
-/// The experts that a pass over these tokens uses in each layer. The last layer is computed only
-/// for the token whose score is asked for.
+/// Returns the experts that a pass over these tokens uses in each layer. The last layer is only
+/// computed for tokens with logits, which is the last one.
 fn expected_experts(model: &Routed, tokens: &[u32]) -> Vec<ChosenExperts> {
     let layer = |layer: u32| {
         let last = layer + 1 == model.layers;
@@ -165,9 +166,9 @@ fn expected_experts(model: &Routed, tokens: &[u32]) -> Vec<ChosenExperts> {
     (0..model.layers).map(layer).collect()
 }
 
-/// Lets the engine compute a prompt and then `written` tokens, and compares what was observed with
-/// what the model has to do.
-fn follow_a_known_model(options: &[&str], prompt: usize, written: usize) {
+/// Lets the engine process a prompt and generate `written` tokens, and compares the observations
+/// with what the model must have done.
+fn trace_a_known_model(options: &[&str], prompt: usize, written: usize) {
     let made = made(&format!("{prompt}-{}", options.len()));
     let server = Server::start(&made.file, options, &[]).unwrap();
     let prompt: Vec<u32> = (0..prompt)
@@ -189,7 +190,7 @@ fn follow_a_known_model(options: &[&str], prompt: usize, written: usize) {
     assert_eq!(
         passes.len(),
         written,
-        "one for the prompt, and one for each token but the last"
+        "one pass for the prompt, and one per token except the last"
     );
     let mut token = *prompt.last().unwrap();
     for (i, (list, begin, end)) in passes.iter().enumerate() {
@@ -201,14 +202,18 @@ fn follow_a_known_model(options: &[&str], prompt: usize, written: usize) {
         );
         let end = end.unwrap();
         assert_eq!(end.experts, expected_experts(&made, &tokens), "pass {i}");
-        assert_eq!(end.text, None, "nobody has asked for it");
+        assert_eq!(end.text, None, "text wasn't requested");
         assert_eq!(end.rows.len(), 1, "pass {i}");
         assert_eq!(end.rows[0].rows, u64::from(begin.tokens), "pass {i}");
-        assert_eq!(list.matched, 3 + 6 * 12, "every tensor of the file");
+        assert_eq!(
+            list.matched,
+            3 + 6 * 12,
+            "the graph contains every tensor of the file"
+        );
         token = made.next(token);
     }
 
-    // The session believes all of it, and the experts are those that the file calls so.
+    // The session accepts all observations, and exactly the expert tensors are read by expert.
     let mut session = Session::new(64 << 20);
     for observation in &seen.all {
         session.observe(observation.clone()).unwrap();
@@ -228,8 +233,7 @@ fn follow_a_known_model(options: &[&str], prompt: usize, written: usize) {
         );
     }
 
-    // A recording says the same again, so a session that is fed with it knows the same after every
-    // pass.
+    // Writing the observations to a recording and reading them back doesn't change them.
     let mut recording = Writer::new(Vec::new()).unwrap();
     for observation in &seen.all {
         recording.write(observation).unwrap();
@@ -242,21 +246,21 @@ fn follow_a_known_model(options: &[&str], prompt: usize, written: usize) {
 
 #[test]
 #[ignore = "needs root and the engine"]
-fn root_every_pass_and_expert_is_seen() {
-    follow_a_known_model(&[], 40, 200);
+fn root_all_passes_and_experts_are_reported() {
+    trace_a_known_model(&[], 40, 200);
 }
 
-/// Another function of the engine multiplies the experts then.
+/// Without repacking, the engine uses a different function to multiply the experts.
 #[test]
 #[ignore = "needs root and the engine"]
-fn root_experts_that_stay_in_the_file_are_seen() {
-    follow_a_known_model(&["--no-repack"], 512, 20);
+fn root_experts_are_reported_without_repacking() {
+    trace_a_known_model(&["--no-repack"], 512, 20);
 }
 
-/// A prompt goes in as several passes when it is longer than the engine computes at once.
+/// A prompt that is longer than the micro-batch size takes several passes.
 #[test]
 #[ignore = "needs root and the engine"]
-fn root_the_words_of_every_pass_are_seen() {
+fn root_text_of_each_pass_is_reported() {
     let made = made("words");
     let server = Server::start(&made.file, &["-ub", "300"], &[]).unwrap();
     let prompt: Vec<u32> = (0..700).map(|i| i * 7 % 128).collect();
@@ -279,19 +283,20 @@ fn root_the_words_of_every_pass_are_seen() {
     let came: Vec<_> = came.iter().map(|(.., end)| end.unwrap()).collect();
     let texts: Vec<_> = came.iter().map(|end| end.text.clone()).collect();
     assert_eq!(texts, expected);
-    // The experts are seen as ever. A score is asked for at the end of the prompt, and before that the
-    // last layer has nothing to compute.
+    // Experts are reported as usual. Logits are only needed at the end of the prompt, so the last
+    // layer isn't computed in the passes before that.
     for (no, (end, tokens)) in came.iter().zip(&passes).enumerate() {
         let layers = if no < 2 { 5 } else { 6 };
         assert_eq!(end.experts, expected_experts(&made, tokens)[..layers]);
     }
 }
 
-/// The two do not disturb each other, and one of them does not look at the experts. On a busy machine
-/// a list can come too late when a pass is over in a millisecond. Then the pass is reported as lost.
+/// Two traces don't disturb each other, even if one of them runs without experts. On a busy
+/// machine, a compute graph can be read too late if the pass only takes a millisecond. That pass is
+/// then reported as lost.
 #[test]
 #[ignore = "needs root and the engine"]
-fn root_two_who_follow_it_see_the_same_passes() {
+fn root_two_simultaneous_traces_report_the_same_passes() {
     let made = made("two");
     let server = Server::start(&made.file, &[], &[]).unwrap();
     let engines = vec![engine(&server), engine(&server).without_experts()];
@@ -306,14 +311,14 @@ fn root_two_who_follow_it_see_the_same_passes() {
         });
         let lost: usize = lost.sum();
         assert_eq!(passes.len() + lost, 50);
-        assert!(lost <= 5, "{lost} of 50 passes are lost");
+        assert!(lost <= 5, "{lost} of 50 passes were lost");
     }
     let nothing = ChosenExperts {
         seen: Vec::new(),
         missing: Some(Reason::NotAsked),
     };
     for (_, first, first_end) in &passes[0] {
-        // Both have counted the calls from the same one on.
+        // Both count the calls from the same starting point.
         let same = passes[1]
             .iter()
             .find(|(_, second, _)| second.call == first.call);
@@ -335,18 +340,17 @@ fn root_two_who_follow_it_see_the_same_passes() {
     }
 }
 
-/// An error that jumps out of a compute call jumps over the probe at its end. The engine catches it
-/// and goes on.
-/// While the probes are set, a dozen steps fail when the engine is gone. None of them is a fault.
+/// If the engine exits while the probes are being attached, any of a dozen steps can fail. All of
+/// them must be reported as an exit, not as an error.
 #[test]
 #[ignore = "needs root and the engine"]
-fn root_an_engine_can_end_at_any_moment() {
+fn root_engine_exit_during_attach_is_reported() {
     let model = made("ending");
     for wait in (0..12).map(|step| Duration::from_millis(step * 20)) {
         let server = Server::start(&model.file, &[], &[]).unwrap();
         let (engine, stop, mut told) = (engine(&server), Stop::new().unwrap(), Vec::new());
         let followed = thread::scope(|scope| {
-            // It computes until it is gone.
+            // It computes until it is killed.
             scope.spawn(|| server.complete(&[1, 2, 3], 4000));
             scope.spawn(|| {
                 thread::sleep(wait);
@@ -369,11 +373,13 @@ fn root_an_engine_can_end_at_any_moment() {
     }
 }
 
+/// A C++ exception in a compute call skips the probe on the return address. The engine catches the
+/// exception and continues.
 #[test]
 #[ignore = "needs root and the engine"]
-fn root_survives_an_error_while_it_is_followed() {
+fn root_engine_survives_an_exception_while_traced() {
     let made = made("error");
-    // Its own two passes at the start and the ones before the work are fewer.
+    // Pass 40 is after its two warm-up passes and the request before `work`.
     let server = start_with(&made, ("THROW_AT", "40"));
     let mut answers = Vec::new();
     let seen = follow(&server, vec![engine(&server)], || {
@@ -393,21 +399,21 @@ fn root_survives_an_error_while_it_is_followed() {
 
 #[test]
 #[ignore = "needs root and the engine"]
-fn root_a_hundred_attachments_leave_its_code_as_it_was() {
+fn root_code_is_unchanged_after_100_attachments() {
     let made = made("hundred");
     let server = Server::start(&made.file, &[], &[]).unwrap();
     let maps = || fs::read_to_string(format!("/proc/{}/maps", server.pid())).unwrap();
     let before = maps();
     server.busy_during(|| {
         for _ in 0..100 {
-            // The start is enough.
+            // Detach right after the start was reported.
             let tell = |_| ControlFlow::Break(());
             let stop = Stop::new().unwrap();
             engine(&server).follow(&stop, tell).unwrap();
         }
     });
     assert_eq!(server.changed_code().unwrap(), [""; 0]);
-    // The kernel keeps one page for the instructions that it had to carry out elsewhere.
+    // The kernel keeps one page for out-of-line execution of the probed instructions.
     let after = maps();
     let new: Vec<&str> = after
         .lines()

@@ -1,9 +1,11 @@
-//! The text under the map: where it stands, what stands out in it, and that it does not jump.
+//! Tests of the text below the map: its position, the highlighted tokens, and that lines don't move
+//! while the text grows.
 
-// The setting that lets tests unwrap does not reach the functions beside them.
+// The clippy option that allows unwrap in tests only covers functions marked `#[test]`, not the
+// helpers in this file.
 #![allow(clippy::unwrap_used)]
 
-// Every program of tests uses another part of it.
+// Each test binary only uses part of this module.
 #[allow(dead_code)]
 mod made_up;
 
@@ -23,7 +25,7 @@ fn rows(buffer: &Buffer) -> Vec<String> {
     rows.map(|row| text(row).trim_end().to_owned()).collect()
 }
 
-/// The rows of the text, without its name, and the place of the first one.
+/// Returns the row where the text begins, and its lines without the label.
 fn text(rows: &[String]) -> Option<(usize, Vec<String>)> {
     let first = rows.iter().position(|row| row.starts_with(" text  "))?;
     let is_text = |(no, row): &(usize, &String)| *no == 0 || row.starts_with("       ");
@@ -32,23 +34,23 @@ fn text(rows: &[String]) -> Option<(usize, Vec<String>)> {
     Some((first, text.collect()))
 }
 
-/// What stands out below the map.
-fn words_of_this_pass(buffer: &Buffer) -> String {
+/// Returns the highlighted text below the map.
+fn highlighted(buffer: &Buffer) -> String {
     let below = buffer
         .content
         .iter()
         .skip(20 * usize::from(buffer.area.width));
-    let stand_out = below.filter(|cell| cell.modifier.contains(Modifier::UNDERLINED));
-    stand_out.map(Cell::symbol).collect()
+    let highlighted_cells = below.filter(|cell| cell.modifier.contains(Modifier::UNDERLINED));
+    highlighted_cells.map(Cell::symbol).collect()
 }
 
 #[test]
-fn the_text_is_shown_when_it_is_known_and_a_key_takes_it_away() {
+fn text_is_shown_if_available_and_can_be_hidden() {
     let without = rows(&drawn(&scenes::low_memory(), &mut Look::default(), 80, 24));
     assert_eq!(text(&without), None);
     let mut look = Look::default();
     let with = rows(&drawn(&scenes::text(), &mut look, 80, 24));
-    // One row is all there is, and it holds the words before this pass as well.
+    // There is only room for one row, which also shows the text of earlier passes.
     let line = " text  …nd in the morning the river stood at the willow. The boat felt its rope";
     assert_eq!(with[22], line);
     assert_eq!(with[..22], without[..22]);
@@ -56,29 +58,29 @@ fn the_text_is_shown_when_it_is_known_and_a_key_takes_it_away() {
     assert_eq!(rows(&drawn(&scenes::text(), &mut look, 80, 24)), without);
 }
 
-/// Somebody presses the key and sees nothing: then the place of the text says how to get it.
+/// If the text is enabled with the key but unavailable, its row says how to get it.
 #[test]
-fn a_text_that_is_not_known_says_why() {
+fn reason_for_missing_text_is_shown() {
     let mut look = Look::default();
     look.text = Some(true);
     let mut line = |scene: &Scene| rows(&drawn(scene, &mut look, 80, 24))[22].clone();
     let mut scene = scenes::low_memory();
-    let not_asked = " text  not asked for. Start tensortop with --text to see it.";
+    let not_asked = " text  disabled. Start tensortop with --text to see it.";
     assert_eq!(line(&scene), not_asked);
     scene.sources.insert(Source::Text, SourceState::Off);
     assert_eq!(line(&scene), not_asked);
     scene.origin = Origin::Recording;
-    let not_there = " text  not in this recording. It takes --text to record it.";
+    let not_there = " text  not in this recording. Record with --text to include it.";
     assert_eq!(line(&scene), not_there);
     let lost = SourceState::Missing(Reason::NeedsRoot);
     scene.sources.insert(Source::Text, lost);
-    assert_eq!(line(&scene), " text  not known: that needs root");
+    assert_eq!(line(&scene), " text  unavailable: root is required");
 }
 
-/// In a larger window the text has some rows of its own. Word after word comes, and what stands
-/// there already only moves up by a whole line.
+/// A larger window has several rows for the text. While tokens are added, existing lines only move
+/// up when a new line begins.
 #[test]
-fn the_lines_keep_their_places_while_the_text_grows() {
+fn lines_do_not_jump_while_the_text_grows() {
     let mut scene = scenes::prompt().with_text();
     let mut look = Look::default();
     let mut before: Option<(Vec<String>, Vec<String>)> = None;
@@ -89,7 +91,7 @@ fn the_lines_keep_their_places_while_the_text_grows() {
         let mut rows = rows(&buffer);
         let (first, lines) = text(&rows).unwrap();
         assert_eq!((first, lines.len()), (23, 6), "{rows:#?}");
-        // Only the keys: the legend learns new signs from pass to pass.
+        // Only compare the line with the keys, because the legend changes from pass to pass.
         let below = rows.split_off(rows.len() - 1);
         let kept = lines.len() - 1;
         if let Some((last_below, last)) = before {
@@ -97,7 +99,7 @@ fn the_lines_keep_their_places_while_the_text_grows() {
                 assert!(lines[kept].starts_with(last[kept].trim_end()), "{lines:#?}");
                 same += 1;
             } else {
-                // A word can go to the next line when it grows.
+                // A growing word can wrap to the next line.
                 let without_a_word = |line: &str| line.rsplit_once(' ').unwrap().0.to_owned();
                 assert_eq!(last[1..kept], lines[..kept - 1], "{last:#?} {lines:#?}");
                 let full = without_a_word(&last[kept]);
@@ -112,15 +114,15 @@ fn the_lines_keep_their_places_while_the_text_grows() {
 }
 
 #[test]
-fn the_words_of_the_pass_that_is_shown_stand_out() {
+fn text_of_the_shown_pass_is_highlighted() {
     let mut scene = scenes::text();
     for width in [80, 200] {
         for height in [24, 40] {
             let buffer = drawn(&scene, &mut Look::default(), width, height);
-            assert_eq!(words_of_this_pass(&buffer), " rope", "{width} {height}");
+            assert_eq!(highlighted(&buffer), " rope", "{width} {height}");
         }
     }
-    // Two lines end with the last word of the story, and one of them is empty.
+    // The story ends with two line breaks, and the second one is an empty line.
     let to_the_end = " grow tight. It had waited so long for this that it forgot to be afraid.";
     for (words, expected) in [(17, to_the_end), (1, "¶¶"), (1, "Tell")] {
         scene = scene.run(
@@ -132,8 +134,8 @@ fn the_words_of_the_pass_that_is_shown_stand_out() {
         );
         for height in [24, 40] {
             let buffer = drawn(&scene, &mut Look::default(), 80, height);
-            // A blank where a line breaks is not drawn.
-            let shown = words_of_this_pass(&buffer).replace(' ', "");
+            // Spaces at the end of a line aren't drawn.
+            let shown = highlighted(&buffer).replace(' ', "");
             assert_eq!(shown, expected.replace(' ', ""), "{height}");
         }
     }
@@ -142,9 +144,9 @@ fn the_words_of_the_pass_that_is_shown_stand_out() {
     assert_eq!(lines[4..], ["this that it forgot to be afraid.¶¶", "Tell"]);
 }
 
-/// The end of a long prompt is what the answer goes on from.
+/// The answer continues the end of the prompt, so that's the part to show.
 #[test]
-fn of_a_prompt_that_is_longer_than_the_room_the_end_is_shown() {
+fn end_of_a_long_prompt_is_shown() {
     let of_a_prompt = Like {
         tokens: 512,
         kind: PassKind::Prompt,
@@ -155,9 +157,9 @@ fn of_a_prompt_that_is_longer_than_the_room_the_end_is_shown() {
     let (_, lines) = text(&rows(&buffer)).unwrap();
     assert_eq!(lines.len(), 6);
     let all = lines.join("");
-    let shown = words_of_this_pass(&buffer);
+    let shown = highlighted(&buffer);
     assert_eq!(all.replace(' ', ""), shown.replace(' ', ""));
-    // Another question begins a new line, wherever the answer before it ended.
+    // A new prompt starts on its own line, even if the previous answer ended in the middle of one.
     let scene = scenes::text().run(
         1,
         Like {
@@ -170,9 +172,9 @@ fn of_a_prompt_that_is_longer_than_the_room_the_end_is_shown() {
     assert!(lines[4].ends_with(" boat felt its rope"), "{lines:#?}");
 }
 
-/// The list of passes has the words of each of them, and there one can see what a word has cost.
+/// The list shows the text of each pass, next to its time and disk reads.
 #[test]
-fn the_list_of_passes_names_their_words() {
+fn list_of_passes_shows_their_text() {
     let of_a_prompt = Like {
         tokens: 40,
         kind: PassKind::Prompt,
@@ -187,24 +189,25 @@ fn the_list_of_passes_names_their_words() {
         let rows = rows[2..7].iter().map(of_row);
         rows.map(|row| row.trim_end().to_owned()).collect()
     };
-    let listed = ["tokens", "1   lay", "1   It", "40 of a prompt", "1   rope"];
+    let listed = ["tokens", "1   lay", "1   It", "40 (prompt)", "1   rope"];
     assert_eq!(work(&scene, &mut look), listed);
     let mut lost = scene;
-    lost.forget_the_words(2);
-    let listed = ["tokens", "1  [?]", "1  [?]", "40 of a prompt", "1   rope"];
+    lost.lose_text(2);
+    let listed = ["tokens", "1  [?]", "1  [?]", "40 (prompt)", "1   rope"];
     assert_eq!(work(&lost, &mut look), listed);
-    let without = ["tokens", "1", "1", "40 of a prompt", "1"];
+    let without = ["tokens", "1", "1", "40 (prompt)", "1"];
     let scene = scenes::low_memory().run(1, of_a_prompt).run(2, ONE_TOKEN);
     assert_eq!(work(&scene, &mut look), without);
-    // Nothing is lost when nobody has asked for it, and this key asks too late.
+    // Without --text nothing was recorded, so the list doesn't show the text as lost. The key can't
+    // change that.
     look.text = Some(true);
     assert_eq!(work(&scene, &mut look), without);
 }
 
-/// A pass that reads two words can go on with two answers, unless a helper model has proposed one of
-/// them.
+/// A pass that processes two tokens may belong to two requests, unless one of the tokens was
+/// proposed by a draft model.
 #[test]
-fn words_that_can_be_those_of_several_answers_are_said_to_be_mixed() {
+fn note_about_mixed_text_is_shown_for_parallel_requests() {
     let two = Like {
         tokens: 2,
         ..ONE_TOKEN
@@ -227,7 +230,7 @@ fn words_that_can_be_those_of_several_answers_are_said_to_be_mixed() {
             let mut says_it = || {
                 let rows = rows(&drawn(&scene, &mut look, 80, 40));
                 let sentence =
-                    " When the engine answers several requests at once, their words are mixed.";
+                    " If the engine processes several requests at once, their text is mixed.";
                 rows.iter().any(|row| row == sentence)
             };
             assert_eq!(says_it(), expected, "{page:?} {like:?}");
@@ -239,15 +242,15 @@ fn words_that_can_be_those_of_several_answers_are_said_to_be_mixed() {
     }
 }
 
-/// The records of some passes are lost, and the text has a gap.
+/// The events of some passes were lost, so there is a gap in the text.
 #[test]
-fn words_that_are_not_known_leave_one_sign() {
+fn lost_text_is_shown_as_a_single_gap() {
     let mut scene = scenes::words_lost();
     let end = |scene: &Scene| {
         let buffer = drawn(scene, &mut Look::default(), 80, 24);
         let rows = rows(&buffer);
         let words: Vec<&str> = rows[22].rsplitn(3, ' ').collect();
-        (words[0].to_owned(), words_of_this_pass(&buffer))
+        (words[0].to_owned(), highlighted(&buffer))
     };
     assert_eq!(end(&scene), ("boat[?][?]".to_owned(), "[?]".to_owned()));
     scene = scene.run(1, ONE_TOKEN);

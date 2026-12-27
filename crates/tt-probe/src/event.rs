@@ -1,27 +1,27 @@
-//! What the programs send.
+//! The events that the eBPF programs send.
 
 use crate::programs::types::{tt_event, tt_kind, tt_numbers, tt_room};
 
-/// One record of a program.
+/// One event of an eBPF program.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Event<'a> {
     /// `CLOCK_MONOTONIC`.
     pub at_ns: u64,
     pub thread: u32,
-    /// How many compute calls had begun. At the beginning of a call this is its number.
+    /// Number of compute calls so far. In a [`What::Begin`] event, this is the number of the call.
     pub call: u64,
-    /// The stack pointer: on entry to a function, or just after the return from it.
+    /// Stack pointer at the function entry, or right after the return.
     pub stack: u64,
-    /// How many records had found no room by then. Those with numbers are not in it.
+    /// Number of events dropped so far because the buffer was full, not counting [`What::LookUp`].
     pub lost: u32,
     pub what: What<'a>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum What<'a> {
-    /// The engine has entered its compute function. `resets` says how many times a scheduler had
-    /// been reset by then, see [`Resets`](crate::Resets). `period` is the first period of page events
-    /// that belongs to this call, and `switched` says that the call has ended the one before.
+    /// The engine has entered the compute function. `resets` is the number of scheduler resets so
+    /// far, see [`Resets`](crate::Resets). `period` is the first interval of page events that
+    /// belongs to this call, and `switched` is set if the call ended the previous interval.
     Begin {
         scheduler: u64,
         list: u64,
@@ -30,42 +30,42 @@ pub enum What<'a> {
         period: u64,
         switched: bool,
     },
-    /// It is at an address that a compute call returns to. `period` is the one that runs.
+    /// The engine is at the return address of a compute call. `period` is the running interval.
     Back {
         address: u64,
         status: i32,
         period: u64,
     },
-    /// It has entered the function that resets a scheduler.
+    /// The engine has entered the function that resets a scheduler.
     Reset { scheduler: u64 },
-    /// It is about to look up rows: the weights of experts that it has chosen, or, when somebody has
-    /// asked for the text, anything else. The words of the text are among that.
+    /// The engine is about to run a `GET_ROWS` with the IDs of selected experts. With text enabled,
+    /// every other `GET_ROWS` is reported too, including the one with the token IDs.
     LookUp(Numbers<'a>),
 }
 
-/// The numbers of the rows that some tokens need. A look-up for many tokens comes in several of
-/// these.
+/// Row indices of a `GET_ROWS` for some of its tokens. An operation with many tokens is split into
+/// several events.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Numbers<'a> {
-    /// Which row look-up of its compute call it was, from 1.
+    /// Number of the `GET_ROWS` within its compute call, starting at 1.
     pub look_up: u32,
-    /// The tensor record that holds the numbers.
+    /// Address of the `ggml_tensor` with the row indices.
     pub record: u64,
-    /// How many one token has, and for how many tokens the whole look-up has numbers. A token has
-    /// one for each of its experts, and in every other look-up one alone.
+    /// Indices per token, and tokens in the whole operation. There is one index per selected
+    /// expert, or exactly one if this isn't about experts.
     pub used: u32,
     pub tokens: u32,
-    /// The first token that has its numbers here.
+    /// First token in this event.
     pub first: u32,
     numbers: &'a [[u8; 4]],
 }
 
 impl<'a> Numbers<'a> {
-    /// So many experts for one token can be followed.
+    /// Maximum number of experts per token that the probe can report.
     pub const MOST_USED: usize = tt_room::TT_USED.0 as usize;
 
-    /// For tests: `numbers` holds [`Numbers::MOST_USED`] of them for each token, of which only the
-    /// first `used` count.
+    /// For tests. `numbers` has [`Numbers::MOST_USED`] entries per token, of which the first `used`
+    /// are valid.
     pub fn new(
         (look_up, record): (u32, u64),
         (used, tokens, first): (u32, u32, u32),
@@ -81,8 +81,8 @@ impl<'a> Numbers<'a> {
         }
     }
 
-    /// Those of each token that is here, in the order in which the engine holds them. Nothing comes
-    /// when one token uses more experts than can be followed.
+    /// Returns the indices of each token in this event, in the engine's order. Empty if a token
+    /// uses more than [`Numbers::MOST_USED`] experts.
     pub fn of_tokens(&self) -> impl Iterator<Item = impl Iterator<Item = i32> + use<'a>> + use<'a> {
         let used = usize::try_from(self.used).unwrap_or(usize::MAX);
         let tokens = if used <= Self::MOST_USED {
@@ -99,28 +99,28 @@ impl<'a> Numbers<'a> {
 
 const _: () = assert!(
     size_of::<tt_event>() == 80,
-    "the programs send records of 80 bytes"
+    "the eBPF programs send events of 80 bytes"
 );
 const _: () = assert!(
     size_of::<tt_numbers>() == 104,
-    "and heads of 104 bytes before the experts"
+    "the row indices start at byte 104 of an event"
 );
 
-/// The value at the start of these bytes.
-#[allow(unsafe_code, reason = "the kernel sends plain bytes")]
+/// Reads a value from the start of `bytes`. Also returns the remaining bytes.
+#[allow(unsafe_code, reason = "events are structs in raw bytes")]
 fn head<T: Plain>(bytes: &[u8]) -> Option<(T, &[u8])> {
     let (head, rest) = bytes.split_at_checked(size_of::<T>())?;
-    // SAFETY: there are enough bytes, and every value of them is a T.
+    // SAFETY: there are enough bytes, and every bit pattern is a valid T.
     let value = unsafe { std::ptr::read_unaligned(head.as_ptr().cast()) };
     Some((value, rest))
 }
 
-/// A type made of whole numbers only, without gaps, so that any bytes are a value of it.
+/// A type that consists of integers without padding, so that every bit pattern is valid.
 trait Plain {}
 impl Plain for tt_event {}
 impl Plain for tt_numbers {}
 
-/// Reads one record. A kind that is not known, or a record that is too short, gives nothing.
+/// Parses an event. Returns `None` if it is too short or its kind is unknown.
 pub(crate) fn read(bytes: &[u8]) -> Option<Event<'_>> {
     let (e, _) = head::<tt_event>(bytes)?;
     let what = match e.kind {
@@ -178,7 +178,8 @@ mod tests {
         }
     }
 
-    /// A record as the kernel lays it out: 80 bytes of an event, 24 more of a look-up, the numbers.
+    /// Builds an event as the probe sends it: 80 bytes of `tt_event`, 24 more bytes of
+    /// `tt_numbers`, and the row indices.
     fn record(used: u32, tokens: u32, numbers: &[i32]) -> Vec<u8> {
         let mut bytes = vec![0; 80];
         bytes[56..60].copy_from_slice(&3_u32.to_le_bytes());
@@ -190,18 +191,18 @@ mod tests {
     }
 
     #[test]
-    fn only_the_numbers_that_a_token_uses_count() {
+    fn unused_slots_and_leftovers_are_ignored() {
         let mut room = [99; 2 * Numbers::MOST_USED];
         (room[0], room[1]) = (5, 3);
         (room[Numbers::MOST_USED], room[Numbers::MOST_USED + 1]) = (6, 0);
         assert_eq!(numbers(&record(2, 2, &room)), [[5, 3], [6, 0]]);
-        // The room behind the last token holds what an older record has left there.
+        // The space after the last token contains leftovers of an older event.
         assert_eq!(numbers(&record(2, 1, &room)), [[5, 3]]);
         assert_eq!(numbers(&record(17, 2, &room)), Vec::<Vec<i32>>::new());
     }
 
     #[test]
-    fn a_record_that_is_too_short_is_none() {
+    fn truncated_event_returns_none() {
         let whole = record(2, 1, &[0; Numbers::MOST_USED]);
         assert!(read(&whole).is_some());
         for length in 0..whole.len() {

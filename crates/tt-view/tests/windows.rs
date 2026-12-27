@@ -1,9 +1,10 @@
-//! Windows of every size, with every model that the generator knows.
+//! Draws all generated models in windows of many sizes.
 
-// The setting that lets tests unwrap does not reach the functions beside them.
+// The clippy option that allows unwrap in tests only covers functions marked `#[test]`, not the
+// helpers in this file.
 #![allow(clippy::unwrap_used)]
 
-// Every program of tests uses another part of it.
+// Each test binary only uses part of this module.
 #[allow(dead_code)]
 mod made_up;
 
@@ -16,10 +17,10 @@ use tt_model::{Model, PageSize};
 use tt_session::{ModelNo, Observation, Session, Start, Time};
 use tt_view::{Colours, FileScreen, Key, Look, Origin, Page, Screen, picture};
 
-/// Every model of the generator, as it was written and as it was read.
+/// Returns every model of the generator, together with the result of reading its file.
 fn generated(test: &str) -> Vec<(Made, Model)> {
     let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
-    // It is there when the test ran before.
+    // Left over from an earlier run.
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).unwrap();
     let made = tt_fixtures::models(&directory).unwrap();
@@ -42,7 +43,7 @@ fn rows(buffer: &Buffer) -> Vec<String> {
     .collect()
 }
 
-/// All that a user can look at.
+/// Returns every page and mode that the user can select.
 fn looks() -> Vec<(Look, Colours)> {
     let mut looks = Vec::new();
     let pages = [
@@ -58,7 +59,7 @@ fn looks() -> Vec<(Look, Colours)> {
         look.page = page;
         looks.push((look, Colours::None));
     }
-    // With all colours there is one key more to explain.
+    // With full colors, the help page explains one more key.
     let mut help = Look::default();
     help.page = Page::Help;
     looks.push((help, Colours::Full));
@@ -75,18 +76,18 @@ fn looks() -> Vec<(Look, Colours)> {
     looks
 }
 
-/// Where something would cover something else, there is this sign.
-fn nothing_is_covered(what: &str, rows: &[String]) {
+/// Checks for `#`, which is drawn where two texts would overlap.
+fn assert_no_overlap(what: &str, rows: &[String]) {
     let covered = rows.iter().any(|row| row.contains('#'));
     assert!(!covered, "{what}: {rows:#?}");
 }
 
 fn check(what: &str, rows: &[String], (width, height): (u16, u16)) {
-    nothing_is_covered(what, rows);
+    assert_no_overlap(what, rows);
     if width < 80 || height < 24 {
-        let words = format!("The map needs 80 by 24. This window has {width} by {height}.");
+        let words = format!("The window is too small ({width}x{height}). The map needs 80x24.");
         let all = rows.join(" ");
-        // As much of it as finds room.
+        // A narrow window only shows the beginning.
         let first = words.split(' ').next().unwrap();
         let first = &first[..first.len().min(width.into())];
         assert!(all.trim_start().starts_with(first), "{what}: {all}");
@@ -101,7 +102,7 @@ fn check(what: &str, rows: &[String], (width, height): (u16, u16)) {
 }
 
 #[test]
-fn a_window_of_any_size_has_a_picture_or_says_that_it_is_too_small() {
+fn every_window_size_shows_the_map_or_a_size_message() {
     let too_small = [1, 2, 7, 60, 79].map(|width| [1, 23, 100].map(|height| (width, height)));
     let too_low = [(80, 1), (300, 23)];
     let large = [(80, 24), (81, 25), (120, 100), (300, 24), (300, 100)];
@@ -112,7 +113,7 @@ fn a_window_of_any_size_has_a_picture_or_says_that_it_is_too_small() {
         for (width, height) in sizes.iter().copied() {
             let what = format!("{} at {width} by {height}", made.label);
             for (mut look, colours) in looks() {
-                // Someone has moved the map as far down as it goes, and then made the window larger.
+                // The user scrolled to the end and then made the window larger.
                 look.top = 1000;
                 look.chosen = Some(1000);
                 look.tensor = 1000;
@@ -140,9 +141,9 @@ fn a_window_of_any_size_has_a_picture_or_says_that_it_is_too_small() {
     }
 }
 
-/// A model can have its experts in a single layer.
+/// Some generated models only have experts in a single layer.
 #[test]
-fn the_line_about_one_token_says_in_how_many_layers_there_are_experts() {
+fn number_of_layers_with_experts_is_worded_correctly() {
     let mut single = 0;
     for (made, model) in generated("one_token") {
         let mut screen = FileScreen::new(Colours::None);
@@ -153,24 +154,42 @@ fn the_line_about_one_token_says_in_how_many_layers_there_are_experts() {
     assert!(single > 0);
 }
 
-/// The smallest window has the least room, and every scene says something else in it.
+/// The smallest window has the least space, and each scene shows different messages.
 #[test]
-fn nothing_covers_anything_in_the_smallest_window() {
-    // Two passes share a zero, and the file lies unused beside the copies: much for one line.
+fn texts_do_not_overlap_in_the_smallest_window() {
+    // Two passes share their disk reads, and the file is cached in addition to the copies. That
+    // makes for a very long line.
     let mut zero = scenes::copies();
-    zero.share_the_disk(2);
+    zero.share_disk_reads(2);
     for scene in scenes::ALL.iter().map(|scene| scene()).chain([zero]) {
         for (mut look, colours) in looks() {
             for chosen in [None, Some(1)] {
                 look.chosen = chosen;
                 let drawn = rows(&picture(&scene.moment(), &mut look, colours, 80, 24));
-                nothing_is_covered("the smallest window", &drawn);
+                assert_no_overlap("the smallest window", &drawn);
             }
         }
     }
 }
 
-/// The numbers of the layers at the left edge of the map. The chosen one has a mark before it.
+/// The help page has a fixed layout, so each text has to fit into its half of the page.
+#[test]
+fn help_texts_are_complete() {
+    let mut look = Look::default();
+    look.page = Page::Help;
+    let scene = scenes::low_memory();
+    for colours in [Colours::None, Colours::Of16, Colours::Full] {
+        let mut page = |width| rows(&picture(&scene.moment(), &mut look, colours, width, 24));
+        let small = page(80);
+        assert_eq!(small, page(200));
+        let lists = small.iter().skip(1);
+        for row in lists.take_while(|row| !row.starts_with(" used ")) {
+            assert_eq!(row.chars().nth(42).unwrap_or(' '), ' ', "{row}");
+        }
+    }
+}
+
+/// Returns the layer numbers at the left edge of the map. `>` marks the selected one.
 fn layers(rows: &[String]) -> Vec<u32> {
     let numbers = rows.iter().filter_map(|row| {
         let number = row.get(..4)?;
@@ -184,15 +203,15 @@ fn layers(rows: &[String]) -> Vec<u32> {
     numbers.collect()
 }
 
-/// What stands behind the mark of the chosen row.
+/// Returns the label of the selected row.
 fn chosen(rows: &[String]) -> Option<String> {
     let chosen = rows.iter().find_map(|row| row.strip_prefix('>'))?;
     chosen.split_whitespace().next().map(str::to_owned)
 }
 
-/// Forty layers have no room in a small window.
+/// Forty layers don't fit into a small window.
 #[test]
-fn the_map_moves_along_when_the_chosen_layer_would_leave_the_window() {
+fn map_scrolls_with_the_selected_layer() {
     let (_, model) = generated("forty")
         .into_iter()
         .find(|(made, _)| made.label == "many-layers")
@@ -217,7 +236,7 @@ fn the_map_moves_along_when_the_chosen_layer_would_leave_the_window() {
             (first..first + in_window).collect::<Vec<_>>()
         );
     }
-    // Behind the last layer stands what belongs to none, and nothing behind that.
+    // The last row is for tensors that don't belong to a layer. It can't be left with the down key.
     for _ in 0..3 {
         assert_eq!(chosen(&drawn(Some(Key::Down))), Some("end".to_owned()));
     }
@@ -230,7 +249,7 @@ fn the_map_moves_along_when_the_chosen_layer_would_leave_the_window() {
 }
 
 #[test]
-fn a_model_with_a_hundred_and_thirty_experts_says_how_many_share_a_cell() {
+fn cells_represent_several_experts_in_a_narrow_window() {
     let (_, model) = generated("many")
         .into_iter()
         .find(|(made, _)| made.label == "many-experts")
@@ -247,13 +266,13 @@ fn a_model_with_a_hundred_and_thirty_experts_says_how_many_share_a_cell() {
     };
     let narrow = text(80);
     assert!(narrow[4].ends_with(" 129"), "{}", narrow[4]);
-    assert!(narrow.contains(&" Every cell stands for 2 experts.".to_owned()));
+    assert!(narrow.contains(&" Each cell represents 2 experts.".to_owned()));
     let wide = text(200);
     assert!(wide[4].ends_with(" 129"), "{}", wide[4]);
-    assert!(!wide.join("\n").contains("Every cell stands"));
+    assert!(!wide.join("\n").contains("Each cell represents"));
 }
 
-/// A session that knows this model, and no pass.
+/// Creates a session with this model, but without any passes.
 fn loaded(model: &Model) -> Session {
     let start = Start {
         version: "0".to_owned(),
@@ -277,9 +296,9 @@ fn loaded(model: &Model) -> Session {
     session
 }
 
-/// Without a window there is no keys' line and nothing to scroll, so all layers are there.
+/// A printed map isn't limited to a window, so it has all layers and no line with keys.
 #[test]
-fn a_printed_map_has_a_row_for_every_layer() {
+fn printed_map_has_a_row_for_every_layer() {
     for (made, model) in generated("printed") {
         let of_the_file = rows(&FileScreen::new(Colours::None).printed(&model, 80));
         let mut screen = Screen::new(Colours::None, Origin::Recording);
@@ -304,7 +323,7 @@ fn a_printed_map_has_a_row_for_every_layer() {
             .iter()
             .any(|tensor| tensor.place == Place::Table);
         assert_eq!(
-            of_the_file.iter().any(|row| row.contains("token table")),
+            of_the_file.iter().any(|row| row.contains("token_embd")),
             has_table,
             "{}",
             made.label
@@ -313,7 +332,7 @@ fn a_printed_map_has_a_row_for_every_layer() {
 }
 
 #[test]
-fn the_pictures_in_the_example_have_models_of_the_real_size() {
+fn example_models_have_the_size_of_the_real_ones() {
     let gib = |model: Model| model.size_bytes() >> 30;
     assert_eq!(
         [

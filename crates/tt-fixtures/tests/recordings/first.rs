@@ -4,10 +4,11 @@ use tt_fixtures::{Answer, Ended, MadePass, OfNoPiece, Part, PassRun, Used};
 
 use crate::{NO_PASSES, NOWHERE, after, exactly, in_ram, moved, recording, tensor};
 
-/// Every expert of this recording has 6,144 bytes in each of two tensors. In the first, expert 0
-/// ends in the middle of page 9, expert 1 with page 10, and expert 2 in the middle of page 12.
+/// An expert has 6,144 bytes (one and a half pages) in each of two tensors. In the first tensor,
+/// expert 0 ends in the middle of page 9, expert 1 at the end of page 10, and expert 2 in the
+/// middle of page 12.
 #[test]
-fn bytes_of_neighbouring_experts_are_counted_apart() {
+fn shared_pages_are_split_between_neighbouring_experts() {
     let expert = |expert| Part::Expert {
         tensors: vec![
             "blk.0.ffn_gate_exps.weight".to_owned(),
@@ -15,8 +16,8 @@ fn bytes_of_neighbouring_experts_are_counted_apart() {
         ],
         expert,
     };
-    // Pass 2 used experts 1 and 2. It read pages 11 to 13, 17 and 18. The last 2,048 bytes of
-    // page 12 and all of page 13 belong to expert 3, and so do the last 2,048 of page 18.
+    // Pass 2 used experts 1 and 2 and read pages 11 to 13, 17 and 18. This also read the last 2,048
+    // bytes of pages 12 and 18 and all of page 13, which belong to expert 3.
     assert_eq!(
         after("first", 1, 2, &expert(3)),
         Answer {
@@ -40,7 +41,7 @@ fn bytes_of_neighbouring_experts_are_counted_apart() {
             prompt: NO_PASSES,
         }
     );
-    // Expert 1 was in RAM already. It lies on pages 9, 10, 15 and 16.
+    // Expert 1 was already in RAM. It's on pages 9, 10, 15 and 16.
     assert_eq!(
         after("first", 1, 2, &expert(1)),
         Answer {
@@ -66,9 +67,9 @@ fn bytes_of_neighbouring_experts_are_counted_apart() {
             prompt: NO_PASSES,
         }
     );
-    // Passes 2 and 3 together used experts 1, 2 and 3, which lie on pages 9 to 13 of this tensor.
-    // Pass 2 read what belongs to expert 3 as well, and did not use it. Pass 3 did, but by then it
-    // was in RAM.
+    // Together, passes 2 and 3 used experts 1, 2 and 3, which are on pages 9 to 13 in this tensor.
+    // Expert 3 was read during pass 2, which didn't use it. Pass 3 did, but it was already in RAM
+    // by then, so its bytes count as read but not as used.
     let gate = tensor("blk.0.ffn_gate_exps.weight");
     assert_eq!(
         after("first", 1, 3, &gate).window,
@@ -84,9 +85,9 @@ fn bytes_of_neighbouring_experts_are_counted_apart() {
     );
 }
 
-/// The prompt read three rows of 256 bytes, experts 0 and 1, and everything else.
+/// The prompt pass used three rows of 256 bytes, experts 0 and 1, and all of the other tensors.
 #[test]
-fn the_whole_model_adds_up() {
+fn whole_model_answer_sums_all_tensors() {
     let read_bytes = 2 * 12288 + 256 + 16384;
     let used_bytes = 3 * 256 + 12288 + read_bytes;
     assert_eq!(
@@ -96,7 +97,8 @@ fn the_whole_model_adds_up() {
             pass: 1,
             part: Part::Everything,
             size_bytes: 94464,
-            // One page of the table, all of the attention, half of each stack, and the output.
+            // One page of the embedding table, the attention matrix, half of each expert tensor,
+            // the last norm and the output matrix.
             homes: [in_ram(57600, 36864), NOWHERE, NOWHERE, NOWHERE, NOWHERE],
             unnamed_bytes: 0,
             only_placed_bytes: 0,
@@ -105,7 +107,7 @@ fn the_whole_model_adds_up() {
             used: exactly(used_bytes),
             traffic: moved(read_bytes, read_bytes, 0),
             last_use: Some(1),
-            // A prompt does not generate, so it is in no window.
+            // Only passes that generate a token are part of the window.
             window: NO_PASSES,
             prompt: PassRun {
                 passes: 1,
@@ -113,7 +115,8 @@ fn the_whole_model_adds_up() {
                 unknown_in: 0,
                 used_bytes,
                 at_least: false,
-                // Pages 5 to 10, 14 to 16 and 20 to 24. The last norm and the output share page 20.
+                // Pages 5 to 10, 14 to 16 and 20 to 24. The last norm and the output matrix share
+                // page 20.
                 need_bytes: Some(14 * 4096 + 3 * 256),
                 traffic: moved(read_bytes, read_bytes, 0),
             },
@@ -121,10 +124,10 @@ fn the_whole_model_adds_up() {
     );
 }
 
-/// The first line is the head. The model, its list and what is in RAM follow. Every pass has three
-/// lines.
+/// The recording starts with the header, the model, its graph and a RAM snapshot. Then there are
+/// three lines per pass.
 #[test]
-fn a_pass_is_told_by_its_lines() {
+fn pass_fields_match_the_recording() {
     let first = recording("first");
     let pass = |pass: u64, tokens: u32| MadePass {
         model: 1,

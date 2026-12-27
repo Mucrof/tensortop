@@ -1,35 +1,37 @@
-//! Where the tensors of a model lie, and which bytes of them a question is about.
+//! Positions of the tensors in the model files, and the byte ranges that a query is about.
 
 use tt_model::{Model, PageSize, Piece, Reading};
 
 use crate::numbers::{count, place};
 
-/// Everything about one tensor that a question needs.
+/// Position and layout of one tensor.
 #[derive(Debug)]
 pub(crate) struct Place {
-    /// The first byte. The files are counted through, as if they lay one behind the other and each
-    /// began with a page of its own.
+    /// Offset of the first byte. Offsets count through all files as if they were one, with each
+    /// file starting on a page boundary.
     pub start: u64,
     pub size_bytes: u64,
-    /// The pages that hold nothing but this tensor, as bytes from its start.
+    /// The pages that contain nothing but this tensor, as a byte range relative to its start.
     pub own_pages: (u64, u64),
-    /// The pages of its file.
+    /// Page range of its file.
     pub file: (u32, u32),
     pub row_bytes: u64,
-    /// Its name says that an engine looks up rows of it.
+    /// Whether the engine reads it by row, judging by its name.
     pub has_rows: bool,
-    /// The set of its experts, and how many it has. A tensor without a set counts as one expert.
+    /// Index of its expert set, and the number of experts in it. A tensor without a set counts as a
+    /// single expert.
     pub set: Option<usize>,
     pub experts: u64,
-    /// The bytes of one expert.
+    /// Size of one expert.
     pub slice_bytes: u64,
 }
 
-/// The experts that a layer chooses from. A pass has one bit for each expert of every set.
+/// The experts that a layer chooses from. Each pass stores a bitmap with one bit per expert, for
+/// all sets.
 #[derive(Debug)]
 pub(crate) struct Set {
     pub experts: u32,
-    /// Where its bits stand among those of all sets.
+    /// The range of words in that bitmap that belong to this set.
     pub words: (usize, usize),
 }
 
@@ -42,14 +44,14 @@ pub(crate) struct Places {
     pub words: usize,
 }
 
-/// No model comes near these numbers. A damaged recording could name larger ones, and then there
-/// would be no room for what is counted by page and by expert.
+/// Limits that keep a corrupt recording from using up all memory, because some data is stored per
+/// page and per expert. Real models stay far below them.
 const MOST_BYTES: u64 = 1 << 50;
 const MOST_PAGES: u32 = 1 << 31;
 const MOST_EXPERTS: u32 = 1 << 20;
 
 impl Places {
-    /// None when the model is too large.
+    /// `None` if the model is too large.
     pub(crate) fn new(model: &Model, page: PageSize) -> Option<Places> {
         if model.size_bytes() > MOST_BYTES {
             return None;
@@ -123,7 +125,7 @@ impl Places {
         self.files.last().map_or(0, |(_, end)| *end)
     }
 
-    /// The pages that hold one of these bytes of a tensor.
+    /// Returns the range of pages that contain these bytes of a tensor.
     pub(crate) fn touched(&self, tensor: &Place, start: u64, end: u64) -> (u32, u32) {
         let page = |page: u64| u32::try_from(page).unwrap_or(tensor.file.1);
         (
@@ -132,7 +134,8 @@ impl Places {
         )
     }
 
-    /// The bits of the experts of a tensor, out of those of all sets.
+    /// Returns the part of an expert bitmap that belongs to the set of this tensor. Empty if it has
+    /// none.
     pub(crate) fn of_set<'a>(&self, tensor: &Place, seen: &'a [u64]) -> &'a [u64] {
         let set = tensor.set.and_then(|set| self.sets.get(set));
         set.and_then(|set| seen.get(set.words.0..set.words.1))
@@ -140,22 +143,22 @@ impl Places {
     }
 }
 
-/// Bytes of a tensor that lie side by side, counted from its start.
+/// A contiguous byte range of a tensor, relative to its start.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) struct Part {
     pub tensor: usize,
     pub start: u64,
     pub end: u64,
-    /// The first and the last expert that these bytes belong to. They are asked for again for every
-    /// pass, and a division takes long.
+    /// First and last expert that these bytes belong to. Stored here because it's needed again for
+    /// every pass, and division is slow.
     pub experts: (u64, u64),
 }
 
-/// What a question is about. No byte stands there twice.
+/// The bytes that a query is about, as ranges that don't overlap.
 #[derive(Debug)]
 pub(crate) struct Asked(Vec<Part>);
 
-/// The parts of one tensor that a question is about.
+/// The bytes of one tensor that a query is about.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OfTensor<'a> {
     pub no: usize,
@@ -169,7 +172,7 @@ impl OfTensor<'_> {
         self.bytes == self.place.size_bytes
     }
 
-    /// Whether a question is about the same experts in both.
+    /// Whether the query is about the same experts in both tensors.
     pub(crate) fn has_experts_of(&self, other: &OfTensor) -> bool {
         let alike = |(one, other): (&Part, &Part)| one.experts == other.experts;
         self.place.set.is_some()
@@ -179,7 +182,7 @@ impl OfTensor<'_> {
             && self.parts.iter().zip(other.parts).all(alike)
     }
 
-    /// The bytes of these parts that lie between two others.
+    /// Returns the parts that are within the given byte range.
     pub(crate) fn within(&self, (start, end): (u64, u64)) -> impl Iterator<Item = (u64, u64)> {
         let parts = self.parts.iter();
         let both = parts.map(move |part| (part.start.max(start), part.end.min(end)));
@@ -263,7 +266,7 @@ impl Asked {
     }
 }
 
-/// Whether an expert has its bit.
+/// Whether the bit of an expert is set.
 pub(crate) fn has(seen: &[u64], expert: u64) -> bool {
     let word = usize::try_from(expert / 64)
         .ok()
@@ -271,7 +274,7 @@ pub(crate) fn has(seen: &[u64], expert: u64) -> bool {
     word.is_some_and(|word| word >> (expert % 64) & 1 == 1)
 }
 
-/// How many bytes of this tensor's part belong to experts that have their bit.
+/// Returns how many of the bytes belong to experts whose bit is set.
 pub(crate) fn seen_bytes(tensor: &OfTensor, seen: &[u64]) -> u64 {
     let slice = tensor.place.slice_bytes;
     if slice == 0 {
@@ -298,7 +301,7 @@ pub(crate) fn seen_bytes(tensor: &OfTensor, seen: &[u64]) -> u64 {
     tensor.parts.iter().map(of_part).sum()
 }
 
-/// How many of the bits from `first` to `last` are set.
+/// Returns how many of the bits from `first` to `last` are set.
 fn ones(seen: &[u64], first: u64, last: u64) -> u64 {
     let of_word = |(word, bits): (u64, &u64)| {
         let mut bits = *bits;
@@ -322,7 +325,7 @@ pub(crate) fn all_ones(seen: &[u64]) -> u64 {
     seen.iter().map(|word| u64::from(word.count_ones())).sum()
 }
 
-/// The parts of a tensor that belong to experts that have their bit, in ascending order.
+/// Calls `tell` with the byte ranges that belong to experts whose bit is set, in ascending order.
 pub(crate) fn seen_parts(tensor: &OfTensor, seen: &[u64], mut tell: impl FnMut(u64, u64)) {
     let slice = tensor.place.slice_bytes;
     for part in tensor.parts {
@@ -337,7 +340,8 @@ pub(crate) fn seen_parts(tensor: &OfTensor, seen: &[u64], mut tell: impl FnMut(u
     }
 }
 
-/// The first expert from this one on that has its bit, or the first one that does not.
+/// Returns the first expert from `from` on whose bit is set, or whose bit isn't set if `with_bit`
+/// is false.
 fn next(seen: &[u64], from: u64, with_bit: bool) -> Option<u64> {
     let mut no = usize::try_from(from / 64).ok()?;
     let word = |no: usize| {

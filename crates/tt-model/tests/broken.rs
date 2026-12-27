@@ -1,6 +1,7 @@
-//! Files with a fault: the reader refuses them, and says why in a sentence.
+//! Malformed files are rejected with a readable error message.
 
-// The setting that lets tests unwrap does not reach the functions beside them.
+// The clippy option that allows unwrap in tests only covers functions marked `#[test]`, not their
+// helper functions.
 #![allow(clippy::unwrap_used)]
 
 mod common;
@@ -10,7 +11,7 @@ use std::fs;
 use common::consistent;
 
 #[test]
-fn every_broken_file_is_refused_with_a_reason() {
+fn malformed_files_are_rejected_with_a_reason() {
     let directory = common::directory("broken");
     let broken = tt_fixtures::broken();
     assert!(!broken.is_empty());
@@ -24,9 +25,9 @@ fn every_broken_file_is_refused_with_a_reason() {
     }
 }
 
-/// Otherwise the test above could pass with a reader that refuses everything.
+/// Without this check, the test above would also pass if every file was rejected.
 #[test]
-fn the_file_that_the_broken_ones_are_made_of_opens() {
+fn unmodified_file_opens() {
     let path = common::directory("sound").join("model.gguf");
     fs::write(&path, tt_fixtures::sound()).unwrap();
     consistent::check(&tt_model::open(&path).unwrap());

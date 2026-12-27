@@ -1,4 +1,5 @@
-//! Looks into a process, and understands the engine in it before anything is attached.
+//! Opens the engine in a process: finds its functions and model files and checks the layout of its
+//! structs, before anything is attached.
 
 use std::{
     fs::{self, File},
@@ -19,36 +20,36 @@ use crate::{
     system,
 };
 
-/// Computes a work list. Every pass goes through it.
+/// Computes a graph. Every pass goes through this function.
 pub const COMPUTE: &str = "ggml_backend_sched_graph_compute_async";
-/// Resets a scheduler, before a new list is written.
+/// Resets a scheduler. Called before a new graph is built.
 const RESET: &str = "ggml_backend_sched_reset";
 
-/// Where the probes go that are there from the start.
+/// Locations of the probes that are attached from the start.
 pub struct Places {
     pub compute: Place,
     pub reset: Place,
 }
 
-/// Whether we lack the right to read this memory. An ordinary user sees what their own processes have
-/// mapped, but on many systems not what stands there. The kernel looks at this right first, so any
-/// address will do.
+/// Whether we lack permission to read this process's memory. On many systems, users can list the
+/// mappings of their own processes but not read the memory. The kernel checks the permission before
+/// the address, so any address works.
 /// KERNEL(7.0, 7.4): mm/process_vm_access.c process_vm_rw_core
 pub fn is_closed(process: Process) -> bool {
     let read = process.read::<1>(Address::NONE);
     read.is_err_and(|why| why.kind() == io::ErrorKind::PermissionDenied)
 }
 
-/// An engine that is understood and can be followed. It can be without a model: one that nobody asks
-/// anything gives it back, and what is loaded later is found then.
+/// An engine that can be traced. It may have no model: a server can unload an idle model, and a
+/// model that is loaded later is found then.
 pub struct Engine {
     pub(crate) process: Process,
-    /// Becomes readable when the process ends.
+    /// A pidfd, which becomes readable when the process exits.
     pub(crate) end: File,
     pub(crate) layout: Layout,
     pub(crate) places: Places,
     pub(crate) files: Files,
-    /// Whether it is followed which experts are used.
+    /// Whether to trace which experts are used.
     pub(crate) experts: bool,
     library: String,
 }
@@ -66,34 +67,36 @@ pub fn function(process: Process, image: &Image, name: &str) -> Option<Address> 
     image.function(process, name).ok().flatten()
 }
 
-/// What holds an engine, with the addresses of both functions that it cannot lack. A library that was
-/// put in front of the engine can export one of them as well, but not both.
+/// Returns the images that contain an engine, with the addresses of the two functions it must have.
+/// A preloaded library that wraps one of them doesn't count as an engine.
 fn engines(process: Process, images: &[Image]) -> Vec<(&Image, Address, Address)> {
     let function = |image, name| function(process, image, name);
     let engine = |image| Some((image, function(image, COMPUTE)?, function(image, RESET)?));
     images.iter().filter_map(engine).collect()
 }
 
-/// The program and its libraries, with the names of the functions of an engine. Beside them stands why
-/// something was left out.
+/// Returns the program and its libraries. The functions of a statically linked engine are included.
+/// The second value is the reason why a library was skipped, if one was.
 pub fn images_of(process: Process, maps: &Mappings) -> (Vec<Image>, Option<String>) {
     let (mut images, left_out) = images(process, maps);
     if engines(process, &images).is_empty() {
-        // One that cannot be read has no engine that we could follow.
+        // If the program's file can't be read, no probe could be attached to it either.
         let _ = look_into_program(process, &mut images, "ggml_");
     }
     (images, left_out)
 }
 
 impl Engine {
-    /// `models` are files that the user names, for an engine whose files cannot be found.
+    /// `models` are files named by the user, for an engine whose model files can't be found.
     pub fn open(pid: u32, models: &[PathBuf]) -> Result<Engine, Error> {
         let process = Process(i32::try_from(pid).map_err(|_| Error::Gone)?);
-        let end = system::end_of(process.0).map_err(failed("waiting for its end"))?;
-        let maps = process.mappings().map_err(failed("its memory"))?;
+        let end = system::end_of(process.0).map_err(failed("cannot wait for its exit"))?;
+        let maps = process
+            .mappings()
+            .map_err(failed("cannot read its memory map"))?;
         if maps.is_empty() {
-            // The memory of a process goes with its first thread. The threads of the kernel have none
-            // either, nor does a process that has ended and still stands in the list.
+            // `maps` is empty once the main thread has exited, even if other threads are still
+            // running. It's also empty for zombies and kernel threads.
             // KERNEL(7.0, 7.4): fs/proc/base.c proc_mem_open
             let threads = fs::read_dir(process.file("task")).map_or(0, Iterator::count);
             return Err(if threads > 1 {
@@ -102,7 +105,7 @@ impl Engine {
                 Error::NoEngine
             });
         }
-        // Asked first and only once, because the kernel writes every refusal into its log.
+        // Check this first and only once, because the kernel logs every denied access.
         if is_closed(process) {
             return Err(Error::NeedsRoot);
         }
@@ -114,10 +117,10 @@ impl Engine {
         };
         let layout = ggml::compare(process, library).map_err(Error::UnknownLayout)?;
         if let Some(mapping) = maps.at(compute) {
-            // Only root can follow the link to its file, and without that there is no probe.
+            // Attaching a probe requires this link, and only root can follow it.
             // KERNEL(7.0, 7.4): fs/proc/base.c proc_map_files_get_link
             let link = format!("map_files/{:x}-{:x}", mapping.start.0, mapping.end.0);
-            fs::metadata(process.file(&link)).map_err(failed("the link to its library"))?;
+            fs::metadata(process.file(&link)).map_err(failed("cannot open its library"))?;
         }
         let place = |at| place::of_function(process, &maps, at).map_err(Error::NoPlace);
         let places = Places {
@@ -137,8 +140,8 @@ impl Engine {
         })
     }
 
-    /// Does not look which experts are used. That needs a probe which every thread of the engine
-    /// passes in every layer, and it is the dearest part of following an engine.
+    /// Turns off expert tracing. It needs a probe that every thread of the engine hits in every
+    /// layer, which makes it the most expensive part of tracing.
     #[must_use]
     pub fn without_experts(self) -> Engine {
         Engine {
@@ -147,8 +150,9 @@ impl Engine {
         }
     }
 
-    /// Also sees which words go into each pass. They are what somebody writes and reads, so they have
-    /// to be asked for. After an error none of its models has words, and it can be followed all the same.
+    /// Turns on the text of each pass. It's off by default because prompts and answers can be
+    /// private. If no model has a readable vocabulary, this fails, but the engine can still be
+    /// traced.
     pub fn read_text(&mut self) -> Result<(), Error> {
         self.files.read_words().map_err(Error::NoWords)
     }
@@ -159,7 +163,7 @@ impl Engine {
         files.why_not().map(Error::BadModel).map_or(Ok(files), Err)
     }
 
-    /// The model files that were found so far, as the engine sees them, and their sizes.
+    /// Paths and sizes of the models found so far. The paths are the ones that the engine sees.
     pub fn models(&self) -> impl Iterator<Item = (&std::path::Path, u64)> {
         self.files
             .found
@@ -167,13 +171,14 @@ impl Engine {
             .map(|f| (f.path.as_path(), f.model.size_bytes()))
     }
 
-    /// Whether one of its model files is open. That is so while it loads one.
+    /// Whether one of its model files is open, which is only the case while it's being loaded.
     pub(crate) fn loads_a_model(&self) -> bool {
         let mut found = self.files.found.iter();
         found.any(|of| of.is_among(&self.files.open))
     }
 
-    /// Whether it has a model in its memory, as far as that is seen from outside.
+    /// Whether it seems to have a model in memory: a model file is mapped, or there is enough
+    /// anonymous memory for a copy.
     pub(crate) fn has_a_model(&self) -> bool {
         let maps = self.process.mappings().unwrap_or_default();
         let own_bytes = own_bytes(self.process, &maps);
@@ -181,15 +186,14 @@ impl Engine {
         found.any(|of| of.is_mapped(&maps) || own_bytes >= of.least_copied_bytes())
     }
 
-    /// What is known before anything is observed, without the sources.
+    /// Returns what is known about the session before tracing starts. `sources` is still empty.
     pub(crate) fn start(&self) -> Result<Start, Error> {
         let page = system::page_bytes().and_then(tt_model::PageSize::new);
         Ok(Start {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             date: system::date(),
             made_up: false,
-            page: page
-                .ok_or_else(|| Error::System("the size of a page is not known".to_owned()))?,
+            page: page.ok_or_else(|| Error::System("the page size is unknown".to_owned()))?,
             machine: about::machine(),
             target: about::target(self.process),
             engine: Some(about::engine(
@@ -215,8 +219,8 @@ mod tests {
     }
 
     #[test]
-    fn a_process_that_has_ended_is_no_engine() {
-        // It stays in the list of processes until somebody asks how it has ended.
+    fn zombie_process_is_not_an_engine() {
+        // The process stays a zombie until we wait for it.
         let mut ended = Command::new("true").spawn().unwrap();
         let stat = format!("/proc/{}/stat", ended.id());
         while !fs::read_to_string(&stat).unwrap().contains(") Z ") {
@@ -226,10 +230,10 @@ mod tests {
         ended.wait().unwrap();
     }
 
-    /// The process that has started the tests belongs to the same user, and is none of our own
-    /// children. Most systems let only root read the memory of such a process.
+    /// Our parent process belongs to the same user but isn't our child, so most systems only let
+    /// root read its memory.
     #[test]
-    fn a_process_that_only_root_can_read_may_be_an_engine() {
+    fn process_with_unreadable_memory_needs_root() {
         let is_root = fs::read_to_string("/proc/self/status")
             .unwrap()
             .contains("Uid:\t0\t");
@@ -243,11 +247,11 @@ mod tests {
         assert_eq!(why_not(parent_id()), Some(expected));
     }
 
-    /// We may read the memory of a process that we have started ourselves, and still have no probe in
-    /// it. On some systems this holds for all processes of a user.
+    /// Users can read the memory of processes that they started, and on some systems of all their
+    /// processes. Attaching a probe still needs root.
     #[test]
     #[ignore = "needs the engine"]
-    fn engine_that_can_be_read_is_not_followed_without_root() {
+    fn engine_with_readable_memory_still_needs_root() {
         let place = env::temp_dir().join(format!("tensortop-{}", std::process::id()));
         fs::create_dir(&place).unwrap();
         let model = routed(&place, 1).unwrap();

@@ -1,7 +1,7 @@
-//! The made-up recordings.
+//! The synthetic recordings.
 //!
-//! Each one is a short story in which the engine could really have done what the lines say: what a
-//! pass uses from the file is in RAM, or the same pass reads it.
+//! Each one is a sequence of events that a real engine could have caused: whatever a pass uses from
+//! the file is already in RAM, or it is read during that pass.
 
 use crate::answers::{after_each_pass, at_the_end, made_passes};
 use crate::story::{Chosen, Disk, Event, Home, How, Model, Read, Run, Set, Tensor};
@@ -26,9 +26,9 @@ mod waiting;
 
 use teller::Teller;
 
-/// Recordings that no engine made, with what has to be known from them.
+/// Returns all synthetic recordings with the expected answers.
 pub fn recordings() -> Vec<MadeRecording> {
-    stories().iter().map(told).collect()
+    stories().iter().map(recording).collect()
 }
 
 fn stories() -> Vec<Story> {
@@ -53,33 +53,33 @@ fn stories() -> Vec<Story> {
     ]
 }
 
-/// A recording before it is written down.
+/// A recording before it is converted to text.
 struct Story {
     label: &'static str,
     head: Head,
     events: Vec<Event>,
-    /// What the engine does after some of the lines.
+    /// Expected engine state after some of the lines.
     engine: Vec<MadeEngine>,
-    /// The questions about each model.
+    /// The parts of each model for which answers are computed.
     parts: Vec<(u32, Vec<Part>)>,
-    /// The passes after which somebody asks. After every one when it is empty.
+    /// The passes for which answers are computed. Empty means all of them.
     after: Vec<u64>,
-    /// Whether every line has a key that nobody knows, as one of a later version can have.
+    /// Add an unknown key to every line, as a later version of the format might have.
     odd_keys: bool,
 }
 
-/// What a recording says before anything happened.
+/// Contents of the header line.
 struct Head {
-    /// The keys behind the version, each with a comma behind it. Empty when nobody gave them.
+    /// JSON keys that follow the version, each with a trailing comma. Can be empty.
     about: &'static str,
     sources: Vec<(&'static str, MadeState)>,
 }
 
-/// The sources in the order in which they are told.
+/// The sources, in the order in which they are reported.
 const SOURCES: [&str; 6] = ["tensors", "experts", "ram", "disk", "touched", "text"];
 
 impl Head {
-    /// No date, no machine, and every source works that need not be asked for.
+    /// A header without date and machine. All sources that are on by default work.
     fn plain() -> Head {
         let state = |source| match source {
             "touched" | "text" => MadeState::Off,
@@ -91,7 +91,7 @@ impl Head {
         }
     }
 
-    /// The same, and somebody has asked for the text.
+    /// The same, with the text source turned on.
     fn with_text() -> Head {
         let mut head = Head::plain();
         head.sources.retain(|(source, _)| *source != "text");
@@ -113,10 +113,10 @@ impl Head {
     }
 }
 
-/// Puts the lines together with what has to be known from them.
-fn told(story: &Story) -> MadeRecording {
+/// Converts a story to text and computes the expected answers.
+fn recording(story: &Story) -> MadeRecording {
     let events = &story.events;
-    let there = there_at_the_end(events);
+    let there = loaded_at_the_end(events);
     let mut answers = Vec::new();
     let mut now = Vec::new();
     for event in events {
@@ -164,9 +164,9 @@ fn written(story: &Story) -> String {
     text
 }
 
-/// The models that the engine has at the end, helpers last. When it has none, the one that went away
-/// last. No story ends with two that went away at the same time.
-fn there_at_the_end(events: &[Event]) -> Vec<u32> {
+/// The models that are loaded at the end, draft models last. If none is loaded, the one that was
+/// unloaded last. No story ends with two models being unloaded at the same time.
+fn loaded_at_the_end(events: &[Event]) -> Vec<u32> {
     let (mut there, mut last_gone) = (Vec::new(), None);
     for event in events {
         match event {
@@ -206,7 +206,7 @@ fn sources_at_the_end(head: &Head, events: &[Event]) -> Vec<(String, MadeState)>
         });
         let first = head.sources.iter().map(|(source, state)| (source, state));
         let mut states = changes.chain(first).filter(|(other, _)| **other == source);
-        // One that is not listed is off.
+        // A source that isn't listed is off.
         states
             .next()
             .map_or(MadeState::Off, |(_, state)| state.clone())
@@ -217,7 +217,7 @@ fn sources_at_the_end(head: &Head, events: &[Event]) -> Vec<(String, MadeState)>
     states.collect()
 }
 
-/// How many observations are missing, for every source that lost some.
+/// Number of lost observations, for every source that lost any.
 fn lost(events: &[Event]) -> Vec<(String, u64)> {
     let count = |wanted: &str| -> u64 {
         let counts = events.iter().filter_map(|event| match event {
@@ -232,7 +232,7 @@ fn lost(events: &[Event]) -> Vec<(String, u64)> {
     sums.filter(|(_, count)| *count > 0).collect()
 }
 
-/// A tensor of 32-bit numbers.
+/// An F32 tensor.
 fn tensor(name: &str, shape: &[u64], offset_bytes: u64) -> Tensor {
     Tensor {
         name: name.to_owned(),
@@ -245,7 +245,7 @@ fn tensor(name: &str, shape: &[u64], offset_bytes: u64) -> Tensor {
     }
 }
 
-/// One with a matrix for each of these experts.
+/// A stacked F32 tensor with one matrix per expert.
 fn stack(name: &str, matrix: [u64; 2], experts: u32, offset_bytes: u64) -> Tensor {
     let shape = [matrix[0], matrix[1], u64::from(experts)];
     Tensor {
@@ -254,12 +254,12 @@ fn stack(name: &str, matrix: [u64; 2], experts: u32, offset_bytes: u64) -> Tenso
     }
 }
 
-/// Pages of the first file that the kernel keeps one by one.
+/// Pages of the first file, in folios of one page.
 fn pages(first: u64, pages: u64) -> Run {
     pages_in_units(first, pages, 0)
 }
 
-/// Pages of the first file that the kernel keeps in units of 2 to the power of `unit` pages.
+/// Pages of the first file, in folios of `2^unit` pages.
 fn pages_in_units(first: u64, pages: u64, unit: u32) -> Run {
     Run {
         file: 0,
@@ -269,7 +269,7 @@ fn pages_in_units(first: u64, pages: u64, unit: u32) -> Run {
     }
 }
 
-/// A period of these compute calls in which nothing came from the files of this model.
+/// An interval with these compute calls and no disk traffic for this model.
 fn quiet(model: u32, calls: &[u64]) -> Disk {
     Disk {
         calls: calls.to_vec(),
@@ -284,7 +284,7 @@ fn quiet(model: u32, calls: &[u64]) -> Disk {
     }
 }
 
-/// What a pass reads: the place of each tensor in the model, how it is read, and where.
+/// What a pass reads: the index of each tensor in the model, how it is read, and its location.
 fn reads(ways: &[(usize, How, Home)]) -> Vec<Read> {
     ways.iter()
         .map(|&(tensor, how, home)| Read { tensor, how, home })
@@ -298,7 +298,7 @@ fn known(experts: &[u32]) -> Chosen {
     }
 }
 
-/// Everything, every tensor, and every expert of these sets.
+/// The whole model, every tensor, and every expert of these sets.
 fn all_parts(model: &Model, sets: &[Set]) -> Vec<Part> {
     let mut parts = vec![Part::Everything];
     parts.extend(

@@ -1,6 +1,6 @@
-//! A session without shortcuts. It keeps every observation, and answers each question by going
-//! through all of them again, with sets of page numbers. It is far too slow for a large model, and
-//! so simple that one can see that it is right.
+//! Reference implementation of a session. It stores all observations and recomputes every answer
+//! from scratch, using sets of page numbers. This is far too slow for large models, but simple
+//! enough to be verified by reading it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,25 +16,24 @@ use tt_session::{
 const SOME_SECONDS: u64 = 3_000_000_000;
 const MOST_BYTES: u64 = 1 << 50;
 
-/// Bytes of tensors, counted from the start of each. No byte stands there twice.
+/// Byte ranges per tensor, relative to its start. They are sorted and don't overlap.
 type Asked = BTreeMap<TensorNo, Vec<(u64, u64)>>;
 
-/// All passes of one scheduler over one model.
+/// Identifies the passes that one scheduler runs with one model.
 type Stream = (ModelNo, SchedulerNo);
 
 #[derive(Default, Debug)]
 pub struct Slow {
     start: Option<Start>,
-    /// With each: the number of its line, counted from 1.
+    /// Each model with the number of its line, starting at 1.
     models: BTreeMap<ModelNo, (usize, Model)>,
-    /// Every change of whether a model was there, with its line and its time.
+    /// All changes in the presence of a model, with their line and time.
     presences: Vec<(usize, ModelNo, Presence, Time)>,
     lists: BTreeMap<ListNo, (usize, WorkList)>,
     placed: Vec<(usize, Placed)>,
     rams: Vec<(usize, InRam)>,
     begins: Vec<(usize, PassBegan)>,
-    /// The schedulers whose passes count or have counted, each with the line of the pass since which
-    /// they do.
+    /// All main schedulers so far, each with the line of the pass that made it the main one.
     mains: Vec<(usize, Stream)>,
     ends: BTreeMap<CallNo, (usize, PassEnded)>,
     periods: Vec<(usize, DiskPeriod)>,
@@ -42,31 +41,32 @@ pub struct Slow {
     target_gone: Option<Time>,
     now: Time,
     lines: usize,
-    /// The oldest pass of each model that can be asked for. All of them, where nothing stands.
+    /// The oldest pass of each model that can still be queried. Models without an entry have kept
+    /// all passes.
     kept: BTreeMap<ModelNo, PassNo>,
 }
 
-/// A model at some moment.
+/// A model, and the last observations that a query about it takes into account.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Moment {
     pub model: ModelNo,
-    /// The place of the pass among all begins.
+    /// Index of the pass in `begins`.
     pass: Option<usize>,
-    /// The last line that counts for what is in RAM.
+    /// The last line that is used to determine what is in RAM.
     ram_line: usize,
-    /// The last line that counts for where the engine reads a tensor.
+    /// The last line that is used to determine the locations of tensors.
     home_line: usize,
 }
 
-/// What several passes used of a tensor.
+/// The parts of a tensor that several passes used.
 struct Together {
-    /// The bytes that are known, in ascending order.
+    /// Ranges that are known to have been used, in ascending order.
     parts: Vec<(u64, u64)>,
-    /// The size of further experts that were used. Nobody saw which.
+    /// Total size of the experts that were also used, but whose numbers are unknown.
     unseen_bytes: u64,
-    /// The size of the rows that were looked up, as if none came twice.
+    /// Total size of the rows that were looked up, assuming that no row was looked up twice.
     rows_bytes: u64,
-    /// It may have been more.
+    /// More may have been used.
     more: bool,
 }
 
@@ -76,27 +76,29 @@ impl Together {
     }
 }
 
-/// What is in RAM.
+/// The contents of RAM.
 #[derive(Default, Debug)]
 struct Memory {
     known: bool,
-    /// Every page that was ever named: whether it is in RAM, and the size of its unit.
+    /// All pages that were ever listed, by file and page number. The value says whether the page is
+    /// in RAM, and which order its folio has.
     pages: BTreeMap<(u32, u64), (bool, u8)>,
+    /// Bytes in the page cache for which only a total was reported.
     hidden: BTreeMap<TensorNo, u64>,
     copies: BTreeMap<TensorNo, Vec<(u64, u64)>>,
-    /// The tensors of whose pages and copies only the sum was told.
+    /// The tensors for which the last snapshot reported totals instead of pages and ranges.
     counted: BTreeSet<TensorNo>,
 }
 
 impl Slow {
-    /// Answers from now on as if the passes before this one were forgotten.
+    /// From now on, answers as if all passes before `oldest` had been dropped.
     pub fn keep_from(&mut self, model: ModelNo, oldest: PassNo) {
         self.kept.insert(model, oldest);
     }
 
     fn is_kept(&self, model: ModelNo, nth: usize) -> bool {
         let oldest = self.kept.get(&model);
-        oldest.is_none_or(|oldest| numbered(nth) >= *oldest)
+        oldest.is_none_or(|oldest| pass_number(nth) >= *oldest)
     }
 
     pub fn observe(&mut self, observation: Observation) -> Result<(), String> {
@@ -111,19 +113,19 @@ impl Slow {
             } => {
                 let made = Model::new(table).map_err(|error| error.to_string())?;
                 self.models.insert(model, (line, made));
-                self.becomes(model, Presence::Loaded, at);
+                self.set_presence(model, Presence::Loaded, at);
                 time = at;
             }
             Observation::ModelLoading { model, at } => {
-                self.becomes(model, Presence::Loading, at);
+                self.set_presence(model, Presence::Loading, at);
                 time = at;
             }
             Observation::ModelLoaded { model, at } => {
-                self.becomes(model, Presence::Loaded, at);
+                self.set_presence(model, Presence::Loaded, at);
                 time = at;
             }
             Observation::ModelGone { model, at } => {
-                self.becomes(model, Presence::Gone, at);
+                self.set_presence(model, Presence::Gone, at);
                 time = at;
             }
             Observation::List(list) => {
@@ -140,9 +142,10 @@ impl Slow {
             Observation::PassBegan(pass) => {
                 time = pass.at;
                 let model = self.lists[&pass.list].1.model;
-                // It uses its model, unless it began before that went away and is told late.
-                if self.is_of_now(model, &pass) {
-                    self.becomes(model, Presence::Loaded, pass.at);
+                // A pass shows that its model is loaded, unless it began before the last unload or
+                // reload and is reported late.
+                if self.began_after_last_unload(model, &pass) {
+                    self.set_presence(model, Presence::Loaded, pass.at);
                 }
                 self.begins.push((line, pass));
                 self.choose_main();
@@ -174,11 +177,11 @@ impl Slow {
         Ok(())
     }
 
-    // Whether an observation fits what came before.
+    // Validation of observations.
 
     fn check(&self, observation: &Observation) -> Result<(), String> {
         if matches!(observation, Observation::Start(_)) != self.start.is_none() {
-            return Err("the start has to come first, and only once".to_owned());
+            return Err("the start must be the first line and appear only once".to_owned());
         }
         match observation {
             Observation::Start(_)
@@ -187,7 +190,7 @@ impl Slow {
             | Observation::SourceChanged { .. } => Ok(()),
             Observation::ModelFound { model, table, .. } => {
                 if self.models.contains_key(model) {
-                    return Err("two models have the same number".to_owned());
+                    return Err("duplicate model number".to_owned());
                 }
                 let made = Model::new(table.clone()).map_err(|error| error.to_string())?;
                 if made.size_bytes() > MOST_BYTES {
@@ -198,27 +201,25 @@ impl Slow {
             Observation::ModelLoading { model, .. } => {
                 self.known(*model)?;
                 match self.presence(*model) {
-                    Some(Presence::Loading) => Err("it loads already".to_owned()),
+                    Some(Presence::Loading) => Err("the model is already loading".to_owned()),
                     _ => Ok(()),
                 }
             }
             Observation::ModelLoaded { model, .. } => self.known(*model).map(|_| ()),
             Observation::ModelGone { model, .. } => match self.presence(*model) {
-                None | Some(Presence::Gone) => {
-                    Err("a model went away that was not there".to_owned())
-                }
+                None | Some(Presence::Gone) => Err("unloaded a model that isn't loaded".to_owned()),
                 _ => Ok(()),
             },
             Observation::List(list) => self.check_list(list),
             Observation::Placed(placed) => {
                 let model = self.known(placed.model)?;
                 if self.presence(placed.model) != Some(Presence::Loaded) {
-                    return Err("it is not loaded".to_owned());
+                    return Err("the model isn't loaded".to_owned());
                 }
                 let mut tensors = placed.tensors.iter();
                 match tensors.all(|(tensor, _)| model.tensor(*tensor).is_some()) {
                     true => Ok(()),
-                    false => Err("no such tensor".to_owned()),
+                    false => Err("unknown tensor".to_owned()),
                 }
             }
             Observation::InRam(ram) => self.check_ram(ram),
@@ -226,14 +227,14 @@ impl Slow {
             Observation::PassEnded(pass) => self.check_end(pass),
             Observation::Disk(period) => self.check_period(period),
             Observation::TargetGone { .. } => match self.target_gone {
-                Some(_) => Err("the target ended twice".to_owned()),
+                Some(_) => Err("the engine ended twice".to_owned()),
                 None => Ok(()),
             },
         }
     }
 
     fn known(&self, model: ModelNo) -> Result<&Model, String> {
-        self.model(model).ok_or("nobody knows the model".to_owned())
+        self.model(model).ok_or("unknown model".to_owned())
     }
 
     fn check_list(&self, list: &WorkList) -> Result<(), String> {
@@ -242,36 +243,40 @@ impl Slow {
             return if other == list {
                 Ok(())
             } else {
-                Err("two lists have one number".to_owned())
+                Err("two graphs have the same number".to_owned())
             };
         }
         let mut sets = BTreeSet::new();
         for product in &list.experts {
-            let tensor = model.tensor(product.tensor).ok_or("no such tensor")?;
-            let set = tensor.expert_set.ok_or("a product without experts")?;
+            let tensor = model.tensor(product.tensor).ok_or("unknown tensor")?;
+            let set = tensor
+                .expert_set
+                .ok_or("an expert multiplication with a tensor without experts")?;
             let experts = model.expert_set(set).map_or(0, |set| set.experts);
             if !sets.insert(set) || product.used_per_token > experts {
-                return Err("a product that cannot be".to_owned());
+                return Err("duplicate expert set or too many experts per token".to_owned());
             }
         }
         for read in &list.reads {
-            let tensor = model.tensor(read.tensor).ok_or("no such tensor")?;
+            let tensor = model.tensor(read.tensor).ok_or("unknown tensor")?;
             let by = |how: How| {
                 list.reads
                     .iter()
                     .any(|r| r.tensor == read.tensor && r.how == how)
             };
             if by(How::Experts) && by(How::Rows) {
-                return Err("read by row and by expert".to_owned());
+                return Err("a tensor is read both by row and by expert".to_owned());
             }
             if read.how == How::Experts && !tensor.expert_set.is_some_and(|set| sets.contains(&set))
             {
-                return Err("experts without a product".to_owned());
+                return Err(
+                    "a tensor is read by expert without an expert multiplication".to_owned(),
+                );
             }
         }
         let tensors: BTreeSet<TensorNo> = list.reads.iter().map(|read| read.tensor).collect();
         if usize::try_from(list.matched).map_or(true, |matched| matched > tensors.len()) {
-            return Err("more matched than read".to_owned());
+            return Err("more tensors matched than read".to_owned());
         }
         Ok(())
     }
@@ -280,18 +285,18 @@ impl Slow {
         let model = self.known(ram.model)?;
         self.check_runs(model, &ram.pages)?;
         for copy in &ram.copies {
-            let size = size_of(model, copy.tensor).ok_or("no such tensor")?;
+            let size = size_of(model, copy.tensor).ok_or("unknown tensor")?;
             if copy.start > copy.end || copy.end > size {
-                return Err("a copy larger than its tensor".to_owned());
+                return Err("invalid range of a copy".to_owned());
             }
         }
         let mut hidden: BTreeMap<TensorNo, u64> = BTreeMap::new();
         for table in &ram.tables {
-            size_of(model, table.tensor).ok_or("no such tensor")?;
+            size_of(model, table.tensor).ok_or("unknown tensor")?;
             let sum = hidden.entry(table.tensor).or_default();
             *sum = sum.saturating_add(table.bytes);
             if *sum > self.interior_bytes(model, table.tensor) {
-                return Err("more of a table than there is".to_owned());
+                return Err("more bytes in RAM than the table has".to_owned());
             }
         }
         Ok(())
@@ -302,29 +307,29 @@ impl Slow {
             let file = usize::try_from(run.file.0)
                 .ok()
                 .and_then(|no| model.files().get(no));
-            let file = file.ok_or("no such file")?;
+            let file = file.ok_or("unknown file")?;
             let pages = file.size_bytes.div_ceil(self.page());
             let nothing = run.pages.start == run.pages.end;
             if run.pages.start > run.pages.end || (!nothing && run.pages.start >= pages) {
-                return Err("pages behind the end of the file".to_owned());
+                return Err("pages beyond the end of the file".to_owned());
             }
             if run.unit > 30 {
-                return Err("a unit that no kernel has".to_owned());
+                return Err("the folio order is too large".to_owned());
             }
         }
         Ok(())
     }
 
     fn check_begin(&self, pass: &PassBegan) -> Result<(), String> {
-        let (_, list) = self.lists.get(&pass.list).ok_or("an unknown list")?;
+        let (_, list) = self.lists.get(&pass.list).ok_or("unknown graph")?;
         let stream = (list.model, list.scheduler);
         if self.begins.iter().any(|(_, other)| other.call == pass.call) {
-            return Err("a call began twice".to_owned());
+            return Err("the call has already begun".to_owned());
         }
         if let Some(before) = self.stream(stream).last() {
             let before = &self.begins[*before].1;
             if before.call >= pass.call || before.at > pass.at {
-                return Err("a call that goes back".to_owned());
+                return Err("the call number or the time goes backwards".to_owned());
             }
         }
         Ok(())
@@ -335,14 +340,14 @@ impl Slow {
             .begins
             .iter()
             .find(|(_, begin)| begin.call == pass.call);
-        let (_, begin) = begin.ok_or("a pass ended that never began")?;
+        let (_, begin) = begin.ok_or("the pass never began")?;
         if self.ends.contains_key(&pass.call) {
-            return Err("a pass ended twice".to_owned());
+            return Err("the pass has already ended".to_owned());
         }
         let list = self.list_of(begin);
         let model = self.known(list.model)?;
         if pass.experts.len() != list.experts.len() {
-            return Err("experts for other products".to_owned());
+            return Err("wrong number of expert lists".to_owned());
         }
         for (product, chosen) in list.experts.iter().zip(&pass.experts) {
             let experts = experts_in(model, product.tensor);
@@ -353,14 +358,14 @@ impl Slow {
                     .last()
                     .is_some_and(|last| u64::from(*last) >= experts)
             {
-                return Err("experts that are not there".to_owned());
+                return Err("expert numbers are out of order or out of range".to_owned());
             }
         }
         let by_row = list.reads.iter().filter(|read| read.how == How::Rows);
         let by_row: BTreeSet<TensorNo> = by_row.map(|read| read.tensor).collect();
         let told: BTreeSet<TensorNo> = pass.rows.iter().map(|rows| rows.tensor).collect();
         if by_row != told || pass.rows.len() != told.len() {
-            return Err("rows of other tables".to_owned());
+            return Err("the rows don't match the tables of the graph".to_owned());
         }
         Ok(())
     }
@@ -372,7 +377,7 @@ impl Slow {
             .iter()
             .filter(|(_, other)| other.model == period.model);
         if before.any(|(_, other)| other.at > period.at) {
-            return Err("a period that goes back".to_owned());
+            return Err("the time of a disk interval goes backwards".to_owned());
         }
         self.check_runs(model, &period.read)?;
         self.check_runs(model, &period.gone)?;
@@ -384,22 +389,22 @@ impl Slow {
             let mut listed = self.pages(model, &period.read);
             listed.extend(self.pages(model, &period.gone));
             for tensor in self.counted_by(period.model, model, look) {
-                let bytes = model.tensor(tensor).expect("it has a number").range;
+                let bytes = model.tensor(tensor).expect("the tensor exists").range;
                 let lies_in_it = |page: u64| {
                     bytes.start <= page * self.page() && (page + 1) * self.page() <= bytes.end
                 };
                 let mut pages = listed.keys();
                 if pages.any(|(file, page)| *file == bytes.file.0 && lies_in_it(*page)) {
-                    return Err("a page that must not be listed".to_owned());
+                    return Err("listed a page of a tensor that is only counted".to_owned());
                 }
             }
         }
         for table in &period.tables {
-            size_of(model, table.tensor).ok_or("no such tensor")?;
+            size_of(model, table.tensor).ok_or("unknown tensor")?;
         }
         for call in &period.calls {
             if !self.begins.iter().any(|(_, begin)| begin.call == *call) {
-                return Err("a period of a pass that never began".to_owned());
+                return Err("a disk interval of a pass that never began".to_owned());
             }
         }
         Ok(())
@@ -419,7 +424,7 @@ impl Slow {
         self.models.get(&model).map(|(_, model)| model)
     }
 
-    /// Of every model that was ever loaded.
+    /// Returns the numbers of all models, including those that were unloaded.
     pub fn model_numbers(&self) -> impl Iterator<Item = ModelNo> {
         self.models.keys().copied()
     }
@@ -433,8 +438,9 @@ impl Slow {
         })
     }
 
-    /// From this line on it is so, unless it was before.
-    fn becomes(&mut self, model: ModelNo, presence: Presence, at: Time) {
+    /// Records that the presence of a model changes at the current line. Does nothing if it's the
+    /// same.
+    fn set_presence(&mut self, model: ModelNo, presence: Presence, at: Time) {
         if self.presence(model) != Some(presence) {
             self.presences.push((self.lines, model, presence, at));
         }
@@ -455,21 +461,21 @@ impl Slow {
         self.presences_of(model).last().map(|(_, now, _)| now)
     }
 
-    /// The line and the time at which the model went away or was loaded again for the last time before
-    /// some line.
-    fn left(&self, model: ModelNo, line: usize) -> (usize, Time) {
+    /// Returns the line and time at which the model was last unloaded or began to reload before
+    /// `line`. Both are 0 if that never happened.
+    fn last_unload(&self, model: ModelNo, line: usize) -> (usize, Time) {
         let mut before = self.presences_of(model).rev();
         let left = before.find(|(at, presence, _)| *at < line && *presence != Presence::Loaded);
         left.map_or((0, Time(0)), |(line, _, at)| (line, at))
     }
 
-    /// Whether a pass began since then.
-    fn is_of_now(&self, model: ModelNo, begin: &PassBegan) -> bool {
-        begin.at >= self.left(model, usize::MAX).1
+    /// Returns whether a pass began after the last unload or reload of its model.
+    fn began_after_last_unload(&self, model: ModelNo, begin: &PassBegan) -> bool {
+        begin.at >= self.last_unload(model, usize::MAX).1
     }
 
-    /// The models of which it is so now, each with the time since which it is.
-    fn that_are(&self, presence: Presence) -> BTreeMap<ModelNo, Time> {
+    /// Returns the models that currently have this presence, and since when.
+    fn models_with(&self, presence: Presence) -> BTreeMap<ModelNo, Time> {
         let last = |model: &ModelNo| Some((*model, self.presences_of(*model).last()?));
         let now = self.models.keys().filter_map(last);
         let are = now.filter(|(_, (_, now, _))| *now == presence);
@@ -477,14 +483,15 @@ impl Slow {
     }
 
     pub fn models(&self) -> Vec<ModelNo> {
-        let there = [Presence::Loading, Presence::Loaded].map(|presence| self.that_are(presence));
+        let there =
+            [Presence::Loading, Presence::Loaded].map(|presence| self.models_with(presence));
         let mut shown: Vec<ModelNo> = there
             .into_iter()
             .flatten()
             .map(|(model, _)| model)
             .collect();
         if shown.is_empty() {
-            let gone = self.that_are(Presence::Gone);
+            let gone = self.models_with(Presence::Gone);
             let last = gone.values().max().map_or(0, |last| last.0);
             let late = gone
                 .into_iter()
@@ -503,7 +510,7 @@ impl Slow {
         shown
     }
 
-    /// The size of all tensors that a list names.
+    /// Returns the total size of the tensors in a graph.
     fn read_bytes(&self, list: &WorkList) -> u64 {
         let tensors: BTreeSet<TensorNo> = list.reads.iter().map(|read| read.tensor).collect();
         let model = self.model(list.model);
@@ -517,8 +524,8 @@ impl Slow {
         lists.map(|list| self.read_bytes(list)).max().unwrap_or(0)
     }
 
-    /// Models of which most is read first, and of two of which as much is read the one whose
-    /// scheduler came first.
+    /// Returns the sort key of a model. The model whose graphs read the most bytes comes first. If
+    /// two are equal, the one whose scheduler appeared first comes first.
     fn rank(&self, model: ModelNo) -> Option<(std::cmp::Reverse<u64>, usize)> {
         let first_list = |stream: Stream| {
             let lists = self.lists.values();
@@ -545,21 +552,22 @@ impl Slow {
         (list.model, list.scheduler)
     }
 
-    /// The places of the passes of a stream among all begins.
+    /// Returns the passes of a scheduler as indices into `begins`.
     fn stream(&self, stream: Stream) -> Vec<usize> {
         let of = |place: &usize| self.stream_of(&self.begins[*place].1) == stream;
         (0..self.begins.len()).filter(of).collect()
     }
 
-    /// The scheduler whose passes counted before this line.
+    /// Returns the main scheduler before this line.
     fn main_before(&self, model: ModelNo, line: usize) -> Option<Stream> {
         let mains = self.mains.iter().rev();
         let mut mains = mains.filter(|(since, (of, _))| *since < line && *of == model);
         mains.next().map(|(_, stream)| *stream)
     }
 
-    /// Looks back from the pass that has just begun, up to the last one of the scheduler whose
-    /// passes count so far. When too many of the new one stand there, that one does not come back.
+    /// Decides whether the scheduler of the latest pass becomes the main one. This happens if it
+    /// has run too many passes since the last pass of the main scheduler, because then that one is
+    /// probably no longer used. The limit depends on how much of the model each of them reads.
     fn choose_main(&mut self) {
         let Some((line, begin)) = self.begins.last() else {
             return;
@@ -598,8 +606,8 @@ impl Slow {
         kept.map(|(_, place)| place).collect()
     }
 
-    /// Whether the engine had both after some line.
-    fn were_there_together(&self, one: ModelNo, other: ModelNo) -> bool {
+    /// Returns whether both models were ever present at the same time.
+    fn were_present_together(&self, one: ModelNo, other: ModelNo) -> bool {
         let mut there = BTreeSet::new();
         self.presences.iter().any(|(_, model, presence, _)| {
             match presence {
@@ -624,16 +632,16 @@ impl Slow {
         let helps = self.models.keys().any(|other| {
             let ranks = self.rank(*other).zip(self.rank(list.model));
             ranks.is_some_and(|(other, this)| other < this)
-                && self.were_there_together(*other, list.model)
+                && self.were_present_together(*other, list.model)
         });
-        // Back to the last one that is no helper of this pass.
+        // Helper passes are all those since the last pass of this scheduler or of the main one.
         let counted = [
             Some(self.stream_of(begin)),
             self.main_before(list.model, *line),
         ];
         let mut before = self.begins[..places[nth]].iter().rev();
         let before = before.find(|(_, begin)| counted.contains(&Some(self.stream_of(begin))));
-        // But not to one before the model came.
+        // Passes from before the model was loaded don't count.
         let presences = self.presences_of(list.model).filter(|(at, ..)| at <= line);
         let came = presences.map(|(line, ..)| line).max().unwrap_or(0);
         let first = before.map_or(came, |(line, _)| came.max(line + 1));
@@ -646,12 +654,12 @@ impl Slow {
         for (_, period) in self.periods_of(places[nth]) {
             for (other, place) in places.iter().enumerate() {
                 if other != nth && period.calls.contains(&self.begins[*place].1.call) {
-                    shared.insert(numbered(other));
+                    shared.insert(pass_number(other));
                 }
             }
         }
         Pass {
-            no: numbered(nth),
+            no: pass_number(nth),
             call: begin.call,
             model: list.model,
             kind: kind(begin),
@@ -673,7 +681,7 @@ impl Slow {
         }
     }
 
-    // The moment after a pass.
+    // The state after a pass, and the current one.
 
     pub fn after(&self, model: ModelNo, pass: PassNo) -> Option<Moment> {
         let places = self.passes_of(model);
@@ -709,20 +717,20 @@ impl Slow {
         })
     }
 
-    /// The number of the pass in its own row.
+    /// Returns the number of the pass, counted among the passes of the main scheduler.
     pub fn pass_no(&self, moment: Moment) -> Option<PassNo> {
         let place = self
             .passes_of(moment.model)
             .iter()
             .position(|place| Some(*place) == moment.pass);
-        place.map(numbered)
+        place.map(pass_number)
     }
 
     pub fn list(&self, moment: Moment) -> Option<&WorkList> {
         moment.pass.map(|place| self.list_of(&self.begins[place].1))
     }
 
-    /// The periods of a pass, of its own model only.
+    /// Returns the disk intervals of a pass, without those of other models.
     fn periods_of(&self, place: usize) -> Vec<(usize, &DiskPeriod)> {
         let begin = &self.begins[place].1;
         let model = self.list_of(begin).model;
@@ -734,7 +742,7 @@ impl Slow {
             .collect()
     }
 
-    // What is asked for.
+    // Byte ranges.
 
     fn asked(&self, model: &Model, pieces: &[Piece]) -> Asked {
         let mut asked = Asked::new();
@@ -760,7 +768,8 @@ impl Slow {
         asked
     }
 
-    /// The bytes that lie wholly in pages of this tensor.
+    /// Returns the range of a tensor that is made up of pages without any other data, relative to
+    /// its start.
     fn interior(&self, model: &Model, tensor: TensorNo) -> (u64, u64) {
         let Some(tensor) = model.tensor(tensor) else {
             return (0, 0);
@@ -782,7 +791,7 @@ impl Slow {
         to - from
     }
 
-    // What is in RAM.
+    // The contents of RAM.
 
     fn memory(&self, model: ModelNo, line: usize) -> Memory {
         let mut memory = Memory::default();
@@ -800,7 +809,7 @@ impl Slow {
         let mut lines: BTreeMap<usize, (Option<&InRam>, Option<&DiskPeriod>)> = BTreeMap::new();
         rams.for_each(|(at, ram)| _ = lines.insert(*at, (Some(ram), None)));
         periods.for_each(|(at, period)| _ = lines.insert(*at, (None, Some(period))));
-        // The copies are given back with the model.
+        // The copies are freed when the model is unloaded or loaded again.
         let left = self
             .presences_of(model)
             .filter(|(_, presence, _)| *presence != Presence::Loaded);
@@ -851,7 +860,7 @@ impl Slow {
         memory
     }
 
-    /// Every page of some runs, with the size of its unit. The file ends the last run.
+    /// Returns all pages of these runs up to the end of the file, with the order of their folio.
     fn pages(&self, model: &Model, runs: &[PageRun]) -> BTreeMap<(u32, u64), u8> {
         let mut pages = BTreeMap::new();
         for run in runs {
@@ -866,7 +875,8 @@ impl Slow {
         pages
     }
 
-    /// The tensors that a list reads by row, or that every engine reads so.
+    /// Returns the tensors that are read by row: those that a graph before this line reads this
+    /// way, and those for which it's clear from the name, such as the embedding table.
     fn tables_before(&self, model: ModelNo, of: &Model, line: usize) -> BTreeSet<TensorNo> {
         let by_name = of.tensors().filter(|(_, tensor)| {
             use tt_model::Reading::{ByRow, ByRowAndWhole};
@@ -882,8 +892,8 @@ impl Slow {
         tables
     }
 
-    /// The tensors of which a `ram` line at this place lists no page that lies wholly in them: those
-    /// with rows, and those without experts that no list has named by then.
+    /// Returns the tensors for which a snapshot at this line only reports totals: those that are
+    /// read by row, and those without experts that no graph has named yet.
     fn counted_by(&self, model: ModelNo, of: &Model, line: usize) -> BTreeSet<TensorNo> {
         let mut counted: BTreeSet<TensorNo> = of.tensors().map(|(no, _)| no).collect();
         for (at, list) in self.lists.values() {
@@ -900,8 +910,9 @@ impl Slow {
         counted
     }
 
-    /// The bytes in RAM of a part of a copy, and those of which nobody knows it.
-    fn of_copy(
+    /// Returns how many of the queried bytes of a copy are in RAM, and for how many this is
+    /// unknown.
+    fn copy_in_ram(
         &self,
         memory: &Memory,
         tensor: TensorNo,
@@ -920,15 +931,16 @@ impl Slow {
         (shared(asked, &there), 0)
     }
 
-    /// The lists of a model that were told or used before some line, each time with the line of it.
-    /// Those from before the model came say nothing about where the engine reads it.
-    fn named_before(&self, model: ModelNo, line: usize) -> Vec<(usize, &WorkList)> {
+    /// Returns the graphs of a model that were reported or used before this line, each with the
+    /// line where this happened. Those from before the last unload are left out, because the
+    /// tensors may have had other locations then.
+    fn lists_before(&self, model: ModelNo, line: usize) -> Vec<(usize, &WorkList)> {
         let told = self.lists.values().map(|(at, list)| (*at, list));
         let used = self
             .begins
             .iter()
             .map(|(at, begin)| (*at, self.list_of(begin)));
-        let left = self.left(model, line).0;
+        let left = self.last_unload(model, line).0;
         let of_it = told
             .chain(used)
             .filter(|(at, list)| list.model == model && left < *at && *at < line);
@@ -937,20 +949,20 @@ impl Slow {
         named
     }
 
-    /// Where somebody has seen tensors of the model since it came, before this line.
+    /// Returns the results of all memory searches since the model was loaded, before this line.
     fn placed_before(
         &self,
         model: ModelNo,
         line: usize,
     ) -> impl DoubleEndedIterator<Item = &Placed> {
-        let left = self.left(model, line).0;
+        let left = self.last_unload(model, line).0;
         let of_it = self.placed.iter();
         let of_it = of_it.filter(move |(at, of)| of.model == model && left < *at && *at < line);
         of_it.map(|(_, placed)| placed)
     }
 
     fn copies_named_before(&self, model: ModelNo, line: usize) -> BTreeSet<TensorNo> {
-        let lists = self.named_before(model, line).into_iter();
+        let lists = self.lists_before(model, line).into_iter();
         let reads = lists.flat_map(|(_, list)| &list.reads);
         let read = reads.map(|read| (read.tensor, read.home));
         let placed = self.placed_before(model, line);
@@ -961,7 +973,8 @@ impl Slow {
             .collect()
     }
 
-    /// Where somebody has seen a tensor that no list names up to this line.
+    /// Returns where the last successful memory search found a tensor. `None` if there wasn't any,
+    /// or if a graph names the tensor, because its location takes precedence.
     fn only_placed(&self, model: ModelNo, tensor: TensorNo, line: usize) -> Option<BTreeSet<Home>> {
         if self.homes(model, tensor, line).is_some() {
             return None;
@@ -974,10 +987,11 @@ impl Slow {
         seen.find(|homes| !homes.is_empty())
     }
 
-    /// Where the engine reads a tensor: for each way of reading it, as the latest list says that
-    /// was used or came up to this line. None as long as no list names it.
+    /// Returns the locations from which the engine reads a tensor. For each way of reading it, this
+    /// is the one in the latest graph that was reported or used up to this line. `None` if no graph
+    /// names the tensor.
     fn homes(&self, model: ModelNo, tensor: TensorNo, line: usize) -> Option<BTreeSet<Home>> {
-        let named = self.named_before(model, line + 1);
+        let named = self.lists_before(model, line + 1);
         let mut homes = BTreeSet::new();
         for how in [How::Whole, How::Rows, How::Experts] {
             let of = |read: &&Read| read.tensor == tensor && read.how == how;
@@ -992,8 +1006,9 @@ impl Slow {
         (!homes.is_empty()).then_some(homes)
     }
 
-    /// Bytes of a tensor that are in RAM from the file, and bytes of which nobody knows it.
-    fn of_file(
+    /// Returns how many of the queried bytes are in the page cache, and for how many this is
+    /// unknown.
+    fn file_in_ram(
         &self,
         model: &Model,
         memory: &Memory,
@@ -1004,7 +1019,10 @@ impl Slow {
         if !memory.known {
             return (0, all);
         }
-        let of = model.tensor(tensor).expect("it was asked for").range;
+        let of = model
+            .tensor(tensor)
+            .expect("the queried tensor exists")
+            .range;
         let mut listed = 0;
         let interior = self.interior(model, tensor);
         let mut listed_at_the_border = 0;
@@ -1034,7 +1052,7 @@ impl Slow {
         }
     }
 
-    /// The part of a page that belongs to a tensor, counted from the start of the tensor.
+    /// Returns the part of a page that belongs to a tensor, relative to the start of the tensor.
     fn bytes_of_page(&self, page: u64, start: u64, end: u64) -> (u64, u64) {
         let from = (page * self.page()).clamp(start, end);
         let to = ((page + 1) * self.page()).clamp(start, end);
@@ -1043,7 +1061,8 @@ impl Slow {
 
     // What a pass used.
 
-    /// What an ended pass surely used of one tensor, and the reason why it may have been more.
+    /// Returns how many of the queried bytes a pass is known to have used, and if it may have used
+    /// more, the reason why this is unknown.
     fn used_of(
         &self,
         model: &Model,
@@ -1053,7 +1072,7 @@ impl Slow {
     ) -> (Option<u64>, Option<Reason>) {
         let begin = &self.begins[place].1;
         let hows: BTreeSet<u8> = self
-            .hows(place, tensor, None)
+            .ways_to_read(place, tensor, None)
             .into_iter()
             .map(rank_of)
             .collect();
@@ -1063,7 +1082,7 @@ impl Slow {
         let Some((_, end)) = self.ends.get(&begin.call) else {
             return (None, Some(Reason::NotEnded));
         };
-        let size = size_of(model, tensor).expect("it was asked for");
+        let size = size_of(model, tensor).expect("the queried tensor exists");
         let all = length(asked);
         if hows.contains(&rank_of(How::Whole)) {
             return (Some(all), None);
@@ -1094,7 +1113,7 @@ impl Slow {
         };
         let mut sure = sure;
         if all == size && per_token > 0 {
-            sure = sure.max(slice * u64::try_from(per_token).expect("a small number"));
+            sure = sure.max(slice * u64::try_from(per_token).expect("fits in u64"));
             if begin.tokens == 1 {
                 return (Some(sure), None);
             }
@@ -1103,8 +1122,9 @@ impl Slow {
         ((sure > 0).then_some(sure), doubt)
     }
 
-    /// The ways in which the list of a pass reads a tensor, from any home or from one.
-    fn hows(&self, place: usize, tensor: TensorNo, home: Option<Home>) -> Vec<How> {
+    /// Returns the ways in which the graph of a pass reads a tensor, optionally only from one
+    /// location.
+    fn ways_to_read(&self, place: usize, tensor: TensorNo, home: Option<Home>) -> Vec<How> {
         let list = self.list_of(&self.begins[place].1);
         let reads = list.reads.iter().filter(|read| read.tensor == tensor);
         let mut from = reads.filter(|read| home.is_none_or(|home| read.home == home));
@@ -1131,14 +1151,14 @@ impl Slow {
         end: &'a PassEnded,
     ) -> (&'a ChosenExperts, usize) {
         let list = self.list_of(&self.begins[place].1);
-        let model = self.model(list.model).expect("a list has a model");
+        let model = self.model(list.model).expect("the model of a graph exists");
         let set = |tensor| model.tensor(tensor).and_then(|tensor| tensor.expert_set);
         let nth = list
             .experts
             .iter()
             .position(|product| set(product.tensor) == set(tensor));
-        let nth = nth.expect("a tensor that is read by expert has a product");
-        let per_token = usize::try_from(list.experts[nth].used_per_token).expect("a small number");
+        let nth = nth.expect("a tensor that is read by expert has an expert multiplication");
+        let per_token = usize::try_from(list.experts[nth].used_per_token).expect("fits in usize");
         (&end.experts[nth], per_token)
     }
 
@@ -1158,7 +1178,7 @@ impl Slow {
         }
     }
 
-    // What came from the disk.
+    // Disk reads.
 
     fn disk_in(&self, model: ModelNo, periods: &[&DiskPeriod], asked: &Asked) -> Option<FromDisk> {
         if periods.is_empty() {
@@ -1167,7 +1187,8 @@ impl Slow {
         let of = self.model(model)?;
         let mut sum = FromDisk::default();
         let (mut used_bytes, mut used_more) = (0u64, false);
-        // The bytes of the rows that a pass looked up, and that were not found among those read yet.
+        // Size of the rows that each pass looked up, minus the disk reads already attributed to
+        // them.
         let mut left: BTreeMap<(TensorNo, usize), u64> = BTreeMap::new();
         for period in periods {
             let ran = |place: &usize| {
@@ -1179,7 +1200,7 @@ impl Slow {
                 (self.pages(of, &period.read), self.pages(of, &period.gone));
             let mut moved = 0;
             for (tensor, ranges) in asked {
-                let place = of.tensor(*tensor).expect("it was asked for").range;
+                let place = of.tensor(*tensor).expect("the queried tensor exists").range;
                 let whole = length(ranges) == place.len_bytes();
                 let in_pages = |pages: &BTreeMap<(u32, u64), u8>, ranges: &[(u64, u64)]| {
                     let of_file = pages.keys().filter(|(file, _)| *file == place.file.0);
@@ -1205,7 +1226,7 @@ impl Slow {
                 let mut parts = Vec::new();
                 let mut more = false;
                 for pass in &passes {
-                    for how in self.hows(*pass, *tensor, Some(Home::File)) {
+                    for how in self.ways_to_read(*pass, *tensor, Some(Home::File)) {
                         if !self.has_ended(*pass) {
                             more = true;
                             continue;
@@ -1214,7 +1235,7 @@ impl Slow {
                         more |= match how {
                             How::Whole => false,
                             How::Rows => !whole && self.rows(*pass, *tensor) > 0,
-                            // Bytes that are only counted can belong to any expert.
+                            // If only the total is known, the bytes may belong to any expert.
                             How::Experts => {
                                 let (all_known, some) = self.experts_known(*pass, *tensor);
                                 !all_known || (some && hidden_read > 0)
@@ -1229,7 +1250,7 @@ impl Slow {
                 } else if whole {
                     for pass in &passes {
                         if !self
-                            .hows(*pass, *tensor, Some(Home::File))
+                            .ways_to_read(*pass, *tensor, Some(Home::File))
                             .contains(&How::Rows)
                         {
                             continue;
@@ -1260,8 +1281,8 @@ impl Slow {
         Some(sum)
     }
 
-    /// Of a pass that has ended: whether all experts are known that it used of this tensor, and
-    /// whether any is.
+    /// Returns whether all experts that an ended pass used of this tensor are known, and whether
+    /// any of them are.
     fn experts_known(&self, place: usize, tensor: TensorNo) -> (bool, bool) {
         let begin = &self.begins[place].1;
         let (chosen, per_token) = self.chosen(place, tensor, &self.ends[&begin.call].1);
@@ -1270,7 +1291,8 @@ impl Slow {
         (chosen.missing.is_none() || of_one_token, seen > 0)
     }
 
-    /// The bytes of a tensor that an ended pass is known to have read in one way.
+    /// Returns the queried ranges that an ended pass is known to have read in this way. For rows,
+    /// only their number is known, so the result is empty.
     fn known_parts(
         &self,
         model: &Model,
@@ -1284,21 +1306,22 @@ impl Slow {
             How::Rows => Vec::new(),
             How::Experts => {
                 let (_, end) = &self.ends[&self.begins[place].1.call];
-                let size = size_of(model, tensor).expect("it was asked for");
+                let size = size_of(model, tensor).expect("the queried tensor exists");
                 let seen = &self.chosen(place, tensor, end).0.seen;
                 common(asked, &slices(seen, size / experts_in(model, tensor)))
             }
         }
     }
 
-    // The answers.
+    // Queries.
 
     pub fn facts(&self, moment: Moment, pieces: &[Piece]) -> Facts {
-        let model = self.model(moment.model).expect("a moment has a model");
+        let model = self.model(moment.model).expect("the model exists");
         let asked = self.asked(model, pieces);
         let memory = self.memory(moment.model, moment.ram_line);
         let mut homes = Homes::default();
-        // The bytes of the file that are in RAM for nothing, and those of which nobody can say it.
+        // Bytes in the page cache that aren't needed because the engine reads a copy, and bytes for
+        // which this is unknown.
         let (mut beside, mut perhaps_beside) = (0, 0);
         for (tensor, ranges) in &asked {
             let all = length(ranges);
@@ -1307,7 +1330,7 @@ impl Slow {
                 not_in_ram_bytes: all - in_ram_bytes - unknown_bytes,
                 unknown_bytes,
             };
-            let (in_ram, unknown) = self.of_file(model, &memory, *tensor, ranges);
+            let (in_ram, unknown) = self.file_in_ram(model, &memory, *tensor, ranges);
             let named = self.homes(moment.model, *tensor, moment.home_line);
             let seen = self.only_placed(moment.model, *tensor, moment.home_line);
             match (&named, &seen) {
@@ -1323,8 +1346,8 @@ impl Slow {
                     Home::Gpu => (&mut homes.gpu, known(all, 0)),
                     Home::Unknown => (&mut homes.unknown, known(0, all)),
                     Home::Converted | Home::Copied => {
-                        let size = size_of(model, *tensor).expect("it was asked for");
-                        let (in_ram, unknown) = self.of_copy(&memory, *tensor, size, ranges);
+                        let size = size_of(model, *tensor).expect("the queried tensor exists");
+                        let (in_ram, unknown) = self.copy_in_ram(&memory, *tensor, size, ranges);
                         let part = known(in_ram, unknown);
                         let converted = *home == Home::Converted;
                         (
@@ -1342,7 +1365,7 @@ impl Slow {
                 sum.unknown_bytes += part.unknown_bytes;
             }
             if at.contains(&Home::File) {
-                // The engine reads them there.
+                // The engine reads these pages, so they are needed.
             } else if at.contains(&Home::Unknown) {
                 perhaps_beside += in_ram + unknown;
             } else {
@@ -1358,7 +1381,7 @@ impl Slow {
             let up_to_this = moment.pass.is_some_and(|this| place <= this);
             let is_asked = up_to_this && self.is_kept(moment.model, nth);
             if is_asked && matches!(self.used(model, place, &asked), Use::Yes(_)) {
-                last_use = Some(numbered(nth));
+                last_use = Some(pass_number(nth));
             }
         }
         Facts {
@@ -1372,7 +1395,7 @@ impl Slow {
             disk: moment.pass.and_then(|pass| {
                 let periods: Vec<&DiskPeriod> = self.periods_of(pass).iter().map(|p| p.1).collect();
                 let disk = self.disk_in(moment.model, &periods, &asked)?;
-                let so_far = self.is_told_so_far(pass);
+                let so_far = self.is_partial(pass);
                 Some(FromDisk { so_far, ..disk })
             }),
             last_use,
@@ -1381,16 +1404,16 @@ impl Slow {
 
     pub fn read_afterwards(&self, moment: Moment, pieces: &[Piece]) -> Option<FromDisk> {
         let model = self.model(moment.model)?;
-        let periods = self.periods_behind(moment);
+        let periods = self.periods_after(moment);
         self.disk_in(moment.model, &periods, &self.asked(model, pieces))
     }
 
     pub fn read_of_no_piece_afterwards(&self, moment: Moment) -> Option<OfNoPiece> {
-        of_no_piece(&self.periods_behind(moment))
+        of_no_piece(&self.periods_after(moment))
     }
 
-    /// Those between a pass and the next one, or before the first one.
-    fn periods_behind(&self, moment: Moment) -> Vec<&DiskPeriod> {
+    /// Returns the disk intervals between a pass and the next one, or before the first pass.
+    fn periods_after(&self, moment: Moment) -> Vec<&DiskPeriod> {
         let passes = self.passes_of(moment.model);
         let began = |place: &usize| self.begins[*place].1.at;
         let calls: BTreeSet<CallNo> = passes
@@ -1417,7 +1440,7 @@ impl Slow {
         periods.collect()
     }
 
-    /// The last so many generating passes up to this one.
+    /// Returns the last `passes` generating passes up to this one.
     pub fn window(&self, moment: Moment, passes: u32) -> Vec<usize> {
         let of = self.kept_passes_of(moment.model).into_iter();
         let up_to_this = of.filter(|place| moment.pass.is_some_and(|this| *place <= this));
@@ -1431,7 +1454,8 @@ impl Slow {
         last
     }
 
-    /// The passes that read the same prompt, up to this one.
+    /// Returns the passes that processed the same prompt, up to this one. Empty for a generating
+    /// pass.
     pub fn prompt(&self, moment: Moment) -> Vec<usize> {
         let mut prompt = Vec::new();
         for place in self.kept_passes_of(moment.model).into_iter().rev() {
@@ -1450,7 +1474,7 @@ impl Slow {
     }
 
     pub fn uses(&self, moment: Moment, run: &[usize], pieces: &[Piece]) -> Uses {
-        let model = self.model(moment.model).expect("a moment has a model");
+        let model = self.model(moment.model).expect("the model exists");
         let asked = self.asked(model, pieces);
         let mut uses = Uses::default();
         for place in run {
@@ -1478,24 +1502,24 @@ impl Slow {
         }
         let periods: Vec<&DiskPeriod> = periods.into_values().collect();
         let disk = self.disk_in(moment.model, &periods, &self.asked(model, pieces))?;
-        let so_far = run.iter().any(|place| self.is_told_so_far(*place));
+        let so_far = run.iter().any(|place| self.is_partial(*place));
         Some(FromDisk { so_far, ..disk })
     }
 
-    /// What a pass read of which no line says to which piece it belongs. Every line about the pass
-    /// has its two numbers.
+    /// Returns the disk reads of a pass that can't be assigned to a piece of the model.
     pub fn read_of_no_piece(&self, moment: Moment) -> Option<OfNoPiece> {
         let pass = moment.pass?;
         let periods = self.periods_of(pass);
         let periods: Vec<&DiskPeriod> = periods.iter().map(|(_, period)| *period).collect();
         Some(OfNoPiece {
-            so_far: self.is_told_so_far(pass),
+            so_far: self.is_partial(pass),
             ..of_no_piece(&periods)?
         })
     }
 
-    /// Whether another period of a pass can come: it runs, or no period reaches up to its end.
-    fn is_told_so_far(&self, place: usize) -> bool {
+    /// Returns whether more disk intervals can follow for this pass: either it's still running, or
+    /// no interval reaches its end.
+    fn is_partial(&self, place: usize) -> bool {
         let begin = &self.begins[place].1;
         let Some((_, end)) = self.ends.get(&begin.call) else {
             let list = self.list_of(begin);
@@ -1508,7 +1532,7 @@ impl Slow {
     }
 
     pub fn working_set(&self, moment: Moment, run: &[usize], pieces: &[Piece]) -> WorkingSet {
-        let model = self.model(moment.model).expect("a moment has a model");
+        let model = self.model(moment.model).expect("the model exists");
         let memory = self.memory(moment.model, moment.ram_line);
         let mut used_bytes = 0;
         let mut more = false;
@@ -1527,7 +1551,7 @@ impl Slow {
             ] {
                 let there = self.together(model, run, tensor, &ranges, Some(home));
                 if home == Home::File && !memory.counted.contains(&tensor) {
-                    pages.extend(self.units(model, &memory, tensor, &there.parts));
+                    pages.extend(self.folio_pages(model, &memory, tensor, &there.parts));
                     other_bytes += there.bytes() - length(&there.parts);
                 } else {
                     other_bytes += there.bytes();
@@ -1539,7 +1563,7 @@ impl Slow {
         } else {
             Amount::Exactly(used_bytes)
         };
-        let count = u64::try_from(pages.len()).expect("a count");
+        let count = u64::try_from(pages.len()).expect("fits in u64");
         let need = count * self.page() + other_bytes;
         let told = !memory.pages.is_empty();
         WorkingSet {
@@ -1548,7 +1572,7 @@ impl Slow {
         }
     }
 
-    /// What some passes used of a tensor, at one home or at any.
+    /// Returns which of the queried bytes these passes used, optionally only from one location.
     fn together(
         &self,
         model: &Model,
@@ -1557,18 +1581,18 @@ impl Slow {
         asked: &[(u64, u64)],
         home: Option<Home>,
     ) -> Together {
-        let size = size_of(model, tensor).expect("it was asked for");
+        let size = size_of(model, tensor).expect("the queried tensor exists");
         let experts = experts_in(model, tensor);
         let whole = length(asked) == size;
         let mut parts = Vec::new();
         let mut rows = 0u64;
         let mut open = false;
         let mut seen: BTreeSet<u32> = BTreeSet::new();
-        // One pass used at least so many experts, and all of them together at most so many that
-        // nobody saw.
+        // A single pass used at least `least` experts. All passes together used at most `unseen`
+        // experts whose numbers are unknown.
         let (mut least, mut unseen) = (0, 0);
         for place in run {
-            for how in self.hows(*place, tensor, home) {
+            for how in self.ways_to_read(*place, tensor, home) {
                 let begin = &self.begins[*place].1;
                 let Some((_, end)) = self.ends.get(&begin.call) else {
                     open = true;
@@ -1581,8 +1605,8 @@ impl Slow {
                     How::Experts => {
                         let (chosen, per_token) = self.chosen(*place, tensor, end);
                         seen.extend(&chosen.seen);
-                        let number = u64::try_from(chosen.seen.len()).expect("a count");
-                        let per_token = u64::try_from(per_token).expect("a small number");
+                        let number = u64::try_from(chosen.seen.len()).expect("fits in u64");
+                        let per_token = u64::try_from(per_token).expect("fits in u64");
                         let one_token = begin.tokens == 1 && per_token > 0;
                         if chosen.missing.is_none() || (one_token && number >= per_token) {
                             continue;
@@ -1597,7 +1621,7 @@ impl Slow {
                 }
             }
         }
-        let number = u64::try_from(seen.len()).expect("a count");
+        let number = u64::try_from(seen.len()).expect("fits in u64");
         let parts = merged(parts);
         let is_all = length(&parts) == length(asked);
         let known = if whole { number.max(least) } else { number };
@@ -1614,16 +1638,19 @@ impl Slow {
         }
     }
 
-    /// All pages of the units in which some bytes of a tensor lie.
-    fn units(
+    /// Returns all pages of the folios that contain these bytes of a tensor.
+    fn folio_pages(
         &self,
         model: &Model,
         memory: &Memory,
         tensor: TensorNo,
         bytes: &[(u64, u64)],
     ) -> BTreeSet<(u32, u64)> {
-        let of = model.tensor(tensor).expect("it was asked for").range;
-        let file = usize::try_from(of.file.0).expect("a small number");
+        let of = model
+            .tensor(tensor)
+            .expect("the queried tensor exists")
+            .range;
+        let file = usize::try_from(of.file.0).expect("fits in usize");
         let last = model.files()[file].size_bytes.div_ceil(self.page());
         let mut pages = BTreeSet::new();
         for (start, end) in bytes {
@@ -1640,11 +1667,11 @@ impl Slow {
         pages
     }
 
-    // What the engine does.
+    // The state of the engine.
 
-    /// Between two lines of the counters: when it began and ended, whether the target computed, and
-    /// whether it read.
-    fn stretches(&self) -> Vec<(u64, u64, bool, bool)> {
+    /// Returns the intervals between consecutive `alive` lines: start, end, whether the process
+    /// used the CPU for at least a tenth of the time, and whether it read from disk.
+    fn activity_intervals(&self) -> Vec<(u64, u64, bool, bool)> {
         let two = self.alive.windows(2).filter(|two| two[0].at < two[1].at);
         two.map(|two| {
             let (from, to) = (two[0].at.0, two[1].at.0);
@@ -1655,9 +1682,10 @@ impl Slow {
         .collect()
     }
 
-    /// Since when the target does something without a break, up to the last look at it.
+    /// Returns the start of the last series of intervals for which `does` is true. `None` if it's
+    /// false for the latest interval.
     fn since(&self, does: impl Fn(&(u64, u64, bool, bool)) -> bool) -> Option<u64> {
-        let stretches = self.stretches();
+        let stretches = self.activity_intervals();
         stretches
             .iter()
             .rev()
@@ -1666,10 +1694,10 @@ impl Slow {
             .map(|stretch| stretch.0)
     }
 
-    /// The last time at which the target was seen to compute or to read.
+    /// Returns the last time at which the process was seen using the CPU or reading from disk.
     fn last_active(&self) -> u64 {
         let active = self
-            .stretches()
+            .activity_intervals()
             .into_iter()
             .filter(|(_, _, computes, reads)| *computes || *reads);
         active.map(|(_, to, _, _)| to).max().unwrap_or(0)
@@ -1679,11 +1707,13 @@ impl Slow {
         self.alive.iter().map(|alive| alive.at.0).max().unwrap_or(0)
     }
 
-    /// Whether a pass without an end, and without one behind it, cannot be running any more.
+    /// Returns whether a pass without an end event must be over. Only valid if no later pass has
+    /// begun.
     fn is_quiet(&self, begin: &PassBegan) -> bool {
         let list = self.list_of(begin);
         let is_gone = self.presence(list.model) == Some(Presence::Gone);
-        if self.target_gone.is_some() || is_gone || !self.is_of_now(list.model, begin) {
+        if self.target_gone.is_some() || is_gone || !self.began_after_last_unload(list.model, begin)
+        {
             return true;
         }
         let on_gpu = list.reads.iter().any(|read| read.home == Home::Gpu);
@@ -1705,17 +1735,17 @@ impl Slow {
         if let Some(at) = self.target_gone {
             return (EngineState::Ended, at.0);
         }
-        let loaded = self.that_are(Presence::Loaded);
-        // The passes since each of these was loaded.
+        let loaded = self.models_with(Presence::Loaded);
+        // The passes of the loaded models, each since its model was loaded.
         let begins: Vec<&(usize, PassBegan)> = self
             .begins
             .iter()
             .filter(|(_, begin)| {
                 let model = self.list_of(begin).model;
-                loaded.contains_key(&model) && self.is_of_now(model, begin)
+                loaded.contains_key(&model) && self.began_after_last_unload(model, begin)
             })
             .collect();
-        // The last time at which a pass of this model began or ended, as it was known at some line.
+        // Time of the last begin or end of a pass of this model, as known at this line.
         let sign_at = |model: ModelNo, line: usize| {
             let known = begins.iter().filter(|(at, _)| *at <= line);
             let known = known.filter(|(_, begin)| self.list_of(begin).model == model);
@@ -1725,7 +1755,8 @@ impl Slow {
             });
             sign.max()
         };
-        // Since when its passes have followed each other without a long pause.
+        // Time since which passes of this model have followed each other without a long pause.
+        // `None` if the last one was too long ago.
         let since = |model: &ModelNo| {
             let last = sign_at(*model, self.lines)?;
             let is_late = self.now.0.saturating_sub(last) < SOME_SECONDS;
@@ -1756,7 +1787,7 @@ impl Slow {
         if let Some(began) = running.map(|(_, begin)| begin.at.0).max() {
             return (EngineState::Working, began);
         }
-        if let Some(since) = self.that_are(Presence::Loading).values().min() {
+        if let Some(since) = self.models_with(Presence::Loading).values().min() {
             return (EngineState::Loading, since.0);
         }
         let sign = loaded
@@ -1764,16 +1795,16 @@ impl Slow {
             .filter_map(|model| sign_at(*model, self.lines))
             .max();
         if !open.is_empty() {
-            let sign = sign.expect("a pass has begun");
+            let sign = sign.expect("an open pass has begun");
             return (EngineState::Idle, sign.max(self.last_active()));
         }
-        // What it does, unless it computes.
+        // This is the state unless the process has been using the CPU for some time.
         let (state, since) = if let Some(sign) = sign {
             (EngineState::Idle, sign)
         } else if let Some(first) = loaded.values().min() {
             (EngineState::Waiting, first.0)
         } else {
-            let gone = self.that_are(Presence::Gone);
+            let gone = self.models_with(Presence::Gone);
             (
                 EngineState::NoModel,
                 gone.values().max().map_or(0, |last| last.0),
@@ -1788,7 +1819,8 @@ impl Slow {
     }
 }
 
-/// Every line about some passes has two numbers that belong to no piece.
+/// Returns the sum of the disk reads that can't be assigned to a piece of the model. `None` if
+/// there are no intervals.
 fn of_no_piece(periods: &[&DiskPeriod]) -> Option<OfNoPiece> {
     let sum = |bytes: fn(&DiskPeriod) -> u64| {
         let of_each = periods.iter().map(|period| bytes(period));
@@ -1801,8 +1833,8 @@ fn of_no_piece(periods: &[&DiskPeriod]) -> Option<OfNoPiece> {
     })
 }
 
-fn numbered(nth: usize) -> PassNo {
-    PassNo(u64::try_from(nth).expect("a count") + 1)
+fn pass_number(nth: usize) -> PassNo {
+    PassNo(u64::try_from(nth).expect("fits in u64") + 1)
 }
 
 fn kind(begin: &PassBegan) -> PassKind {
@@ -1852,7 +1884,7 @@ fn slices(experts: &[u32], slice: u64) -> Vec<(u64, u64)> {
     merged(experts.iter().map(one).collect())
 }
 
-/// The same bytes in ascending order, each once.
+/// Sorts the ranges and merges those that overlap or are adjacent.
 fn merged(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.retain(|(start, end)| start < end);
     ranges.sort_unstable();
@@ -1870,7 +1902,7 @@ fn length(ranges: &[(u64, u64)]) -> u64 {
     ranges.iter().map(|(start, end)| end - start).sum()
 }
 
-/// The bytes that stand in both.
+/// Returns the intersection of two lists of ranges.
 fn common(one: &[(u64, u64)], other: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let pairs = one
         .iter()

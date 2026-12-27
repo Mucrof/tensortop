@@ -1,7 +1,8 @@
-//! Everything that is learned from a running engine: which passes it computes, which tensors and
-//! experts they use, and where these are.
+//! Attaches to a running llama.cpp process and reports its passes, the tensors and experts they
+//! use, and where those tensors are located.
 //!
-//! This is the only crate that interprets the memory of an engine. It hands over observations.
+//! This is the only crate that interprets the engine's memory. Results are emitted as
+//! [`Observation`](tt_session::Observation)s.
 
 mod about;
 mod ask;

@@ -1,14 +1,14 @@
-     n qkvo ffn    in RAM    from disk  the engine reads
-   0 █ ████ ███    100 %     0          83 MiB converted, 49 MiB file
-   1 █ ████ ███    100 %     0          83 MiB converted, 49 MiB file
-   2 █ ████ ███    100 %     0          83 MiB converted, 49 MiB file
-   3 █ ████ ███    100 %     0          83 MiB converted, 49 MiB file
+     n qkvo ffn    in RAM    from disk  location
+   0 █ ████ ███    100 %     0          83 MiB repacked, 49 MiB file
+   1 █ ████ ███    100 %     0          83 MiB repacked, 49 MiB file
+   2 █ ████ ███    100 %     0          83 MiB repacked, 49 MiB file
+   3 █ ████ ███    100 %     0          83 MiB repacked, 49 MiB file
 --------------------------------------------------------------------------------
-     a aaaa aaa    aa aaa    aaaa aaaa  aaa aaaaaa aaaaa
-   . b ccbc cbc    ... .     .          .. ... ccccccccc. .. ... bbbb
-   . b ccbc cbc    ... .     .          .. ... ccccccccc. .. ... bbbb
-   . b ccbc cbc    ... .     .          .. ... ccccccccc. .. ... bbbb
-   . b ccbc cbc    ... .     .          .. ... ccccccccc. .. ... bbbb
+     a aaaa aaa    aa aaa    aaaa aaaa  aaaaaaaa
+   . b ccbc cbc    ... .     .          .. ... cccccccc. .. ... bbbb
+   . b ccbc cbc    ... .     .          .. ... cccccccc. .. ... bbbb
+   . b ccbc cbc    ... .     .          .. ... cccccccc. .. ... bbbb
+   . b ccbc cbc    ... .     .          .. ... cccccccc. .. ... bbbb
 --------------------------------------------------------------------------------
 a: faint
 b: LightBlue

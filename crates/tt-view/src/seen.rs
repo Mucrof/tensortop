@@ -1,5 +1,5 @@
-//! What the cells of a map show. Every fact is asked for once, before anything is drawn, because
-//! the words above the map depend on what the cells show.
+//! What the cells of a map show. All facts are queried once, before anything is drawn, because the
+//! legend and the messages depend on them.
 
 use std::collections::BTreeSet;
 
@@ -14,23 +14,24 @@ use crate::palette::{Light, Place, of_sign, shade};
 use crate::signs::{Mark, Sign, bar, light_of, mark, place_of};
 
 pub(crate) struct Seen {
-    /// By line and by cell. None for the rows of a table of which nobody can know which were read.
+    /// Indexed by line and cell. `None` for the rows of an embedding table if it's unknown which
+    /// ones were read.
     cells: Vec<Vec<Option<Shown>>>,
-    /// Why it is not known of some cells whether they were used, each reason once.
+    /// Why the use of some cells is unknown, without duplicates.
     pub unknown_use: Vec<Reason>,
 }
 
-/// What one cell shows.
+/// What a single cell shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Shown {
-    /// What one pass did.
+    /// Its state after a single pass.
     Pass(Mark),
-    /// How many of the last passes used it, and where it is.
+    /// The number of passes in the window that used it, and its location.
     Window(Uses, Place),
 }
 
 impl Seen {
-    /// With `window`, the cells are about the last passes together and not about one.
+    /// With `window`, the cells show the last passes together instead of a single one.
     pub(crate) fn of(loaded: &Loaded, layout: &Layout, window: bool) -> Seen {
         let mut seen = Seen {
             cells: Vec::new(),
@@ -61,8 +62,8 @@ impl Seen {
             }
         }
         if window {
-            // How many passes used any of the experts in a cell does not follow from the numbers
-            // for each of them.
+            // Query all experts of the cell together. The number of passes that used any of them
+            // can't be computed from the numbers for each one.
             Shown::Window((loaded.uses)(&cell.pieces), place_of(&facts))
         } else {
             Shown::Pass(mark(&facts, loaded.pass.map(|pass| pass.no)))
@@ -73,12 +74,12 @@ impl Seen {
         *self.cells.get(line)?.get(cell)?
     }
 
-    /// None where words stand in the place of the cells.
+    /// Returns `None` if there is text in place of the cell.
     pub(crate) fn sign(&self, line: usize, cell: usize, colours: Colours) -> Option<(char, Style)> {
         let (sign, place, light) = match self.get(line, cell)? {
             Shown::Pass(mark) => {
                 let entry = mark.sign.entry();
-                // The darkest shade is for cells that are filled. Nobody would see a dot in it.
+                // The darkest shade is only for filled cells. A dot would be hard to see in it.
                 let light = match entry.light {
                     Some(Light::Bright) => Light::Bright,
                     Some(Light::Normal | Light::Dim) | None => Light::Normal,
@@ -90,8 +91,9 @@ impl Seen {
         Some((sign, Style::new().fg(of_sign(place, light, colours))))
     }
 
-    /// The colour of a cell that has no room for a sign: that of its place, and the brighter the
-    /// more it is used. When its use is not known it has the grey that stands for no place.
+    /// Returns the color of a cell without room for a symbol. This is the color of its location,
+    /// and the brightness shows its use. If the use is unknown, the cell is gray, like one with an
+    /// unknown location.
     pub(crate) fn shade(&self, line: usize, cell: usize, colours: Colours) -> Option<Color> {
         let (place, light) = match self.get(line, cell)? {
             Shown::Pass(mark) => (mark.place, mark.sign.entry().light),
@@ -115,7 +117,7 @@ impl Seen {
         signs.collect()
     }
 
-    /// The places that the colours of the map show. A blank has no colour.
+    /// Returns the locations whose colors are visible on the map. A blank cell has no color.
     pub(crate) fn places(&self) -> BTreeSet<Place> {
         let places = self.shown().filter_map(|shown| match shown {
             Shown::Pass(mark) if mark.sign == Sign::NotInRam => None,
@@ -126,7 +128,7 @@ impl Seen {
         places.collect()
     }
 
-    /// Of some cell nobody knows whether it was used, or how often.
+    /// Whether it's unknown for any cell if it was used, or how often.
     pub(crate) fn use_unknown(&self) -> bool {
         self.uses_unknown()
             || self
@@ -134,12 +136,12 @@ impl Seen {
                 .any(|shown| matches!(shown, Shown::Pass(mark) if mark.sign == Sign::UseUnknown))
     }
 
-    /// Of some cell nobody knows how many passes used it.
+    /// Whether it's unknown for any cell how many passes used it.
     pub(crate) fn uses_unknown(&self) -> bool {
         self.any_uses(|uses| uses.used == 0 && uses.unknown > 0)
     }
 
-    /// Some cell was used by more passes than its bar says, or nobody knows whether it was.
+    /// Whether the bar of any cell only shows a lower bound.
     pub(crate) fn uses_at_least(&self) -> bool {
         self.any_uses(|uses| uses.used > 0 && uses.unknown > 0)
     }
@@ -150,20 +152,21 @@ impl Seen {
     }
 }
 
-/// Which rows of a table were read is the text itself, so nobody writes it down. A table that is
-/// the output matrix as well is read whole, and then all of its rows are alike.
+/// Whether it's unknown which rows of an embedding table were read. The row numbers would reveal
+/// the text, so they are never recorded. The rows of a table that also serves as the output matrix
+/// are still shown, because computing logits reads all of them.
 pub(crate) fn rows_are_hidden(model: &Model, table: TensorNo) -> bool {
     let reading = model.tensor(table).map(|tensor| tensor.reading);
     matches!(reading, Some(Reading::ByRow { .. }))
 }
 
-/// The table at the end of a line, when nobody knows which of its rows were read.
+/// Returns the embedding table at the end of a line if its rows are hidden.
 fn hidden_table(model: &Model, line: &Line) -> Option<TensorNo> {
     line.table.filter(|no| rows_are_hidden(model, *no))
 }
 
-/// Everything in a line. A table whose rows are hidden is asked for as a whole, because only then
-/// is there an answer.
+/// Returns all pieces in a line. An embedding table with hidden rows is included as a whole tensor,
+/// because nothing is known about the use of single rows.
 pub(crate) fn pieces_of(model: &Model, line: &Line) -> Vec<Piece> {
     let hidden = hidden_table(model, line);
     let cells = line.cells.iter();

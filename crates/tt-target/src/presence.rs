@@ -1,59 +1,64 @@
-//! Tells from outside whether an engine loads a model, has it, or has given it back.
+//! Detects from the outside whether an engine is loading a model, has it loaded, or has unloaded
+//! it.
 //!
-//! While llama.cpp loads a model, one of its files is open. Before that it opens and closes the file
-//! a few times, to read the header and to find out what fits into the memory. Once it has the model,
-//! the file is mapped, or a copy lies in memory of the engine's own.
+//! llama.cpp keeps the model file open while it loads the model. Before that, it opens and closes
+//! the file a few times to read the header and to check how much of the model fits into memory.
+//! Once the model is loaded, the file is mapped, or the engine has a copy in anonymous memory.
 
 use tt_session::Presence;
 
-/// Between two times that it opens the file, an engine leaves it closed for up to 25 ms.
+/// How long the files must stay closed before a loading model counts as loaded. llama.cpp can close
+/// the file for up to 25 ms before it opens it again.
 /// ENGINE(llama.cpp b13710): common/fit.cpp common_fit_params
 const CLOSED_NS: u64 = 40_000_000;
-/// A file that was only looked into is closed for longer than that, and nothing comes of it.
+/// If the model is neither mapped nor copied this long after its files were closed, the engine only
+/// read the header.
 const NOTHING_CAME_NS: u64 = 1_000_000_000;
 
-/// What one look at the engine shows of a model.
+/// What a single check of the engine shows about a model.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Sight {
     /// One of its files is open.
     pub open: bool,
     /// One of its files is mapped.
     pub mapped: bool,
-    /// A copy of it can be there, because the engine has so much memory of its own.
+    /// The engine uses enough anonymous memory to have a copy of the model.
     pub room: bool,
-    /// Its weights still lie where the work lists have named them. None when there was no list since
-    /// it was loaded.
+    /// Whether the tensors are still at the addresses from the compute graphs. `None` if there was
+    /// no graph since the model was loaded.
     pub in_place: Option<bool>,
 }
 
-/// What the engine has of a model, as far as anybody knows.
+/// Tracks whether a model is loaded.
 #[derive(Default)]
 pub struct Stay {
-    /// None while nobody has looked, and no pass has shown it.
+    /// `None` until the first check or pass.
     presence: Option<Presence>,
-    /// What the last look has shown.
+    /// Result of the last check.
     last: Option<Sight>,
-    /// Since when its files are closed, while it is loaded.
+    /// When the files of a loading model were found closed. `None` if one is open or the model
+    /// isn't loading.
     closed_ns: Option<u64>,
 }
 
 impl Stay {
-    /// Until somebody knows better, a model that was found is taken for loaded.
+    /// Returns the current state. A model counts as loaded until a check shows otherwise.
     pub fn presence(&self) -> Presence {
         self.presence.unwrap_or(Presence::Loaded)
     }
 
-    /// Something else than a look has shown it, such as a pass.
+    /// Sets the state if something other than a check has shown it, such as a pass.
     pub fn becomes(&mut self, presence: Presence) {
         (self.presence, self.closed_ns) = (Some(presence), None);
     }
 
-    /// The next look can say that the load has ended.
+    /// Whether the files of a loading model are closed, so the next check may find that loading has
+    /// finished.
     pub fn is_closed(&self) -> bool {
         self.closed_ns.is_some()
     }
 
-    /// What has become of the model by this look, one after the other.
+    /// Updates the state from the result of a check. Returns the changes in order.
     pub fn look(&mut self, now: Sight, at_ns: u64) -> &'static [Presence] {
         use Presence::{Gone, Loaded, Loading};
         let before = self.last.replace(now).unwrap_or(now);
@@ -62,8 +67,8 @@ impl Stay {
             None if now.mapped || now.room => &[],
             None => &[Gone],
             Some(Loaded) => {
-                // As long as nobody has seen its weights and its file is not mapped, it is only possible
-                // that the engine has it.
+                // Without a mapped file or known tensor locations, it's uncertain whether the model
+                // is loaded.
                 let is_sure = now.in_place.is_some() || before.mapped;
                 let is_there = match now.in_place {
                     Some(in_place) => in_place,
@@ -71,11 +76,12 @@ impl Stay {
                     None => now.mapped || now.room,
                 };
                 match (is_there, now.open) {
-                    // Others can open the file of a loaded model as well, to read its header.
+                    // The engine can also open the file of a loaded model, for example to read the
+                    // header.
                     (true, true) if !is_sure && !before.open => &[Loading],
                     (true, _) => &[],
                     (false, true) => &[Loading],
-                    // It was loaded again since the last look.
+                    // It was unloaded and loaded again since the last check.
                     (false, false) if now.mapped => &[Gone, Loaded],
                     (false, false) => &[Gone],
                 }
@@ -95,7 +101,8 @@ impl Stay {
             }
             Some(Gone) if now.open => &[Loading],
             Some(Gone) if now.mapped => &[Loaded],
-            // The memory of a small one stays with the engine when it is given back.
+            // `room` isn't enough here, because the engine's memory usage can stay high after it
+            // unloads a small model.
             Some(Gone) => &[],
         };
         match news.last() {
@@ -131,8 +138,8 @@ mod tests {
         ..NOTHING
     };
 
-    /// What these looks say, one every 50 ms. Those that say nothing are left out.
-    fn told(looks: &[Sight]) -> Vec<(usize, Presence)> {
+    /// Runs these checks 50 ms apart. Returns the changes, each with the index of the check.
+    fn changes(looks: &[Sight]) -> Vec<(usize, Presence)> {
         let mut stay = Stay::default();
         let looks = looks.iter().zip(0..).enumerate();
         let news = looks.flat_map(|(no, (sight, i))| {
@@ -142,9 +149,10 @@ mod tests {
         news.collect()
     }
 
-    /// As b13710 does it: the header, a pause, what fits, a pause, and the load itself.
+    /// llama.cpp b13710 opens the file to read the header, opens it again to check what fits into
+    /// memory, and then loads the model.
     #[test]
-    fn a_load_is_seen_from_its_beginning_to_its_end() {
+    fn start_and_end_of_a_load_are_detected() {
         let both = Sight {
             open: true,
             ..MAPPED
@@ -152,53 +160,56 @@ mod tests {
         let mapped = [
             NOTHING, OPEN, NOTHING, OPEN, both, both, MAPPED, MAPPED, MAPPED,
         ];
-        assert_eq!(told(&mapped), [(0, Gone), (1, Loading), (7, Loaded)]);
+        assert_eq!(changes(&mapped), [(0, Gone), (1, Loading), (7, Loaded)]);
         let copied = [NOTHING, OPEN, NOTHING, OPEN, OPEN, OPEN, ROOM, ROOM, ROOM];
-        assert_eq!(told(&copied), [(0, Gone), (1, Loading), (7, Loaded)]);
+        assert_eq!(changes(&copied), [(0, Gone), (1, Loading), (7, Loaded)]);
     }
 
     #[test]
-    fn a_model_that_is_there_at_first_is_no_news() {
-        assert_eq!(told(&[MAPPED, MAPPED]), []);
-        assert_eq!(told(&[ROOM, ROOM]), []);
-        // This one loads.
-        assert_eq!(told(&[OPEN, OPEN]), [(0, Loading)]);
-        // And this one is known by its name only.
-        assert_eq!(told(&[NOTHING, NOTHING]), [(0, Gone)]);
+    fn model_loaded_before_the_first_check_is_not_reported() {
+        assert_eq!(changes(&[MAPPED, MAPPED]), []);
+        assert_eq!(changes(&[ROOM, ROOM]), []);
+        // This one is still loading.
+        assert_eq!(changes(&[OPEN, OPEN]), [(0, Loading)]);
+        // This one was only named on the command line.
+        assert_eq!(changes(&[NOTHING, NOTHING]), [(0, Gone)]);
     }
 
     #[test]
-    fn a_model_that_was_given_back_can_come_again() {
+    fn unloaded_model_can_be_loaded_again() {
         let again = [MAPPED, NOTHING, NOTHING, OPEN, MAPPED, MAPPED];
-        assert_eq!(told(&again), [(1, Gone), (3, Loading), (5, Loaded)]);
-        // A copy that is as large as the memory of the engine.
+        assert_eq!(changes(&again), [(1, Gone), (3, Loading), (5, Loaded)]);
+        // The model was copied, and the engine's memory usage drops when it is unloaded.
         let again = [ROOM, NOTHING, OPEN, ROOM, ROOM];
-        assert_eq!(told(&again), [(1, Gone), (2, Loading), (4, Loaded)]);
-        // Nobody looked while it loaded.
-        assert_eq!(told(&[MAPPED, NOTHING, MAPPED]), [(1, Gone), (2, Loaded)]);
+        assert_eq!(changes(&again), [(1, Gone), (2, Loading), (4, Loaded)]);
+        // There was no check while it was loading.
+        assert_eq!(
+            changes(&[MAPPED, NOTHING, MAPPED]),
+            [(1, Gone), (2, Loaded)]
+        );
     }
 
-    /// Only the places of its weights show that it was away.
+    /// Only the new tensor addresses show that the model was unloaded in between.
     #[test]
-    fn a_model_that_was_loaded_again_between_two_looks_was_gone() {
+    fn reload_between_two_checks_is_detected() {
         let in_place = |mapped, in_place| Sight {
             mapped,
             in_place: Some(in_place),
             ..ROOM
         };
         let mapped = [in_place(true, true), in_place(true, false)];
-        assert_eq!(told(&mapped), [(1, Gone), (1, Loaded)]);
+        assert_eq!(changes(&mapped), [(1, Gone), (1, Loaded)]);
         let copied = [in_place(false, true), in_place(false, false)];
-        assert_eq!(told(&copied), [(1, Gone)]);
+        assert_eq!(changes(&copied), [(1, Gone)]);
     }
 
     #[test]
-    fn somebody_else_can_read_the_file_of_a_loaded_model() {
+    fn opening_the_file_of_a_loaded_model_is_not_a_reload() {
         let both = Sight {
             open: true,
             ..MAPPED
         };
-        assert_eq!(told(&[MAPPED, both, MAPPED]), []);
+        assert_eq!(changes(&[MAPPED, both, MAPPED]), []);
         let known = Sight {
             in_place: Some(true),
             ..ROOM
@@ -207,23 +218,24 @@ mod tests {
             open: true,
             ..known
         };
-        assert_eq!(told(&[known, read, known]), []);
-        // Of this one nobody knows whether it was there at all.
+        assert_eq!(changes(&[known, read, known]), []);
+        // It's uncertain whether this model was loaded at all, so opening its file counts as
+        // loading.
         let read = Sight { open: true, ..ROOM };
-        assert_eq!(told(&[ROOM, read]), [(1, Loading)]);
+        assert_eq!(changes(&[ROOM, read]), [(1, Loading)]);
     }
 
-    /// An engine that offers many models reads the header of each.
+    /// A server that offers many models reads the header of each one.
     #[test]
-    fn a_file_that_was_only_looked_into_is_no_model_of_the_engine() {
+    fn reading_only_the_header_does_not_count_as_loaded() {
         let mut looks = vec![NOTHING, OPEN];
         looks.extend([NOTHING; 30]);
-        assert_eq!(told(&looks), [(0, Gone), (1, Loading), (22, Gone)]);
+        assert_eq!(changes(&looks), [(0, Gone), (1, Loading), (22, Gone)]);
     }
 
-    /// A pass can say it before a look does, and an engine can keep the file open.
+    /// A pass can arrive before the next check, and the engine may keep the file open.
     #[test]
-    fn a_model_that_was_used_is_loaded() {
+    fn pass_shows_that_the_model_is_loaded() {
         let mut stay = Stay::default();
         assert_eq!(stay.look(OPEN, 0), [Loading]);
         stay.becomes(Loaded);
@@ -233,7 +245,7 @@ mod tests {
         };
         assert_eq!(stay.look(known, 1_000_000_000), []);
 
-        // Nobody has looked at this one before, and nobody knows where its weights are.
+        // There was no check before this pass, and the tensor addresses are unknown.
         let mut stay = Stay::default();
         stay.becomes(Loaded);
         let unknown = Sight { open: true, ..ROOM };

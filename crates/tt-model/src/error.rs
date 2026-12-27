@@ -1,6 +1,7 @@
-//! Why there is no model.
+//! The error type, and formatting of untrusted names for messages.
 
-/// A sentence that goes on after the name of the file.
+/// Reason why a model can't be read. The message doesn't contain the file name, so print it after
+/// the name.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Error(String);
 
@@ -18,12 +19,12 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// A name out of a file, as it can stand in such a sentence: signs that a terminal would obey are
-/// written out, and a very long name is cut.
+/// Formats a name from a model file for an error message. Control characters are escaped, because
+/// the name could contain terminal escape sequences, and very long names are truncated.
 pub(crate) fn shown(name: &str) -> String {
     const LONGEST: usize = 80;
     if name.is_empty() {
-        return "without a name".to_owned();
+        return "(unnamed)".to_owned();
     }
     let mut chars = name.chars();
     let mut shown: String = chars
@@ -42,10 +43,10 @@ mod tests {
     use super::shown;
 
     #[test]
-    fn a_name_cannot_give_orders_to_a_terminal() {
+    fn shown_escapes_control_characters_and_truncates_long_names() {
         assert_eq!(shown("blk.0.attn_q.weight"), "blk.0.attn_q.weight");
         assert_eq!(shown("a\u{1b}[2Jb\nc"), "a\\u{1b}[2Jb\\nc");
-        assert_eq!(shown(""), "without a name");
+        assert_eq!(shown(""), "(unnamed)");
         assert_eq!(shown(&"x".repeat(81)), format!("{}...", "x".repeat(80)));
     }
 }

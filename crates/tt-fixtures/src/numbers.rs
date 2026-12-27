@@ -1,6 +1,6 @@
-//! Numbers that look random and are the same in every run.
+//! Pseudo-random numbers that are the same in every run.
 
-/// A generator of the kind called SplitMix64.
+/// A SplitMix64 generator with a fixed seed.
 pub(crate) struct Numbers {
     state: u64,
 }

@@ -1,13 +1,13 @@
-//! From bytes to pages and back.
+//! Conversion between byte ranges and pages.
 
 use crate::ByteRange;
 
-/// The size of a page in bytes. It is asked from the system or read from a recording, never
-/// assumed.
+/// Page size in bytes. It has to come from the system or from a recording, because it isn't always
+/// 4 KiB.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct PageSize(u64);
 
-/// Pages of one file, from `start` up to, but not including, `end`.
+/// Range of pages in a file. `end` is exclusive.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct PageRange {
     pub start: u64,
@@ -21,8 +21,8 @@ impl PageRange {
 }
 
 impl PageSize {
-    /// None when it is no power of two from 512 bytes to 1 GiB. Larger pages do not exist, and bytes
-    /// counted by them would not fit into a number.
+    /// Returns `None` unless `bytes` is a power of two from 512 bytes to 1 GiB. Larger pages don't
+    /// exist, and could overflow the conversion from pages to bytes.
     pub fn new(bytes: u64) -> Option<PageSize> {
         let is_size = bytes.is_power_of_two() && (512..=1 << 30).contains(&bytes);
         is_size.then_some(PageSize(bytes))
@@ -32,7 +32,7 @@ impl PageSize {
         self.0
     }
 
-    /// The pages that hold at least one of these bytes.
+    /// Returns the pages that contain at least one of these bytes.
     pub fn touched(self, bytes: &ByteRange) -> PageRange {
         if bytes.is_empty() {
             let page = bytes.start / self.0;
@@ -47,7 +47,7 @@ impl PageSize {
         }
     }
 
-    /// The pages that hold nothing but these bytes.
+    /// Returns the pages that contain only these bytes.
     pub fn filled(self, bytes: &ByteRange) -> PageRange {
         let start = bytes.start.div_ceil(self.0);
         PageRange {
@@ -56,7 +56,7 @@ impl PageSize {
         }
     }
 
-    /// How many of these bytes lie in the pages.
+    /// Returns how many of these bytes are in `pages`.
     pub fn shared_bytes(self, pages: PageRange, bytes: &ByteRange) -> u64 {
         let start = pages.start.saturating_mul(self.0).max(bytes.start);
         let end = pages.end.saturating_mul(self.0).min(bytes.end);
@@ -75,7 +75,7 @@ mod tests {
     }
 
     #[test]
-    fn a_size_that_no_page_has_is_refused() {
+    fn invalid_page_sizes_are_rejected() {
         for wrong in [0, 1, 256, 4095, 4097, 12288, 2 << 30, 1 << 63] {
             assert_eq!(PageSize::new(wrong), None, "{wrong}");
         }
@@ -85,9 +85,9 @@ mod tests {
     }
 
     #[test]
-    fn a_page_is_touched_by_one_byte_and_filled_by_all_of_them() {
+    fn touched_rounds_outward_and_filled_rounds_inward() {
         let size = PageSize::new(4096).unwrap();
-        // Bytes from, to: pages touched from, to; pages filled, None for no page.
+        // Byte range, touched pages, filled pages (`None` if there are none).
         let table = [
             ((0, 4096), (0, 1), Some((0, 1))),
             ((0, 1), (0, 1), None),
@@ -108,7 +108,7 @@ mod tests {
     }
 
     #[test]
-    fn no_bytes_are_in_no_page() {
+    fn empty_range_covers_no_pages() {
         let size = PageSize::new(4096).unwrap();
         for place in [0, 1, 4096, 5000, u64::MAX] {
             let nothing = bytes(place, place);
@@ -118,10 +118,10 @@ mod tests {
     }
 
     #[test]
-    fn neighbours_share_a_page_and_every_byte_counts_once() {
+    fn shared_bytes_splits_a_page_between_adjacent_tensors() {
         let size = PageSize::new(4096).unwrap();
         let tensors = [bytes(0, 100), bytes(100, 5000), bytes(5000, 12288)];
-        // One line for each page: how many bytes of each tensor it holds.
+        // One row per page, with the number of bytes from each tensor.
         let table = [[100, 3996, 0], [0, 904, 3192], [0, 0, 4096]];
         for (page, expected) in (0..).zip(table) {
             let pages = PageRange {

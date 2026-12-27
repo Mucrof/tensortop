@@ -1,4 +1,4 @@
-//! Opens a model: one GGUF file, or all parts of a split one.
+//! Opens a model: a single GGUF file, or all parts of a split model.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -11,8 +11,8 @@ use crate::input::unreadable;
 use crate::title::title;
 use crate::{Error, FileNo, Model, ModelFile, Table, TableEntry};
 
-/// Reads the header of a model file, and of its other parts when the model is split. Any part can
-/// be named, and the others have to lie beside it.
+/// Opens a model. If it is split, `path` can be any of its parts, and the others have to be in the
+/// same directory.
 pub fn open(path: &Path) -> Result<Model, Error> {
     let part = read(path)?;
     let mut parts = Vec::new();
@@ -24,18 +24,18 @@ pub fn open(path: &Path) -> Result<Model, Error> {
 }
 
 fn read(path: &Path) -> Result<Part, Error> {
-    // This comes before opening it: a pipe would wait for somebody who writes, and a device can do
-    // something when it is opened.
+    // Check the type before opening the file: opening a FIFO blocks until there is a writer, and
+    // opening a device can have side effects.
     let about = std::fs::metadata(path).map_err(|why| unreadable(&why))?;
     if !about.is_file() {
-        return Err(Error::new("it is no ordinary file"));
+        return Err(Error::new("not a regular file"));
     }
     let file = File::open(path).map_err(|why| unreadable(&why))?;
     Part::read(path.file_name().unwrap_or_default(), &file)
 }
 
-/// One file of a model whose header was read: the whole model, or a part of a split one. A part says
-/// itself which one it is, so its name can be anything.
+/// A model file whose header has been read: a complete model, or one part of a split model. The
+/// part number comes from the metadata, so the file can have any name.
 pub struct Part {
     name: OsString,
     size_bytes: u64,
@@ -46,7 +46,7 @@ pub struct Part {
 }
 
 impl Part {
-    /// Reads the header of an open file. `name` is what the file is called, without its directory.
+    /// Reads the header of an open file. `name` is the file name without the directory.
     pub fn read(name: &OsStr, file: &File) -> Result<Part, Error> {
         let about = file.metadata().map_err(|why| unreadable(&why))?;
         let header = header::read(file, about.len())?;
@@ -58,7 +58,7 @@ impl Part {
         };
         if no >= count {
             return Err(Error::new(format!(
-                "it says that it is part {} of {count}",
+                "invalid part number {} of {count}",
                 no.saturating_add(1)
             )));
         }
@@ -72,17 +72,17 @@ impl Part {
         })
     }
 
-    /// Which part it is, counted from 0.
+    /// Part number, starting at 0.
     pub fn no(&self) -> u64 {
         self.no
     }
 
-    /// How many parts the model has.
+    /// Number of parts of the model.
     pub fn count(&self) -> u64 {
         self.count
     }
 
-    /// How many tensors all parts have together. None when this one does not say it.
+    /// Number of tensors in all parts together. `None` if this part doesn't specify it.
     pub fn total_tensors(&self) -> Option<u64> {
         self.total_tensors
     }
@@ -91,8 +91,8 @@ impl Part {
         self.size_bytes
     }
 
-    /// Whether it is an adapter, or a vector that steers a model. Such a file changes how a model
-    /// computes, and is none itself.
+    /// Returns whether this is a LoRA adapter or a control vector. These modify a model, but they
+    /// are not a model themselves.
     // ENGINE(llama.cpp b13710): src/llama-adapter.cpp llama_adapter_lora_init_impl,
     // tools/cvector-generator/cvector-generator.cpp export_gguf
     pub fn is_adapter(&self) -> bool {
@@ -100,60 +100,60 @@ impl Part {
         says("general.type", "adapter") || says("general.architecture", "controlvector")
     }
 
-    /// What the part with this number is called. None when this one does not have the usual name, from
-    /// which that of the others follows.
+    /// Returns the file name of part `no`. `None` if the name of this part doesn't have the usual
+    /// form, `NAME-00001-of-00003.gguf`, from which the other names are derived.
     pub fn name_of(&self, no: u64) -> Option<OsString> {
         let mut name = self.stem()?.to_vec();
         name.extend(ending(no, self.count).into_bytes());
         Some(OsString::from_vec(name))
     }
 
-    /// What the names of all parts begin with.
+    /// Returns the beginning of the file name, which is the same for all parts.
     fn stem(&self) -> Option<&[u8]> {
         let ending = ending(self.no, self.count);
         self.name.as_bytes().strip_suffix(ending.as_bytes())
     }
 
-    /// The part with this number, from the directory in which this one lies at `path`.
+    /// Reads part `no` from the same directory. `path` is the path of this part.
     fn read_other(&self, no: u64, path: &Path) -> Result<Part, Error> {
         let name = self.name_of(no).ok_or_else(|| {
             let ending = ending(self.no, self.count);
             Error::new(format!(
-                "it is one part of a model, and the others can only be found when its name ends in {ending}"
+                "it is one part of a split model, and the others can only be found if its name ends with {ending}"
             ))
         })?;
         let path = path.with_file_name(&name);
         let name = shown(&name.to_string_lossy());
         if path.try_exists().is_ok_and(|exists| !exists) {
-            return Err(Error::new(format!("its part {name} is missing")));
+            return Err(Error::new(format!("part {name} is missing")));
         }
-        let other = read(&path)
-            .map_err(|why| Error::new(format!("its part {name} cannot be used: {why}")))?;
+        let other =
+            read(&path).map_err(|why| Error::new(format!("cannot use part {name}: {why}")))?;
         if (other.no, other.count) != (no, self.count) {
             return Err(Error::new(format!(
-                "its part {name} says that it is another part, or belongs to another model"
+                "{name} is a different part or belongs to another model"
             )));
         }
         Ok(other)
     }
 }
 
-/// How the name of a part ends. The numbers in the names count from 1.
+/// Returns how the file name of part `no` ends. `no` starts at 0, the numbers in file names at 1.
 // ENGINE(llama.cpp b13710): src/llama.cpp llama_split_path
 fn ending(no: u64, count: u64) -> String {
     format!("-{:05}-of-{count:05}.gguf", no.saturating_add(1))
 }
 
-/// Makes a model of its parts, which can come in any order. Only the first part has the settings of
-/// the model.
+/// Builds a model from its parts, which can be in any order. Only the first part contains the
+/// metadata of the model.
 pub fn join(mut parts: Vec<Part>) -> Result<Model, Error> {
     parts.sort_by_key(|part| part.no);
     let Some(first) = parts.first() else {
-        return Err(Error::new("it has no parts"));
+        return Err(Error::new("there are no parts"));
     };
     let is_whole = (0..first.count).eq(parts.iter().map(|part| part.no));
     if !is_whole || parts.iter().any(|part| part.count != first.count) {
-        return Err(Error::new("its parts do not make up one model"));
+        return Err(Error::new("the parts do not form a complete model"));
     }
     let settings = &first.header.settings;
     let architecture = settings
@@ -165,14 +165,14 @@ pub fn join(mut parts: Vec<Part>) -> Result<Model, Error> {
         let used = settings.numbers(&key)?.iter();
         used.map(|used| u32::try_from(*used))
             .collect::<Result<Vec<u32>, _>>()
-            .map_err(|_| Error::new(format!("its setting {} is absurd", shown(&key))))
+            .map_err(|_| Error::new(format!("metadata key {} is too large", shown(&key))))
     };
     let experts_used = used("expert_used_count")?;
     let value_experts_used = used("attention.value_expert_used_count")?;
     let name = match settings.text("general.name")? {
         Some(name) => title(name, settings.number("general.file_type")?),
         None => {
-            // What the names of several files share stands for the model.
+            // The metadata has no name, so use the file name, without the ending of a split part.
             let shared = first.stem().filter(|_| first.count > 1);
             let name = shared.unwrap_or(first.name.as_bytes());
             String::from_utf8_lossy(name).into_owned()
@@ -196,7 +196,7 @@ pub fn join(mut parts: Vec<Part>) -> Result<Model, Error> {
         && files.len() > 1
     {
         return Err(Error::new(format!(
-            "its parts hold {found} tensors together, and the first part speaks of {stated}"
+            "the parts have {found} tensors in total, but the first part says {stated}"
         )));
     }
     Model::new(Table {

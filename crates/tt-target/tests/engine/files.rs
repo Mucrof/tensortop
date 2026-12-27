@@ -1,6 +1,6 @@
-//! Which files an engine has loaded, whatever became of their names since.
+//! Finding the engine's model files, even if they were renamed, replaced or deleted since.
 
-#![allow(unsafe_code, reason = "the standard library cannot make a container")]
+#![allow(unsafe_code, reason = "std has no API for namespaces")]
 
 use std::{
     env,
@@ -17,18 +17,18 @@ use tt_session::Observation;
 
 use crate::{
     engine, follow, made,
-    pages::{assert_same_as_kernel, read_for_an_answer, session, told_as_read},
+    pages::{assert_same_as_kernel, read_for_an_answer, reported_read_bytes, session},
 };
 
-/// Puts a newer file under this path, with the same contents.
+/// Replaces the file at this path with a new copy of itself.
 fn replace(path: &Path) {
     let newer = path.with_extension("newer");
     fs::copy(path, &newer).unwrap();
     fs::rename(newer, path).unwrap();
 }
 
-/// These are the files of the only model that the engine has loaded. What is told of its pages is what
-/// the kernel says about them.
+/// Checks that these are the files of the engine's only model: the reported page states and disk
+/// reads must match what the kernel says about them.
 fn assert_it_has(server: &Server, files: &[File]) {
     let mut read = 0;
     let mut seen = follow(server, vec![engine(server)], || {
@@ -36,11 +36,11 @@ fn assert_it_has(server: &Server, files: &[File]) {
     });
     let seen = seen.remove(0);
     assert!(read > 0);
-    assert_eq!(told_as_read(&seen), read);
+    assert_eq!(reported_read_bytes(&seen), read);
     assert_same_as_kernel(&session(&seen), files);
 }
 
-/// A model in three files with the usual names, in a new directory of this name.
+/// Creates a model in three files with the standard names, in a new directory with this name.
 fn split(name: &str) -> Vec<PathBuf> {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("split-{name}"));
     let _ = fs::remove_dir_all(&dir);
@@ -48,20 +48,20 @@ fn split(name: &str) -> Vec<PathBuf> {
     tt_fixtures::model(&dir, "split").unwrap().files
 }
 
-/// Writes the tensors of a model into two files. The second one gets those whose names begin like this,
-/// and says nothing else.
+/// Splits a model into two files. Tensors whose names start with `beginning` go to the second one,
+/// which has no metadata.
 fn cut(model: &Path, beginning: &str, into: [&Path; 2]) {
     let bytes = fs::read(model).unwrap();
     let known = tt_model::open(model).unwrap();
     let count = |count: usize| u64::try_from(count).unwrap().to_le_bytes();
     let text = |text: &str| [&count(text.len())[..], text.as_bytes()].concat();
     let place = |place: u64| usize::try_from(place).unwrap();
-    // The settings end where the first tensor is described.
+    // The metadata ends where the first tensor info starts.
     let entries = &known.table().entries;
     let first = text(&entries[0].name);
     let end = bytes.windows(first.len()).position(|part| part == first);
     let settings = &bytes[16..end.unwrap()];
-    // The first file keeps what the settings say about gaps. Without settings it is the usual number.
+    // The first file keeps the alignment from the metadata. Without metadata it is 32.
     let gaps = [(into[0], settings, 4096), (into[1], &[0; 8], 32)];
     let (second, first): (Vec<_>, Vec<_>) =
         (entries.iter()).partition(|entry| entry.name.starts_with(beginning));
@@ -83,10 +83,10 @@ fn cut(model: &Path, beginning: &str, into: [&Path; 2]) {
     }
 }
 
-/// The engine can be told to take the tensors of a second file for its model.
+/// `--shard` adds the tensors of a second file to the model.
 #[test]
 #[ignore = "needs root and the engine"]
-fn root_a_file_that_is_added_to_a_model_belongs_to_it() {
+fn root_shard_option_adds_tensors_to_the_model() {
     let whole = made("added").file;
     let paths = ["model.gguf", "last-layer.gguf"].map(|name| whole.with_file_name(name));
     cut(&whole, "blk.5.", [&paths[0], &paths[1]]);
@@ -106,10 +106,10 @@ fn root_a_file_that_is_added_to_a_model_belongs_to_it() {
     }
 }
 
-/// The path of a model leads to a newer file then, which the engine has not loaded.
+/// The path of the model then leads to a newer file, which the engine hasn't loaded.
 #[test]
 #[ignore = "needs root and the engine"]
-fn root_a_model_is_followed_after_its_files_were_replaced() {
+fn root_model_is_traced_after_its_files_were_replaced() {
     for paths in [vec![made("replaced").file], split("replaced")] {
         let files: Vec<File> = paths.iter().map(|p| File::open(p).unwrap()).collect();
         let server = Server::start(&paths[0], &["--no-repack"], &[]).unwrap();
@@ -121,11 +121,11 @@ fn root_a_model_is_followed_after_its_files_were_replaced() {
     }
 }
 
-/// An engine that has downloaded a model itself keeps each part under a number, and loads it through
-/// links with the usual names. Other programs do the same with second names, and delete them at once.
+/// llama.cpp's download cache stores each part under its hash, and opens it through symlinks with
+/// the standard names. Other programs do the same with hard links, and delete them right away.
 #[test]
 #[ignore = "needs root and the engine"]
-fn root_the_parts_of_a_model_are_found_whatever_their_names() {
+fn root_parts_are_found_through_links_and_deleted_names() {
     for (way, links, delete) in [
         ("links", true, false),
         ("links-that-are-gone", true, true),
@@ -153,11 +153,11 @@ fn root_the_parts_of_a_model_are_found_whatever_their_names() {
     }
 }
 
-/// While nobody asks it anything, the engine lets its model go. It loads the newer file afterwards,
-/// and as much is known about that one as about the first.
+/// The engine unloads its idle model, and then loads a newer file from the same path. We must find
+/// that file and report its pages just like those of the first one.
 #[test]
 #[ignore = "needs root and the engine"]
-fn root_a_newer_file_that_is_loaded_later_is_not_taken_for_the_older_one() {
+fn root_newer_file_loaded_from_the_same_path_is_a_new_model() {
     let made = made("newer");
     let options = ["--no-repack", "--sleep-idle-seconds", "2"];
     let server = Server::start(&made.file, &options, &[]).unwrap();
@@ -167,7 +167,7 @@ fn root_a_newer_file_that_is_loaded_later_is_not_taken_for_the_older_one() {
         replace(&made.file);
         newer.push(File::open(&made.file).unwrap());
         assert!(server.complete(&[1, 2, 3], 5).unwrap());
-        // Its first pass leads to the file, and it takes a moment before the pages are followed.
+        // Its first pass leads to the file, and it takes a moment until its pages are traced.
         thread::sleep(Duration::from_millis(700));
         read = read_for_an_answer(&server, &newer, &[1, 2, 3], 5);
     });
@@ -175,21 +175,21 @@ fn root_a_newer_file_that_is_loaded_later_is_not_taken_for_the_older_one() {
     let is_model = |o: &&Observation| matches!(o, Observation::ModelFound { .. });
     assert_eq!(seen.all.iter().filter(is_model).count(), 2);
     assert!(read > 0);
-    assert_eq!(told_as_read(&seen), read);
+    assert_eq!(reported_read_bytes(&seen), read);
     assert_same_as_kernel(&session(&seen), &newer);
 }
 
-/// Runs a command that has to work.
+/// Runs a command and checks that it succeeds.
 fn run(program: &str, arguments: &[&Path]) {
     let status = Command::new(program).args(arguments).status().unwrap();
     assert!(status.success(), "{program} {arguments:?}");
 }
 
-/// An engine in a container has a root directory of its own, and under one path another file can lie in
-/// it than outside. It has copied its model, so nothing but the command line leads to the file.
+/// An engine in a container has its own root directory, so the same path can lead to a different
+/// file than outside. This one has copied its model, so only the command line leads to the file.
 #[test]
 #[ignore = "needs root and the engine"]
-fn root_a_path_of_an_engine_in_a_container_leads_to_its_own_file() {
+fn root_paths_are_resolved_inside_the_engines_container() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("container");
     let [data, inside, jail] = ["data", "inside", "jail"].map(|name| dir.join(name));
     let _ = fs::remove_dir_all(&dir);
@@ -203,10 +203,10 @@ fn root_a_path_of_an_engine_in_a_container_leads_to_its_own_file() {
     place(1, &data);
     place(6, &inside);
     symlink(data.join("model.gguf"), dir.join("current.gguf")).unwrap();
-    // A thread can have its own root directory and mounts, and hands them on to what it starts.
+    // A thread can have its own root directory and mounts, and its child processes inherit them.
     let server = thread::scope(|scope| {
         let start = || {
-            // SAFETY: the call takes a number, and changes nothing but this thread.
+            // SAFETY: the call only takes an integer, and only affects this thread.
             assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNS) }, 0);
             run("mount", &["--make-rprivate", "/"].map(Path::new));
             run("mount", &[Path::new("--rbind"), Path::new("/"), &jail]);

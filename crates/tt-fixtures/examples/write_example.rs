@@ -1,4 +1,4 @@
-//! Writes the recording that stands in the repository, `crates/tt-session/tests/example.ttrec`.
+//! Regenerates the example recording in the repository, `crates/tt-session/tests/example.ttrec`.
 
 use std::error::Error;
 use std::fs;

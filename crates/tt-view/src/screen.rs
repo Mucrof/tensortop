@@ -1,4 +1,4 @@
-//! What a key does, and which picture is drawn.
+//! The state of the screen: handles keys and decides which picture to draw.
 
 use ratatui::buffer::Buffer;
 use tt_model::Model;
@@ -10,17 +10,17 @@ use crate::moment::{Around, Choice, Moment, Told, find};
 use crate::notes::Notes;
 use crate::{passes, text};
 
-/// How many colours the terminal has.
+/// How many colors the terminal supports.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Colours {
-    /// 24 bits for each.
+    /// 24-bit color.
     Full,
     Of256,
     Of16,
     None,
 }
 
-/// A key as the screen understands it.
+/// A key press, independent of the terminal library.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Key {
     Up,
@@ -30,36 +30,36 @@ pub enum Key {
     End,
     Enter,
     Escape,
-    /// Any printed character, the space included.
+    /// Any printable character, including space.
     Character(char),
 }
 
-/// What the screen wants after a key.
+/// What to do after a key press.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Wish {
     GoOn,
     Quit,
 }
 
-/// Where the observations come from. The screen says so.
+/// Where the observations come from. The title shows this.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Origin {
     Live,
     Recording,
 }
 
-/// The screen that follows a session.
+/// The screen for a session, either live or from a recording.
 #[derive(Debug)]
 pub struct Screen {
     colours: Colours,
     origin: Origin,
     choice: Choice,
-    /// The model that the look is about.
+    /// The model that `look` refers to.
     model: Option<ModelNo>,
     look: Look,
     notes: Notes,
     told: Told,
-    /// Another engine has come, and the user still looks back at this one.
+    /// Another engine has started, but the user has selected a pass of this one.
     has_next: bool,
 }
 
@@ -77,21 +77,22 @@ impl Screen {
         }
     }
 
-    /// For sentences that do not come from the session, such as that a recording breaks off. The
-    /// screen is given away when it begins to run, so take this before, and use it from any thread.
+    /// Returns a handle for messages that don't come from the session, such as that a recording
+    /// breaks off. It can be used from any thread. Get it before the screen starts to run, because
+    /// that takes ownership of the screen.
     pub fn notes(&self) -> Notes {
         self.notes.clone()
     }
 
-    /// Shows this pass until a key or another call changes that, also when the engine gives the model
-    /// back meanwhile. When it is not kept, the oldest one after it is shown.
+    /// Shows this pass until a key or another call changes that, even if the engine unloads the
+    /// model in the meantime. If the pass is no longer kept, the oldest one after it is shown.
     pub fn stay_at(&mut self, model: ModelNo, pass: PassNo) {
         self.choice.pass = Some((model, pass));
     }
 
-    /// There is a session about another engine. The answer says whether that one is shown from now on.
-    /// What was chosen and counted in the last one means nothing there. As long as the user looks back at
-    /// a pass, the last one stays.
+    /// Call this when there is a session for another engine. Returns whether to show that one from
+    /// now on. If the user has selected a pass, the current session stays on the screen. Otherwise
+    /// the selection and the cached numbers are reset, because they belong to the old session.
     pub fn turns_to_next(&mut self) -> bool {
         self.has_next = self.choice.pass.is_some();
         if !self.has_next {
@@ -118,7 +119,7 @@ impl Screen {
             Key::Left => self.step(session, Step::Back),
             Key::Right => self.step(session, Step::Forward),
             Key::End => self.choice.pass = None,
-            // The latest pass stands at the top of the list.
+            // The latest pass is at the top of the list, so up means forward in time.
             Key::Up if self.look.page == Page::Passes => self.step(session, Step::Forward),
             Key::Down if self.look.page == Page::Passes => self.step(session, Step::Back),
             Key::Up | Key::Down | Key::Enter | Key::Escape => self.look.go(key),
@@ -135,16 +136,17 @@ impl Screen {
         Wish::GoOn
     }
 
-    /// The caller holds the session only while this runs, and writes the picture to the terminal
-    /// afterwards. It has to be the same session every time, until [`Screen::turns_to_next`] says
-    /// otherwise: what an old pass read is asked once.
+    /// The caller only needs to lock the session during this call, not while it writes the picture
+    /// to the terminal. It must always pass the same session until [`Screen::turns_to_next`]
+    /// returns true, because the disk reads of old passes are cached.
     pub fn picture(&mut self, session: &Session, width: u16, height: u16) -> Buffer {
         self.draw(session, (width, height), |moment, look, colours| {
             picture(&moment, look, colours, width, height)
         })
     }
 
-    /// All of the map with the words around it, and no keys: for an output that is no terminal.
+    /// Draws the whole map and the text around it, without key hints, for output that isn't a
+    /// terminal.
     pub fn printed(&mut self, session: &Session, width: u16) -> Buffer {
         self.draw(session, (width, 0), |mut moment, look, colours| {
             moment.printed = true;
@@ -177,7 +179,7 @@ impl Screen {
         self.choice.pass(session, self.choice.model(session)?)
     }
 
-    /// Goes to the pass before or behind the one that is shown, and stays there.
+    /// Selects the pass before or after the shown one. If there is none, selects the shown one.
     fn step(&mut self, session: &Session, step: Step) {
         let Some(shown) = self.shown(session) else {
             return;
@@ -192,7 +194,8 @@ impl Screen {
         self.choice.pass = Some((model, next.unwrap_or(shown).no));
     }
 
-    /// From a model that is not loaded any more this leads to the first of those that are.
+    /// Switches to the next model. If the shown model is the last one or no longer loaded, this is
+    /// the first one.
     fn next_model(&mut self, session: &Session) {
         let models = session.models();
         let shown = self.choice.model(session);
@@ -204,8 +207,8 @@ impl Screen {
         };
     }
 
-    /// Models come and go between two keys and between two pictures. Another one has other layers,
-    /// and other signs on its map.
+    /// Models can be loaded and unloaded between two keys or two pictures. If a different model is
+    /// shown now, this resets the selected layer, the scroll position and the legend.
     fn catch_up(&mut self, session: &Session) {
         self.choice = self.choice.as_far_as_known(session);
         let model = self.choice.model(session);
@@ -215,7 +218,7 @@ impl Screen {
         }
     }
 
-    /// Two layers in a row need colours that differ in their brightness.
+    /// Half-height rows show usage by brightness, which takes a terminal with many colors.
     fn has_halves(&self) -> bool {
         matches!(self.colours, Colours::Full | Colours::Of256)
     }
@@ -227,14 +230,14 @@ enum Step {
     Forward,
 }
 
-/// The screen that shows a model file without an engine.
+/// The screen for a model file, without an engine.
 #[derive(Debug)]
 pub struct FileScreen {
     look: Look,
 }
 
 impl FileScreen {
-    /// This map needs no colours: bright and dim say what there is to say.
+    /// The argument is ignored, because this map only uses bright and dim text.
     pub fn new(_: Colours) -> FileScreen {
         FileScreen {
             look: Look::default(),
@@ -254,7 +257,8 @@ impl FileScreen {
         file::picture(model, &mut self.look, width, height)
     }
 
-    /// All of the map with the words around it, and no keys: for an output that is no terminal.
+    /// Draws the whole map and the text around it, without key hints, for output that isn't a
+    /// terminal.
     pub fn printed(&self, model: &Model, width: u16) -> Buffer {
         file::printed(model, width)
     }

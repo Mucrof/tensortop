@@ -10,8 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// A running llama-server with two compute threads and room for one conversation. It ends when this
-/// is dropped, and so with a test that fails.
+/// A running llama-server with two compute threads and one slot. The process is killed on drop, so
+/// it also ends when a test fails.
 #[derive(Debug)]
 pub struct Server {
     program: Child,
@@ -19,28 +19,31 @@ pub struct Server {
 }
 
 impl Server {
-    /// Starts the one in the directory that the variable TENSORTOP_ENGINE_DIR names, and waits until
-    /// it takes requests.
+    /// Starts the llama-server in the directory `TENSORTOP_ENGINE_DIR` and waits until it accepts
+    /// requests.
     pub fn start(model: &Path, options: &[&str], variables: &[(&str, &str)]) -> Result<Server> {
         let variables = variables.iter().copied();
         Server::run(|server| server.arg("-m").arg(model).args(options).envs(variables))
     }
 
-    /// The same, but its command line does not name the model. So nobody can find the file as long as
-    /// the engine has it neither open nor mapped.
+    /// Like [`Server::start`], but passes the model in an environment variable instead of on the
+    /// command line. Its path can then only be found while the server has the file open or mapped.
     pub fn start_unnamed(model: &Path, options: &[&str]) -> Result<Server> {
         // ENGINE(llama.cpp b13710): common/arg.cpp LLAMA_ARG_MODEL
         Server::run(|server| server.env("LLAMA_ARG_MODEL", model).args(options))
     }
 
-    /// One whose process has this name, which has to begin with the usual one. So nobody else has a
-    /// process that is called like this. Without the option `-m` it has no model.
+    /// Starts a server with this name in `argv[0]`, so a test can tell it apart from other engines.
+    /// The name must start with `llama-server`, because tensortop ignores an `argv[0]` that doesn't
+    /// begin with the process name in the kernel (`comm`). Without `-m` in `options`, no model is
+    /// loaded.
     pub fn start_called(name: &str, options: &[&str]) -> Result<Server> {
         Server::run(|server| server.arg0(name).args(options))
     }
 
-    /// One that loads no model itself. It starts another one for each model in this directory, as soon as
-    /// somebody asks for it by the name of its file, and takes that one with it when it ends.
+    /// Starts a server in router mode. It loads no model itself. When a request names a model in
+    /// this directory, the router starts a child server for it. The children exit together with the
+    /// router.
     /// ENGINE(llama.cpp b13710): tools/server/server-models.cpp
     pub fn start_router(models: &Path, options: &[&str]) -> Result<Server> {
         Server::run(|server| server.arg("--models-dir").arg(models).args(options))
@@ -49,7 +52,7 @@ impl Server {
     fn run(with: impl FnOnce(&mut Command) -> &mut Command) -> Result<Server> {
         let engine = std::env::var_os("TENSORTOP_ENGINE_DIR")
             .ok_or_else(|| Error::other("TENSORTOP_ENGINE_DIR is not set"))?;
-        // Bound and let go, so that nobody else has it at this moment.
+        // Binding port 0 and closing the socket again gives us a port that is currently free.
         let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
         let mut program = Command::new(Path::new(&engine).join("llama-server"));
         program
@@ -63,7 +66,7 @@ impl Server {
         let started = Instant::now();
         while !server.is_ready() {
             if started.elapsed() > Duration::from_secs(20) {
-                return Err(Error::other("the engine does not start"));
+                return Err(Error::other("llama-server did not start within 20 seconds"));
             }
             thread::sleep(Duration::from_millis(50));
         }
@@ -92,12 +95,13 @@ impl Server {
         Ok(answer)
     }
 
-    /// Lets it write so many tokens after these, always the likeliest. The answer is whether it did.
+    /// Generates `tokens` tokens after this prompt with greedy sampling. Returns whether the
+    /// request succeeded.
     pub fn complete(&self, prompt: &[u32], tokens: usize) -> Result<bool> {
         self.complete_with("", prompt, tokens)
     }
 
-    /// The same with the model that has this name. Only a router asks for it.
+    /// Same as [`Server::complete`], for the model with this name. Only a router looks at the name.
     pub fn complete_with(&self, model: &str, prompt: &[u32], tokens: usize) -> Result<bool> {
         let body = format!(
             r#"{{"model":"{model}","prompt":{prompt:?},"n_predict":{tokens},"temperature":0,"cache_prompt":false,"ignore_eos":true}}"#
@@ -106,15 +110,17 @@ impl Server {
         Ok(answer.starts_with("HTTP/1.1 200 "))
     }
 
-    /// Ends the engine that a router has started for this model. The answer is whether there was one.
+    /// Asks a router to stop the child server of this model, without waiting for it to exit.
+    /// Returns false if it isn't running.
     pub fn unload(&self, model: &str) -> Result<bool> {
         let body = format!(r#"{{"model":"{model}"}}"#);
         let answer = self.ask("POST /models/unload", &body)?;
         Ok(answer.starts_with("HTTP/1.1 200 "))
     }
 
-    /// Waits until it has given its model back, because nobody asks it anything. It does so only when it
-    /// was started with `--sleep-idle-seconds`. The next request wakes it, but this one does not.
+    /// Waits until the server has unloaded its idle model. It only does that if it was started with
+    /// `--sleep-idle-seconds`. The next completion request loads the model again, but polling
+    /// `/props` as done here doesn't.
     pub fn falls_asleep(&self) -> Result<()> {
         let started = Instant::now();
         while !self
@@ -122,14 +128,16 @@ impl Server {
             .contains(r#""is_sleeping":true"#)
         {
             if started.elapsed() > Duration::from_secs(20) {
-                return Err(Error::other("the engine does not fall asleep"));
+                return Err(Error::other(
+                    "llama-server did not unload its model within 20 seconds",
+                ));
             }
             thread::sleep(Duration::from_millis(50));
         }
         Ok(())
     }
 
-    /// Lets it write all the time while this is done, and to its end also when this fails.
+    /// Keeps the server generating while `work` runs, and stops when `work` returns or panics.
     pub fn busy_during<T>(&self, work: impl FnOnce() -> T) -> T {
         let over = AtomicBool::new(false);
         thread::scope(|scope| {
@@ -143,8 +151,8 @@ impl Server {
         })
     }
 
-    /// The bytes of its code that are others in its memory than in its files. A probe is one. Only
-    /// root can read this memory.
+    /// Returns the bytes of the engine's code that differ between memory and file, for example the
+    /// breakpoint of a uprobe. Needs root, because it reads `/proc/PID/mem`.
     pub fn changed_code(&self) -> Result<Vec<String>> {
         let own = |name: &str| format!("/proc/{}/{name}", self.pid());
         let program = fs::read_link(own("exe"))?;
@@ -156,7 +164,8 @@ impl Server {
             let [place, rights, offset, _, _, path] = parts[..] else {
                 continue;
             };
-            // The libraries of an engine lie beside its program, or it has none and holds everything.
+            // llama.cpp's shared libraries are in the same directory as the program. A static build
+            // has none.
             if !rights.contains('x') || Path::new(path).parent() != program.parent() {
                 continue;
             }
@@ -164,7 +173,7 @@ impl Server {
             let (start, end) = (number(start)?, number(end)?);
             let mut there = vec![0; usize::try_from(end - start).unwrap_or(0)];
             memory.read_exact_at(&mut there, start)?;
-            // The last page of the memory goes on behind the end of the file.
+            // The last page of a mapping can extend past the end of the file.
             let mut here = vec![0; there.len()];
             let bytes = File::open(path)?.read_at(&mut here, number(offset)?)?;
             let differs = |at: &usize| there[*at] != here[*at];
@@ -173,7 +182,9 @@ impl Server {
             compared += 1;
         }
         if compared == 0 {
-            return Err(Error::other("nothing of the engine was compared"));
+            return Err(Error::other(
+                "found no code of the engine in its memory map",
+            ));
         }
         Ok(changed)
     }

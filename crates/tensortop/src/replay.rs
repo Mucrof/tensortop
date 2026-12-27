@@ -1,4 +1,4 @@
-//! Plays a recording on a screen, at the speed at which it was made.
+//! Plays back a recording at its original speed.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -16,15 +16,14 @@ use tt_view::{Colours, Origin, Screen, Sessions};
 
 use crate::say;
 
-/// The memory for earlier passes. It holds more than an hour of a model with experts.
+/// Memory limit for past passes. This is enough for more than an hour of a MoE model.
 pub const KEEP_BYTES: usize = 256 << 20;
 
-/// So many passes are read beyond the one that was asked for, because what a pass read from the disk
-/// is told after the next one has begun, and later still when they share a period.
+/// Number of passes to read past the requested one. The disk reads of a pass are recorded after the
+/// next pass has started, and later still if several passes share an interval.
 const BEYOND: u64 = 4;
 
-/// So long the end of an engine is shown before the next one comes. How long it took is not recorded,
-/// and nobody wants to wait for hours.
+/// Pause between two engines. The real gap is not recorded and could be hours.
 const BETWEEN: Duration = Duration::from_secs(2);
 
 pub fn replay(
@@ -35,11 +34,11 @@ pub fn replay(
 ) -> anyhow::Result<End> {
     if !print && !io::stdout().is_terminal() {
         bail!(
-            "A recording is played on a terminal, and the output does not go to one. \
-             Add --print to print one picture as text."
+            "\"tensortop replay\" needs a terminal, but the output is redirected. \
+             Use --print to print a single pass as text."
         );
     }
-    let cannot_play = || format!("tensortop cannot play {}", say::name(file));
+    let cannot_play = || format!("Cannot play {}", say::name(file));
     let recording = File::open(file)
         .map_err(|error| anyhow!(say::why(&error)))
         .with_context(cannot_play)?;
@@ -59,23 +58,21 @@ pub fn replay(
     let (fed, notes) = (Arc::clone(&sessions), screen.notes());
     let playing = thread::spawn(move || {
         let played = player.play(&fed);
-        // Without a word the last picture would look like the end of what the engine did.
+        // Without a message, the last picture would look like the normal end of the recording.
         match &played {
-            Ok(true) => notes.say_last("The recording breaks off here. Its end is missing."),
+            Ok(true) => notes.say_last("The recording is truncated here."),
             Ok(false) => {}
-            Err(why) => {
-                notes.say_last(&format!("The recording cannot be played further: {why:#}."))
-            }
+            Err(why) => notes.say_last(&format!("Playback has stopped: {why:#}.")),
         }
         played
     });
-    let end = terminal::follow(&sessions, screen).context("The screen has ended")?;
-    // Nobody waits for the rest of a recording.
+    let end = terminal::follow(&sessions, screen).context("Cannot use the terminal")?;
+    // Don't wait for the rest of the recording.
     if playing.is_finished()
         && let Ok(played) = playing.join()
     {
-        let cut_off = played
-            .with_context(|| format!("tensortop could not play {} to its end", say::name(file)))?;
+        let cut_off =
+            played.with_context(|| format!("Could not play {} to the end", say::name(file)))?;
         say_whether(cut_off);
     }
     Ok(end)
@@ -84,13 +81,13 @@ pub fn replay(
 fn say_whether(cut_off: bool) {
     if cut_off {
         say::say(
-            "The recording breaks off in the middle, as after a crash. \
-             Everything before that was played.",
+            "The recording is truncated, for example because of a crash. \
+             Everything before the cut was played.",
         );
     }
 }
 
-/// Nothing leaves a session half changed here: a panic ends the program.
+/// Lock poisoning can be ignored, because a panic in any thread ends the program.
 fn locked(session: &Mutex<Session>) -> std::sync::MutexGuard<'_, Session> {
     session.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -101,14 +98,14 @@ fn latest(session: &Session) -> Option<(ModelNo, u64)> {
     Some((model, session.now(model)?.pass()?.no.0))
 }
 
-/// A recording on its way to the screen.
+/// Reads a recording and feeds it to the sessions.
 struct Player<R: Read> {
     lines: Reader<R>,
-    /// An observation that was read before its time.
+    /// The next observation, if it has been read but is not due yet.
     waiting: Option<Observation>,
-    /// When the passes began that have not ended.
+    /// Start times of the passes that have not ended yet.
     began: BTreeMap<CallNo, Time>,
-    /// How far the engine has come that is shown. Each has a clock of its own.
+    /// Current position in the recording. Each engine has its own clock.
     now: Time,
 }
 
@@ -122,7 +119,7 @@ impl<R: Read> Player<R> {
         })
     }
 
-    /// Plays without waiting as far as the first picture needs it.
+    /// Reads everything that the first picture needs, without waiting.
     fn prepare(
         mut self,
         sessions: &Sessions,
@@ -131,7 +128,7 @@ impl<R: Read> Player<R> {
         print: bool,
     ) -> anyhow::Result<Player<R>> {
         if self.next_due()?.is_none() {
-            bail!("there is nothing in it");
+            bail!("the recording is empty");
         }
         match pass {
             Some(pass) => {
@@ -148,7 +145,7 @@ impl<R: Read> Player<R> {
         Ok(self)
     }
 
-    /// When the next observation is due. None at the end of the recording.
+    /// Returns the time of the next observation, or `None` at the end of the recording.
     fn next_due(&mut self) -> anyhow::Result<Option<Time>> {
         if self.waiting.is_none() {
             self.waiting = self.lines.next().transpose().map_err(|error| match error {
@@ -159,12 +156,12 @@ impl<R: Read> Player<R> {
         Ok(self.waiting.as_ref().map(|next| self.time_of(next)))
     }
 
-    /// Whether the next observation begins the part of another engine.
+    /// Whether the next observation is the start of another engine.
     fn starts(&self) -> bool {
         matches!(self.waiting, Some(Observation::Start(_)))
     }
 
-    /// A line without a time belongs to the one before it.
+    /// Returns the time of an observation. Those without a time belong to the previous one.
     fn time_of(&self, observation: &Observation) -> Time {
         match observation {
             Observation::Start(_) | Observation::List(_) => self.now,
@@ -187,7 +184,7 @@ impl<R: Read> Player<R> {
         }
     }
 
-    /// Hands the next observation on.
+    /// Passes the next observation to the sessions.
     fn step(&mut self, sessions: &Sessions) -> anyhow::Result<()> {
         let Some(due) = self.next_due()? else {
             return Ok(());
@@ -202,13 +199,14 @@ impl<R: Read> Player<R> {
             Observation::PassEnded(pass) => _ = self.began.remove(&pass.call),
             _ => {}
         }
-        // Nothing was read since then: another line is read only when none is waiting.
+        // This is still the number of the line that `next` came from: `next_due` only reads another
+        // line if none is waiting.
         let line = self.lines.number();
         let taken = sessions.observe(next);
-        taken.map_err(|why| anyhow!("line {line}: it contradicts what stands before it: {why}"))
+        taken.map_err(|why| anyhow!("line {line} contradicts earlier lines: {why}"))
     }
 
-    /// Takes in what is known at the beginning, so that the first picture shows the model.
+    /// Processes the observations at time 0, so that the first picture shows the model.
     fn begin(&mut self, sessions: &Sessions) -> anyhow::Result<()> {
         self.step(sessions)?;
         while self.next_due()? == Some(Time(0)) && !self.starts() {
@@ -217,8 +215,9 @@ impl<R: Read> Player<R> {
         Ok(())
     }
 
-    /// Goes on without waiting until enough is known about a pass, and says which model it belongs
-    /// to. Every model counts its own passes, so this is the one of the first model that has so many.
+    /// Reads without waiting until the disk reads of `pass` are complete, and returns the model it
+    /// belongs to. Passes are numbered per model, so this is the first model that has enough of
+    /// them.
     fn wind_to(&mut self, sessions: &Sessions, pass: u64) -> anyhow::Result<ModelNo> {
         let mut last = None;
         loop {
@@ -231,7 +230,7 @@ impl<R: Read> Player<R> {
             if is_over || begins || gone.is_some() {
                 let shown = latest(&locked(&sessions.latest()));
                 if let Some((model, latest)) = shown.filter(|(_, latest)| *latest >= pass) {
-                    // With the next line another model can take the place of this one on the screen.
+                    // The next line could put another model on the screen.
                     let goes = is_over || gone == Some(model);
                     if goes || latest >= pass.saturating_add(BEYOND) {
                         return Ok(model);
@@ -245,12 +244,12 @@ impl<R: Read> Player<R> {
             self.step(sessions)?;
         }
         match last {
-            Some(last) => bail!("it has no pass {pass}, the last one is {last}"),
-            None => bail!("it has no passes at all"),
+            Some(last) => bail!("there is no pass {pass}, the last one is {last}"),
+            None => bail!("it contains no passes"),
         }
     }
 
-    /// Goes on at the speed of the recording. Whether it was cut off.
+    /// Plays the rest at the recorded speed. Returns whether the recording is cut off.
     fn play(mut self, sessions: &Sessions) -> anyhow::Result<bool> {
         let (mut start, mut from) = (Instant::now(), self.now);
         while let Some(due) = self.next_due()? {

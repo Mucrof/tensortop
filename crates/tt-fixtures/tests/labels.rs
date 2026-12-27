@@ -1,10 +1,10 @@
-//! The labels, which the tests of other crates use as names of files.
+//! The tests of other crates use the labels as file names.
 
 use std::collections::BTreeSet;
 
-/// Two files with one name would be one file, and the test of the other one would test nothing.
+/// If two labels were the same, one file would replace the other, which would then never be tested.
 #[test]
-fn no_label_stands_twice() {
+fn labels_are_unique() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("labels");
     std::fs::create_dir_all(&dir).unwrap();
     let models = tt_fixtures::models(&dir).unwrap();

@@ -1,9 +1,8 @@
-//! A running model that nobody runs: for the stored pictures, and for the example that draws all
-//! views.
+//! Simulates a running model, for the stored pictures and for the example that draws all views.
 //!
-//! Chance decides which experts a pass uses, always the same way. What is in RAM follows from
-//! that, with a cache that drops what was not used for the longest time. All numbers in a picture
-//! come from the same few states, so they agree with each other as those of a real engine do.
+//! A random number generator with a fixed seed picks the experts of each pass. A simulated page
+//! cache, which evicts the least recently used experts, determines what is in RAM. All numbers in a
+//! picture come from the same simulation, so they are as consistent as those of a real engine.
 
 pub mod models;
 pub mod scenes;
@@ -22,13 +21,13 @@ const GIB: u64 = 1 << 30;
 const KIB: u64 = 1 << 10;
 const SECOND: u64 = 1_000_000_000;
 
-/// An expert is in RAM, dropped and read in so many parts.
+/// Number of parts of an expert that can be cached, evicted and read separately.
 const PARTS: u64 = 8;
-/// The passes that the view of the last passes counts.
+/// Number of passes in the window view.
 const WINDOW: usize = 64;
 
-/// What somebody asks the made-up engine, and what it answers. The passes read it word by word, and
-/// begin again when it is over.
+/// The prompt and the answer, split into tokens at `|`. The passes process them in this order and
+/// start over at the end.
 const STORY: &str = "Tell| me| a| story| about| a| boat|.|\n|Once| there| was| a| small| boat| that| \
     had| never| seen| the| sea|.| It| lay| under| a| wil|low| at| the| river|,| and| every| evening| \
     it| asked| the| water| where| it| was| going|.| \"|To| the| sea|,\"| said| the| water|,| \"|as| \
@@ -36,11 +35,11 @@ const STORY: &str = "Tell| me| a| story| about| a| boat|.|\n|Once| there| was| a
     stood| at| the| wil|low|.| The| boat| felt| its| rope| grow| tight|.| It| had| waited| so| long| \
     for| this| that| it| forgot| to| be| afraid|.|\n\n|";
 
-/// Numbers that look like chance and are the same in every run (splitmix64).
+/// Pseudorandom numbers that are the same in every run (splitmix64).
 pub struct Chance(pub u64);
 
 impl Chance {
-    /// From 0 up to, but not including, `end`.
+    /// Returns a number from 0 up to, but not including, `end`.
     pub fn below(&mut self, end: u64) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
@@ -53,23 +52,23 @@ impl Chance {
 #[derive(Clone, Default)]
 struct Expert {
     parts_in_ram: u64,
-    /// Read in the latest pass.
+    /// Read during the latest pass.
     parts_read: u64,
-    /// The pass that used it last, and the one that used or read it last.
+    /// The last pass that used this expert, and the last one that used or read it.
     last_use: Option<u64>,
     last_touch: u64,
 }
 
-/// A pass and what it did.
+/// A simulated pass and its results.
 struct Done {
     pass: Pass,
-    /// The experts of every set.
+    /// The used experts of each set.
     experts: Vec<BTreeSet<u32>>,
     used: Use,
     disk: Option<FromDisk>,
 }
 
-/// A model that runs, after its latest pass.
+/// A simulated model as of its latest pass.
 pub struct Scene {
     pub model: Model,
     pub origin: Origin,
@@ -83,41 +82,43 @@ pub struct Scene {
     pub over: bool,
     pub awaits_next: bool,
     pub has_next: bool,
-    /// The place of the model among those that can be shown.
+    /// Position of the model among those that can be shown, and their number.
     pub place: (usize, usize),
-    /// None as long as nobody has seen a model.
+    /// `None` if no model has been found yet.
     pub presence: Option<Presence>,
-    /// The oldest pass that is kept, and the latest.
+    /// The oldest and the latest pass that are kept.
     pub kept: Option<(u64, u64)>,
     pub cache_bytes: Option<u64>,
     pub read_ahead_bytes: Option<u64>,
-    /// Why nobody knows which experts were used.
+    /// Why it's unknown which experts were used. `None` if it's known.
     pub experts_hidden: Option<Reason>,
     pub disk_uncertain: bool,
-    /// The latest pass has ended, and what it read last is not told yet.
+    /// The latest pass has ended, but its last disk reads haven't been reported yet.
     pub disk_so_far: bool,
-    /// What the engine read in the latest pass that was not from the model.
+    /// Bytes that the engine read from places other than the model during the latest pass, such as
+    /// swap.
     pub other_bytes: u64,
-    /// Nobody knows of some tensors whether the file lies beside their copies.
+    /// For some tensors, it's unknown whether the file is in RAM in addition to their copies.
     pub beside_at_least: bool,
-    /// The number of the first pass. A picture of pass 122 needs no more than some before it.
+    /// Number of the first pass. It can be greater than 1, so that a picture of pass 122 doesn't
+    /// need 121 simulated passes before it.
     first: u64,
     done: Vec<Done>,
-    /// Where the engine reads each tensor.
+    /// The location of each tensor.
     homes: Vec<Home>,
-    /// The bytes that each tensor has of one expert.
+    /// Size of one expert in each tensor, or 0 for a tensor without experts.
     slice_bytes: Vec<u64>,
     experts: Vec<Vec<Expert>>,
-    /// So many bytes of experts find room in RAM.
+    /// How much RAM is available for experts.
     room_bytes: u64,
     chance: Chance,
-    /// How much the text keeps to the common experts.
+    /// How strongly the text favors the common experts.
     common: u64,
-    /// So many words of the story were read.
+    /// Number of tokens of the story that have been processed.
     words: usize,
 }
 
-/// What one more pass is like.
+/// Properties of a simulated pass.
 #[derive(Clone, Copy, Debug)]
 pub struct Like {
     pub tokens: u32,
@@ -134,7 +135,8 @@ pub const ONE_TOKEN: Like = Like {
 };
 
 impl Scene {
-    /// Nothing has run yet. Everything is read from the file, and no experts are in RAM.
+    /// Creates a model without any passes. The engine reads all tensors from the file, and no
+    /// experts are in RAM.
     pub fn new(model: Model, room_bytes: u64) -> Scene {
         let experts = model.expert_sets().iter();
         let experts =
@@ -183,13 +185,14 @@ impl Scene {
         }
     }
 
-    /// The passes are counted from this number on.
+    /// Sets the number of the first pass.
     pub fn counted_from(mut self, first: u64) -> Scene {
         self.first = first;
         self
     }
 
-    /// An engine that ran before has left as much of the file in RAM as finds room.
+    /// Starts with all experts in the page cache, as after an earlier run. The first pass evicts
+    /// what doesn't fit.
     pub fn warm(mut self) -> Scene {
         for expert in self.experts.iter_mut().flatten() {
             expert.parts_in_ram = PARTS;
@@ -197,28 +200,29 @@ impl Scene {
         self
     }
 
-    /// The engine reads these tensors in another place. It has done so since it loaded the model.
-    pub fn at_home(mut self, home: Home, tensors: &[TensorNo]) -> Scene {
+    /// Sets the location from which the engine reads these tensors. Call this before the first
+    /// pass.
+    pub fn with_location(mut self, home: Home, tensors: &[TensorNo]) -> Scene {
         for no in tensors {
             self.homes[usize::try_from(no.0).unwrap()] = home;
         }
         self
     }
 
-    /// Somebody has asked for the text.
+    /// Enables the text source.
     pub fn with_text(mut self) -> Scene {
         self.sources.insert(Source::Text, SourceState::Working);
         self
     }
 
-    /// The words of so many of the last passes are lost.
-    pub fn forget_the_words(&mut self, passes: usize) {
+    /// Removes the text of the last `passes` passes, as if their events had been lost.
+    pub fn lose_text(&mut self, passes: usize) {
         for done in self.done.iter_mut().rev().take(passes) {
             done.pass.text = None;
         }
     }
 
-    /// The next words of the story.
+    /// Returns the next tokens of the story.
     fn read(&mut self, words: u32) -> String {
         let begins = self.words;
         let words = usize::try_from(words).unwrap();
@@ -231,7 +235,7 @@ impl Scene {
             .collect()
     }
 
-    /// Runs so many passes that are alike.
+    /// Simulates this many passes with the same properties.
     pub fn run(mut self, passes: u32, like: Like) -> Scene {
         for _ in 0..passes {
             self.pass(like);
@@ -250,7 +254,7 @@ impl Scene {
             self.touch(set, no, &experts);
             used.push(experts);
         }
-        self.drop_the_oldest(no);
+        self.evict(no);
         let began = self.engine.now;
         let end = Time(began.0 + like.took_ns);
         self.engine = Engine {
@@ -286,8 +290,9 @@ impl Scene {
         }
     }
 
-    /// Some experts are used far more often than others, and a third of those that the pass before
-    /// used come again. How often a pass asks for a rare one changes with the text.
+    /// Picks the experts of a pass. Some experts are used far more often than others, and about a
+    /// third of those from the previous pass are used again. How often a rare one is picked varies
+    /// over time, as it does with real text.
     fn choose(&mut self, set: usize, like: Like) -> BTreeSet<u32> {
         let all = u64::try_from(self.experts[set].len()).unwrap();
         let wanted = self.model.expert_sets()[set].used_per_token;
@@ -300,10 +305,10 @@ impl Scene {
             let kept = before.iter().filter(|_| self.chance.below(3) == 0);
             let mut of_token: BTreeSet<u32> = kept.take(wanted).copied().collect();
             while of_token.len() < wanted {
-                // The place in the order of how often an expert is used. The more numbers there are
-                // to take the smallest of, the more often it is one of the common experts.
+                // Rank of the expert by how often it's used. The minimum of several random numbers
+                // favors low ranks, which are the common experts.
                 let place = (0..common).map(|_| self.chance.below(all)).min().unwrap();
-                // Every set has an order of its own.
+                // Each set ranks its experts differently.
                 let number = (place * 37 + u64::try_from(set).unwrap() * 11) % all;
                 of_token.insert(u32::try_from(number).unwrap());
             }
@@ -312,7 +317,8 @@ impl Scene {
         chosen
     }
 
-    /// What is missing comes from the disk, and a part of its neighbour with it.
+    /// Reads the missing parts of the used experts from disk, and some of the next expert as
+    /// read-ahead.
     fn touch(&mut self, set: usize, pass: u64, used: &BTreeSet<u32>) {
         let in_file = self.set_bytes_in_file(set) > 0;
         for expert in &mut self.experts[set] {
@@ -333,7 +339,7 @@ impl Scene {
             if missing == 0 {
                 continue;
             }
-            // Now and then the kernel reads far ahead.
+            // Occasionally the kernel reads far ahead.
             let ahead = if self.chance.below(12) == 0 {
                 PARTS
             } else {
@@ -348,8 +354,9 @@ impl Scene {
         }
     }
 
-    /// Until everything finds room. What this pass has touched stays.
-    fn drop_the_oldest(&mut self, pass: u64) {
+    /// Evicts the least recently used experts until the rest fits into RAM. Experts that this pass
+    /// used or read are kept.
+    fn evict(&mut self, pass: u64) {
         let part_bytes: Vec<u64> = (0..self.experts.len())
             .map(|set| self.set_bytes_in_file(set) / PARTS)
             .collect();
@@ -374,7 +381,8 @@ impl Scene {
         }
     }
 
-    /// The bytes of one expert that the engine reads in the file.
+    /// Size of one expert of this set, counting only the tensors that the engine reads from the
+    /// file.
     fn set_bytes_in_file(&self, set: usize) -> u64 {
         let set = &self.model.expert_sets()[set];
         let tensors = set
@@ -392,13 +400,14 @@ impl Scene {
         self.homes[usize::try_from(no.0).unwrap()]
     }
 
-    /// Changes the latest pass.
+    /// Returns the latest pass, so that a test can modify it.
     pub fn latest(&mut self) -> &mut Pass {
         &mut self.done.last_mut().unwrap().pass
     }
 
-    /// The latest passes share what they read from the disk.
-    pub fn share_the_disk(&mut self, passes: usize) {
+    /// Makes the last `passes` passes share an interval, so that their disk reads can't be told
+    /// apart.
+    pub fn share_disk_reads(&mut self, passes: usize) {
         let shared = self.done.len() - passes..;
         let shared = &mut self.done[shared];
         let numbers: Vec<PassNo> = shared.iter().map(|done| done.pass.no).collect();
@@ -486,7 +495,7 @@ impl Scene {
         })
     }
 
-    /// Whether the latest pass can have read more than is told.
+    /// Whether the latest pass may have read more than what was reported so far.
     fn is_so_far(&self) -> bool {
         let running = |done: &Done| done.pass.end == PassEnd::Running;
         self.disk_so_far || self.done.last().is_some_and(running)
@@ -651,18 +660,19 @@ impl Scene {
                     _ => self.add_whole(sum, no, end - start),
                 }
             }
-            Piece::Slice { .. } => unreachable!("nothing asks for these"),
+            Piece::Slice { .. } => unreachable!("slices are never queried"),
         }
     }
 
-    /// Bytes of one expert. Its first parts are those that are in RAM.
+    /// Adds a byte range within one expert. The parts of an expert that are in RAM are always the
+    /// first ones.
     fn add_bytes(&self, sum: &mut Sum, no: TensorNo, (start, end): (u64, u64)) {
         if self.home(no) != Home::File {
-            return sum.elsewhere(self.home(no), end - start);
+            return sum.add_outside_file(self.home(no), end - start);
         }
         let bytes = self.slice_bytes(no);
         let (number, first) = (start / bytes, start / bytes * bytes);
-        assert!(end <= first + bytes, "these are bytes of two experts");
+        assert!(end <= first + bytes, "the range spans two experts");
         let set = self.model.tensor(no).unwrap().expert_set.unwrap();
         let experts = &self.experts[usize::try_from(set.0).unwrap()];
         let expert = &experts[usize::try_from(number).unwrap()];
@@ -676,7 +686,8 @@ impl Scene {
             self.add_slice(sum, no, expert);
         }
         if self.experts_hidden.is_some() && !self.done.is_empty() {
-            // All experts have the same size, so the bytes are known without the numbers.
+            // All experts have the same size, so the amount is known even if the expert numbers
+            // aren't.
             let set = self.model.expert_set(tensor.expert_set.unwrap()).unwrap();
             let used = u64::from(set.used_per_token.unwrap_or(1));
             sum.used_bytes += tensor.range.len_bytes() / u64::from(experts) * used;
@@ -700,7 +711,7 @@ impl Scene {
             sum.disk.read_bytes += read_bytes;
             sum.used_from_disk_bytes += if used { read_bytes } else { 0 };
         } else {
-            sum.elsewhere(self.home(no), bytes);
+            sum.add_outside_file(self.home(no), bytes);
         }
         sum.used_bytes += if used { bytes } else { 0 };
         if !hidden {
@@ -708,7 +719,8 @@ impl Scene {
         }
     }
 
-    /// Every pass looks up a row for each of its tokens. A third of the rows are in RAM.
+    /// Adds an embedding table. Every token of a pass looks up one row, and a third of the table is
+    /// in RAM.
     fn add_table(&self, sum: &mut Sum, no: TensorNo, tensor: &Tensor, rows: u64) {
         let bytes = tensor.range.len_bytes();
         let latest = self.done.last();
@@ -719,7 +731,7 @@ impl Scene {
             sum.homes.file.in_ram_bytes += bytes / 3;
             sum.homes.file.not_in_ram_bytes += bytes - bytes / 3;
         } else {
-            sum.elsewhere(self.home(no), bytes);
+            sum.add_outside_file(self.home(no), bytes);
         }
     }
 
@@ -727,7 +739,7 @@ impl Scene {
         if self.home(no) == Home::File {
             sum.homes.file.in_ram_bytes += bytes;
         } else {
-            sum.elsewhere(self.home(no), bytes);
+            sum.add_outside_file(self.home(no), bytes);
         }
         if let Some(done) = self.done.last() {
             sum.used_bytes += bytes;
@@ -746,7 +758,7 @@ fn slice_bytes(model: &Model, no: TensorNo, tensor: &Tensor) -> u64 {
     }
 }
 
-/// The same places, when nobody knows what is in RAM.
+/// Returns the same locations without the information about what is in RAM.
 fn without_ram(homes: Homes) -> Homes {
     let unknown = |at: AtHome| AtHome {
         unknown_bytes: at.bytes(),
@@ -763,7 +775,7 @@ fn without_ram(homes: Homes) -> Homes {
     }
 }
 
-/// Several pieces added up.
+/// Running total over several pieces.
 #[derive(Default)]
 struct Sum {
     homes: Homes,
@@ -777,8 +789,9 @@ struct Sum {
 }
 
 impl Sum {
-    /// What was read from the file to make a copy stays in RAM beside it.
-    fn elsewhere(&mut self, home: Home, bytes: u64) {
+    /// Adds bytes that the engine doesn't read from the file. If it reads a copy instead, the
+    /// original is still in the page cache.
+    fn add_outside_file(&mut self, home: Home, bytes: u64) {
         let at: &mut AtHome = match home {
             Home::File => &mut self.homes.file,
             Home::Converted => &mut self.homes.converted,

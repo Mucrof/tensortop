@@ -1,5 +1,5 @@
-//! An engine whose first pass was not seen yet, or has just been. In "waiting" the lines list pages 0
-//! and 9 to 12 as in RAM, and pages 13 to 15 as dropped.
+//! An engine shortly before and after its first pass. In "waiting", pages 0 and 9 to 12 are listed
+//! as being in RAM, and pages 13 to 15 as evicted.
 
 use tt_fixtures::{Answer, Part, Used};
 
@@ -8,14 +8,14 @@ use crate::{NO_PASSES, NOWHERE, after, at_the_end, expert, in_ram, recording, te
 const STACK: &str = "blk.0.ffn_down_exps.weight";
 const ATTENTION: &str = "blk.0.attn_output.weight";
 
-/// Nothing has been used yet, and a tensor counts at the file as long as no list says where it is
-/// read.
+/// Nothing has been used yet. As long as no graph shows how the tensors are read, they are assumed
+/// to be read from the file.
 #[test]
-fn before_the_first_pass_only_memory_is_known() {
+fn before_first_pass_only_residency_is_known() {
     let waiting = recording("waiting");
     assert_eq!((waiting.passes.len(), waiting.answers.len()), (0, 0));
-    // The table: 8,192 less 4,096. The attention: 8,192 and half of page 9. The stack: the other half
-    // of page 9, and pages 10 to 12. The norm was in page 15.
+    // Embedding table: 8,192 - 4,096. Attention matrix: 8,192 and half of page 9. Experts: the
+    // other half of page 9, and pages 10 to 12. The norm was on page 15.
     let in_ram_bytes = 4096 + 10240 + 14336;
     assert_eq!(
         at_the_end("waiting", 1, 0, &Part::Everything),
@@ -44,7 +44,7 @@ fn before_the_first_pass_only_memory_is_known() {
     );
 }
 
-/// In page 5.
+/// Rows 0 to 7 of the attention matrix, on page 5.
 fn first_rows() -> Part {
     Part::Bytes {
         tensor: ATTENTION.to_owned(),
@@ -54,9 +54,10 @@ fn first_rows() -> Part {
 }
 
 /// Expert 0 has half of page 9 and all of page 10, expert 3 all of page 14 and half of page 15. The
-/// attention could have rows of words, as far as anybody knows.
+/// attention matrix could still turn out to be an embedding table, so its pages are only known as a
+/// total.
 #[test]
-fn which_experts_are_in_ram_is_known_before_any_list() {
+fn resident_experts_are_known_before_first_graph() {
     let homes = |part: &Part| at_the_end("waiting", 1, 0, part).homes[0];
     assert_eq!(homes(&expert(&[STACK], 0)), in_ram(6144, 0));
     assert_eq!(homes(&expert(&[STACK], 3)), in_ram(0, 6144));
@@ -64,32 +65,34 @@ fn which_experts_are_in_ram_is_known_before_any_list() {
     assert_eq!(homes(&first_rows()), unknown(1024));
 }
 
-/// A list has named the attention, but the last look came before it. Two of its pages were read and two
-/// have left since then.
+/// The graph contains the attention matrix, but the last snapshot was taken before the graph was
+/// known. Since then, two pages of the matrix were read and two were evicted.
 #[test]
-fn what_the_last_look_counted_is_not_taken_for_listed() {
+fn tensor_is_only_known_as_total_until_next_snapshot() {
     let homes = |part: &Part| after("attached", 1, 1, part).homes[0];
     // Two of pages 5 to 8, and half of page 9.
     assert_eq!(homes(&tensor(ATTENTION)), in_ram(8192 + 2048, 8192));
     assert_eq!(homes(&first_rows()), unknown(1024));
-    // Pages 12 and 13 have left.
+    // Pages 12 and 13 were evicted.
     let in_ram_bytes = 2048 + 3 * 4096 + 2048;
     assert_eq!(homes(&tensor(STACK)), in_ram(in_ram_bytes, 2 * 4096));
-    // A row, the attention and the norm were only counted. Two experts lie in pages 9, 10, 14 and 15.
+    // The folios of the row, the attention matrix and the norm are unknown. The two experts are on
+    // pages 9, 10, 14 and 15.
     let need = after("attached", 1, 1, &Part::Everything).window.need_bytes;
     assert_eq!(need, Some(256 + 18432 + 256 + 4 * 4096));
 }
 
-/// The second look has listed the attention: pages 5, 6 and 9. The list of pass 2 reads two of its rows.
+/// The second snapshot lists the pages of the attention matrix: 5, 6 and 9. The graph of pass 2
+/// reads two rows of that matrix.
 #[test]
-fn what_the_last_look_listed_is_known_page_by_page() {
+fn next_snapshot_lists_individual_pages_of_tensor() {
     let of = |part: &Part| after("attached", 1, 2, part);
     let attention = of(&tensor(ATTENTION));
     assert_eq!(attention.homes[0], in_ram(2 * 4096 + 2048, 2 * 4096));
     assert_eq!(of(&first_rows()).homes[0], in_ram(1024, 0));
-    // Page 11, which was there, and page 12, which the pass has read.
+    // Page 11 was already in RAM, and pass 2 read page 12.
     assert_eq!(of(&expert(&[STACK], 1)).homes[0], in_ram(6144, 0));
     assert_eq!(attention.prompt.need_bytes, Some(2 * 128));
-    // Pass 1 has read all of it: pages 5 to 9.
+    // Pass 1 used all of it: pages 5 to 9.
     assert_eq!(attention.window.need_bytes, Some(5 * 4096));
 }

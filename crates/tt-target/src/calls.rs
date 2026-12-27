@@ -1,20 +1,19 @@
-//! Joins what the programs in the kernel send: which list a call computes, which experts it uses,
-//! and when it ends.
+//! Combines the events of the eBPF programs into compute calls: the graph that a call computes, the
+//! experts it chooses, and when it returns.
 //!
-//! The engine can write a new list over the old one while that one is still being read. Before it
-//! does so, it resets the scheduler. It has to: ggml ends the engine when a second list is prepared
-//! without a reset. So a list stays as it is from the call that computes it until the next reset of
-//! its scheduler, and the first call after a reset has a new one.
+//! llama.cpp can overwrite a graph with the next one while we are still copying it. It always
+//! resets the scheduler first, because ggml aborts if a second graph is allocated without a reset.
+//! A graph therefore stays valid from its compute call until the next reset of its scheduler, and
+//! only the first call after a reset has to read a new one.
 //! ENGINE(llama.cpp b13710): src/llama-context.cpp process_ubatch, ggml/src/ggml-backend.cpp
 //! ggml_backend_sched_alloc_graph
 //!
-//! Every record says how many were lost before it. A lost one can be the end of any call or the
-//! reset of any scheduler, so nothing from before a gap is joined to what comes after it.
+//! Every event contains the number of events that were lost before it. A lost event can be the end
+//! of any call or the reset of any scheduler, so everything known from before a gap is discarded.
 //!
-//! What the kernel reads and drops comes period by period. A period belongs to all calls that began
-//! in it or that still ran when it began, and it is told after the beginnings of all of them. When
-//! some of its calls are not known, that is told with it, because what they have read belongs to
-//! none of the others.
+//! Page cache activity arrives in intervals. An interval belongs to all calls that started in it or
+//! were still running when it began, and it is reported after the start of all these calls. If
+//! unknown calls ran in it as well, the message says so, because some of the reads may be theirs.
 
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -33,27 +32,28 @@ use crate::{
     rows::Unseen,
 };
 
-/// The programs in the kernel follow so many tokens of one pass.
+/// Maximum number of tokens per pass for which the eBPF program reports the experts.
 const MOST_TOKENS: u32 = 16_384;
-/// A record holds the experts of so many tokens.
+/// Maximum number of tokens in one event.
 const TOKENS_IN_RECORD: u32 = 128;
-/// For so many calls it is remembered in which periods they ran. That is far more than one period
-/// has, unless nobody takes the periods.
+/// Maximum number of calls to remember for later intervals. A single interval has far fewer, so the
+/// limit only matters if no intervals are collected.
 const MOST_SPANS: usize = 4096;
 
-/// The engine, as far as it is asked while it computes.
+/// Reads compute graphs out of the engine. This is a trait so that tests can run without an engine.
 pub trait Lists {
-    /// Reads the list at this address. None when it cannot be read, or when the engine may have
-    /// begun a new one meanwhile. `resets` is the number of all resets when the call began.
+    /// Reads the graph at this address. Returns `None` if it can't be read, or if the engine may
+    /// have started to overwrite it in the meantime. `resets` is the value of the reset counter at
+    /// the start of the call.
     fn read(&mut self, at: Address, resets: u32) -> (Option<List>, News);
 }
 
-/// What the thread that owns the rest is told, in this order.
+/// Messages from the reader, asker and searcher threads to the caller of `Engine::follow`.
 #[derive(Debug, PartialEq)]
 pub enum Message {
-    /// Compute calls return to this address, and their ends are not seen yet.
+    /// Compute calls return to this address. A probe has to be attached there to see them end.
     ReturnsTo(Address),
-    /// The list of a call that began at this time has brought it.
+    /// What was learned while reading the graph of a call that began at `at_ns`.
     News {
         news: News,
         at_ns: u64,
@@ -64,21 +64,22 @@ pub enum Message {
         scheduler: Address,
         list: Arc<List>,
     },
-    /// `experts` has one entry for each product of the list. `words` are the numbers of the words
-    /// that went in, when somebody has asked for the text and all of them are here.
+    /// `experts` has one entry per product of the graph. `words` contains the input token IDs, or
+    /// `None` if the text is turned off or some of them were lost.
     Ended {
         call: u64,
         took_ns: u64,
         experts: Vec<ChosenExperts>,
         words: Option<Vec<u32>>,
     },
-    /// So many calls, or records about calls, are not known.
+    /// Number of calls or events that were lost.
     Lost {
         count: u32,
         at_ns: u64,
     },
-    /// A period of the page cache is over, and these calls ran in it. `others` says that some ran
-    /// that are not known. `elsewhere_bytes` is what the engine has read that is not from the model.
+    /// An interval of page cache activity has ended. `calls` ran during it, and `others` is set if
+    /// there were unknown calls as well. `elsewhere_bytes` is what the engine read from disk
+    /// besides the model.
     Period {
         taken: Taken,
         calls: Vec<u64>,
@@ -88,26 +89,26 @@ pub enum Message {
     Answer(Answer),
     /// Result of a memory search: the tensors that were found, grouped by buffer.
     Found(Vec<Vec<Weight>>),
-    /// All periods have been told that had begun before the last answer about pages.
+    /// All intervals that had begun before the last `Answer::Pages` have been sent.
     Settled,
 }
 
-/// The periods of the page cache in which a call ran.
+/// The intervals in which a call ran.
 struct Span {
     call: u64,
     thread: u32,
     scheduler: Address,
     returns_to: u64,
-    /// The stack pointer when the function was entered.
+    /// Stack pointer at function entry.
     stack: u64,
-    /// Its list could not be read.
+    /// The graph couldn't be read.
     unknown: bool,
     first: u64,
-    /// None while it runs.
+    /// `None` while the call is running.
     last: Option<u64>,
 }
 
-/// A call that runs.
+/// A running compute call.
 struct Running {
     call: u64,
     scheduler: Address,
@@ -123,19 +124,18 @@ pub struct Calls<'a, L, T> {
     tell: T,
     /// The running call of each thread.
     running: HashMap<u32, Running>,
-    /// What each scheduler computes until it is reset: the address of the list, and the list.
+    /// The current graph of each scheduler, with its address. Valid until the scheduler is reset.
     current: HashMap<Address, (Address, Arc<List>)>,
     unseen: &'a Unseen,
-    /// Where calls return to, and whether an end was ever seen there.
+    /// The return addresses of compute calls, and whether the probe there has ever fired.
     returns: HashMap<u64, bool>,
-    /// How many records were lost before the last one that came.
+    /// Total number of lost events, according to the last event.
     pub lost: u32,
-    /// The calls that a period to come can still belong to.
+    /// The calls that later intervals can still belong to.
     spans: Vec<Span>,
-    /// The latest period that is known to have begun.
+    /// The latest interval that is known to have begun.
     period: u64,
-    /// The periods in which calls can have run that nobody has seen. The last one is not known yet
-    /// when it has the highest number.
+    /// The intervals that may contain calls we missed. The end is `u64::MAX` while it is unknown.
     unseen_in: Option<RangeInclusive<u64>>,
 }
 
@@ -199,8 +199,8 @@ impl<'a, L: Lists, T: FnMut(Message)> Calls<'a, L, T> {
             What::Reset { scheduler } => {
                 let scheduler = Address(scheduler);
                 self.current.remove(&scheduler);
-                // A call that still seems to run is over, or makes its list itself. Neither way is it
-                // known what it computes.
+                // If a call still seems to be running, we either missed its end, or it is
+                // allocating its graph itself. In both cases it's unknown what it computes.
                 self.left(event, scheduler);
                 self.are_over(event.thread, scheduler, self.period);
             }
@@ -208,7 +208,8 @@ impl<'a, L: Lists, T: FnMut(Message)> Calls<'a, L, T> {
         }
     }
 
-    /// Forgets what cannot be joined across a gap. `lost` counts all records that were lost so far.
+    /// Discards everything that a lost event may have changed. `lost` is the total number of lost
+    /// events so far.
     fn gap(&mut self, lost: u32, at_ns: u64) {
         if lost == self.lost {
             return;
@@ -220,20 +221,21 @@ impl<'a, L: Lists, T: FnMut(Message)> Calls<'a, L, T> {
         self.lost = lost;
         self.running.clear();
         self.current.clear();
-        // A call that ran before may run on. It counts as running until the next one begins.
+        // `spans` is kept, because a call from before the gap may still be running. It counts as
+        // running until the next call begins.
         self.unseen(self.period, u64::MAX);
     }
 
-    /// Calls that nobody has seen can have run in these periods.
+    /// Marks intervals that may contain calls we missed.
     fn unseen(&mut self, first: u64, last: u64) {
         let before = self.unseen_in.take().unwrap_or(first..=last);
         self.unseen_in = Some(first.min(*before.start())..=last.max(*before.end()));
     }
 
-    /// This period runs now.
+    /// Notes that this interval has begun.
     fn runs(&mut self, period: u64) {
         self.period = self.period.max(period);
-        // The first record after a gap says where the gap has ended.
+        // The first event after a gap shows in which interval the gap ended.
         if let Some(unseen) = &mut self.unseen_in
             && *unseen.end() == u64::MAX
         {
@@ -241,10 +243,10 @@ impl<'a, L: Lists, T: FnMut(Message)> Calls<'a, L, T> {
         }
     }
 
-    /// The calls before this event that have no end, on the same thread or with the same scheduler,
-    /// which computes one after the other. An error that is thrown out of a call jumps over its end.
-    /// But as long as no end was seen at all, the probe for it may have come too late, and then the
-    /// end of a healthy call is missing.
+    /// Removes the calls that must be over, because this event is on the same thread or belongs to
+    /// the same scheduler, which only computes one graph at a time. Usually their end is missing
+    /// because an exception was thrown out of the call. But if the probe at the return address has
+    /// never fired, it may have been attached too late, so the call is reported as lost.
     fn left(&mut self, event: &Event<'_>, scheduler: Address) {
         let before =
             |thread: &u32, run: &mut Running| *thread == event.thread || run.scheduler == scheduler;
@@ -259,8 +261,8 @@ impl<'a, L: Lists, T: FnMut(Message)> Calls<'a, L, T> {
         }
     }
 
-    /// The calls on this thread, and those with this scheduler, have not run any more after this
-    /// period.
+    /// Sets the last interval of all calls on this thread or with this scheduler that still count
+    /// as running.
     fn are_over(&mut self, thread: u32, scheduler: Address, period: u64) {
         for span in &mut self.spans {
             if span.last.is_none() && (span.thread == thread || span.scheduler == scheduler) {
@@ -269,7 +271,7 @@ impl<'a, L: Lists, T: FnMut(Message)> Calls<'a, L, T> {
         }
     }
 
-    /// Makes room when nobody has taken a period for a long time.
+    /// Drops finished calls if no interval was collected for a long time.
     fn drop_spans(&mut self) {
         let first = self.spans.iter().map(|span| span.first).min();
         let last = self.spans.iter().filter_map(|span| span.last).max();
@@ -279,8 +281,8 @@ impl<'a, L: Lists, T: FnMut(Message)> Calls<'a, L, T> {
         }
     }
 
-    /// Takes a period that is over. All records of the calls that began or ended in it have to be
-    /// here.
+    /// Handles an interval that has ended. All events of the calls that began or ended in it must
+    /// have been handled before.
     pub fn over(&mut self, taken: Taken, elsewhere_bytes: u64) {
         let now = taken.period;
         let ran = |span: &&Span| span.first <= now && span.last.is_none_or(|last| last >= now);
@@ -305,12 +307,12 @@ impl<'a, L: Lists, T: FnMut(Message)> Calls<'a, L, T> {
         });
     }
 
-    /// Passes on that all periods are here for which somebody waits.
+    /// Reports that all intervals up to the last page query have been handled.
     pub fn settled(&mut self) {
         (self.tell)(Message::Settled);
     }
 
-    /// Whether its list could be read.
+    /// Handles the start of a call. Returns whether its graph could be read.
     fn begin(
         &mut self,
         event: &Event<'_>,
@@ -372,9 +374,9 @@ impl<'a, L: Lists, T: FnMut(Message)> Calls<'a, L, T> {
     }
 
     fn end(&mut self, event: &Event<'_>, address: u64, status: i32, period: u64) {
-        // An ordinary instruction stands at the address that a call returns to, and other paths
-        // through the code can reach it too. The return has taken the address from the stack, which
-        // are eight bytes.
+        // The instruction at the return address can also be reached without returning from the
+        // call. After a real return, the stack pointer is 8 bytes higher than at function entry,
+        // because `ret` has popped the return address.
         self.returns.insert(address, true);
         self.runs(period);
         let is_it = |span: &&mut Span| {
@@ -385,7 +387,7 @@ impl<'a, L: Lists, T: FnMut(Message)> Calls<'a, L, T> {
             return;
         };
         span.last = Some(period);
-        // A call that failed has not done all that its list says.
+        // A failed call didn't compute the whole graph.
         // ENGINE(llama.cpp b13710): ggml/include/ggml.h GGML_STATUS_SUCCESS
         if let Some(run) = self.running.remove(&event.thread)
             && status == 0
@@ -410,14 +412,15 @@ impl<'a, L: Lists, T: FnMut(Message)> Calls<'a, L, T> {
         }
     }
 
-    /// The first compute thread looks up the rows, and that is the one that has called the compute
-    /// function. So they belong to the call that runs on this thread.
+    /// Handles a row lookup. Only those of the first compute thread are reported. That is the
+    /// thread that called the compute function, so they belong to the call running on it.
     /// ENGINE(llama.cpp b13710): ggml/src/ggml-cpu/ggml-cpu.c ggml_graph_compute, workers[0]
     fn look_up(&mut self, thread: u32, numbers: &Numbers<'_>) {
         let Some(run) = self.running.get_mut(&thread) else {
             return;
         };
-        // The function serves many purposes. They are told apart by the record of the numbers.
+        // `GET_ROWS` is used for many things. The tensor that contains the row numbers shows which
+        // one this is.
         let record = Address(numbers.record);
         let is_it = |product: &Product| product.numbers == record;
         if let Some(at) = run.list.products.iter().position(is_it) {
@@ -428,17 +431,19 @@ impl<'a, L: Lists, T: FnMut(Message)> Calls<'a, L, T> {
     }
 }
 
-/// The numbers of the words that go into a pass, as far as they have arrived.
+/// The input token IDs of a pass, as far as they have arrived.
 #[derive(Default)]
 struct Words {
     numbers: Vec<u32>,
-    /// An engine can look the same words up in more than one table.
+    /// The lookup that the IDs come from. A graph can use the same IDs with more than one embedding
+    /// table, so only the first lookup counts.
     look_up: Option<u32>,
 }
 
 impl Words {
     fn take(&mut self, numbers: &Numbers<'_>) {
-        // The records of one look-up come in order, and no text is made when one is missing.
+        // The events of a lookup arrive in order. If one is missing, the text would be incomplete,
+        // so it isn't reported at all.
         let is_next = usize::try_from(numbers.first) == Ok(self.numbers.len());
         if is_next && *self.look_up.get_or_insert(numbers.look_up) == numbers.look_up {
             let words = numbers.of_tokens().flatten().map(i32::cast_unsigned);
@@ -456,12 +461,13 @@ impl Words {
 /// The experts of one product, as far as they have arrived.
 #[derive(Default)]
 struct Seen {
-    /// One bit for each expert.
+    /// One bit per expert.
     bits: Vec<u64>,
     tokens: u32,
-    /// An engine can look the same numbers up more than once.
+    /// The lookup that the numbers come from. The same numbers can be looked up more than once, so
+    /// only the first lookup counts.
     look_up: Option<u32>,
-    /// Some numbers cannot be experts.
+    /// Some of the numbers can't be experts, so the struct layout is probably wrong.
     wrong: bool,
 }
 
@@ -492,9 +498,7 @@ impl Seen {
 
     fn chosen(&self, product: &Product) -> ChosenExperts {
         let missing = if self.wrong {
-            Some(Reason::UnknownLayout(
-                "the numbers of the experts".to_owned(),
-            ))
+            Some(Reason::UnknownLayout("invalid expert IDs".to_owned()))
         } else if self.tokens >= product.tokens {
             None
         } else if self.tokens == MOST_TOKENS {
@@ -531,7 +535,7 @@ mod tests {
     const BACK: u64 = 0x40;
     const STACK: u64 = 0x1000;
 
-    /// An engine that answers with these lists, one after the other.
+    /// A fake engine that returns these graphs one after the other.
     #[derive(Default)]
     struct Answers(Vec<Option<List>>);
 
@@ -541,7 +545,7 @@ mod tests {
         }
     }
 
-    /// A pass over so many tokens, in which each uses two of 100 experts.
+    /// The graph of a pass over this many tokens, each using 2 of 100 experts.
     fn list(tokens: u32) -> Option<List> {
         let (numbers, weight) = (Address(NUMBERS), WeightNo(0));
         let products = vec![Product {
@@ -607,7 +611,7 @@ mod tests {
         )
     }
 
-    /// The numbers of these tokens, each padded to the size that the kernel sends.
+    /// The numbers of these tokens, padded to the fixed size per token that events have.
     fn padded(tokens: &[[i32; 2]]) -> Vec<[u8; 4]> {
         let token = |two: &[i32; 2]| {
             let mut all = [[7; 4]; Numbers::MOST_USED];
@@ -617,8 +621,8 @@ mod tests {
         tokens.iter().flat_map(token).collect()
     }
 
-    /// What is told when these events arrive, without the address that calls return to.
-    fn told(lists: Vec<Option<List>>, events: &[Event<'_>]) -> Vec<String> {
+    /// Returns the messages for these events as text, except for `ReturnsTo`.
+    fn messages(lists: Vec<Option<List>>, events: &[Event<'_>]) -> Vec<String> {
         let mut told = Vec::new();
         let unseen = Unseen::default();
         let mut calls = Calls::new(Answers(lists), &unseen, |message| match message {
@@ -648,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn a_list_is_read_once_and_again_after_a_reset() {
+    fn graph_is_read_again_only_after_a_reset() {
         let lists = vec![list(0), list(0)];
         let events = [
             begin(1),
@@ -665,11 +669,14 @@ mod tests {
                 format!("{call} took 0: [([], None)]"),
             ]
         };
-        assert_eq!(told(lists, &events), [took(1), took(2), took(3)].concat());
+        assert_eq!(
+            messages(lists, &events),
+            [took(1), took(2), took(3)].concat()
+        );
     }
 
     #[test]
-    fn the_experts_of_all_tokens_are_joined() {
+    fn experts_of_all_tokens_are_merged() {
         let (first, second) = (padded(&[[3, 70]]), padded(&[[99, 3], [0, 70]]));
         let numbers = |first, numbers| {
             event(
@@ -680,10 +687,10 @@ mod tests {
         };
         let events = [begin(1), numbers(0, &first), numbers(1, &second), back(1)];
         assert_eq!(
-            told(vec![list(3)], &events)[1],
+            messages(vec![list(3)], &events)[1],
             "1 took 0: [([0, 3, 70, 99], None)]"
         );
-        // The same numbers looked up a second time are not more tokens.
+        // Looking up the same numbers again doesn't count as more tokens.
         let again = event(
             1,
             STACK,
@@ -691,12 +698,12 @@ mod tests {
         );
         let events = [begin(1), numbers(0, &first), again, back(1)];
         let lost = "1 took 0: [([3, 70], Some(Lost { records: 1 }))]";
-        assert_eq!(told(vec![list(3)], &events)[1], lost);
+        assert_eq!(messages(vec![list(3)], &events)[1], lost);
     }
 
-    /// Each record stands for one or two tokens, and only the first of these numbers counts.
+    /// The events contain one or two tokens, and only the first number of each token is used.
     #[test]
-    fn the_words_are_those_of_the_first_look_up() {
+    fn token_ids_come_from_the_first_lookup() {
         const WORDS: u64 = 77;
         let list = || {
             Some(List {
@@ -715,34 +722,36 @@ mod tests {
         let words = format!("1 took 0: [] of [5, 6, {}]", u32::MAX);
         for (numbers, expected) in [
             (all.to_vec(), words.as_str()),
-            // Another table is looked up with the same words, and one with other numbers.
+            // The same IDs are used with a second embedding table, and another tensor is read with
+            // different numbers.
             (
                 [&all[..], &[numbers(2, 0, &one), numbers(9, 0, &two)]].concat(),
                 &words,
             ),
-            // One record was lost, and nothing is made up for it.
+            // Some events were lost, so there is no text.
             (vec![all[0]], "1 took 0: []"),
             (vec![all[1]], "1 took 0: []"),
             (Vec::new(), "1 took 0: []"),
         ] {
             let events = [vec![begin(1)], numbers, vec![back(1)]].concat();
-            assert_eq!(told(vec![list()], &events)[1], expected);
+            assert_eq!(messages(vec![list()], &events)[1], expected);
         }
     }
 
     #[test]
-    fn numbers_that_name_no_expert_are_not_believed() {
+    fn invalid_expert_numbers_are_rejected() {
         for numbers in [[100, 1], [-1, 1], [1, 1]] {
             let numbers = padded(&[numbers]);
             let experts = Numbers::new((5, NUMBERS), (2, 1, 0), &numbers);
             let events = [begin(1), event(1, STACK, What::LookUp(experts)), back(1)];
-            assert!(told(vec![list(1)], &events)[1].contains("([1], Some(UnknownLayout("));
+            assert!(messages(vec![list(1)], &events)[1].contains("([1], Some(UnknownLayout("));
         }
     }
 
     #[test]
-    fn a_call_that_did_not_return_as_it_should_has_no_end() {
-        // It fails; it comes by the same place on another way; an error jumps over its end.
+    fn only_a_successful_return_ends_a_call() {
+        // The call returns an error; the return address is reached without a return; the scheduler
+        // is reset during the call.
         let failed = event(
             1,
             STACK + 8,
@@ -767,10 +776,11 @@ mod tests {
             vec![begin(1), reset(1), back(1)],
         ] {
             let events = [vec![begin(0), back(0)], events].concat();
-            assert_eq!(told(vec![list(0)], &events)[2..], ["1: Some(0) tokens"]);
+            assert_eq!(messages(vec![list(0)], &events)[2..], ["1: Some(0) tokens"]);
         }
+        // An exception skips the end of call 1.
         let events = [begin(0), back(0), begin(1), begin(2), back(2)];
-        let after_an_error = told(vec![list(0)], &events);
+        let after_an_error = messages(vec![list(0)], &events);
         assert_eq!(
             after_an_error[2..],
             [
@@ -782,10 +792,10 @@ mod tests {
     }
 
     #[test]
-    fn an_end_before_the_probe_for_it_is_a_loss() {
+    fn call_that_ends_before_its_probe_is_attached_counts_as_lost() {
         let last = "3 took 0: [([], None)]";
         for (over, lists) in [(begin(2), 1), (reset(1), 2)] {
-            let told = told(
+            let told = messages(
                 (0..lists).map(|_| list(0)).collect(),
                 &[begin(1), over, begin(3), back(3)],
             );
@@ -795,10 +805,10 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_joined_across_lost_records() {
+    fn state_is_discarded_after_lost_events() {
         let after = |event: Event<'static>| Event { lost: 3, ..event };
         let events = [begin(1), after(back(1)), after(begin(2)), after(back(2))];
-        let told = told(vec![list(0), list(0)], &events);
+        let told = messages(vec![list(0), list(0)], &events);
         assert_eq!(
             told[..3],
             ["1: Some(0) tokens", "lost 3", "2: Some(0) tokens"]
@@ -807,13 +817,13 @@ mod tests {
     }
 
     #[test]
-    fn a_call_whose_list_was_not_whole_is_lost_and_the_next_one_tries_again() {
-        let told = told(vec![None, list(0)], &[begin(1), back(1), begin(2), back(2)]);
+    fn unreadable_graph_is_read_again_by_the_next_call() {
+        let told = messages(vec![None, list(0)], &[begin(1), back(1), begin(2), back(2)]);
         assert_eq!(told[..2], ["lost 1", "2: Some(0) tokens"]);
     }
 
-    /// The same event on this thread and of this scheduler, while period `now` runs. `new` says that
-    /// the event has begun it.
+    /// Moves an event to this thread and scheduler, and to interval `now`. `new` is set if the
+    /// event started that interval.
     fn on(at: (u32, u64), mut event: Event<'static>, now: u64, new: bool) -> Event<'static> {
         let (thread, of) = at;
         match &mut event.what {
@@ -830,8 +840,8 @@ mod tests {
         Event { thread, ..event }
     }
 
-    /// The calls of each period, and whether others ran that are not known. After each group of events
-    /// one period is over, from 0 on.
+    /// Ends an interval after each group of events, starting with interval 0. Returns the calls of
+    /// each interval, and whether there were unknown ones.
     fn periods(lists: Vec<Option<List>>, groups: &[Vec<Event<'static>>]) -> Vec<(Vec<u64>, bool)> {
         let told = std::cell::RefCell::new(Vec::new());
         let unseen = Unseen::default();
@@ -853,18 +863,18 @@ mod tests {
     }
 
     #[test]
-    fn a_period_belongs_to_the_calls_that_ran_in_it() {
+    fn interval_is_assigned_to_the_calls_that_ran_in_it() {
         let (one, two) = ((1, SCHEDULER), (2, SCHEDULER + 1));
         let groups = [
-            // The first call began in period 0 and ran until period 1. Nobody had to begin a pass for
-            // that: the reader has ended the period.
+            // Call 1 runs from interval 0 to 1. The reader ended interval 0, not a new call.
             vec![on(one, begin(1), 0, false)],
-            // The second one has begun already, and with it period 2.
+            // Call 2 ends interval 1 and starts interval 2.
             vec![on(one, back(1), 1, false), on(one, begin(2), 2, true)],
-            // The third one shares the period. An error jumps over its end, and the fourth begins.
+            // Call 3 shares interval 2. An exception skips its end, and then call 4 starts interval
+            // 3.
             vec![on(two, begin(3), 2, false), on(two, begin(4), 3, true)],
             vec![on(one, back(2), 3, false)],
-            // An error jumps over the end of the fourth as well.
+            // The end of call 4 is skipped as well.
             vec![on(two, reset(4), 4, false)],
             vec![],
         ];
@@ -882,9 +892,10 @@ mod tests {
         );
     }
 
-    /// The probe for the first end came too late, and the engine goes on on another thread.
+    /// The probe for the end of the first call is attached too late, and the engine continues on
+    /// another thread.
     #[test]
-    fn a_call_is_over_when_its_scheduler_begins_the_next_one() {
+    fn call_ends_at_the_latest_when_its_scheduler_starts_the_next_one() {
         let (one, two) = ((1, SCHEDULER), (2, SCHEDULER));
         for next in [vec![], vec![on(two, reset(1), 0, false)]] {
             let next = [next, vec![on(two, begin(2), 1, true)]].concat();
@@ -899,10 +910,10 @@ mod tests {
     }
 
     #[test]
-    fn a_period_with_calls_that_nobody_knows_says_so() {
+    fn interval_with_unknown_calls_is_marked() {
         let one = (1, SCHEDULER);
-        // Between the second call and the fifth, records are lost, and with them the end of the second.
-        // It counts as running until the next one begins.
+        // Events are lost between calls 2 and 5, including the end of call 2. It counts as running
+        // until call 5 begins.
         let after = |event: Event<'static>| Event { lost: 3, ..event };
         let groups = [
             vec![on(one, begin(1), 0, false), on(one, back(1), 0, false)],
@@ -923,7 +934,7 @@ mod tests {
             (vec![5], false),
         ];
         assert_eq!(told, ran);
-        // A list that could not be read.
+        // The graph couldn't be read.
         let groups = [
             vec![on(one, begin(1), 0, false), on(one, back(1), 0, false)],
             vec![],
@@ -932,7 +943,7 @@ mod tests {
             periods(vec![None], &groups),
             [(vec![1], true), (vec![], false)]
         );
-        // Nobody has taken a period for a long time.
+        // No interval was collected for a long time.
         let many = (0..5000)
             .flat_map(|call| [begin(call), back(call)])
             .collect();
@@ -941,9 +952,9 @@ mod tests {
         assert_eq!(told[1], (vec![], false));
     }
 
-    /// The reader ends a period every second, so a long pass goes through several.
+    /// The reader ends an interval at least once a second, so a long pass spans several.
     #[test]
-    fn a_pass_that_runs_on_after_a_loss_keeps_what_it_reads() {
+    fn running_pass_keeps_its_intervals_after_lost_events() {
         let elsewhere = What::Back {
             address: BACK + 1,
             status: 0,

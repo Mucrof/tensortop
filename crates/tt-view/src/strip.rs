@@ -1,4 +1,5 @@
-//! Which bytes of a tensor the cells of a strip stand for, and where the cells stand.
+//! Layout of the strip that shows the pages of a tensor: which bytes each cell stands for, and its
+//! position.
 
 use tt_model::{ByteRange, PageSize, Reading, Tensor};
 
@@ -6,20 +7,20 @@ use crate::layout::border;
 use crate::paper::{columns, in_window};
 use crate::words::{bytes, count};
 
-/// The pages of a tensor in the order of its bytes. They get as many cells as find room. The cells
-/// of an expert stand between two lines. When there is no room for lines, a cell stands for whole
-/// experts.
+/// The pages of a tensor in file order, with as many cells as fit. In a stacked expert tensor, the
+/// experts are separated by lines. If there isn't enough room for that, each cell stands for one or
+/// more whole experts.
 #[derive(Debug)]
 pub(crate) struct Strip {
     pub cells: Vec<Cell>,
-    /// The columns and rows of the lines between two experts, and at both ends of the strip.
+    /// Column and row of each line between two experts, and of the lines at both ends of the strip.
     pub lines: Vec<(u16, u16)>,
-    /// The first expert of every row, and that row.
+    /// The first expert of each row, and the row.
     pub experts: Vec<(u64, u16)>,
-    /// These numbers end before this column.
+    /// The column after the expert numbers at the start of the rows.
     pub numbers_end: u16,
     pub rows: u16,
-    /// What a cell stands for.
+    /// Message that explains what a cell stands for.
     pub about: String,
 }
 
@@ -27,22 +28,22 @@ pub(crate) struct Strip {
 pub(crate) struct Cell {
     pub column: u16,
     pub row: u16,
-    /// The bytes, counted from the start of the tensor.
+    /// Byte range, relative to the start of the tensor.
     pub start: u64,
     pub end: u64,
 }
 
-/// What does not depend on how the bytes are shared out.
+/// The available space, which doesn't depend on how the bytes are distributed.
 struct Room {
-    /// Of the line before the first cell of a row.
+    /// Column of the line before the first cell of a row.
     first_line: u16,
-    /// For the cells of a row.
+    /// Number of columns for the cells of a row.
     cells: u64,
     rows: u64,
 }
 
 impl Strip {
-    /// Takes no more columns and rows than these.
+    /// `width` and `rows` are the maximum size of the strip.
     pub(crate) fn new(tensor: &Tensor, page: PageSize, width: u16, rows: u16) -> Strip {
         let experts = match tensor.reading {
             Reading::ByExpert { experts } => u64::from(experts),
@@ -55,7 +56,7 @@ impl Strip {
         let first_line = numbers_end + 1;
         let room = Room {
             first_line,
-            // Behind the last cell stands a line, and the last column of the window stays free.
+            // There is a line after the last cell, and the last column of the window stays empty.
             cells: width.saturating_sub(first_line + 3).max(1).into(),
             rows: rows.max(1).into(),
         };
@@ -76,7 +77,7 @@ impl Strip {
         strip
     }
 
-    /// So many cells for every expert.
+    /// Uses `cells` cells for each expert, with lines between the experts.
     fn between_lines(
         &mut self,
         tensor: &Tensor,
@@ -104,12 +105,12 @@ impl Strip {
             self.lines.push((line + 1 + narrow(cells), row));
         }
         self.about = format!(
-            "A line stands between two experts, a cell for {}.",
+            "Lines separate the experts. Each cell is {}.",
             some_pages(&pages, page)
         );
     }
 
-    /// One cell after the other, without a line in between.
+    /// Places all cells next to each other, without lines between them.
     fn in_a_row(&mut self, tensor: &Tensor, page: PageSize, room: &Room, experts: u64) {
         let place = |no: u64| {
             let column = room.first_line + 1 + narrow(no % room.cells);
@@ -130,14 +131,14 @@ impl Strip {
                 self.put(column, row, whole / experts * first, whole / experts * last);
                 each.push(last - first);
             }
-            self.about = format!("Every cell stands for {}.", some(&each, "expert"));
+            self.about = format!("Each cell is {}.", some(&each, "expert"));
         } else {
             for (no, (start, end, pages)) in (0..).zip(share(&tensor.range, 0, whole, page, most)) {
                 let (column, row) = place(no);
                 self.put(column, row, start, end);
                 each.push(pages);
             }
-            self.about = format!("Every cell stands for {}.", some_pages(&each, page));
+            self.about = format!("Each cell is {}.", some_pages(&each, page));
         }
         let last = self.cells.last();
         let behind = last.map_or((room.first_line + 1, 0), |cell| (cell.column + 1, cell.row));
@@ -156,14 +157,15 @@ impl Strip {
 }
 
 impl Room {
-    /// Each with so many cells and the line behind them.
+    /// Returns the number of experts per row if each has `cells` cells and a line after them.
     fn experts_in_a_row(&self, cells: u64) -> u64 {
         ((self.cells + 1) / (cells + 1)).max(1)
     }
 }
 
-/// Shares some bytes of a tensor out to so many cells, or to fewer when they touch fewer pages. Each
-/// cell gets as many pages as another, or one more. Gives its bytes and the number of its pages.
+/// Distributes the pages of a byte range over `cells` cells, or over fewer if there aren't enough
+/// pages. The numbers of pages per cell differ by at most one. Returns the start, the end and the
+/// number of pages of each cell. All positions are relative to the start of the tensor.
 fn share(
     tensor: &ByteRange,
     start: u64,
@@ -193,8 +195,8 @@ fn some_pages(each: &[u64], page: PageSize) -> String {
     format!("{} of {}", some(each, "page"), bytes(page.bytes()))
 }
 
-/// `one page`, `36 pages`, `35 or 36 pages`. Two experts touch equally many pages, or one touches one
-/// more, so there are never more than two numbers.
+/// `one page`, `36 pages`, `35 or 36 pages`. The numbers in `each` differ by at most one, so there
+/// are never more than two different ones.
 fn some(each: &[u64], one: &str) -> String {
     let least = each.iter().min().copied().unwrap_or(0);
     let most = each.iter().max().copied().unwrap_or(0);
@@ -205,7 +207,7 @@ fn some(each: &[u64], one: &str) -> String {
     }
 }
 
-/// What has found room in a window.
+/// Converts a position that is known to be inside the window.
 fn narrow(place: u64) -> u16 {
     in_window(usize::try_from(place).unwrap_or(usize::MAX))
 }
@@ -230,7 +232,7 @@ mod tests {
         }
     }
 
-    /// Every tensor of the generator in windows of several sizes, with pages of several sizes.
+    /// Returns the strips of all generated tensors for several window and page sizes.
     fn strips() -> impl Iterator<Item = (&'static Tensor, u16, u16, Strip)> {
         let tensors = models().iter().flat_map(|(_, model)| model.tensors());
         let sizes = [(80, 6), (80, 1), (150, 24), (400, 24)];
@@ -247,7 +249,7 @@ mod tests {
     }
 
     #[test]
-    fn every_byte_belongs_to_one_cell_and_the_cells_keep_the_order_of_the_bytes() {
+    fn cells_cover_all_bytes_in_order() {
         for (tensor, _, _, strip) in strips() {
             let mut end = 0;
             for cell in &strip.cells {
@@ -262,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_stands_outside_of_its_room_or_on_something_else() {
+    fn cells_and_lines_are_inside_the_window_and_do_not_overlap() {
         for (tensor, width, rows, strip) in strips() {
             let cells = strip.cells.iter().map(|cell| (cell.column, cell.row));
             let all: Vec<(u16, u16)> = cells.chain(strip.lines.iter().copied()).collect();
@@ -280,10 +282,10 @@ mod tests {
         }
     }
 
-    /// A reader takes what stands between two lines for one expert, and a cell without lines around
-    /// it for whole ones.
+    /// The cells between two lines belong to one expert. Without lines between the experts, each
+    /// cell stands for whole experts.
     #[test]
-    fn a_line_stands_where_an_expert_ends_and_nowhere_else() {
+    fn lines_are_only_drawn_at_expert_boundaries() {
         let mut lines = 0;
         for (tensor, _, _, strip) in strips() {
             let experts = experts(tensor);
@@ -338,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn the_words_say_how_much_a_cell_stands_for() {
+    fn description_states_the_size_of_a_cell() {
         let of = |experts: Option<u32>, start: u64, pages: u64| Tensor {
             range: ByteRange {
                 file: FileNo(0),
@@ -351,10 +353,10 @@ mod tests {
             },
             ..model("dense").tensors().next().unwrap().1.clone()
         };
-        let lines = "A line stands between two experts, a cell for";
-        let every = "Every cell stands for";
+        let lines = "Lines separate the experts. Each cell is";
+        let every = "Each cell is";
         for (tensor, rows, expected) in [
-            // Two experts in a row leave room for 36 cells each.
+            // With two experts per row, each has room for 36 cells.
             (
                 of(Some(8), 0, 8 * 36),
                 6,
@@ -365,7 +367,7 @@ mod tests {
                 6,
                 format!("{lines} 2 pages of 4 KiB."),
             ),
-            // Then every expert touches one more page.
+            // The tensor isn't page-aligned, so every expert touches one more page.
             (
                 of(Some(8), 32, 8 * 72),
                 6,
@@ -378,7 +380,7 @@ mod tests {
             ),
             (of(Some(130), 0, 130 * 9), 2, format!("{every} one expert.")),
             (of(None, 0, 10), 6, format!("{every} one page of 4 KiB.")),
-            // One row has 76 cells.
+            // A row has 76 cells.
             (of(None, 0, 7600), 1, format!("{every} 100 pages of 4 KiB.")),
             (
                 of(None, 0, 7600),

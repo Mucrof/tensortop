@@ -1,4 +1,4 @@
- last 64 passes   used 2.51 GiB 64 %  need 2.60 GiB 66 %      K/V cache 123 MiB
+ last 64 passes   used 2.51 GiB 64 %  need 2.60 GiB 66 %       KV cache 123 MiB
  layer 2             type        size    in RAM     passes  from disk  read from
  attn_norm           F32        8 KiB     8 KiB   64 of 64          0  file
  attn_q              Q4_K     2.3 MiB   2.3 MiB   64 of 64          0  file
@@ -16,11 +16,11 @@
      n qkvo 0       8       16      24      32      40      48      56    63
    2 █ ████ ▂▅  ▃▆▂▂▅ ▂▄  ▂▅ ▃▅  ▃▆▁▃▅ ▂▄ ▁▄▅  ▅  ▃  ▃▆▂▃▅  ▄ ▂▃▅ ▂▄▁▁▅▆ ▃▅
 
- passes that used it:  ▁ 1  ▂ 2  ▃ 4  ▄ 8  ▅ 16  ▆ 32  █ all 64  blank: none
+ passes using it:  ▁ 1  ▂ 2  ▃ 4  ▄ 8  ▅ 16  ▆ 32  █ all 64  blank: none
  █ in RAM, from the file  █ not in RAM
  ↑↓ tensor 10 of 12  enter open  esc back  space pause  ←→ pass  ? help  q quit
 --------------------------------------------------------------------------------
- aaaa aa aaaaaa   aaaa .... ... .. .  aaaa .... ... .. .      aaa aaaaa ... ...
+ aaaa aa aaaaaa   aaaa .... ... .. .  aaaa .... ... .. .       aa aaaaa ... ...
  bbbbb b             aaaa        aaaa    aa aaa     aaaaaa  aaaa aaaa  aaaa aaaa
  .........           ...        . ...     . ...   .. .. ..          .  cccc
  ......              ....     ... ...   ... ...   .. .. ..          .  cccc
@@ -38,7 +38,7 @@ bbbbbbbbbbbbbb       ....      .. ...    .. ...   .. .. ..    ... ...  cccc
      a aaaa a       a       aa      aa      aa      aa      aa      aa    aa
    . c cccc cc  ccccc dc  dc cc  dcdcc dd ccc  c  c  ccccc  c ccc cccccc dc
 
- aaaaaa aaaa aaaa aaa  . a  . a  . a  . a  . aa  . aa  . aaa aa  aaaaaa aaaa
+ aaaaaa aaaaa aaa  . a  . a  . a  . a  . aa  . aa  . aaa aa  aaaaaa aaaa
  c aa aaaa aaaa aaa aaaa  d aaa aa aaa
  bb aaaaaa aa aa aa  bbbbb aaaa  bbb aaaa  bbbbb aaaaa  bb aaaa  b aaaa  b aaaa
 --------------------------------------------------------------------------------

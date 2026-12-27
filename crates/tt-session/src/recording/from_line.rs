@@ -1,7 +1,7 @@
-//! Reads one line of a recording as an observation.
+//! Parses one line of a recording into an observation.
 //!
-//! This checks the form only: that every key is there and every number fits its type. Whether a line
-//! fits what came before is for the session to say.
+//! This only checks the format: all required keys must be present, and numbers must fit their
+//! types. The session checks whether an observation is consistent with the ones before it.
 
 use tt_model::{FileNo, ModelFile, PageRange, PageSize, Table, TableEntry, TensorNo, TensorType};
 
@@ -17,7 +17,7 @@ use crate::{
 
 type Result<T> = std::result::Result<T, LineError>;
 
-/// Reads one line. `Ok(None)` when it is of a kind that this version does not know.
+/// Parses one line. Returns `Ok(None)` if this version doesn't know that kind of line.
 pub fn from_line(line: &str) -> Result<Option<Observation>> {
     let mut json = Json::new(line);
     let kind = json.first_key()?;
@@ -45,7 +45,7 @@ pub fn from_line(line: &str) -> Result<Option<Observation>> {
     Ok(Some(observation))
 }
 
-/// The value of a key that has to stand in every line of its kind.
+/// Returns the value of a required key, or an error if the key is missing.
 fn need<T>(value: Option<T>, key: &str) -> Result<T> {
     value.ok_or_else(|| LineError(format!("the key \"{key}\" is missing")))
 }
@@ -57,10 +57,10 @@ fn read_start(json: &mut Json) -> Result<Start> {
         match key {
             "tensortop" => {
                 let form = json.number()?;
-                // Another version can mean something else with the same words.
+                // The same keys and words may have a different meaning in another version.
                 if form != VERSION {
                     return Err(LineError(format!(
-                        "the recording has form {form}, and this tensortop reads only form {VERSION}"
+                        "the recording has format version {form}, but only version {VERSION} is supported"
                     )));
                 }
             }
@@ -71,7 +71,7 @@ fn read_start(json: &mut Json) -> Result<Start> {
                 let bytes = json.number()?;
                 let size = PageSize::new(bytes).ok_or_else(|| {
                     LineError(format!(
-                        "the recording says that a page has {bytes} bytes, and no computer has such pages"
+                        "invalid page size: {bytes} bytes"
                     ))
                 });
                 page = Some(size?);
@@ -150,7 +150,7 @@ fn read_engine(json: &mut Json) -> Result<About> {
     })
 }
 
-/// The name of an option, with its value or alone.
+/// Reads the name of an option, with or without a value.
 fn read_option(json: &mut Json) -> Result<(String, Option<String>)> {
     let before = *json;
     let mut words = json
@@ -158,14 +158,14 @@ fn read_option(json: &mut Json) -> Result<(String, Option<String>)> {
         .into_iter();
     match (words.next(), words.next(), words.next()) {
         (Some(name), value, None) => Ok((name, value)),
-        _ => Err(before.wrong("an option has to stand")),
+        _ => Err(before.wrong("expected an option")),
     }
 }
 
 fn read_sources(json: &mut Json) -> Result<Vec<(Source, SourceState)>> {
     let mut sources = Vec::new();
     json.object(|json, key| {
-        // A source that a later version knows is one more key.
+        // Skip sources that a later version has added.
         match source_named(key) {
             Some(source) => sources.push((source, read_state(json)?)),
             None => json.skip()?,
@@ -242,7 +242,7 @@ fn read_tensor(json: &mut Json) -> Result<TableEntry> {
     })
 }
 
-/// A known model is loaded, or goes away. The first key of the line says which of these.
+/// Reads a `model_loading`, `model_loaded` or `model_gone` line, depending on `kind`.
 fn read_presence(json: &mut Json, kind: &str) -> Result<Observation> {
     let (mut model, mut at) = (None, None);
     json.object(|json, key| {
@@ -394,7 +394,7 @@ fn read_run(json: &mut Json) -> Result<PageRun> {
             unit: unit.try_into().ok()?,
         })
     };
-    run().ok_or_else(|| before.wrong("a run of pages with smaller numbers has to stand"))
+    run().ok_or_else(|| before.wrong("expected a page run with smaller numbers"))
 }
 
 fn read_copy(json: &mut Json) -> Result<Copied> {
@@ -463,8 +463,8 @@ fn read_end(json: &mut Json) -> Result<PassEnded> {
     })
 }
 
-/// The numbers of all experts that were used, or those that were seen beside the reason why others
-/// are missing.
+/// Reads the experts that were used: a list if all of them are known, otherwise an object with
+/// those that were seen and the reason why others may be missing.
 fn read_experts(json: &mut Json) -> Result<ChosenExperts> {
     if json.begins_with(b'[') {
         return Ok(ChosenExperts {
@@ -634,7 +634,7 @@ fn read_state(json: &mut Json) -> Result<SourceState> {
     })
 }
 
-/// Reads a reason. `other` is asked first about every key, and says whether it has read the value.
+/// Reads a reason. `other` is called first for every key and returns whether it has read the value.
 fn read_reason(
     json: &mut Json,
     mut other: impl FnMut(&mut Json, &str) -> Result<bool>,
@@ -673,6 +673,6 @@ fn read_reason(
         "not_ended" => Reason::NotEnded,
         "rows_are_text" => Reason::RowsAreText,
         "not_asked" => Reason::NotAsked,
-        _ => return Err(before.wrong("a known reason has to stand")),
+        _ => return Err(before.wrong("unknown reason")),
     })
 }

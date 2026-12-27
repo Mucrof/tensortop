@@ -1,4 +1,5 @@
-//! The picture of a running model: the map of one pass, or of the last passes together.
+//! Draws the pages about a running model. The main one is the map, which shows a single pass or the
+//! last passes together.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -20,33 +21,34 @@ use crate::signs::Sign;
 use crate::state::{Found, about_the_model, notes, sentences};
 use crate::{Colours, Key, help, layer, legend, passes, sources, tensor, text};
 
-/// What the screen remembers from one picture to the next.
+/// View settings that are kept from one picture to the next.
 #[derive(Clone, Default, Debug)]
 pub struct Look {
     pub page: Page,
-    /// The map shows the last passes together, and not one of them.
+    /// Show the last passes together instead of a single one.
     pub window: bool,
-    /// Two layers share a row.
+    /// Draw two layers per row.
     pub halves: bool,
-    /// The text stands under the map. None until a key says so or not.
+    /// Whether to show the text below the map. `None` until the user decides. The text is then
+    /// shown if it's available.
     pub text: Option<bool>,
-    /// The place of the first layer that is wanted. A picture sets it to that of the first one that
-    /// it has drawn.
+    /// Index of the layer at the top of the map. Updated when a picture is drawn, because the map
+    /// may have to scroll.
     pub top: usize,
-    /// The place of the layer that the user has chosen. What belongs to no layer stands behind the
-    /// last one. None until a key chooses one.
+    /// Index of the selected layer. The entry after the last layer is for the tensors outside of
+    /// the layers. `None` until the user selects something.
     pub chosen: Option<usize>,
-    /// The place of the chosen tensor in the list of its layer.
+    /// Index of the selected tensor in the list of its layer.
     pub tensor: usize,
-    /// The page about the model that was open before another one covered it.
+    /// The page to return to when a page such as the help is closed.
     before: Page,
-    /// The signs that the map has shown so far. The legend names them all, so that it does not
-    /// change with every pass.
+    /// The symbols that have been on the map so far. The legend lists all of them, so that it
+    /// doesn't change with every pass.
     pub(crate) shown: BTreeSet<Sign>,
 }
 
 impl Look {
-    /// Opens a page, or leaves it when it is open.
+    /// Opens a page, or closes it if it's already open.
     pub(crate) fn turn_to(&mut self, page: Page) {
         if self.page == page {
             self.page = self.before;
@@ -58,16 +60,16 @@ impl Look {
         self.page = page;
     }
 
-    /// What the keys do that go through the model: to its other layers and tensors, into one of
-    /// them and out again. How many there are is known to the next picture. It takes back what went
-    /// too far.
+    /// Handles the keys that select a layer or a tensor, open it, and go back. The number of layers
+    /// and tensors isn't known here, so the selection can end up past the last one. Drawing the
+    /// next picture corrects that.
     pub(crate) fn go(&mut self, key: Key) {
         let moved = |place: usize| match key {
             Key::Up => place.saturating_sub(1),
             _ => place.saturating_add(1),
         };
         match (self.page, key) {
-            // The first key marks the layer at the top of the map, and the next one leaves it.
+            // The first press selects the top layer, further ones move the selection.
             (Page::Map, Key::Up | Key::Down) => {
                 self.chosen = Some(self.chosen.map_or(self.top, moved));
             }
@@ -87,12 +89,12 @@ impl Look {
         }
     }
 
-    /// The map of a model with the chosen layer on it. It moves no further than it has to.
+    /// Lays out the map, and scrolls just far enough to show the selected layer.
     pub(crate) fn lay_out(&mut self, model: &Model, width: u16, rows: u16) -> Layout {
         self.chosen = self.chosen.map(|chosen| chosen.min(last(places(model))));
         let from = |top| Layout::new(model, width, rows, top, self.halves);
         let mut layout = from(self.top);
-        // What belongs to no layer is on every map.
+        // The tensors outside of the layers are always visible.
         let layer = self.chosen.filter(|chosen| *chosen < layout.layers);
         if let Some(chosen) = layer.filter(|chosen| !layout.seen.contains(chosen)) {
             let at_the_bottom = (chosen + 1).saturating_sub(layout.seen.len());
@@ -103,7 +105,7 @@ impl Look {
         layout
     }
 
-    /// The place of the layer that is open, and its tensors.
+    /// Returns the index of the open layer, and its tensors.
     pub(crate) fn open_layer(&mut self, model: &Model) -> (usize, Vec<TensorNo>) {
         let place = self.chosen.unwrap_or(self.top).min(last(places(model)));
         let tensors = tensors_at(model, place);
@@ -119,7 +121,7 @@ impl Look {
     }
 }
 
-/// The last place of so many.
+/// Returns the last index of a list with this length.
 fn last(places: usize) -> usize {
     places.saturating_sub(1)
 }
@@ -128,19 +130,19 @@ fn last(places: usize) -> usize {
 pub enum Page {
     #[default]
     Map,
-    /// The tensors of the layer that was chosen on the map.
+    /// The tensors of the selected layer.
     Layer,
-    /// The pages of the tensor that was chosen in that list.
+    /// Which pages of the selected tensor are in RAM.
     Tensor,
     Passes,
     Sources,
     Help,
 }
 
-/// The width and the height of the smallest window that has room for a map.
+/// Width and height of the smallest window that has room for a map.
 pub(crate) const SMALLEST: (u16, u16) = (80, 24);
 
-/// Draws one picture. The same moment and the same look always give the same one.
+/// Draws one picture. The same arguments always produce the same picture.
 pub fn picture(
     moment: &Moment,
     look: &mut Look,
@@ -163,10 +165,10 @@ pub fn picture(
     paper.into_buffer()
 }
 
-/// The map with all layers, however many there are: for an output that is no terminal. It ends with
-/// the last row that has something in it.
+/// Draws the map with all layers, for output that isn't a terminal. Empty rows at the end are
+/// removed.
 pub(crate) fn printed(moment: &Moment, look: &mut Look, colours: Colours, width: u16) -> Buffer {
-    /// So many rows are enough for the words above and below the map.
+    /// Enough rows for the text above and below the map.
     const WORDS: u16 = 50;
     let model = moment.model.as_ref().map(|loaded| loaded.model);
     let rows = model.map_or(0, |model| Layout::rows_needed(model, width, look.halves));
@@ -182,7 +184,7 @@ pub(crate) fn printed(moment: &Moment, look: &mut Look, colours: Colours, width:
     picture
 }
 
-/// Whether the window is large enough. If not, it says so.
+/// Returns whether the window is large enough. If it isn't, this draws a message that says so.
 pub(crate) fn has_room(paper: &mut Paper) -> bool {
     let (width, height) = (paper.width(), paper.height());
     let (least_width, least_height) = SMALLEST;
@@ -190,7 +192,7 @@ pub(crate) fn has_room(paper: &mut Paper) -> bool {
         return true;
     }
     let text = format!(
-        "The map needs {least_width} by {least_height}. This window has {width} by {height}."
+        "The window is too small ({width}x{height}). The map needs {least_width}x{least_height}."
     );
     for (row, line) in (0..height).zip(wrap(&text, width)) {
         paper.text(0, row, &line, PLAIN);
@@ -227,8 +229,8 @@ fn head<'a>(
     }
 }
 
-/// The title and the lines below it, on a page about a part of a model. They stand there as they do
-/// above its map. Returns the first free row.
+/// Draws the title and the lines below it on the page of a layer or a tensor, at the same position
+/// as above the map. Returns the first free row.
 pub(crate) fn above_a_part(
     paper: &mut Paper,
     moment: &Moment,
@@ -253,10 +255,10 @@ fn map_page(
     let window = paper.width();
     let whole = (loaded.facts)(&everything(loaded.model));
     let mut head = head(moment, loaded, &whole, colours, window);
-    // Above the map stand the title and the letters, and the keys stand at the bottom.
+    // The other three rows are the title, the column headings and the key hints.
     let room = paper.height().saturating_sub(head.rows() + 3);
     let mut words = in_window(wrap_all(&notes(moment), window).len());
-    // Before the first pass there is no text, and the row belongs to the words about that.
+    // There's no text before the first pass. Its row is used for the message about that.
     let shows_text = loaded.pass.is_some() && text::is_shown(look, moment.sources);
     if words > 0 && shows_text {
         words += 1;
@@ -288,7 +290,7 @@ fn map_page(
     };
     beside.tables(paper);
     let dense = layout.columns.blocks.is_empty();
-    // Two layers in one row have no room for the words about each of them.
+    // With two layers per row, there's no room for text about each layer.
     if dense && !look.halves {
         beside.layers(paper, Unnamed::of(loaded, &whole), colours);
     }
@@ -326,7 +328,7 @@ fn map_page(
     below.draw(paper, map.end(), head.width);
 }
 
-/// The keys that do something now. Those that go through the model come first.
+/// Returns hints for the keys that currently do something, starting with the given ones.
 pub(crate) fn hints(
     moment: &Moment,
     look: &Look,
@@ -345,7 +347,7 @@ pub(crate) fn hints(
     let model = moment.model.as_ref();
     let has_passes = model.is_some_and(|loaded| loaded.pass.is_some());
     if has_passes {
-        let pause = if moment.paused { "go on" } else { "pause" };
+        let pause = if moment.paused { "resume" } else { "pause" };
         hints.push(hint("space", pause, 1));
         hints.push(hint("←→", "pass", 1));
     }
@@ -354,7 +356,7 @@ pub(crate) fn hints(
         hints.push(hint("w", other, 2));
     }
     if on_map && model.is_some_and(Loaded::has_others) {
-        hints.push(hint("m", "other model", 1));
+        hints.push(hint("m", "next model", 1));
     }
     hints.push(hint("s", "sources", 3));
     if has_passes {

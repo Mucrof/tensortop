@@ -1,9 +1,9 @@
-//! The libraries and programs in the engine's memory, and their functions by name. The names that
-//! they export lie in the memory too and are read from there: the path of a file can be deleted, or
-//! lie in a container.
+//! Looks up functions by name in the program and the libraries that a process has loaded.
 //!
-//! A program that holds the whole engine exports none of its functions. Their names stand in a table
-//! that is not loaded, so this one is read from the program's file.
+//! Exported symbols are read from the memory of the process, because the file may have been deleted
+//! or be inside a container. A statically linked engine doesn't export its functions. Their names
+//! are only in `.symtab`, which isn't loaded into memory, so that table is read from the program's
+//! file.
 
 use std::{fs, fs::File, io, os::unix::fs::FileExt};
 
@@ -12,19 +12,19 @@ use crate::{
     system::open_file,
 };
 
-/// A library or program as it lies in memory.
+/// A loaded program or library.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Image {
     pub path: String,
-    /// What has to be added to an address in the file to get the one in memory.
+    /// Load bias: add it to an address in the file to get the address in memory.
     bias: u64,
-    /// None when it exports nothing, as a program that needs no library.
+    /// `None` if there is no dynamic symbol table, as in a static executable.
     exported: Option<Exported>,
-    /// Functions that are not exported. Empty until they are read.
+    /// Functions from `.symtab`. Empty until [`look_into_program`] is called.
     others: Vec<(String, Address)>,
 }
 
-/// Where the tables with the exported names lie.
+/// Addresses of the dynamic string table, the dynamic symbol table and the GNU hash table.
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Exported {
     names: Address,
@@ -35,20 +35,20 @@ struct Exported {
 const LOAD: u64 = 1;
 const DYNAMIC: u64 = 2;
 
-/// Bounds for what a process may claim. Anybody can map what they like and look like a program full of
-/// libraries, and nobody should have to wait for that. A real process has at most some hundred of them,
-/// a real library about ten segments, fewer than a hundred entries in its table for the loader, and
-/// chains of at most some twenty names.
+/// Limits for values that come from the process. Any user can run a process with crafted libraries,
+/// and that must not hold up a scan of all processes. Real processes have a few hundred libraries
+/// at most, and a library has about ten segments, fewer than a hundred dynamic entries, and hash
+/// chains of up to twenty names.
 const MOST_IMAGES: usize = 2000;
 const MOST_SEGMENTS: u64 = 64;
 const MOST_ENTRIES: u64 = 512;
 const LONGEST_CHAIN: usize = 256;
-/// So many names in a chain have the same number at most, for example because a library has several
-/// versions of one function.
+/// Maximum number of symbols with a matching hash to check. There can be more than one, for example
+/// if a library has several versions of a function.
 const MOST_EQUAL: usize = 8;
 
-/// The libraries in the memory of this process, and its program. Beside them stands why something was
-/// left out that may be one, as a sentence about the process.
+/// Returns the program and the libraries that a process has loaded. The second value says why
+/// something that may be a library was skipped, as a sentence about the process.
 pub fn images(process: Process, maps: &Mappings) -> (Vec<Image>, Option<String>) {
     let (mut found, mut left_out) = (Vec::new(), None);
     let mut looked_at = 0;
@@ -56,7 +56,7 @@ pub fn images(process: Process, maps: &Mappings) -> (Vec<Image>, Option<String>)
         if first.file.is_none() || first.offset_bytes != 0 {
             continue;
         }
-        // The mappings behind it that belong to the same loading of the file.
+        // The following mappings that belong to the same loaded library.
         let same = |m: &&Mapping| m.file.is_none() || (m.file == first.file && m.offset_bytes != 0);
         let mut rest = maps
             .from(i + 1)
@@ -68,7 +68,7 @@ pub fn images(process: Process, maps: &Mappings) -> (Vec<Image>, Option<String>)
         }
         if looked_at == MOST_IMAGES {
             left_out = Some(format!(
-                "it has more than {MOST_IMAGES} libraries, and the first ones hold no engine"
+                "ggml was not found in its first {MOST_IMAGES} libraries"
             ));
             break;
         }
@@ -78,23 +78,24 @@ pub fn images(process: Process, maps: &Mappings) -> (Vec<Image>, Option<String>)
             Err(why) if why.kind() == io::ErrorKind::InvalidData => {
                 left_out = Some(why.to_string());
             }
-            // One that cannot be read is no library that somebody uses.
+            // Not an ELF file, or not readable, so it isn't a library in use.
             _ => {}
         }
     }
     (found, left_out)
 }
 
-/// Makes the functions of the program known whose names begin like this and that are not exported.
+/// Adds the functions in the program's `.symtab` whose names start with `beginning`.
 pub fn look_into_program(
     process: Process,
     images: &mut [Image],
     beginning: &str,
 ) -> io::Result<()> {
     let link = process.file("exe");
-    // The path of a program that was replaced says so in the same words here and there.
+    // If the file was deleted, this link and `maps` both have " (deleted)" at the end of the path,
+    // so they still match.
     let path = fs::read_link(&link)?;
-    // It can be mapped a second time, but its file is read only once.
+    // The program can be mapped twice, but its file only needs to be read once.
     let is_it = |image: &&mut Image| path.as_os_str() == image.path.as_str();
     if let Some(program) = images.iter_mut().find(is_it) {
         let bias = program.bias;
@@ -108,7 +109,7 @@ pub fn look_into_program(
 impl Image {
     fn at(process: Process, first: &Mapping) -> io::Result<Option<Image>> {
         let header: [u8; 64] = process.read(first.start)?;
-        // A 64-bit little-endian ELF file. Its entries for the segments have a fixed size.
+        // Only 64-bit little-endian ELF files. Their program headers always have 56 bytes.
         // KERNEL(7.0, 7.4): fs/binfmt_elf.c load_elf_phdrs
         if !header.starts_with(b"\x7fELF\x02\x01") || number(&header, 54, 2) != 56 {
             return Ok(None);
@@ -116,7 +117,7 @@ impl Image {
         let count = number(&header, 56, 2);
         if count > MOST_SEGMENTS {
             let library = &first.path;
-            let why = format!("{library} claims to have {count} segments, which no library has");
+            let why = format!("invalid number of segments in {library}: {count}");
             return Err(io::Error::new(io::ErrorKind::InvalidData, why));
         }
         let table = first.start.plus(number(&header, 32, 8));
@@ -138,11 +139,11 @@ impl Image {
             let mut entries = entries.as_chunks::<16>().0.iter();
             let found = entries.find(|e| [0, tag].contains(&number(*e, 0, 8)))?;
             let value = Address(number(found, 8, 8));
-            // glibc has replaced the addresses in this table by those in memory. Another loader may not
-            // have.
+            // glibc relocates the addresses in this table when it loads a library. Other loaders
+            // may not do that.
             let raw = value < first.start;
             let value = if raw { value.plus(bias) } else { value };
-            // The table ends with the tag zero.
+            // If DT_NULL came first, the table doesn't contain the tag.
             (number(found, 0, 8) == tag).then_some(value)
         };
         const NAMES: u64 = 5;
@@ -164,7 +165,7 @@ impl Image {
         }))
     }
 
-    /// The address of a function.
+    /// Returns the address of a function in memory.
     pub fn function(&self, process: Process, name: &str) -> io::Result<Option<Address>> {
         if let Some(exported) = &self.exported
             && let Some(found) = exported.function(process, name)?
@@ -172,17 +173,17 @@ impl Image {
             return Ok(Some(found.plus(self.bias)));
         }
         let mut found = self.others.iter().filter(|(other, _)| other == name);
-        // Two functions of one name can stand in this table. Nobody knows then which is meant.
+        // `.symtab` can contain several functions with the same name, which is ambiguous.
         let first = found.next().map(|(_, address)| *address);
         Ok(first.filter(|_| found.next().is_none()))
     }
 }
 
-/// The functions in the full symbol table of a program or a library whose names begin like this, with
-/// their addresses in the file. It has none when it was stripped.
+/// Returns the functions in `.symtab` whose names start with `beginning`, with their addresses in
+/// the file. The list is empty if the file was stripped.
 fn functions(file: &File, beginning: &str) -> io::Result<Vec<(String, u64)>> {
-    // The names of a whole engine take a few MB, each has fewer bytes than this, and a few thousand
-    // begin alike. What is much larger is something else, and must not keep us here.
+    // An engine's symbol tables have a few MB, its names are shorter than 256 bytes, and a few
+    // thousand of them match. Much larger values can only come from a broken or crafted file.
     const MOST_BYTES: u64 = 1 << 26;
     const LONGEST_NAME: usize = 256;
     const MOST_FUNCTIONS: usize = 1 << 16;
@@ -227,13 +228,13 @@ fn functions(file: &File, beginning: &str) -> io::Result<Vec<(String, u64)>> {
         .collect())
 }
 
-/// Whether an entry of a symbol table is a function that this file holds.
+/// Whether an entry of a symbol table is a function that is defined in this file.
 fn is_function(symbol: &[u8]) -> bool {
     const FUNCTION: u64 = 2;
     number(symbol, 4, 1) & 15 == FUNCTION && number(symbol, 6, 2) != 0
 }
 
-/// The number of so many bytes that begins there. Zero when it does not lie in them.
+/// Reads a little-endian integer of `count` bytes. Returns 0 if it's out of bounds.
 fn number(bytes: &[u8], at: usize, count: usize) -> u64 {
     let bytes = bytes.get(at..at + count).unwrap_or_default();
     let push = |number: u64, byte: &u8| number << 8 | u64::from(*byte);
@@ -252,7 +253,7 @@ impl Exported {
         let bucket = self.hash.plus(16 + 8 * words);
         let chains = bucket.plus(4 * buckets);
         let start = u64::from(process.u32(bucket.plus(4 * (wanted % buckets)))?);
-        // An empty chain begins before the first name.
+        // An empty bucket contains 0, which is below the index of the first hashed symbol.
         let Some(place) = start.checked_sub(first) else {
             return Ok(None);
         };
@@ -260,7 +261,7 @@ impl Exported {
         let chain = chain.as_chunks::<4>().0.iter().map(|h| number(h, 0, 4));
         let mut equal = 0;
         for (index, hash) in (start..).zip(chain) {
-            // The lowest bit only says whether this is the last one.
+            // The lowest bit marks the end of the chain and isn't part of the hash.
             if hash | 1 == wanted | 1 {
                 let symbol: [u8; 24] = process.read(self.symbols.plus(24 * index))?;
                 let its_name = self.names.plus(number(&symbol, 0, 4));
@@ -284,7 +285,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_functions_of_this_process_are_found() {
+    fn exported_functions_are_found_in_memory() {
         let process = Process::own();
         let (images, left_out) = images(process, &process.mappings().unwrap());
         assert_eq!(left_out, None);
@@ -295,11 +296,11 @@ mod tests {
         };
         let getpid = libc::getpid as *const () as u64;
         assert_eq!(found("getpid"), Some(Address(getpid)));
-        assert_eq!(found("a_function_that_nobody_has"), None);
+        assert_eq!(found("missing_function"), None);
     }
 
     #[test]
-    fn a_function_that_is_not_exported_is_found_in_the_file() {
+    fn unexported_function_is_found_in_the_program_file() {
         let process = Process::own();
         let (mut images, _) = images(process, &process.mappings().unwrap());
         let known = is_function as *const () as u64;
@@ -308,7 +309,7 @@ mod tests {
             found.map(|(name, _)| name.clone()).next()
         };
         assert_eq!(images.iter().find_map(name_of_it), None);
-        // The names of Rust begin like this.
+        // Mangled Rust names start with an underscore.
         look_into_program(process, &mut images, "_").unwrap();
         let (program, name) = images
             .iter()
@@ -318,15 +319,15 @@ mod tests {
         let found = program.function(process, &name).unwrap();
         assert_eq!(found, Some(Address(known)));
 
-        // Twice the same name, and nobody can say which is meant.
+        // The same name twice is ambiguous.
         let mut program = program.clone();
         program.others.push((name.clone(), Address(1)));
         assert_eq!(program.function(process, &name).unwrap(), None);
     }
 
-    /// A library whose table of segments claims this. All names that it exports have the same number as
-    /// the one that is looked for, and there is no end of them.
-    fn endless(segments: u16, segment_bytes: u16, name: &str) -> Vec<u8> {
+    /// A crafted library with these values in its ELF header. All symbols that it exports have the
+    /// same hash as `name`, and the end of the hash chain is never marked.
+    fn crafted_library(segments: u16, segment_bytes: u16, name: &str) -> Vec<u8> {
         const NAMES: usize = 0x200;
         const HASH: usize = 0x1000;
         const SYMBOLS: usize = 0x10000;
@@ -336,7 +337,7 @@ mod tests {
         put(32, &64_u64.to_le_bytes());
         put(54, &segment_bytes.to_le_bytes());
         put(56, &segments.to_le_bytes());
-        // One segment is loaded, and the other one says where the tables lie.
+        // A PT_LOAD and a PT_DYNAMIC segment.
         put(64, &LOAD.to_le_bytes());
         put(120, &DYNAMIC.to_le_bytes());
         put(136, &0x100_u64.to_le_bytes());
@@ -349,20 +350,21 @@ mod tests {
             put(0x108 + 16 * i, &at.to_le_bytes());
         }
         put(NAMES, &[b'x'; 127]);
-        // One list of names, and nothing in front of it.
+        // A GNU hash table with one bucket. The first symbol has index 0, and there is no Bloom
+        // filter.
         put(HASH, &1_u32.to_le_bytes());
         let hash = name.bytes().fold(5381, |hash: u32, byte| {
             hash.wrapping_mul(33).wrapping_add(byte.into())
         });
         for i in 0..10_000 {
             put(HASH + 20 + 4 * i, &(hash & !1).to_le_bytes());
-            // A function that lies in the file.
+            // A function that is defined in this file.
             put(SYMBOLS + 24 * i, &[0, 0, 0, 0, 2, 0, 1, 0]);
         }
         bytes
     }
 
-    /// The mappings of a process that has loaded these bytes so many times.
+    /// The mappings of a process that has mapped these bytes this many times.
     fn loaded(bytes: &[u8], times: usize) -> Mappings {
         let start = bytes.as_ptr().addr();
         let end = start + bytes.len();
@@ -370,20 +372,20 @@ mod tests {
         Mappings::parse(&line.repeat(times))
     }
 
-    /// Anybody can map what they like, and then wait for somebody who looks at all processes.
+    /// Any user can run a process with such mappings, and we scan all processes.
     #[test]
-    fn crafted_libraries_do_not_keep_us() {
-        const NAME: &str = "a_function_that_nobody_has";
+    fn crafted_libraries_do_not_block_the_lookup() {
+        const NAME: &str = "missing_function";
         let process = Process::own();
-        let few = "it has more than 2000 libraries, and the first ones hold no engine";
-        let many = "/crafted claims to have 65535 segments, which no library has";
+        let few = "ggml was not found in its first 2000 libraries";
+        let many = "invalid number of segments in /crafted: 65535";
         for (segments, segment_bytes, times, count, why) in [
             (2, 56, 5, 5, None),
             (2, 56, 100_000, 2000, Some(few)),
             (65535, 0, 100, 0, None),
             (65535, 56, 1, 0, Some(many)),
         ] {
-            let bytes = endless(segments, segment_bytes, NAME);
+            let bytes = crafted_library(segments, segment_bytes, NAME);
             let begun = Instant::now();
             let (images, left_out) = images(process, &loaded(&bytes, times));
             assert_eq!((images.len(), left_out.as_deref()), (count, why));
@@ -396,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_without_names_or_with_broken_tables_gives_none() {
+    fn files_without_symtab_or_with_broken_headers_have_no_functions() {
         let of = |bytes: &[u8]| {
             let path =
                 std::env::temp_dir().join(format!("tensortop-tables-{}", std::process::id()));
@@ -406,9 +408,9 @@ mod tests {
             functions(&file, "")
         };
         assert!(of(b"").is_err());
-        // Without a table of its parts.
+        // No section headers.
         assert_eq!(of(&[0; 64]).unwrap(), []);
-        // With one that is said to begin behind the end of the file.
+        // The section headers are past the end of the file.
         assert!(of(&[0xff; 64]).is_err());
     }
 }

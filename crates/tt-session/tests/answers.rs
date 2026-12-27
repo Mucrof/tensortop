@@ -1,4 +1,5 @@
-//! The session against answers that somebody else worked out, without a session.
+//! Compares the session's answers with expected values from `tt-fixtures`, which were determined
+//! without using a session.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -26,7 +27,7 @@ fn pieces(model: &Model, part: &Part) -> Vec<Piece> {
     let find = |name: &str| {
         model
             .find(name)
-            .unwrap_or_else(|| panic!("there is no {name}"))
+            .unwrap_or_else(|| panic!("the model has no tensor {name}"))
     };
     match part {
         Part::Everything => model
@@ -114,7 +115,7 @@ fn pass_run(run: &Run<'_>, pieces: &[Piece]) -> PassRun {
     }
 }
 
-/// What the session says about the part that `wanted` is about.
+/// Returns the session's answers about `wanted.part`, in a form that can be compared with `wanted`.
 fn answer(after: &After<'_>, wanted: &Answer) -> Answer {
     let pieces = pieces(after.model(), &wanted.part);
     let facts = after.facts(&pieces);
@@ -166,7 +167,7 @@ fn doing(state: EngineState) -> Doing {
     }
 }
 
-/// What the session says about the pass that `wanted` is about.
+/// Returns what the session knows about the pass that `wanted` describes.
 fn pass(session: &Session, wanted: &MadePass) -> MadePass {
     let (model, no) = (ModelNo(wanted.model), PassNo(wanted.pass));
     let pass = session
@@ -200,10 +201,10 @@ fn pass(session: &Session, wanted: &MadePass) -> MadePass {
     }
 }
 
-/// The answers about a pass hold from its last line on, so they are asked for again after every
-/// line that follows.
+/// The answers about a pass are final after the last line that concerns it. From there on, they are
+/// checked again after every line.
 #[test]
-fn every_answer_is_right_at_every_line() {
+fn answers_match_fixtures_after_every_line() {
     for recording in tt_fixtures::recordings() {
         let mut session = Session::new(usize::MAX);
         let (mut asked, mut lines) = (0, 0);
@@ -219,11 +220,11 @@ fn every_answer_is_right_at_every_line() {
                     .passes
                     .iter()
                     .find(about)
-                    .expect("the answer has a pass");
+                    .expect("the fixture contains the pass");
                 if made.last_line <= lines && loaded.contains(&model) {
                     let after = session
                         .after(model, PassNo(wanted.pass))
-                        .expect("a kept pass");
+                        .expect("the pass is kept");
                     let label = &recording.label;
                     assert_eq!(
                         &answer(&after, wanted),
@@ -236,14 +237,14 @@ fn every_answer_is_right_at_every_line() {
         }
         assert!(
             asked >= recording.answers.len(),
-            "{}: only {asked} asked",
+            "{}: only {asked} answers were checked",
             recording.label
         );
     }
 }
 
 #[test]
-fn the_engine_does_what_every_story_says() {
+fn engine_state_matches_fixtures() {
     let mut said = BTreeSet::new();
     for recording in tt_fixtures::recordings() {
         let mut session = Session::new(usize::MAX);
@@ -261,11 +262,11 @@ fn the_engine_does_what_every_story_says() {
             }
         }
     }
-    assert_eq!(said.len(), 8, "one of the states is in no story");
+    assert_eq!(said.len(), 8, "one of the states isn't in any fixture");
 }
 
 #[test]
-fn what_is_known_at_the_end_is_right() {
+fn final_state_matches_fixtures() {
     for recording in tt_fixtures::recordings() {
         let label = &recording.label;
         let mut session = Session::new(usize::MAX);

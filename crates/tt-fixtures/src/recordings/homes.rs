@@ -1,11 +1,12 @@
-//! Tensors that the engine reads at all kinds of places.
+//! Tensors in all kinds of locations.
 
 use super::{Head, Story, Teller, all_parts, known, pages, quiet, reads, stack, tensor};
 use crate::Part;
 use crate::story::{Disk, Home, How, List, Model, Ram, Set};
 
-/// The token table is the output matrix as well: by row it is read at the file, and whole as a
-/// converted copy. Neighbours share a page, except where the text says something else.
+/// The embedding table is also the output matrix. Its rows are looked up in the file, but as the
+/// output matrix it's read from a repacked copy. Neighbouring tensors share a page unless noted
+/// otherwise.
 pub(super) fn homes() -> Story {
     let model = Model {
         number: 1,
@@ -45,8 +46,8 @@ pub(super) fn homes() -> Story {
     let mut parts = all_parts(&model, &sets);
     parts.extend(pieces());
 
-    // Without an output, the last layer has no use for its feed-forward matrix, and nobody reads
-    // the output matrix.
+    // If no logits are requested, the last layer doesn't need its feed-forward matrix, and the
+    // output matrix isn't read.
     let without_output = |number: u32, last_attention: Home| List {
         number,
         model: 1,
@@ -64,8 +65,8 @@ pub(super) fn homes() -> Story {
 
     let mut tell = Teller::new();
     tell.model(model);
-    // No list says yet how a tensor is read, so of those without experts only the bytes are told. The
-    // whole file is in RAM after the load.
+    // There is no graph yet that shows how the tensors are read, so only a total is reported for
+    // those without experts. The whole file is in RAM after loading.
     tell.ram(Ram {
         model: 1,
         at: 0,
@@ -79,10 +80,11 @@ pub(super) fn homes() -> Story {
         copies: Vec::new(),
         tables: vec![(0, 28672), (1, 12288), (4, 16384), (5, 12288), (7, 12288)],
     });
-    // Nobody finds out where the last attention matrix is.
+    // The location of the last attention matrix can't be determined.
     tell.list(without_output(1, Home::Unknown));
-    // Half of a copy is swapped out, and so is expert 1 of the other one. Pages 9, 10, 13 and 14
-    // are in RAM although nobody reads them there. Page 26 belongs to the last attention matrix.
+    // Half of one copy is swapped out, and so is expert 1 of the other. Pages 9, 10, 13 and 14 are
+    // in RAM although the engine reads copies of them. Page 26 belongs to the last attention
+    // matrix.
     tell.ram(Ram {
         model: 1,
         at: 0,
@@ -98,11 +100,11 @@ pub(super) fn homes() -> Story {
         copies: vec![(1, 0, 8192), (2, 0, 6144), (2, 12288, 24576)],
         tables: vec![(0, 16384), (7, 8192)],
     });
-    // The first part of a prompt. Page 21 holds the end of expert 1 and the start of expert 2.
+    // The first part of a prompt. Page 21 contains the end of expert 1 and the start of expert 2.
     let first = tell.begin(1, 3, 0);
     tell.end(first, vec![known(&[0, 2])], vec![(0, 3)]);
-    // The last part of it. Now the last attention matrix is found. Two copies stand in this list
-    // that nobody has looked for in RAM yet.
+    // The last part of the prompt. Now the location of the last attention matrix is known. This
+    // graph contains two copies that no snapshot has covered yet.
     tell.list(List {
         number: 2,
         model: 1,
@@ -133,7 +135,7 @@ pub(super) fn homes() -> Story {
         tables: vec![(0, 0, 4096)],
         ..quiet(1, &[last])
     });
-    // Somebody looks again, and finds all copies.
+    // A new snapshot covers all copies.
     tell.ram(Ram {
         model: 1,
         at: 0,
@@ -155,18 +157,18 @@ pub(super) fn homes() -> Story {
     });
     let answer = tell.begin(2, 1, 1);
     tell.end(answer, vec![known(&[1, 3])], vec![(0, 1)]);
-    // Another prompt. Its list does not name the copy of the token table, which is there all the
-    // same.
+    // Another prompt. Its graph doesn't contain the copy of the embedding table, but the copy still
+    // exists.
     tell.list(without_output(3, Home::Copied));
     let again = tell.begin(3, 2, 0);
-    // Expert 3 needs pages 23 and 24. The kernel reads on up to page 30.
+    // Expert 3 needs pages 23 and 24. The kernel's read-ahead continues up to page 30.
     tell.disk(Disk {
         read: vec![pages(23, 8)],
         gone: vec![pages(13, 2), pages(18, 1)],
         ..quiet(1, &[answer])
     });
     tell.end(again, vec![known(&[1, 2])], vec![(0, 2)]);
-    // Without an output nobody reads the copy of the token table, and most of it is swapped out.
+    // Without logits, the copy of the embedding table isn't read, and most of it is swapped out.
     tell.ram(Ram {
         model: 1,
         at: 0,
@@ -196,7 +198,7 @@ pub(super) fn homes() -> Story {
     }
 }
 
-/// Questions about pieces that are neither a tensor nor an expert.
+/// Parts that are neither a whole tensor nor an expert.
 fn pieces() -> Vec<Part> {
     let rows = |first, rows| Part::Rows {
         tensor: "token_embd.weight".to_owned(),
@@ -209,13 +211,15 @@ fn pieces() -> Vec<Part> {
         end,
     };
     vec![
-        // These lie in page 0, which holds more than rows. So it is listed, and they are known.
+        // Page 0. It also contains the header, so it's listed and the answer is known.
         rows(0, 8),
+        // Page 1. It's entirely inside the tensor, so it's only included in a total and the answer
+        // is unknown.
         rows(8, 16),
-        // And these in page 8.
+        // Page 8, which is listed because it also contains the start of the next tensor.
         rows(120, 8),
         bytes("token_embd.weight", 1000, 5000),
-        // From expert 0 to expert 1.
+        // The end of expert 0 and the start of expert 1.
         bytes("blk.0.ffn_down_exps.weight", 3000, 9000),
         Part::Several(vec![
             Part::Expert {

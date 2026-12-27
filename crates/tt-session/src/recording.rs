@@ -1,23 +1,25 @@
-//! Observations as text, so that a session can be kept, sent and played again.
+//! Recordings: observations as text, so that a session can be stored, shared and replayed.
 //!
-//! # The form
+//! # Format
 //!
-//! A recording is one JSON object on every line, in the order in which the session took them in.
-//! The whole is compressed with zstd, or not at all. The first key of a line says what kind of line
-//! it is. A reader skips kinds of line and keys that it does not know. A new meaning of an old key
-//! raises the version, and so does a new word where one of a few is expected. So a recording can be
-//! read for years, and with ordinary tools.
+//! A recording contains one JSON object per line, in the order in which the session received the
+//! observations. The file is compressed with zstd or not compressed at all. The first key of a line
+//! determines its kind. Readers skip unknown kinds of lines and unknown keys. The format version is
+//! increased when the meaning of a key changes, and when a key that only allows certain values gets
+//! a new one. This keeps recordings readable for years, even with standard tools such as `zstd` and
+//! `jq`.
 //!
-//! Every key that is described here stands in every line of its kind, also with an empty list,
-//! unless the text says that it can be missing. Only the first key has a fixed place. All numbers
-//! are whole and none is negative.
+//! All keys described here are present in every line of their kind, even if a list is empty, unless
+//! they are marked as optional. Only the first key has a fixed position. All numbers are
+//! non-negative integers.
 //!
-//! Sizes are in bytes. `at` is in nanoseconds since the recording began. A **tensor** is named by
-//! its place in the list of its `model` line, the first being 0. A **run of pages** is `[file,
-//! first page, number of pages, unit]`: files and pages count from 0, and the kernel keeps these
-//! pages in units of 2 to the power of `unit` pages. A unit starts at a multiple of its size.
+//! Sizes are in bytes. `at` is the time in nanoseconds since the start of the recording. A
+//! **tensor** is identified by its index in the list of its `model` line, starting at 0. A **page
+//! run** is `[file, first page, number of pages, unit]`. Files and pages are numbered from 0.
+//! `unit` is the folio order: these pages are cached in folios of `2^unit` pages, and a folio
+//! starts at a multiple of its size.
 //!
-//! ## The first line
+//! ## Start line
 //!
 //! ```json
 //! {"tensortop":1,"version":"0.1.0","date":"1970-01-01T00:00:00Z","made_up":true,"page":4096,
@@ -28,36 +30,38 @@
 //!  "text":"working"}}
 //! ```
 //!
-//! (On one line, like all others.) `tensortop` is the version of this form. `date`, `machine`,
-//! `target` and `engine` can be missing. `made_up` stands only where nobody measured anything. An
-//! option without a value stands alone in its list: the value was left out because it could be
-//! private.
+//! (Long lines are wrapped in this description. In a file, each of them is a single line.)
+//! `tensortop` is the format version. `date`, `machine`, `target` and `engine` are optional.
+//! `made_up` is only present if the data is synthetic and not a measurement. An option is listed
+//! without a value if it has none, or if the value was left out because it could be private.
 //!
-//! A recording can go on with another engine. Some programs start one for every model and end it when
-//! nobody has asked for some time. The part of each engine begins with such a line. Behind it all
-//! numbers and times begin anew, and nothing holds any more that was said before.
+//! A recording can contain several engines, because some programs start a separate engine for each
+//! model and stop it after some time without requests. The part of each engine begins with a start
+//! line, which resets everything: numbers and times start from the beginning, and earlier lines no
+//! longer apply.
 //!
-//! A **state of a source** is `"working"`, `"off"`, or a reason why it is missing. A source that is
-//! not listed is off. A **reason** is an object with the key `why`:
+//! The **state of a source** is `"working"`, `"off"`, or the reason why it's unavailable. Sources
+//! that aren't listed are off. A **reason** is an object with the key `why`. The key `what` names
+//! the feature, function, check or file, or contains the error message.
 //!
 //! | `why` | other keys | Meaning |
 //! |---|---|---|
-//! | `needs_root` | | |
-//! | `kernel_lacks` | `what` | the kernel has no such interface |
-//! | `kernel_refused` | `what` | the kernel has this and refused it |
-//! | `engine_lacks` | `what` | the engine has no such function |
-//! | `unknown_layout` | `what` | the engine's structures failed this check |
-//! | `other_file` | `what` | the engine reads the model from this file, which is not listed with it |
-//! | `no_file` | | the engine computes a model that is in none of the files that were found |
-//! | `bad_file` | `what` | the file of the model cannot be read, for this reason |
-//! | `on_gpu` | | the GPU computes it |
-//! | `long_pass` | `followed` | only the first so many tokens of a pass are followed |
-//! | `lost` | `records` | so many records found no room |
-//! | `not_ended` | | the pass still ran, or nobody saw its end |
-//! | `rows_are_text` | | which rows were read is the text itself |
-//! | `not_asked` | | the user has left it out |
+//! | `needs_root` | | requires root |
+//! | `kernel_lacks` | `what` | the kernel doesn't have this feature |
+//! | `kernel_refused` | `what` | the kernel has this feature but refused access to it |
+//! | `engine_lacks` | `what` | the engine doesn't have this function |
+//! | `unknown_layout` | `what` | the layout of the engine's structs failed this check |
+//! | `other_file` | `what` | the engine loaded the model from this file, which isn't listed |
+//! | `no_file` | | the engine runs a model that isn't in any of the files that were found |
+//! | `bad_file` | `what` | the model file can't be read |
+//! | `on_gpu` | | computed on the GPU |
+//! | `long_pass` | `followed` | only the first `followed` tokens of a pass are traced |
+//! | `lost` | `records` | this many events were dropped because the buffer was full |
+//! | `not_ended` | | the pass was still running, or its end was missed |
+//! | `rows_are_text` | | the row numbers would reveal the text |
+//! | `not_asked` | | disabled by the user |
 //!
-//! ## Models and work lists
+//! ## Models and compute graphs
 //!
 //! ```json
 //! {"model":1,"at":0,"read_ahead":131072,"name":"Tiny","architecture":"llama","experts_used":[2],
@@ -73,41 +77,44 @@
 //! {"placed":1,"at":49600000000,"tensors":[[0,"file"],[0,"converted"],[1,"file"],[2,"file"],[3,"file"]]}
 //! ```
 //!
-//! A `model` line stands before everything else that names the model, and says that the engine has
-//! it. A tensor is `[name, number of its type, shape, file, offset in that file, size]`. The shape is
-//! written as the file has it, the length of a row first. The tensors stand in the order of their
-//! place in the files. `experts_used` says how many experts of a layer one token uses: one number
-//! for all layers, one for each, or none when the file does not say it. `read_ahead` can be missing.
-//! It says how many bytes the kernel reads at once where a page of these files is missing, as their
-//! disk is set.
+//! A `model` line comes before all other lines that refer to the model, and means that the engine
+//! has it. A tensor is `[name, ggml type number, shape, file, offset in that file, size]`. The
+//! shape has the same order as in the file, with the length of a row first. The tensors are sorted
+//! by their position in the files. `experts_used` is the number of experts of a layer that one
+//! token uses: a single number for all layers, one number per layer, or an empty list if the file
+//! doesn't specify it. `value_experts_used` is the same for models with experts in the attention
+//! values. `read_ahead` is optional. It's the number of bytes that the kernel reads at once if a
+//! page of these files is missing, which is a setting of the disk.
 //!
-//! The model is loaded then, unless a `model_loading` line follows. That one says that the engine
-//! reads the model in, and `model_loaded` that this is done. A `begin` line says the same about the
-//! model of its pass, so `model_loaded` can come late or be missing. `model_gone` says that the
-//! engine has given back the memory of the model. A server does that when nobody has asked for some
-//! time. When it loads the model again, that keeps its number, its lists and its passes. This holds
-//! for the 16 models that went away last. Any other gets a new number and a `model` line.
+//! The model counts as loaded unless a `model_loading` line follows. `model_loading` means that the
+//! engine has started to load the model, and `model_loaded` that it's done. A `begin` line implies
+//! that the model of the pass is loaded, so `model_loaded` can come late or be missing.
+//! `model_gone` means that the engine has unloaded the model, which a server does after some time
+//! without requests. If it loads the model again, the model keeps its number, its graphs and its
+//! passes. This only applies to the last 16 models that were unloaded. Any other model gets a new
+//! number and a new `model` line.
 //!
-//! A `list` line stands before the first pass that uses this work list. `reads` has one entry
-//! `[tensor, how, home]` for each tensor and each way in which a pass reads it, so a tensor can
-//! stand there twice. How: `whole`, `rows` or `experts`. Home: `file`, `converted`, `copied`, `gpu`
-//! or `unknown`. A tensor that is not listed is not read. `experts` has one entry for each set of
-//! experts that a pass chooses from, in the order in which they are computed: one tensor of the
-//! set, and how many of its experts one token uses, or 0 when nobody knows it. `matched` says
-//! how many of the different tensors in `reads` have a record of the same name, type and size in the
-//! file. One that is read in two ways counts once. `cache` is the size of the engine's memory of the
-//! text, and can be missing.
+//! A `list` line contains a compute graph and comes before the first pass that uses it. `reads` has
+//! one entry `[tensor, how, home]` for each tensor and each way in which a pass reads it, so a
+//! tensor can be listed twice. `how` is `whole`, `rows` or `experts`. `home` is the location:
+//! `file`, `converted` (repacked), `copied`, `gpu` or `unknown`. Tensors that aren't listed aren't
+//! read. `experts` has one entry for each expert set that a pass chooses from, in the order in
+//! which they are computed. The entry contains one tensor of the set and the number of experts that
+//! one token uses, or 0 if that's unknown. `matched` is the number of distinct tensors in `reads`
+//! that the file contains with the same name, type and size. A tensor that is read in two ways
+//! counts once. `cache` is the size of the KV cache and is optional.
 //!
-//! No number stands for two models or for two different lists. A list that comes again keeps its
-//! number and needs no new line, also when the model was loaded again meanwhile. After each
-//! `model_gone` and `model_loading`, nobody knows where the engine reads the model. The next lists
-//! say it, new ones or those of the passes that begin.
+//! A number never refers to two different models or graphs. A graph that is used again keeps its
+//! number and doesn't need another line, even if the model was reloaded in between. After each
+//! `model_gone` and `model_loading` line, the tensor locations are unknown until the next graphs
+//! show them. These can be new graphs or those of the passes that begin.
 //!
-//! `placed` names a model that is loaded, and says where the engine keeps some of its tensors: one
-//! entry `[tensor, home]` for each place. Somebody has seen that in the memory of an engine that has
-//! computed nothing since. So nobody knows how these tensors are read, or whether they ever are. When a
-//! list names one of them after the model was loaded, only the list counts, whichever line came first.
-//! A later `placed` line replaces what an earlier one said of the same tensors.
+//! A `placed` line contains tensor locations of a loaded model, with one entry `[tensor, home]` per
+//! location. They were found by searching the memory of an engine that hasn't run a pass since the
+//! load, so it's unknown how these tensors are read, or whether they are read at all. Once a graph
+//! has named one of them after the load, only the location in the graph counts, no matter which
+//! line came first. A later `placed` line replaces the entries of an earlier one for the same
+//! tensors.
 //!
 //! ## Passes
 //!
@@ -118,17 +125,19 @@
 //! {"pass":1843,"ns":401000000,"experts":[{"seen":[1],"why":"lost","records":1}],"rows":[[0,2]]}
 //! ```
 //!
-//! The number counts all compute calls of the engine, for all schedulers together, so the numbers
-//! of one scheduler grow. A pass has a `begin` line when it begins and a `pass` line when it ends,
-//! so one that still runs is there too, and so is one whose end nobody saw. What a pass used is
-//! known from its `pass` line. Without one, nobody knows how much of its list a pass has read.
+//! Passes are numbered by compute call. All schedulers of the engine share one counter, so the
+//! numbers of a single scheduler are ascending but can have gaps. A pass has a `begin` line when it
+//! starts and a `pass` line when it ends, so the recording also contains passes that are still
+//! running or whose end was missed. The `pass` line contains what the pass used. Without it, it's
+//! unknown how much of its graph was computed.
 //!
-//! `experts` has one entry for each entry of the list's `experts`: the numbers of the experts that
-//! were used, in ascending order. An empty list means that none was. When some are not known, those
-//! that were `seen` stand beside the reason. `rows` has one entry `[tensor, number of rows]` for
-//! each table that the list reads by row, and says how many rows were looked up. `text` holds the
-//! words that went into the pass. It is somebody's text, so its source is off unless somebody asks
-//! for it. Without this key the words are not known, also while the source works.
+//! `experts` has one entry for each entry in `experts` of the graph: the numbers of the experts
+//! that were used, in ascending order. An empty list means that none was used. If some are unknown,
+//! the entry is the reason instead, together with the experts that were `seen`. `rows` has one
+//! entry `[tensor, number of rows]` for each embedding table that the graph reads by row, with the
+//! number of rows that were looked up. `text` is the text of the tokens in the pass. Its source is
+//! off by default, because the text can be private. If the key is missing, the text is unknown,
+//! which can happen even if the source works.
 //!
 //! ## Memory and disk
 //!
@@ -139,60 +148,63 @@
 //! {"disk":[],"at":51640000000,"model":1,"read":[[0,16,2,1]],"gone":[],"tables":[],"uncertain":true}
 //! ```
 //!
-//! `ram` names a model and says everything of it that is in RAM at this moment: pages of its files,
-//! bytes `[tensor, start, end]` of copies in ordinary memory, counted from the start of the tensor,
-//! and bytes of tables. What is not listed is not in RAM. Until the first `ram` line of a model,
-//! nobody knows what is, and a `disk` line does not change that. Copies are found through the work
-//! lists and the `placed` lines. So when a `ram` line does not list a copy, it is not in RAM if such a
-//! line had named it before. Otherwise nobody knows it until the next `ram` line. After a `model_gone`
-//! or `model_loading` line nobody knows anything about copies, and the lines from before it do not
-//! count here. Before a recorder looks, it ends the period. So all periods that led to this state have
-//! their `disk` lines before the `ram` line.
+//! A `ram` line is a snapshot of everything of a model that is in RAM: pages of its files, byte
+//! ranges `[tensor, start, end]` of copies in anonymous memory, relative to the start of the
+//! tensor, and sizes for embedding tables. Whatever isn't listed is not in RAM. Before the first
+//! `ram` line of a model, it's unknown what is in RAM, and a `disk` line doesn't change that.
+//! Copies are only known from `list` and `placed` lines. If a copy isn't listed, it's only known to
+//! be missing from RAM if such a line has named it before. Otherwise that's unknown until the next
+//! `ram` line. After a `model_gone` or `model_loading` line, nothing is known about copies, and
+//! earlier lines that named them no longer count. A recorder ends the current interval before it
+//! takes a snapshot, so the `disk` lines of all intervals that led to this state come before the
+//! `ram` line.
 //!
-//! Which rows of a table were read is the text itself, and so is which of its bytes are in RAM. A
-//! **table** is a tensor that a `list` line before reads by row, or whose name says that engines do,
-//! like `token_embd.weight`. As long as no `list` line has named a tensor, nobody knows how it is read.
-//! So it could be a table, unless it is a stack of experts. Of a copy of one that is or could be a table
-//! only the number of bytes in RAM is told, as if they lay at its start. So about some of its rows
-//! nobody knows it, unless all of the copy is in RAM or nothing of it.
+//! The rows that a pass reads from an embedding table would reveal the text, and so would the parts
+//! of the table that are in RAM. In the following, a **table** is a tensor that an earlier `list`
+//! line reads by row, or whose name implies it, such as `token_embd.weight`. As long as no `list`
+//! line has named a tensor, it's unknown how it's read, so it could be a table unless it's a
+//! stacked expert tensor. For a copy of a tensor that is or could be a table, only the number of
+//! bytes in RAM is recorded, as a range that starts at 0. How much of a part of such a copy is in
+//! RAM is therefore unknown, unless all or none of the copy is.
 //!
-//! `disk` tells what the page cache did during a period that ended at `at`. The period belongs to
-//! all passes that are named, or lies between two passes when none is. `read` are pages that were
-//! added, `gone` pages whose removal was the last thing that happened to them; a page can be in
-//! both. After the period, a page that is in `read` and not in `gone` is in RAM, and one that is in
-//! `gone` is not. `"uncertain":true` says that some of it may have been read for something else: for
-//! another program, or for a pass that has no line here, because its records were lost or its list
-//! fits no model.
+//! A `disk` line contains the page cache activity during an interval that ended at `at`. The
+//! interval belongs to all passes that are listed, or to the time between two passes if there are
+//! none. `read` contains the pages that were added to the page cache, and `gone` the pages whose
+//! last event was an eviction. A page can be in both. After the interval, a page is in RAM if it's
+//! in `read` but not in `gone`, and not in RAM if it's in `gone`. `"uncertain":true` means that
+//! some of the data may have been read for something else: by another process, or by a pass that
+//! isn't in the recording because its events were lost or its graph doesn't match any model.
 //!
-//! Two numbers can stand behind the lists. `again` is what was read of the model on top of them: pages
-//! that came, were dropped, and came again within the period. The lists name such a page once, so
-//! nobody knows which ones these are. What a pass read of the model is the sum of the pages in
-//! `read`, the bytes read of `tables`, and `again`. `other` is what the engine itself read meanwhile
-//! that was not from the files of a model: from swap, or from another file. It is no part of that
-//! sum. When a period has lines for several models, each of them says it. A number that is missing
-//! is 0.
+//! Two numbers can follow the lists. They are 0 if missing. `again` is the size of the pages that
+//! were evicted and read again within the interval, counting every read after the first. The lists
+//! contain such a page only once, so it's unknown which pages these were. What a pass read of the
+//! model is the sum of the pages in `read`, the bytes read in `tables`, and `again`. `other` is the
+//! number of bytes that the engine itself read from other places during the interval, such as swap
+//! or another file. It isn't part of that sum. If an interval has lines for several models, `other`
+//! is repeated in each of them.
 //!
-//! Every period of a pass has a line, also one in which nothing happened: without a line, nobody
-//! knows what the pass read. A long pass has several. The start of a pass ends the period before
-//! it, so the line of that period usually stands behind the `begin` line of the next pass. The
-//! periods of one model follow each other, so their `at` never goes back. One period names at most
-//! 1,000 passes.
+//! Every interval of a pass has a line, even if nothing happened. Without one, it's unknown what
+//! the pass read. A long pass has several intervals. The start of a pass ends the previous
+//! interval, so the line of that interval usually comes after the `begin` line of the next pass.
+//! The intervals of a model are in chronological order, so `at` never decreases. An interval has at
+//! most 1,000 passes.
 //!
-//! For the same reason pages that lie wholly in a table never stand in one of these lines, and neither
-//! do those of a tensor that could be one. `tables` counts the bytes in the pages that are left out.
-//! (The first and the last page of a table often hold bytes of a neighbour as well. Such
-//! a page stands in the lists, and does not count here.) In a `ram` line an entry is `[tensor, bytes
-//! in RAM]`, and in a `disk` line `[tensor, bytes read, bytes gone]`: what was in RAM before, plus the
-//! bytes read, less the bytes gone, is in RAM afterwards. So a page that was dropped and read again
-//! within a period counts in both numbers.
+//! Pages that are entirely inside a tensor that is or could be a table are never listed in these
+//! lines, because they would reveal the text as well. `tables` contains their total size instead.
+//! The first and the last page of a table often contain bytes of a neighbouring tensor. Such a page
+//! is listed and doesn't count here. In a `ram` line, an entry is `[tensor, bytes in RAM]`. In a
+//! `disk` line, it's `[tensor, bytes read, bytes evicted]`: the bytes in RAM before the interval,
+//! plus the bytes read, minus the bytes evicted, are the bytes in RAM after it. A page that was
+//! evicted and read again within an interval counts in both numbers.
 //!
-//! For which tensors the pages are only counted is decided by each `ram` line, from the `list` lines
-//! before it, and holds until the next `ram` line. A `list` line in between changes nothing. So a
-//! `disk` line that lists pages of a tensor which the last `ram` line only counted is wrong. How much
-//! of such a tensor is in RAM follows from its first and its last page and the sum of the others.
-//! About a part of it nobody knows it, unless all of the others are in RAM or none of them.
+//! Each `ram` line determines for which tensors only the total size is recorded, based on the
+//! `list` lines before it. This holds until the next `ram` line, even if there is another `list`
+//! line in between. A `disk` line is invalid if it lists pages of a tensor for which the last `ram`
+//! line only recorded the total. How much of such a tensor is in RAM follows from its first and
+//! last page and the total of the others. For a part of it that's unknown, unless all or none of
+//! the others are in RAM.
 //!
-//! ## The rest
+//! ## Other lines
 //!
 //! ```json
 //! {"alive":51634767890,"cpu":2710000000,"read":104857600,"swap":0}
@@ -201,10 +213,10 @@
 //! {"ended":99500000000}
 //! ```
 //!
-//! `alive` comes once a second with the counters of the target since its start: nanoseconds of
-//! processor time, bytes that it had read from any disk, bytes that are swapped out. `lost` says
-//! how many observations of a source are missing. `source` says that the state of a source changed.
-//! `ended` says that the target is gone.
+//! `alive` contains the counters of the process since it started: CPU time in nanoseconds, bytes
+//! read from any disk, and bytes that are swapped out. There is one line per second. `lost` is the
+//! number of observations of a source that are missing. `source` reports a new state of a source.
+//! `ended` means that the process has exited.
 
 mod from_line;
 mod json;
@@ -217,10 +229,11 @@ pub use reader::{ReadError, Reader};
 pub use to_line::to_line;
 pub use writer::Writer;
 
-/// The version of the form that this crate writes, and the only one that it reads.
+/// Version of the format that this crate writes, and the only one that it can read.
 pub const VERSION: u64 = 1;
 
-/// Why a line could not be read: a sentence that goes on after "line 12: ".
+/// Error for a line that can't be read. The message is lowercase and has no full stop, because
+/// callers print it after "line 12: ".
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct LineError(String);
 

@@ -1,33 +1,32 @@
-//! What a tensor is for, and how an engine reads it. Both follow from its name and its shape.
+//! Derives the role of a tensor, and how an engine reads it, from its name and shape.
 //!
-//! A running engine has the last word: its work list says what it reads and how. This is what can
-//! be said about a file.
+//! This is a prediction based on the file alone. For a running engine, the compute graph shows how
+//! a tensor is really read.
 
-/// The part that a tensor has in the model.
+/// Role of a tensor in the model.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
-    /// A matrix of the attention.
+    /// Attention matrix.
     Attention(AttentionPart),
-    /// A matrix of a feed-forward block without experts.
+    /// Matrix of a feed-forward block without experts.
     FeedForward,
-    /// A matrix of the experts that every token uses.
+    /// Matrix of the shared experts, which every token uses.
     SharedExperts,
-    /// A stack with one matrix per expert, or what belongs to such a stack: one row of offsets or
-    /// one factor per expert.
+    /// Stacked expert tensor with one matrix per expert, or its biases or scales.
     Experts,
-    /// What chooses the experts.
+    /// Selects the experts, such as `ffn_gate_inp`.
     Router,
-    /// The factors and offsets of a normalisation.
+    /// Weight or bias of a normalization, such as `attn_norm`.
     Norm,
-    /// A table that is read by row, such as the one that holds a row for every word piece.
+    /// Table that is read by row, such as the token embeddings.
     Table,
-    /// The matrix that turns the result of the last layer into a score for every word piece.
+    /// Output matrix, which computes the logits.
     Output,
-    /// Everything else, also names that nobody here knows.
+    /// Everything else, including unknown names.
     Other,
 }
 
-/// The matrices that nearly every attention has, in the order in which people name them.
+/// Attention matrices in their usual order: Q, K, V, output.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum AttentionPart {
     Query,
@@ -37,32 +36,34 @@ pub enum AttentionPart {
     Other,
 }
 
-/// Which of its bytes one pass reads.
+/// Which part of a tensor a pass reads.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Reading {
-    /// All of them.
+    /// All of it.
     Whole,
-    /// The slices of the chosen experts.
+    /// The slices of the selected experts. `experts` is the number of slices in the tensor.
     ByExpert { experts: u32 },
-    /// The rows that were looked up.
+    /// The rows that are looked up. `rows` is the number of rows in the tensor.
     ByRow { rows: u64 },
-    /// Looked-up rows at the start of a pass, and everything at its end: a token table that is the
-    /// output matrix as well.
+    /// Some rows at the start of a pass, and all of it at the end: an embedding table that is also
+    /// the output matrix.
     ByRowAndWhole { rows: u64 },
 }
 
-/// The stacks that are read by the same expert numbers. A layer can hold several such families, each
-/// with its own count.
+/// Stacked tensors in the same family are indexed by the same expert IDs. A layer can have several
+/// families, each with its own number of experts.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) enum Family {
     FeedForward,
-    /// Several experts of the router share one of these.
+    /// Chunk experts (`_chexps`). Several of the router's experts share one of them.
     Grouped,
+    /// Experts for the value matrix of the attention (`attn_v_exps`).
     AttentionValue,
 }
 
-/// A tensor name taken apart: `blk.3.attn_q.weight` is layer 3, `attn_q` and `weight`. The part in
-/// the middle can hold dots, and some names have no suffix, so only a known suffix is cut off.
+/// Parsed tensor name: `blk.3.attn_q.weight` has layer 3, base `attn_q` and suffix `weight`.
+///
+/// The base can contain dots, and some names have no suffix, so only known suffixes are split off.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Name<'a> {
     pub layer: Option<u32>,
@@ -90,23 +91,25 @@ impl<'a> Name<'a> {
     }
 }
 
-/// The number of the layer, and the name inside of it. The two halves of a translation model, which
-/// both begin with layer 0, share their numbers.
+/// Splits a name into the layer number and the rest. An encoder and a decoder layer with the same
+/// number (`enc.blk.0`, `dec.blk.0`) count as one layer.
 fn split_layer(name: &str) -> Option<(u32, &str)> {
     let inside = name
         .strip_prefix("enc.")
         .or_else(|| name.strip_prefix("dec."))
         .unwrap_or(name);
     let (number, rest) = inside.strip_prefix("blk.")?.split_once('.')?;
-    // Engines stop at a few hundred layers. A number that is too large for this type is no layer,
-    // and nobody who counts up to the last layer then counts for ever.
+    // llama.cpp allows 512 layers. Numbers that don't fit into a u16 are not treated as layers, so
+    // that a loop up to the last layer stays short even for a malicious file.
     let number: u16 = number.parse().ok()?;
     Some((u32::from(number), rest))
 }
 
-// The names, and the operation that reads each tensor.
+// Tensor names, and the operation that uses each tensor:
 // ENGINE(llama.cpp b13710): src/llama-arch.cpp LLM_TENSOR_NAMES
 // ENGINE(llama.cpp b13710): src/llama-arch.cpp LLM_TENSOR_INFOS
+
+/// Tensors that are read with `GET_ROWS`.
 const TABLES: [&str; 15] = [
     "token_embd",
     "position_embd",
@@ -124,6 +127,7 @@ const TABLES: [&str; 15] = [
     "selector_predecessor",
     "selector_successor",
 ];
+/// Tensors that take part in selecting the experts.
 const ROUTERS: [&str; 9] = [
     "ffn_gate_inp",
     "ffn_gate_inp_shexp",
@@ -135,15 +139,17 @@ const ROUTERS: [&str; 9] = [
     "exp_probs_b",
     "exp_probs_b_vl",
 ];
-/// Files hold these, but the engine has no operation that reads them, and so it does not load them.
+/// Tensors that llama.cpp ignores, because no operation uses them.
 const NEVER_LOADED: [&str; 3] = [
     "cross_attn_rel_b",
     "masked_embd_centroids",
     "masked_embd_ordering",
 ];
 
-/// The endings are the same in every model, also for stacks that only some of them have. One norm has
-/// such an ending as well, but it holds for all experts.
+/// Returns the family of a stacked expert tensor, or `None` for other tensors.
+///
+/// All architectures use the same name endings. `ffn_norm_exps` has one of them too, but it is a
+/// single norm for all experts.
 pub(crate) fn family(base: &str) -> Option<Family> {
     if base.ends_with("_chexps") {
         Some(Family::Grouped)
@@ -160,34 +166,35 @@ pub(crate) fn never_loaded(base: &str) -> bool {
     NEVER_LOADED.contains(&base)
 }
 
-/// Whether a tensor belongs to a layer that guesses the tokens after the next one. The name is the
-/// only thing that tells such a layer from the others in every file.
+/// Returns whether a tensor belongs to an MTP (multi-token prediction) layer. These layers are
+/// recognized by name, because the metadata key for their number is optional.
 // ENGINE(llama.cpp b13710): src/llama-model.cpp llama_model_base::nextn_flags
 pub(crate) fn guesses_ahead(name: Name) -> bool {
     name.layer.is_some() && name.base.starts_with("nextn.")
 }
 
-/// Whether a model of this architecture chooses between answers that stand in the text. It gives no
-/// word piece a score, and looks up the words of the answers in what is the output matrix elsewhere.
+/// Returns whether this architecture has a decision head, which scores answer options from the
+/// prompt instead of computing logits. These models read `output.weight` by row.
 // ENGINE(llama.cpp b13710): src/models/clef.cpp llama_clef_head::load_tensors
 // ENGINE(llama.cpp b13710): src/llama-arch.cpp LLM_ARCH_NAMES
 fn chooses_an_answer(architecture: &str) -> bool {
     ["clef", "clef-omni", "clef2"].contains(&architecture)
 }
 
-/// Whether a model of this architecture without an output matrix computes its scores with the token
-/// table. Those that turn a text into one list of numbers have no scores either.
+/// Returns whether a model of this architecture computes its logits with the embedding table if it
+/// has no output matrix. Embedding models (BERT and its variants) and models with a decision head
+/// don't compute logits at all.
 // ENGINE(llama.cpp b13710): src/models/bert.cpp load_arch_tensors
 pub(crate) fn scores_with_token_table(architecture: &str) -> bool {
     !architecture.contains("bert") && !chooses_an_answer(architecture)
 }
 
-/// `shape` is without the ones at its end, which some writers add.
+/// Returns the role of a tensor. `shape` must not have trailing dimensions of length 1.
 pub(crate) fn kind(name: Name, shape: &[u64], architecture: &str) -> Kind {
     let weight = name.suffix == "weight";
     let matrix = weight && shape.len() >= 2;
     match name.base {
-        // A single number is a factor that holds for all experts, so it belongs to none of them.
+        // A single number is a scale for all experts together, not one per expert.
         base if family(base).is_some() && shape != [1] => Kind::Experts,
         base if TABLES.contains(&base) && weight => Kind::Table,
         base if ROUTERS.contains(&base) => Kind::Router,
@@ -219,8 +226,8 @@ mod tests {
     }
 
     #[test]
-    fn a_name_is_cut_at_a_known_suffix_and_not_at_the_last_dot() {
-        // Written by hand after names in real files.
+    fn name_is_split_at_known_suffix_not_last_dot() {
+        // These names occur in real files.
         assert_eq!(parts("blk.3.attn_q.weight"), (Some(3), "attn_q", "weight"));
         assert_eq!(parts("output_norm.weight"), (None, "output_norm", "weight"));
         assert_eq!(parts("blk.12.ssm_a"), (Some(12), "ssm_a", ""));
@@ -239,7 +246,7 @@ mod tests {
     }
 
     #[test]
-    fn a_name_that_nobody_knows_is_taken_as_it_is() {
+    fn malformed_layer_prefix_or_suffix_stays_in_base() {
         assert_eq!(parts(""), (None, "", ""));
         assert_eq!(parts("weight"), (None, "weight", ""));
         assert_eq!(parts(".weight"), (None, "", "weight"));
@@ -252,7 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn a_kind_follows_from_the_name_and_the_shape() {
+    fn kind_is_derived_from_name_and_shape() {
         use AttentionPart::{Key, Output, Value};
         let row: &[u64] = &[64];
         let matrix: &[u64] = &[64, 32];

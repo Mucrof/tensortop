@@ -1,9 +1,9 @@
-//! Taking the terminal over, and giving it back on every way out: the end of the screen, an error, a
-//! panic in any thread, and a signal.
+//! Takes over the terminal and restores it on every way out: when the screen ends, on an error, on
+//! a panic in any thread, and on a signal.
 //!
-//! A program can have work that must not be cut off, see [`Before`]. So a signal takes this way: the
-//! screen hears of it and draws nothing more, the work is done, the terminal is given back, and the
-//! program ends. A second signal waits until the first has gone all the way.
+//! The program can have work that must not be interrupted, see [`Before`]. A signal is therefore
+//! handled in this order: the screen is notified and stops drawing, the work is finished, the
+//! terminal is restored, and the process exits. A second signal waits until this is done.
 
 use std::io::{self, Write};
 use std::panic;
@@ -25,11 +25,11 @@ use signal_hook::low_level::emulate_default_handler;
 
 use super::Event;
 
-/// Whether the terminal is ours. Whoever writes to it holds this lock, so that no rest of a picture
-/// follows the bytes that give the terminal back.
+/// Whether we have taken over the terminal. This lock is held during every write to the terminal,
+/// so that no part of a picture can end up after the bytes that restore it.
 static OURS: Mutex<bool> = Mutex::new(false);
 
-/// What is told to whom, and what is done, when a signal comes.
+/// What has to happen when a signal arrives.
 static WAITING: Mutex<Waiting> = Mutex::new(Waiting {
     screen: None,
     first: None,
@@ -37,38 +37,39 @@ static WAITING: Mutex<Waiting> = Mutex::new(Waiting {
 });
 
 struct Waiting {
-    /// The screen that runs and has to hear of it.
+    /// The running screen, which has to be notified.
     screen: Option<Sender<Event>>,
-    /// What has to be done before the terminal is given back and before the program ends.
+    /// Work that has to be finished before the terminal is restored and before the process exits.
     first: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// The signal that has come. No screen begins after it.
+    /// The signal that was received. No screen is started after that.
     signal: Option<Signal>,
 }
 
-/// How long the terminal may take for one picture. After that it counts as one that takes no
-/// output, and nobody waits for it any more.
+/// How long the terminal may take to accept a picture. After that it counts as blocked, and we stop
+/// waiting for it.
 const PATIENCE: Duration = Duration::from_secs(1);
 
-/// Work that has to be finished before the program ends. As long as this exists, the end of a screen
-/// and a signal call it before they do anything else that can wait: before the terminal is given
-/// back, and before the program ends. Signals are heard from now on, also while no screen runs.
+/// Work that has to be finished before the process exits. As long as this value exists, the work
+/// runs when a screen ends and when a signal arrives. It runs before the terminal is restored,
+/// because that can block. Creating this value also installs the signal handler, so signals are
+/// handled even if no screen is running.
 ///
-/// A program that ends stops its other threads wherever they are. When one of them is taking a probe
-/// out of another program at that moment, the kernel gives up, and the probe stays there.
+/// This is needed because exiting stops all other threads immediately. If one of them is removing a
+/// probe from another process at that moment, the kernel gives up and the probe stays there.
 pub struct Before(());
 
 impl Before {
-    /// `work` can be called more than once, also at the same time by the thread that hears signals and
-    /// the one that runs the screen. Each call has to return only when the work is done. The work
-    /// must not use the terminal, and it must not wait for one of these two threads.
+    /// `work` can be called more than once, even at the same time from the signal thread and the
+    /// thread that runs the screen. Each call must only return once the work is done. The work must
+    /// not use the terminal or wait for one of these two threads.
     pub fn leaving(work: impl Fn() + Send + Sync + 'static) -> io::Result<Before> {
         prepare()?;
         lock(&WAITING).first = Some(Arc::new(work));
         Ok(Before(()))
     }
 
-    /// The signal that has come. It ends the program as soon as the work is done, so nothing else
-    /// has to be begun.
+    /// Returns the signal that was received, if any. The process exits as soon as the work is done,
+    /// so there's no point in starting anything else.
     pub fn signal(&self) -> Option<Signal> {
         lock(&WAITING).signal
     }
@@ -80,7 +81,8 @@ impl Drop for Before {
     }
 }
 
-/// Does what has to be done first. Nobody may hold a lock meanwhile, because it can take a while.
+/// Runs the registered work. The caller must not hold any of the locks, because this can take a
+/// while.
 fn do_first() {
     let first = lock(&WAITING).first.clone();
     if let Some(work) = first {
@@ -88,11 +90,12 @@ fn do_first() {
     }
 }
 
-/// The terminal while it is ours. Dropping this gives it back.
+/// Guard for the terminal, which is restored when this is dropped.
 pub(super) struct Held;
 
 impl Held {
-    /// Leaves the terminal alone when a signal has come already, and says which one.
+    /// Takes over the terminal. If a signal has already been received, this leaves the terminal
+    /// alone and returns the signal.
     pub(super) fn take(screen: Sender<Event>) -> io::Result<Result<Held, Signal>> {
         prepare()?;
         let mut waiting = lock(&WAITING);
@@ -101,17 +104,17 @@ impl Held {
         }
         waiting.screen = Some(screen);
         drop(waiting);
-        // Made before anything is changed, so that an error on the way gives back what was taken.
+        // Create the guard first, so that the terminal is restored if `enter` fails halfway.
         let held = Held;
         enter()?;
         Ok(Ok(held))
     }
 
-    /// Fails when a panic in another thread has given the terminal back in the meantime.
+    /// Fails if the terminal has been restored in the meantime because another thread panicked.
     pub(super) fn write(&self, bytes: &[u8]) -> io::Result<()> {
         let ours = lock(&OURS);
         if !*ours {
-            return Err(io::Error::other("another part of the program has failed"));
+            return Err(io::Error::other("another thread has panicked"));
         }
         let mut out = io::stdout().lock();
         out.write_all(bytes)?;
@@ -134,8 +137,8 @@ fn enter() -> io::Result<()> {
     execute!(io::stdout(), EnterAlternateScreen, Hide)
 }
 
-/// Does nothing when the terminal is not ours. Errors are of no use to anybody here: they mean that
-/// the terminal is gone.
+/// Restores the terminal if we have taken it over. Errors are ignored, because they mean that the
+/// terminal is gone.
 fn give_back() {
     let deadline = Instant::now() + PATIENCE;
     while Instant::now() < deadline {
@@ -145,13 +148,14 @@ fn give_back() {
             Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(5)),
         }
     }
-    // Another thread waits in the middle of a picture. The mode needs no room in the terminal.
+    // Another thread is blocked while it writes a picture. Raw mode can still be turned off,
+    // because that doesn't write any output.
     let _ = disable_raw_mode();
 }
 
 fn leave(mut ours: MutexGuard<'_, bool>) {
     if *ours {
-        // The mode comes first, because writing can wait for a terminal that takes no output.
+        // Turn off raw mode first, because writing blocks if the terminal doesn't accept output.
         let _ = disable_raw_mode();
         let plain = SetAttribute(Attribute::Reset);
         let _ = execute!(io::stdout(), plain, Show, LeaveAlternateScreen);
@@ -159,9 +163,9 @@ fn leave(mut ours: MutexGuard<'_, bool>) {
     }
 }
 
-/// Makes what is needed once and stays until the program ends: the thread that waits for signals,
-/// and a hook that gives the terminal back before the message of a panic is printed. Printed on the
-/// other screen, the message would vanish with it.
+/// Sets up what is needed once and stays until the process exits: a thread that waits for signals,
+/// and a panic hook that restores the terminal before the panic message is printed. If the message
+/// were printed on the alternate screen, it would disappear together with it.
 fn prepare() -> io::Result<()> {
     static PREPARED: Mutex<bool> = Mutex::new(false);
     let mut prepared = lock(&PREPARED);
@@ -180,8 +184,8 @@ fn prepare() -> io::Result<()> {
     Ok(())
 }
 
-/// Tells the screen of a signal, and ends the program when no screen runs or when it does not answer.
-/// That happens while its terminal takes no output.
+/// Notifies the screen of a signal. Ends the process directly if no screen is running, or if the
+/// screen doesn't react because its terminal is blocked.
 fn wait_for_signals(mut signals: Signals) {
     for number in signals.forever() {
         let signal = Signal(number);
@@ -190,9 +194,10 @@ fn wait_for_signals(mut signals: Signals) {
         let screen = waiting.screen.as_ref();
         let told = screen.is_some_and(|screen| screen.send(Event::Signal(signal)).is_ok());
         drop(waiting);
-        // The screen does the same before it gives the terminal back.
+        // The screen also does this before it restores the terminal.
         do_first();
-        // A screen that was just ending could not be told and gives the terminal back all the same.
+        // Wait even if no screen was notified. One may just be ending, and it still restores the
+        // terminal.
         if !given_back_in_time() || !told {
             let _ = disable_raw_mode();
             signal.end_program();
@@ -211,20 +216,20 @@ fn given_back_in_time() -> bool {
     false
 }
 
-/// A signal that asks the program to end.
+/// A signal that asks the process to exit.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Signal(i32);
 
 impl Signal {
-    /// Ends the program as the signal would have done without us, so that whoever started it sees the
-    /// reason.
+    /// Ends the process the way the signal would have done without a handler, so that the parent
+    /// process sees the right exit status.
     pub fn end_program(self) -> ! {
         let _ = emulate_default_handler(self.0);
         process::exit(128 + self.0)
     }
 }
 
-/// Nothing here is left half done by a panic, so a poisoned lock is as good as any other.
+/// Locks a mutex even if it's poisoned, because a panic can't leave any of this data inconsistent.
 fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
     what.lock().unwrap_or_else(PoisonError::into_inner)
 }

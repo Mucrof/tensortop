@@ -1,8 +1,9 @@
-//! What is known about ggml's structures, and the comparison with ggml's own small functions.
+//! Layout of the ggml structs, and a check of it against ggml's own accessor functions.
 //!
-//! These functions do nothing but read one field, so their machine code holds its place. Only a few
-//! forms of instructions are known here. Any other form means an engine that is not known, and then
-//! nothing of it is believed.
+//! An accessor such as `ggml_graph_n_nodes` only reads one field, so its machine code contains the
+//! offset of the field. The decoder knows the few instruction sequences that compilers generate for
+//! such functions. If it finds anything else, the engine is rejected, because wrong offsets would
+//! silently give wrong results.
 
 use crate::{
     image::Image,
@@ -10,12 +11,12 @@ use crate::{
 };
 
 /// ENGINE(llama.cpp b13710): ggml/include/ggml.h struct ggml_tensor
-/// The fields up to the name lie at the same places in eight builds of different programs. What lies
-/// behind the name is found through the size of the record.
+/// The offsets up to `name` were the same in eight builds of different programs. The length of
+/// `name` varies, so the fields after it are located from the end of the struct.
 pub mod tensor {
     pub const TYPE: usize = 0;
     pub const BUFFER: usize = 8;
-    /// Four sizes, and the four distances from one element of a dimension to the next.
+    /// `ne` and `nb`: number of elements and stride in bytes, for each of the four dimensions.
     pub const SIZES: usize = 16;
     pub const STRIDES: usize = 48;
     pub const OPERATION: usize = 80;
@@ -25,13 +26,13 @@ pub mod tensor {
     pub const VIEW_OF: usize = 232;
     pub const DATA: usize = 248;
     pub const NAME: usize = 256;
-    /// From the end of the record: `extra`, then eight bytes that mean nothing.
+    /// Offset of `extra` from the end of the struct. It's followed by eight bytes of padding.
     pub const EXTRA_FROM_END: usize = 16;
     pub const BYTES: usize = 336;
 }
 
 /// ENGINE(llama.cpp b13710): ggml/include/ggml.h enum ggml_tensor_flag, GGML_TENSOR_FLAG_COMPUTE
-/// The operation is switched on. Older engines never set it and compute every operation.
+/// The operation has to be computed. Older versions never set this flag and compute everything.
 pub const SWITCHED_ON: u32 = 16;
 
 /// ENGINE(llama.cpp b13710): ggml/include/ggml-backend.h enum ggml_backend_buffer_usage
@@ -44,55 +45,57 @@ pub mod graph {
     pub const N_LEAFS: usize = 8;
     pub const NODES: usize = 16;
     pub const LEAFS: usize = 40;
-    /// As far as it is read.
+    /// Size of the part that we read.
     pub const BYTES: usize = 48;
 }
 
-/// The structures of one engine.
+/// Struct layout and operation numbers of an engine.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Layout {
     pub tensor_bytes: usize,
-    /// In the record of a buffer: what it is used for, and how many bytes it has.
+    /// Offsets of the usage flag and of the size in `ggml_backend_buffer`.
     pub buffer_usage: usize,
     pub buffer_size: usize,
     pub operations: Operations,
-    /// As the library names itself.
+    /// Version reported by the library.
     pub version: Option<String>,
 }
 
-/// The numbers of the operations that matter here. They change from version to version.
+/// The `ggml_op` numbers that we need. They differ between versions.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Operations {
     pub count: u32,
-    /// Not the result of an operation: a weight, an input or a part of the cache.
+    /// `GGML_OP_NONE`: the tensor isn't the result of an operation, but a weight, an input or part
+    /// of the KV cache.
     pub none: u32,
     pub look_up_rows: u32,
     pub multiply_experts: u32,
-    /// Adds a row for each expert. Older engines do not have it.
+    /// `ADD_ID` adds a different row for each expert. Older versions don't have it.
     pub add_experts: Option<u32>,
-    /// These only look at memory in another way and read nothing.
+    /// Operations that only create a view and don't read any data.
     pub views: Vec<u32>,
 }
 
-/// What one small function does with its argument.
+/// What an accessor function returns.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Does {
-    /// Returns the field at this place, or the address of it.
+    /// The field at this offset, or its address.
     Field(u32),
     Constant(u32),
-    /// Returns the address of something that never changes, such as a text.
+    /// The address of static data, such as a string.
     Fixed(Address),
-    /// Returns an entry of the table at this address.
+    /// An entry of the table at this address.
     Table(Address),
 }
 
-/// Reads the machine code of one of ggml's small functions, which lies at this address.
+/// Decodes the machine code of an accessor function that is loaded at `address`. Returns `None` if
+/// it contains anything unexpected.
 fn decode(code: &[u8], address: Address) -> Option<Does> {
     let u32_at = |at: usize| {
         code.get(at..at + 4)
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     };
-    // An address is written as a distance from the end of its instruction.
+    // RIP-relative addresses count from the end of the instruction.
     let place = |at: usize| {
         let distance = i64::from(u32_at(at + 3)?.cast_signed());
         let behind = address.0.checked_add(u64::try_from(at + 7).ok()?)?;
@@ -106,18 +109,18 @@ fn decode(code: &[u8], address: Address) -> Option<Does> {
             [0xf3, 0x0f, 0x1e, 0xfa, ..] => 4,
             // sub $8,%rsp and add $8,%rsp
             [0x48, 0x83, 0xec | 0xc4, 0x08, ..] => 4,
-            // test %rdi,%rdi and the jump to the complaint about a null pointer
+            // test %rdi,%rdi and the jump to the null pointer assertion
             [0x48, 0x85, 0xff, ..] => 3,
             [0x74, ..] => 2,
             [0x0f, 0x84, ..] => 6,
-            // mov %edi,%edi and movslq %edi,%rdi: the number of an operation
+            // mov %edi,%edi and movslq %edi,%rdi: widens the operation number
             [0x89, 0xff, ..] => 2,
             [0x48, 0x63, 0xff, ..] => 3,
             // ret
             [0xc3, ..] => return found,
-            // One field and nothing after it: whatever goes on after the read is no small function.
+            // An accessor returns right after the read, so this is something else.
             _ if found.is_some() => return None,
-            // mov N(%rdi),%eax with a distance of one byte, of four, and without one
+            // mov N(%rdi),%eax with an 8-bit, a 32-bit and no displacement
             [0x8b, 0x47, near, ..] => {
                 found = Some(Does::Field(u32::from(*near)));
                 3
@@ -160,25 +163,26 @@ fn decode(code: &[u8], address: Address) -> Option<Does> {
     None
 }
 
-/// Compares the description above with the engine that has this library. The answer is a layout, or
-/// the first thing that does not fit.
+/// Checks the offsets above against the accessor functions in `library`. Returns the layout, or a
+/// description of the first mismatch.
 pub fn compare(process: Process, library: &Image) -> Result<Layout, String> {
     let code = |name: &str| {
         let address = library.function(process, name).ok()??;
-        // The functions start at a multiple of 16, and what lies behind them in the same page or the
-        // next one belongs to the same library.
+        // Many of these functions are shorter than 32 bytes. Reading past their end is fine,
+        // because more of the library's code follows.
         Some((process.read::<32>(address).ok()?, address))
     };
     let does = |name: &str| code(name).and_then(|(code, address)| decode(&code, address));
     let field = |name: &str| match does(name) {
-        // A distance of one byte counts as negative from 128 on. No field lies before its record.
+        // No field has a larger offset. A negative displacement also ends up here, because it's
+        // decoded as a huge number.
         Some(Does::Field(place)) if place < 1 << 16 => usize::try_from(place).ok(),
         _ => None,
     };
     let fits = |name: &str, expected: usize, found: Option<usize>| match found {
         Some(found) if found == expected => Ok(()),
-        Some(found) => Err(format!("{name} reads at {found}, not at {expected}")),
-        None => Err(format!("{name} is missing or has an unknown form")),
+        Some(found) => Err(format!("{name} reads offset {found} instead of {expected}")),
+        None => Err(format!("{name} is missing or has unexpected code")),
     };
     for (name, expected) in [
         ("ggml_graph_size", graph::ROOM),
@@ -189,10 +193,11 @@ pub fn compare(process: Process, library: &Image) -> Result<Layout, String> {
     ] {
         fits(name, expected, field(name))?;
     }
-    // These functions are longer, or do more than read. For each, one instruction shows the place:
-    // its fixed bytes, where the place stands in it, and how many bytes the place has.
+    // These functions do more than read a field, so search them for one instruction that contains
+    // the offset. Listed are its fixed bytes, the position of the offset in it, and the size of the
+    // offset in bytes.
     for (name, instruction, at, bytes, expected) in [
-        // mov 0x10(%rdi),%rax: begins with the first of the four sizes.
+        // mov 0x10(%rdi),%rax: reads ne[0].
         (
             "ggml_nelements",
             &[0x48, 0x8b, 0x47][..],
@@ -200,7 +205,7 @@ pub fn compare(process: Process, library: &Image) -> Result<Layout, String> {
             1,
             tensor::SIZES,
         ),
-        // cmpl $NUMBER,0x50(%rdi): asks whether the record is the result of one certain operation.
+        // cmpl $GGML_OP_UNARY,0x50(%rdi): asserts that this is a unary operation.
         (
             "ggml_get_unary_op",
             &[0x83, 0x7f][..],
@@ -208,9 +213,9 @@ pub fn compare(process: Process, library: &Image) -> Result<Layout, String> {
             1,
             tensor::OPERATION,
         ),
-        // orl $1,0x94(%rdi): sets a bit in the flags.
+        // orl $GGML_TENSOR_FLAG_INPUT,0x94(%rdi): sets a flag.
         ("ggml_set_input", &[0x83, 0x8f][..], 2, 4, tensor::FLAGS),
-        // cmpq $0,0xe8(%rdi): asks whether the record looks at another one.
+        // cmpq $0,0xe8(%rdi): checks whether view_src is null.
         (
             "ggml_is_view",
             &[0x48, 0x83, 0xbf][..],
@@ -234,7 +239,8 @@ pub fn compare(process: Process, library: &Image) -> Result<Layout, String> {
         fits(name, expected, found)?;
     }
 
-    // The size of a record and of the object in front of it. A longer name makes a larger record.
+    // This is the size of the struct plus that of the `ggml_object` in front of it. The struct is
+    // larger in builds with a longer `GGML_MAX_NAME`.
     // ENGINE(llama.cpp b13710): ggml/src/ggml.c GGML_OBJECT_SIZE
     const OBJECT: usize = 32;
     let tensor_bytes = match does("ggml_tensor_overhead") {
@@ -246,13 +252,14 @@ pub fn compare(process: Process, library: &Image) -> Result<Layout, String> {
     let sound = |b: &usize| (tensor::BYTES..=1024).contains(b) && b.is_multiple_of(8);
     let tensor_bytes = tensor_bytes
         .filter(sound)
-        .ok_or("ggml_tensor_overhead has an unknown form")?;
+        .ok_or("unexpected code in ggml_tensor_overhead")?;
 
-    // The record of a buffer has several forms, so these two places are taken as they are found.
-    let buffer = |name: &str| field(name).ok_or_else(|| format!("{name} has an unknown form"));
+    // The layout of `ggml_backend_buffer` varies between versions, so these two offsets are taken
+    // from the accessors instead of being compared.
+    let buffer = |name: &str| field(name).ok_or_else(|| format!("unexpected code in {name}"));
     let table = match does("ggml_op_name") {
         Some(Does::Table(table)) => table,
-        _ => return Err("ggml_op_name has an unknown form".into()),
+        _ => return Err("unexpected code in ggml_op_name".into()),
     };
     let version = |name: &str| match does(name) {
         Some(Does::Fixed(text)) => process.text(text).ok(),
@@ -270,10 +277,11 @@ pub fn compare(process: Process, library: &Image) -> Result<Layout, String> {
     })
 }
 
-/// The table of names, in which the place of a name is the number of the operation.
+/// Reads the table of operation names. The index of a name is the number of the operation.
 fn operations(process: Process, table: Address) -> Result<Operations, String> {
     let mut names = Vec::new();
-    // It ends where the next entry is no name of this kind. No version has more than two hundred.
+    // The table has no length, so stop at the first entry that doesn't look like a name. No version
+    // has more than 200 operations.
     for i in 0..1024 {
         let name = process
             .address(table.plus(8 * i))
@@ -293,7 +301,7 @@ fn operations(process: Process, table: Address) -> Result<Operations, String> {
             .iter()
             .position(|n| n == name)
             .and_then(|n| u32::try_from(n).ok());
-        place.ok_or_else(|| format!("the table of operations does not name {name}"))
+        place.ok_or_else(|| format!("operation {name} not found"))
     };
     let views = ["VIEW", "RESHAPE", "PERMUTE", "TRANSPOSE"];
     Ok(Operations {
@@ -311,8 +319,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_small_functions_show_their_fields() {
-        // Machine code of the pinned build and of an official release.
+    fn accessors_are_decoded_and_other_functions_are_rejected() {
+        // Machine code from a build of b13710 and from an official release.
         let at = Address(0x1000);
         for (code, does) in [
             (
@@ -339,7 +347,7 @@ mod tests {
                 ],
                 Some(Does::Table(Address(0xff9))),
             ),
-            // It does something else with the field: no answer.
+            // Modifies the value after reading it, so it isn't an accessor.
             (&[0x8b, 0x47, 0x04, 0x83, 0xc0, 0x01, 0xc3], None),
             (&[0x55, 0x48, 0x89, 0xe5, 0xc3], None),
         ] {

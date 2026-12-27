@@ -1,5 +1,6 @@
-//! Finds the engine that works beside another one or after it. Some programs start an engine for every
-//! model and end it when nobody has asked for some time, such as Ollama and the router of llama.cpp.
+//! Finds the engine to trace next when the current one is idle or has exited. Programs such as
+//! Ollama and llama.cpp's router start an engine for every model and stop it when it has been idle
+//! for a while.
 
 use std::{
     collections::HashMap,
@@ -14,58 +15,58 @@ use crate::{
     system,
 };
 
-/// Why an engine does nothing.
+/// Why an engine is idle.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Rest {
-    /// It never had a model, or it has given it back.
+    /// It never had a model, or has unloaded it.
     NoModel,
-    /// For a second no pass has begun or ended.
+    /// No pass has started or ended for a second.
     Idle,
 }
 
 const SECOND: Duration = Duration::from_secs(1);
-/// So much time lies between two looks.
+/// Interval between two scans of the processes.
 const PAUSE: Duration = Duration::from_millis(500);
-/// Between two looks in the second after some process was started. An engine begins to load its model
-/// 130 ms after its start.
+/// Interval for one second after any process was started. An engine begins to load its model 130 ms
+/// after its start.
 const SOON: Duration = Duration::from_millis(50);
-/// Looking takes at most this part of the time of one processor, also when there are very many processes.
+/// Scans use at most 1/20 of one CPU, even if there are thousands of processes.
 const PART: u32 = 20;
 
-/// When this process was started. None when it has ended.
+/// Returns the start time of a process in clock ticks, or `None` if it has exited.
 fn started(process: Process) -> Option<u64> {
     let stat = process.stat().filter(|stat| !stat.is_over);
     stat.map(|stat| stat.started_ticks)
 }
 
-/// Whether a process computes that has used so many ticks in this time: more than a fiftieth of one
-/// processor. An engine that waits uses nothing at all. One tick alone can have been full but for a
-/// moment before.
+/// Whether a process that used this many clock ticks in this time is computing, which means more
+/// than 2% of one CPU. A waiting engine uses no CPU time at all. A single tick isn't enough,
+/// because most of it may have been used earlier.
 fn is_busy(ticks: u64, time: Duration) -> bool {
     ticks > 1 && system::time_of(ticks).saturating_mul(50) > time
 }
 
-/// Looks for the engine that works now, among the processes that the user has asked for.
+/// Looks for the engine that is currently in use, among the processes that the user selected.
 pub struct Next {
     which: Option<String>,
     models: Vec<PathBuf>,
-    /// The process that was asked for by its number, and when it was started: another one can get the
-    /// same number later. The time is missing when it had ended already.
+    /// The process that was selected by PID, and its start time, because the PID can be reused. The
+    /// time is `None` if the process had already exited.
     numbered: Option<(Process, Option<u64>)>,
-    /// How much processor time every process had used, and when that was.
+    /// CPU time of each process in clock ticks, by PID, and when it was measured.
     used: Option<(Instant, HashMap<u32, u64>)>,
-    /// The process that was started last on this machine, and since when that is known.
+    /// PID of the most recently started process on this machine, and when we first saw it.
     latest: (Option<u32>, Instant),
-    /// When somebody last wanted a look.
+    /// Time of the last call to `look`.
     asked: Instant,
-    /// When the last look ended, and how long it took.
+    /// When the last scan ended, and how long it took.
     looked: Option<(Instant, Duration)>,
-    /// Whether any of the processes was still there at the last look.
+    /// Whether any of the selected processes was running at the last scan.
     is_any: bool,
 }
 
 impl Next {
-    /// The same processes as in [`find`](crate::find).
+    /// Selects the same processes as [`find`](crate::find).
     pub fn new(which: Option<&str>, models: &[PathBuf]) -> Next {
         let number = which.and_then(|which| which.parse().ok());
         let process = number.map(Process);
@@ -82,33 +83,36 @@ impl Next {
         }
     }
 
-    /// Whether this process was asked for by its number. Then no other one comes when it has ended.
+    /// Whether the user selected exactly this process by PID, so that it's never replaced by
+    /// another.
     pub fn is_only(&self, pid: u32) -> bool {
         let numbered = self.numbered.as_ref();
         numbered.is_some_and(|(process, _)| u32::try_from(process.0) == Ok(pid))
     }
 
-    /// Whether no other one can come any more, because the process has ended that was asked for by its
-    /// number. Those that it had started are not known then.
+    /// Whether the search has ended because the process that was selected by PID has exited. Its
+    /// children can no longer be identified then.
     pub fn is_over(&self) -> bool {
         let numbered = self.numbered.as_ref();
         numbered.is_some_and(|(process, then)| then.is_none() || started(*process) != *then)
     }
 
-    /// Whether none of the processes was there any more at the last look. Others with the same name can
-    /// still come.
+    /// Whether none of the selected processes was running at the last scan. A new one with the same
+    /// name may still be started.
     pub fn are_gone(&self) -> bool {
         self.is_over() || !self.is_any
     }
 
-    /// The engine that is worth more than the one that is followed, which does nothing for this reason.
-    /// It loads a model, or has one and computes, or it is new and was given one. A new one has not
-    /// loaded it yet, so all of that is still to be seen. Of several engines it is the one that was
-    /// started last. Any other one is left alone: it has nothing to show, and the one that is meant may
-    /// still have to come. An engine that has a model is left only when several were asked for, by their
-    /// name or by the process that has started them.
+    /// Returns an engine that should be traced instead of the current one, which is idle for the
+    /// given reason. Candidates are engines that are loading a model, that have a model and are
+    /// computing, or that were just started with a model. If there are several, the one that was
+    /// started last is returned. All other engines are ignored: they have nothing to show, and the
+    /// right one may not have been started yet.
     ///
-    /// The error is the time after which it is worth asking again.
+    /// An engine that has a model is only replaced if the user selected several processes, by name
+    /// or by their parent process.
+    ///
+    /// The error is the time to wait before the next call.
     pub fn look(&mut self, followed: Option<(u32, Rest)>) -> Result<(u32, Engine), Duration> {
         let now = Instant::now();
         let idle = followed.filter(|(_, rest)| *rest == Rest::Idle);
@@ -116,7 +120,7 @@ impl Next {
         if idle.is_some_and(|pid| self.which.is_none() || self.is_only(pid)) {
             return Err(SECOND);
         }
-        // What was used while nobody looked can be long ago.
+        // After a longer pause, the old CPU times are no longer meaningful.
         if now - self.asked > SECOND {
             self.used = None;
         }
@@ -145,10 +149,11 @@ impl Next {
         let followed = followed.and_then(|(pid, _)| all.iter().find(|entry| entry.pid == pid));
         let order = |entry: &Entry| (entry.stat.started_ticks, entry.pid);
         let is_it = |entry: &Entry| {
-            // Of two new ones neither may take the place of the other again and again.
+            // Only switch to a later process. Otherwise two new ones would replace each other
+            // forever.
             let is_later = followed.is_none_or(|then| order(entry) > order(then));
             let is_new = is_later && entry.stat.is_new();
-            // So it is with nearly all processes, and most of the time would go into opening them.
+            // This skips nearly all processes. Opening them would take most of the time.
             if !is_new && used(entry) == Some(0) {
                 return None;
             }
@@ -160,7 +165,7 @@ impl Next {
                 || computes && engine.has_a_model();
             is_it.then_some((order(entry), engine))
         };
-        // The one that is followed can work without anybody seeing it, as in a very long pass.
+        // The current engine may be busy with a single very long pass.
         let works = idle.is_some() && followed.is_some_and(|entry| used(entry) != Some(0));
         let others = all.iter().filter(|entry| {
             let is_followed = followed.is_some_and(|then| then.pid == entry.pid);
@@ -185,14 +190,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_process_that_was_named_by_its_number_is_over_when_it_has_ended() {
+    fn search_by_pid_ends_when_the_process_exits() {
         let mut sleeper = Command::new("sleep").arg("60").spawn().unwrap();
         let number = sleeper.id().to_string();
         let next = Next::new(Some(&number), &[]);
         assert!(!next.is_over() && !next.are_gone());
         assert!(next.is_only(sleeper.id()) && !next.is_only(std::process::id()));
         sleeper.kill().unwrap();
-        // It stays in the list until somebody asks how it has ended.
+        // The process is a zombie until we wait for it.
         while !next.is_over() {
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -200,7 +205,7 @@ mod tests {
         sleeper.wait().unwrap();
         assert!(next.is_over());
 
-        // Another one has the number now. Nobody can make the kernel do that, so the time is changed.
+        // Change the start time to simulate another process that has the same PID.
         let mut next = Next::new(Some(&std::process::id().to_string()), &[]);
         assert!(!next.is_over());
         next.numbered = next
@@ -210,10 +215,10 @@ mod tests {
     }
 
     #[test]
-    fn a_name_can_come_back() {
+    fn search_by_name_continues_after_the_process_exits() {
         let name = format!("a{}", std::process::id());
         let sleeper = || {
-            // Of one that has ended the kernel still knows this name.
+            // A zombie has no command line, but it keeps this name.
             let script = format!("printf {name} > /proc/$$/comm; read line");
             let mut shell = Command::new("sh");
             shell.args(["-c", &script]).stdin(Stdio::piped());
@@ -227,7 +232,7 @@ mod tests {
         let mut first = sleeper();
         while look() != (false, false) {}
         first.kill().unwrap();
-        // It stays in the list until somebody asks how it has ended.
+        // The process is a zombie until we wait for it.
         while look() != (false, true) {}
         first.wait().unwrap();
         let mut second = sleeper();
@@ -236,14 +241,14 @@ mod tests {
         second.wait().unwrap();
     }
 
-    /// However often somebody asks, and however many processes are started meanwhile.
+    /// The limit applies no matter how often `look` is called and how many processes are started.
     #[test]
-    fn looking_takes_only_a_part_of_the_time() {
-        let mut next = Next::new(Some("nobody has this name"), &[]);
+    fn scans_are_rate_limited() {
+        let mut next = Next::new(Some("no such process"), &[]);
         let (mut last, mut looks) = (None, 0);
         let begin = Instant::now();
         while begin.elapsed() < SECOND {
-            // It starts a thread, and that has a number as a process has.
+            // Thread IDs come from the same counter as PIDs, so this looks like a new process.
             std::thread::spawn(|| {}).join().unwrap();
             let before = Instant::now();
             assert!(next.look(None).err().unwrap() <= SOON);
@@ -258,9 +263,9 @@ mod tests {
         assert!(looks > 1 && next.are_gone());
     }
 
-    /// A tick of the kernel is a hundredth of a second.
+    /// A clock tick is 10 ms.
     #[test]
-    fn a_process_is_busy_with_a_fiftieth_of_a_processor() {
+    fn process_is_busy_above_two_percent_of_a_cpu() {
         for (ticks, milliseconds, expected) in [
             (0, 50, false),
             (1, 50, false),

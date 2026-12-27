@@ -1,5 +1,5 @@
-//! What is written into a recording can be read again, and a file that is damaged or cut off does no
-//! harm.
+//! Tests that recordings can be written and read back, and that damaged or truncated files are
+//! handled safely.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -10,28 +10,28 @@ use tt_model::{Piece, SetNo};
 use tt_session::recording::{ReadError, Reader, Writer, from_line, to_line};
 use tt_session::{Observation, PassNo, Session};
 
-/// The observations of every recording that was made by hand.
+/// The observations of all fixture recordings.
 fn recordings() -> Vec<(String, Vec<Observation>)> {
     let made = tt_fixtures::recordings();
-    assert!(!made.is_empty(), "there are no recordings to test with");
+    assert!(!made.is_empty(), "there are no fixture recordings");
     made.into_iter()
         .map(|recording| {
             let lines = Reader::new(recording.text.as_bytes()).unwrap();
             let read: Result<Vec<_>, ReadError> = lines.collect();
             let read = read.unwrap_or_else(|why| panic!("{}: {why}", recording.label));
-            assert!(!read.is_empty(), "{} holds nothing", recording.label);
+            assert!(!read.is_empty(), "{} is empty", recording.label);
             (recording.label, read)
         })
         .collect()
 }
 
 #[test]
-fn every_observation_survives_a_line() {
+fn observations_round_trip_through_lines() {
     for (label, observations) in recordings() {
         for observation in observations {
             let line = to_line(&observation);
             assert!(!line.contains('\n'), "{label}: {line}");
-            // Somebody else's reader finds the same form: an object on one line.
+            // Check with an independent parser that the line is a valid JSON object.
             let value: serde_json::Value = serde_json::from_str(&line).unwrap();
             assert!(value.is_object(), "{label}: {line}");
             assert_eq!(from_line(&line), Ok(Some(observation)), "{label}: {line}");
@@ -39,7 +39,7 @@ fn every_observation_survives_a_line() {
     }
 }
 
-/// A file whose bytes can be looked at while it is written.
+/// A file whose content can be inspected while it's being written.
 #[derive(Clone, Default)]
 struct Shared(Arc<Mutex<Vec<u8>>>);
 
@@ -54,11 +54,11 @@ impl Write for Shared {
 }
 
 #[test]
-fn a_file_that_was_cut_off_is_read_up_to_the_last_flush() {
+fn truncated_file_is_read_up_to_last_flush() {
     let (_, observations) = recordings().swap_remove(0);
     let file = Shared::default();
     let mut writer = Writer::new(file.clone()).unwrap();
-    // How many bytes the file had after each observation.
+    // Size of the file after each observation.
     let mut lengths = Vec::new();
     for observation in &observations {
         writer.write(observation).unwrap();
@@ -67,7 +67,7 @@ fn a_file_that_was_cut_off_is_read_up_to_the_last_flush() {
     }
     writer.finish().unwrap();
     let bytes = file.0.lock().unwrap().clone();
-    // The first four bytes tell a compressed file from plain text.
+    // The first four bytes are needed to recognize a compressed file.
     for cut in 4..=bytes.len() {
         let mut reader = Reader::new(&bytes[..cut]).unwrap();
         let read: Result<Vec<_>, ReadError> = reader.by_ref().collect();
@@ -79,8 +79,8 @@ fn a_file_that_was_cut_off_is_read_up_to_the_last_flush() {
     }
 }
 
-/// The line with a mistake in one place. It is most often a number, because then the line still has
-/// its form and the mistake gets further.
+/// Returns the line with an error in it. Usually this is a wrong number, so that the line is still
+/// valid JSON and gets past the parser.
 fn damaged(line: &str, next: &mut impl FnMut(usize) -> usize) -> String {
     let is_digit = |at: &usize| line.as_bytes()[*at].is_ascii_digit();
     let is_first = |at: &usize| is_digit(at) && (*at == 0 || !is_digit(&(at - 1)));
@@ -106,7 +106,7 @@ fn damaged(line: &str, next: &mut impl FnMut(usize) -> usize) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// Asks for everything, now and after two passes.
+/// Runs all queries, for the current state and as of two earlier passes.
 fn ask(session: &Session) {
     session.engine();
     for no in session.models() {
@@ -140,10 +140,10 @@ fn ask(session: &Session) {
     }
 }
 
-/// Every line of every recording comes twice, first with a mistake. None may stop the program or
-/// make it take memory for something that is not there.
+/// Reads each line of every recording twice, first with an error in it and then without. This must
+/// neither cause a panic nor allocate memory for data that doesn't exist.
 #[test]
-fn a_damaged_recording_does_no_harm() {
+fn damaged_lines_cause_no_panic() {
     let mut number = 1u64;
     let mut next = |most: usize| {
         number = number
@@ -167,24 +167,24 @@ fn a_damaged_recording_does_no_harm() {
                     }
                 }
                 if let Ok(Some(observation)) = from_line(line) {
-                    // It does not have to fit any more.
+                    // Because of the damaged line, this one may no longer be valid.
                     _ = session.observe(observation);
                 }
             }
             ask(&session);
         }
     }
-    // Otherwise the mistakes would be of the wrong kind.
+    // Check that enough errors get past the parser and into the session.
     assert!(
         read * 2 > lines && taken * 10 > lines,
-        "{lines} {read} {taken}"
+        "{read} of {lines} damaged lines could be parsed, {taken} were accepted"
     );
 }
 
 #[test]
-fn a_line_is_read_as_the_form_says() {
-    // Lines of the end of a target, and the time that each brings. None for a line of an unknown
-    // kind, and an error for one that is wrong.
+fn from_line_accepts_only_valid_lines() {
+    // Each line with its expected result: the time in an `ended` line, `None` for an unknown kind
+    // of line, or an error if the line is invalid.
     let table = [
         (r#"{"ended":7}"#, Ok(Some(7))),
         (
@@ -211,7 +211,7 @@ fn a_line_is_read_as_the_form_says() {
         });
         assert_eq!(from_line(line).map_err(|_| ()), expected, "{line}");
     }
-    // Every other kind needs all of its keys.
+    // A line without all of its required keys is invalid.
     for line in [
         r#"{"alive":1,"cpu":2,"read":3}"#,
         r#"{"begin":1,"at":0,"list":7,"tokens":1}"#,
@@ -221,7 +221,7 @@ fn a_line_is_read_as_the_form_says() {
 }
 
 #[test]
-fn a_recording_with_impossible_pages_is_refused() {
+fn invalid_page_size_is_rejected() {
     let head = |page: u64| {
         from_line(&format!(
             r#"{{"tensortop":1,"version":"0.1.0","page":{page},"sources":{{}}}}"#
@@ -232,14 +232,12 @@ fn a_recording_with_impossible_pages_is_refused() {
     }
     for page in [0, 4097, 1 << 31, 1 << 63] {
         let why = head(page).unwrap_err().to_string();
-        let wanted = format!(
-            "the recording says that a page has {page} bytes, and no computer has such pages"
-        );
+        let wanted = format!("invalid page size: {page} bytes");
         assert_eq!(why, wanted);
     }
 }
 
-/// The lines that the description of the form shows, in their order.
+/// Returns the example lines from the documentation of the format, in order.
 fn examples() -> Vec<String> {
     let description = include_str!("../src/recording.rs");
     let mut lines = Vec::new();
@@ -251,7 +249,7 @@ fn examples() -> Vec<String> {
         match text.trim() {
             "```json" => shown = true,
             "```" => shown = false,
-            // A long line is broken for the reader.
+            // Long lines are wrapped in the documentation.
             part if shown => {
                 line.push_str(part);
                 if serde_json::from_str::<serde_json::Value>(&line).is_ok() {
@@ -261,12 +259,12 @@ fn examples() -> Vec<String> {
             _ => {}
         }
     }
-    assert_eq!(line, "", "an example is no JSON");
+    assert_eq!(line, "", "an example isn't valid JSON");
     lines
 }
 
 #[test]
-fn the_examples_in_the_description_are_right() {
+fn documented_examples_are_valid() {
     let mut kinds = std::collections::HashSet::new();
     let mut session = Session::new(1 << 20);
     for line in examples() {
@@ -284,5 +282,5 @@ fn the_examples_in_the_description_are_right() {
             panic!("{line}: {why}");
         }
     }
-    assert_eq!(kinds.len(), 15, "every kind of line has an example");
+    assert_eq!(kinds.len(), 15, "every kind of line needs an example");
 }

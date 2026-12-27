@@ -1,6 +1,6 @@
 [package]
 name = "tensortop"
-description = "Shows which tensors a running inference engine uses, and where their bytes are"
+description = "Shows which tensors a running LLM inference engine uses and where they are stored"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

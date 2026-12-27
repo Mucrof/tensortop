@@ -1,39 +1,39 @@
-//! Sentences for the user that no observation brings, such as that a recording breaks off.
+//! Messages for the user that don't come from an observation, such as that a recording breaks off.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::words::plain;
 
-/// Shows sentences on a screen, also from another thread while the screen runs. They stand below
-/// the map, before all others, until the screen ends.
+/// Shows messages on a screen, from any thread and while the screen is running. They are listed
+/// below the map before all other messages, and stay until the screen ends.
 #[derive(Clone, Default, Debug)]
 pub struct Notes(Arc<Mutex<Noted>>);
 
 #[derive(Clone, Default, Debug)]
 pub(crate) struct Noted {
-    /// The latest first.
+    /// Latest first.
     pub sentences: Vec<String>,
-    /// Nothing more will be observed.
+    /// No more observations will arrive.
     pub over: bool,
-    /// Another engine can come when this one has ended.
+    /// Another engine may follow after this one has exited.
     pub awaits_next: bool,
 }
 
 impl Notes {
-    /// Shows this sentence from the next picture on. What is observed goes on.
+    /// Adds a message, which is shown from the next picture on.
     pub fn say(&self, sentence: &str) {
         self.lock().add(sentence);
     }
 
-    /// Shows this sentence as well, and nothing more will be observed. The screen then no longer
-    /// says that the engine works or waits, because nobody knows it.
+    /// Adds a message and marks the end of all observations. From then on, the screen no longer
+    /// shows whether the engine is working or idle, because that's unknown.
     pub fn say_last(&self, sentence: &str) {
         let mut noted = self.lock();
         noted.add(sentence);
         noted.over = true;
     }
 
-    /// Whether another engine can come when the one that is followed has ended.
+    /// Sets whether another engine may follow after the current one has exited.
     pub fn await_next(&self, awaits: bool) {
         self.lock().awaits_next = awaits;
     }
@@ -42,14 +42,14 @@ impl Notes {
         self.lock().clone()
     }
 
-    /// A panic elsewhere leaves nothing half done here.
+    /// Ignores poisoning, because a panic can't leave the data inconsistent.
     fn lock(&self) -> MutexGuard<'_, Noted> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Noted {
-    /// A sentence can hold the name of a file.
+    /// Adds a message at the top, or moves it there. It can contain a file name, so it's escaped.
     fn add(&mut self, sentence: &str) {
         let sentence = plain(sentence);
         self.sentences.retain(|other| *other != sentence);

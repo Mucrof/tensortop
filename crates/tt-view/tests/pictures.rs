@@ -1,14 +1,15 @@
-//! Stored pictures: one part of one view each, from facts that nobody measured. A change of the
-//! look changes them. Look at the difference, and when it is what you wanted, store them anew with
-//! `RENEW_PICTURES=1 cargo test -p tt-view --test pictures`.
+//! Snapshot tests. Each stored picture is a part of one view, drawn from simulated data. After an
+//! intended change to the look, update them with `RENEW_PICTURES=1 cargo test -p tt-view --test
+//! pictures` and review the diff.
 //!
-//! Below the text stand the same rows once more, with a letter for each style. So a picture can be
-//! read without a terminal, and a change of a colour is seen as well.
+//! Below the text, the same rows are repeated with a letter for the style of each cell. This makes
+//! the pictures readable without a terminal, and changes of colors show up in the diff.
 
-// The setting that lets tests unwrap does not reach the functions beside them.
+// The clippy option that allows unwrap in tests only covers functions marked `#[test]`, not the
+// helpers in this file.
 #![allow(clippy::unwrap_used)]
 
-// Every program of tests uses another part of it.
+// Each test binary only uses part of this module.
 #[allow(dead_code)]
 mod made_up;
 
@@ -27,7 +28,7 @@ fn letters() -> impl Iterator<Item = char> {
     ('a'..='z').chain('A'..='Z')
 }
 
-/// The style of a cell in words. Empty when it has the usual one.
+/// Describes the style of a cell. Empty for the default style.
 fn style(cell: &Cell) -> String {
     let mut words = Vec::new();
     if cell.fg != Color::Reset {
@@ -44,7 +45,7 @@ fn style(cell: &Cell) -> String {
     words.join(" ")
 }
 
-/// These rows as text, the same rows as letters, and what the letters mean.
+/// Returns these rows as text, the same rows as style letters, and the meaning of the letters.
 fn part(buffer: &Buffer, rows: Rows) -> String {
     let width = usize::from(buffer.area.width);
     let rows: Vec<&[Cell]> = buffer.content.chunks(width).collect::<Vec<_>>()[rows].to_vec();
@@ -88,7 +89,7 @@ fn stored(name: &str) -> PathBuf {
     directory.join(format!("{name}.txt"))
 }
 
-/// The lines that are not the same, those of the stored picture with a minus.
+/// Returns the lines that differ, with `-` for the stored picture and `+` for the new one.
 fn difference(stored: &str, drawn: &str) -> String {
     let mut text = String::new();
     let (mut stored, mut drawn) = (stored.lines(), drawn.lines());
@@ -108,16 +109,16 @@ fn difference(stored: &str, drawn: &str) -> String {
 }
 
 #[test]
-fn the_views_look_as_they_did() {
+fn views_match_the_stored_pictures() {
     let map = |scene: &made_up::Scene, colours, choose: fn(&mut Look)| {
         let mut look = Look::default();
         choose(&mut look);
         picture(&scene.moment(), &mut look, colours, 80, 24)
     };
-    let as_it_is: fn(&mut Look) = |_| {};
+    let unchanged: fn(&mut Look) = |_| {};
     let of16 = Colours::Of16;
     let (low, copies, deepseek) = (scenes::low_memory(), scenes::copies(), scenes::deepseek());
-    let gpu = map(&scenes::on_the_gpu(), of16, as_it_is);
+    let gpu = map(&scenes::on_the_gpu(), of16, unchanged);
     let halves = map(&deepseek, Colours::Of256, |look| look.halves = true);
     let with_text = scenes::text();
     let large = picture(&with_text.moment(), &mut Look::default(), of16, 80, 36);
@@ -133,25 +134,25 @@ fn the_views_look_as_they_did() {
     file.press(Key::Character('?'), &models::olmoe());
 
     let drawn: Vec<(&str, Buffer, Rows)> = vec![
-        ("head", map(&low, of16, as_it_is), 0..=3),
-        ("map", map(&low, of16, as_it_is), 4..=9),
-        ("below-the-map", map(&low, of16, as_it_is), 20..=23),
-        ("text", map(&with_text, of16, as_it_is), 21..=23),
+        ("head", map(&low, of16, unchanged), 0..=3),
+        ("map", map(&low, of16, unchanged), 4..=9),
+        ("below-the-map", map(&low, of16, unchanged), 20..=23),
+        ("text", map(&with_text, of16, unchanged), 21..=23),
         ("text-in-a-large-window", large, 21..=35),
-        ("copies", map(&copies, of16, as_it_is), 1..=7),
-        ("no-colours", map(&copies, Colours::None, as_it_is), 4..=8),
+        ("copies", map(&copies, of16, unchanged), 1..=7),
+        ("no-colors", map(&copies, Colours::None, unchanged), 4..=8),
         ("window", map(&low, of16, |look| look.window = true), 4..=8),
         ("gpu-head", gpu.clone(), 0..=5),
-        ("gpu-words", gpu, 18..=23),
+        ("gpu-messages", gpu, 18..=23),
         (
             "experts-on-the-cpu",
-            map(&scenes::experts_on_the_cpu(), of16, as_it_is),
+            map(&scenes::experts_on_the_cpu(), of16, unchanged),
             1..=6,
         ),
-        ("no-experts", map(&scenes::dense(), of16, as_it_is), 4..=8),
-        ("other-layers", map(&deepseek, of16, as_it_is), 4..=9),
+        ("no-experts", map(&scenes::dense(), of16, unchanged), 4..=8),
+        ("other-layers", map(&deepseek, of16, unchanged), 4..=9),
         (
-            "chosen-layer",
+            "selected-layer",
             map(&copies, of16, |look| look.chosen = Some(1)),
             4..=7,
         ),
@@ -170,17 +171,21 @@ fn the_views_look_as_they_did() {
             3..=23,
         ),
         ("halves", halves.clone(), 5..=8),
-        ("halves-words", halves, 19..=22),
-        ("prompt", map(&scenes::prompt(), of16, as_it_is), 1..=3),
-        ("helper", map(&scenes::helper(), of16, as_it_is), 1..=1),
+        ("halves-messages", halves, 19..=22),
+        ("prompt", map(&scenes::prompt(), of16, unchanged), 1..=3),
+        (
+            "draft-model",
+            map(&scenes::helper(), of16, unchanged),
+            1..=1,
+        ),
         (
             "shared-disk",
-            map(&scenes::shared_disk(), of16, as_it_is),
+            map(&scenes::shared_disk(), of16, unchanged),
             2..=2,
         ),
         (
-            "shared-disk-not-known",
-            map(&scenes::shared_without_an_end(), of16, as_it_is),
+            "shared-disk-incomplete",
+            map(&scenes::shared_without_an_end(), of16, unchanged),
             2..=2,
         ),
         (

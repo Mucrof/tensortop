@@ -1,50 +1,53 @@
-//! What a model file states about itself. A recording keeps the same.
+//! The tensor table of a model. It comes from the model files or from a recording.
 
 use crate::error::shown;
 use crate::{ByteRange, Error, FileNo, TensorType};
 
-/// One of the files that make up a model.
+/// A file of a model.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ModelFile {
-    /// Without its directory, which can say something about its owner.
+    /// File name without the directory. A full path can contain private information, such as the
+    /// user name.
     pub name: String,
     pub size_bytes: u64,
 }
 
-/// One line of the tensor table, as a model file or a recording states it.
+/// Name, type, shape and location of a tensor.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct TableEntry {
     pub name: String,
     pub ty: TensorType,
-    /// As stored: the length of a row comes first, and the number of experts, where there are any,
-    /// last.
+    /// Dimensions in ggml's order: the length of a row is first. In a stacked expert tensor, the
+    /// number of experts is last.
     pub shape: Vec<u64>,
     pub file: FileNo,
-    /// Counted from the start of the file, not from the start of its data.
+    /// Relative to the start of the file, unlike the offsets in the file itself.
     pub offset_bytes: u64,
     pub size_bytes: u64,
 }
 
-/// Everything from which a [`Model`](crate::Model) is made. A model file and a recording give the
-/// same table, and so the same model.
+/// Everything that is needed to build a [`Model`](crate::Model). Recordings contain it too, so that
+/// the model can be rebuilt without its files.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Table {
     pub name: String,
     pub architecture: String,
     pub files: Vec<ModelFile>,
-    /// In the order of their place in the files. The number of a tensor is its place in this list.
+    /// Tensors in file order. A [`TensorNo`](crate::TensorNo) is an index into this list.
     pub entries: Vec<TableEntry>,
-    /// How many experts one token uses. One number holds for every layer, several stand for layer
-    /// 0, 1, 2 and so on. Empty when the file does not say it.
+    /// Number of experts selected per token: either one number for all layers or one per layer.
+    /// Empty if the file doesn't specify it.
     pub experts_used: Vec<u32>,
-    /// The same for the second family of experts that a few models have inside the attention.
+    /// The same for the value experts that a few models have in the attention.
     pub value_experts_used: Vec<u32>,
 }
 
 impl Table {
-    /// The bytes of every tensor, in the order of the entries. Fails when the table contradicts
-    /// itself: a tensor outside of its file, two tensors that share a byte, tensors that are not in
-    /// the order of the files. After this, no sum over tensors can overflow.
+    /// Returns the byte range of every tensor.
+    ///
+    /// Fails if a tensor is outside its file, if tensors overlap, or if they are not in file order.
+    /// It also checks that the total file size doesn't overflow, so sums of tensor sizes can't
+    /// either.
     pub(crate) fn places(&self) -> Result<Vec<ByteRange>, Error> {
         if self
             .files
@@ -52,7 +55,7 @@ impl Table {
             .try_fold(0u64, |sum, file| sum.checked_add(file.size_bytes))
             .is_none()
         {
-            return Err(Error::new("its files are larger than any disk"));
+            return Err(Error::new("the files are too large"));
         }
         let mut places: Vec<ByteRange> = Vec::with_capacity(self.entries.len());
         let mut before: Option<(&TableEntry, ByteRange)> = None;
@@ -61,14 +64,14 @@ impl Table {
             if let Some((other, earlier)) = before {
                 if (place.file, place.start) < (earlier.file, earlier.start) {
                     return Err(Error::new(format!(
-                        "the tensor {} stands behind {} in the list, but not in the files",
+                        "tensor {} comes after {} in the tensor list, but not in the files",
                         shown(&entry.name),
                         shown(&other.name)
                     )));
                 }
                 if place.file == earlier.file && place.start < earlier.end {
                     return Err(Error::new(format!(
-                        "the tensors {} and {} overlap",
+                        "tensors {} and {} overlap",
                         shown(&other.name),
                         shown(&entry.name)
                     )));
@@ -81,20 +84,20 @@ impl Table {
     }
 
     fn place(&self, entry: &TableEntry) -> Result<ByteRange, Error> {
-        let wrong = |what: &str| Error::new(format!("the tensor {} {what}", shown(&entry.name)));
+        let wrong = |what: &str| Error::new(format!("tensor {} {what}", shown(&entry.name)));
         let file = usize::try_from(entry.file.0)
             .ok()
             .and_then(|file| self.files.get(file))
-            .ok_or_else(|| wrong("lies in a file that is not listed"))?;
+            .ok_or_else(|| wrong("is in an unknown file"))?;
         let end = entry
             .offset_bytes
             .checked_add(entry.size_bytes)
             .filter(|end| *end <= file.size_bytes)
             .ok_or_else(|| match self.files.len() {
-                1 => wrong("reaches beyond the end of the file"),
+                1 => wrong("extends past the end of the file"),
                 _ => {
                     let part = shown(&file.name);
-                    wrong(&format!("reaches beyond the end of the part {part}"))
+                    wrong(&format!("extends past the end of part {part}"))
                 }
             })?;
         Ok(ByteRange {

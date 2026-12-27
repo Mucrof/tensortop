@@ -1,22 +1,22 @@
-//! Memory that the programs in the kernel and this process both read and change, as `src/bpf`
-//! lays it out in `periods.h` and `pages.h`.
+//! Memory that the eBPF programs share with this process. The layout has to match `periods.h` and
+//! `pages.h` in `src/bpf`.
 //!
-//! It is reached through a mapping. During a system call on a map the kernel skips the programs for
-//! page events on that processor.
+//! It is accessed through mmap, because the kernel skips tracepoint programs on a CPU that is
+//! executing a map syscall.
 
-#![allow(unsafe_code, reason = "each place says why it is sound")]
+#![allow(unsafe_code, reason = "every unsafe block has a SAFETY comment")]
 
 use std::{io, ops::Deref, os::fd::AsRawFd, ptr::NonNull, sync::atomic::AtomicU64};
 
 use libbpf_rs::MapCore;
 
-/// The kernel keeps so many pages in one block, and 64 of them in one word.
-/// It is the same number as in `pages.h`.
+/// Number of 64-bit words that hold one bit for each page of a block. Has to match `TT_BLOCK_WORDS`
+/// in `pages.h`.
 pub const BLOCK_WORDS: usize = 64;
 
 /// # Safety
-/// The type consists of [`AtomicU64`] only. Then any bytes are a value of it, and it does not matter
-/// that somebody else changes them at any time.
+/// The type must consist only of [`AtomicU64`]. Then every bit pattern is valid, and the memory may
+/// change at any time.
 pub unsafe trait Words {}
 
 #[repr(C)]
@@ -47,7 +47,7 @@ pub struct Block {
     pub set: [Bits; 2],
 }
 
-/// Of 64 blocks those in which something was noted, for each set.
+/// One bit per block for each set, for 64 blocks: set if the block has any events.
 #[repr(C)]
 pub struct Touched {
     pub set: [AtomicU64; 2],
@@ -71,7 +71,7 @@ pub struct Answer {
     pub first: [AtomicU64; BLOCK_WORDS],
 }
 
-// SAFETY: all their fields are of this type, or arrays of it.
+// SAFETY: all fields are `AtomicU64` or arrays of it.
 unsafe impl Words for Periods {}
 // SAFETY: as above.
 unsafe impl Words for Block {}
@@ -82,13 +82,13 @@ unsafe impl Words for Counts {}
 // SAFETY: as above.
 unsafe impl Words for Answer {}
 
-/// All values of an array in the kernel.
+/// The values of a BPF array map, mapped into this process.
 pub struct Shared<T> {
     start: NonNull<T>,
     count: usize,
 }
 
-// SAFETY: the memory stays where it is, and everybody reaches it through atomic operations only.
+// SAFETY: the mapping doesn't move, and it is only accessed with atomic operations.
 unsafe impl<T: Words> Send for Shared<T> {}
 // SAFETY: as above.
 unsafe impl<T: Words> Sync for Shared<T> {}
@@ -102,7 +102,7 @@ impl<T: Words> Shared<T> {
         let (none, fd) = (std::ptr::null_mut(), map.as_fd().as_raw_fd());
         let rights = libc::PROT_READ | libc::PROT_WRITE;
         let bytes = count * size_of::<T>();
-        // SAFETY: the kernel chooses a place where nothing is.
+        // SAFETY: the kernel picks an unused address.
         let start = unsafe { libc::mmap(none, bytes, rights, libc::MAP_SHARED, fd, 0) };
         if start == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
@@ -116,15 +116,15 @@ impl<T> Deref for Shared<T> {
     type Target = [T];
 
     fn deref(&self) -> &[T] {
-        // SAFETY: a mapping begins at a page and has room for all of them, any bytes are a value of
-        // them, and it stays as long as `self`.
+        // SAFETY: the mapping is page-aligned and has space for `count` values, every bit pattern
+        // is valid, and it lives as long as `self`.
         unsafe { std::slice::from_raw_parts(self.start.as_ptr(), self.count) }
     }
 }
 
 impl<T> Drop for Shared<T> {
     fn drop(&mut self) {
-        // SAFETY: this is the mapping that `new` made, and whatever points into it borrows `self`.
+        // SAFETY: this is the mapping created by `new`, and all references into it borrow `self`.
         unsafe { libc::munmap(self.start.as_ptr().cast(), self.count * size_of::<T>()) };
     }
 }

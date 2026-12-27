@@ -1,7 +1,7 @@
-//! The program in a terminal.
+//! Tests of the program in a terminal.
 
-// The setting that lets a test unwrap knows only functions that are marked as tests. The helpers
-// here run in tests alone.
+// The clippy option that allows unwrap in tests only covers functions marked `#[test]`, not the
+// helpers in this file.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod pty;
@@ -18,14 +18,14 @@ use tt_view::{Colours, FileScreen};
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_tensortop");
 
-/// Waits until the command has ended in this way and nothing is left of it on the terminal but the
-/// ordinary text that this returns.
+/// Waits until the command has exited with this status, checks that the terminal is back in its
+/// original state, and returns the text on it.
 #[track_caller]
-fn left_as_it_was(terminal: Terminal, status: &str) -> String {
+fn assert_terminal_restored(terminal: Terminal, status: &str) -> String {
     let ended = terminal.ended();
     assert_eq!(ended.status, status);
     let [before, after] = ended.settings;
-    assert_eq!(before, after, "the settings of the terminal");
+    assert_eq!(before, after, "the terminal settings have changed");
     let shown = terminal.left();
     assert!(!shown.on_other_screen());
     assert!(!shown.cursor_hidden);
@@ -36,7 +36,7 @@ fn a_model(place: &Path) -> PathBuf {
     tt_fixtures::model(place, "dense").unwrap().files.remove(0)
 }
 
-/// The program shows a small model.
+/// Starts the program with a small model.
 fn browse(test: &str) -> Terminal {
     let place = place(test);
     let file = a_model(&place);
@@ -45,12 +45,12 @@ fn browse(test: &str) -> Terminal {
     terminal
 }
 
-/// The program plays a recording with so many passes at this pace.
+/// Plays a recording with this number of passes at this pace.
 fn play(test: &str, passes: u64, pace_ms: u64, arguments: &[&str]) -> Terminal {
     play_text(test, &recording::text(passes, pace_ms), arguments)
 }
 
-/// The program plays this recording.
+/// Plays this recording.
 fn play_text(test: &str, text: &str, arguments: &[&str]) -> Terminal {
     let place = place(test);
     recording::write(&place, text);
@@ -61,24 +61,24 @@ fn play_text(test: &str, text: &str, arguments: &[&str]) -> Terminal {
 }
 
 #[test]
-fn a_key_is_answered_with_another_picture() {
+fn help_key_toggles_the_help() {
     let mut terminal = browse("key");
     terminal.wait_for("one token");
     terminal.press("?");
-    terminal.wait_for("Above the columns");
+    terminal.wait_for("norms, router");
     terminal.press("?");
     terminal.wait_for("one token");
 }
 
-/// The keys stand in the last row of every picture. A window that is too small has one line, which
-/// says so.
+/// Every picture fills the window, with the keys in the last row. A window that is too small gets a
+/// single line that says so.
 #[test]
-fn the_picture_fits_a_window_of_any_size() {
+fn picture_fits_every_window_size() {
     let terminal = browse("sizes");
     let sizes = [
         (100, 30, 30),
         (60, 20, 1),
-        // A terminal that does not know its size says 0.
+        // A terminal that doesn't know its size reports 0.
         (0, 0, 24),
         (1, 1, 1),
         (120, 40, 40),
@@ -92,32 +92,32 @@ fn the_picture_fits_a_window_of_any_size() {
 }
 
 #[test]
-fn quitting_gives_the_terminal_back() {
+fn quitting_restores_the_terminal() {
     for (test, key) in [("quit_with_q", "q"), ("quit_with_control_c", "\u{3}")] {
         let mut terminal = browse(test);
         terminal.press(key);
-        left_as_it_was(terminal, "0");
+        assert_terminal_restored(terminal, "0");
     }
 }
 
 #[test]
-fn a_signal_gives_the_terminal_back_and_ends_the_program_as_usual() {
+fn signals_restore_the_terminal_and_set_the_exit_status() {
     for (signal, status) in [("TERM", "143"), ("INT", "130"), ("HUP", "129")] {
         let terminal = browse(&format!("signal_{signal}"));
         terminal.signal(signal);
-        left_as_it_was(terminal, status);
+        assert_terminal_restored(terminal, status);
     }
 }
 
-/// A terminal that takes nothing cannot be told to show the ordinary screen again, but its settings
-/// can be put back.
+/// If the terminal doesn't accept output, the program can't leave the alternate screen, but it can
+/// still restore the terminal settings.
 #[test]
-fn a_signal_ends_the_program_while_nobody_reads_the_terminal() {
+fn signal_ends_the_program_if_the_terminal_is_blocked() {
     let terminal = browse("signal_unread");
     terminal.stop_reading();
     terminal.signal("TERM");
     wait("the end of the program", || !terminal.runs());
-    // The shell has something to say as well before it writes down how the program ended.
+    // The shell also prints something before it writes the exit status to a file.
     terminal.read_on();
     let ended = terminal.ended();
     assert_eq!(ended.status, "143");
@@ -125,17 +125,17 @@ fn a_signal_ends_the_program_while_nobody_reads_the_terminal() {
 }
 
 #[test]
-fn the_program_ends_with_its_terminal() {
+fn program_ends_when_the_terminal_closes() {
     let mut terminal = browse("hangup");
     terminal.close();
     wait("the end of the program", || !terminal.runs());
 }
 
-/// A test that starts itself once more in a terminal finds the path of a model in this variable.
+/// Set to the path of a model if a test has started itself in a terminal.
 const INSIDE: &str = "TENSORTOP_TEST_INSIDE";
 
-/// Starts this test once more in a terminal, and waits until it shows a model there.
-fn itself(place: &Path, test: &str) -> Terminal {
+/// Starts this test again in a terminal and waits until it shows the model.
+fn start_this_test_in_a_terminal(place: &Path, test: &str) -> Terminal {
     let inside = format!("{INSIDE}={}", a_model(place).display());
     let program = env::current_exe().unwrap();
     let again = [program.to_str().unwrap(), "--exact", test, "--nocapture"];
@@ -144,41 +144,44 @@ fn itself(place: &Path, test: &str) -> Terminal {
     terminal
 }
 
-/// Printed on the other screen, the message would vanish with it.
+/// The message would disappear together with the alternate screen.
 #[test]
-fn a_panic_gives_the_terminal_back_before_its_message() {
+fn panic_restores_the_terminal_before_its_message() {
     if let Some(file) = env::var_os(INSIDE) {
-        return fail_behind_the_screen(Path::new(&file));
+        return panic_in_another_thread(Path::new(&file));
     }
     let place = place("panic");
-    let terminal = itself(&place, "a_panic_gives_the_terminal_back_before_its_message");
+    let terminal =
+        start_this_test_in_a_terminal(&place, "panic_restores_the_terminal_before_its_message");
     fs::write(place.join("fail"), "").unwrap();
-    let text = left_as_it_was(terminal, "0");
+    let text = assert_terminal_restored(terminal, "0");
     assert!(text.contains("a fault behind the screen"), "{text}");
 }
 
 /// Shows a model until another thread panics.
-fn fail_behind_the_screen(file: &Path) {
+fn panic_in_another_thread(file: &Path) {
     let model = tt_model::open(file).unwrap();
     let failing = thread::spawn(|| {
-        wait("the word to fail", || Path::new("fail").exists());
+        wait("the file that triggers the panic", || {
+            Path::new("fail").exists()
+        });
         panic!("a fault behind the screen");
     });
     assert!(terminal::browse(&model, FileScreen::new(Colours::None)).is_err());
     assert!(failing.join().is_err());
 }
 
-/// Something that ends the program, and its name.
+/// A way to end the program, with its name.
 type Way = (&'static str, fn(&mut Terminal));
 
-/// Probes that are being taken out of an engine must not be cut off, neither by a second signal nor
-/// because the terminal is gone or takes nothing.
+/// Detaching the probes from the engine must not be interrupted by a second signal, a closed
+/// terminal or a terminal that doesn't accept output.
 #[test]
-fn nothing_ends_the_program_before_what_comes_first_is_done() {
+fn exit_waits_for_registered_work() {
     if let Some(file) = env::var_os(INSIDE) {
-        return do_something_before_leaving(Path::new(&file));
+        return run_with_registered_work(Path::new(&file));
     }
-    let test = "nothing_ends_the_program_before_what_comes_first_is_done";
+    let test = "exit_waits_for_registered_work";
     let ways: [Way; 5] = [
         ("key", |terminal| terminal.press("q")),
         ("signal", |terminal| terminal.signal("TERM")),
@@ -194,11 +197,11 @@ fn nothing_ends_the_program_before_what_comes_first_is_done() {
     ];
     for (way, leave) in ways {
         let place = place(&format!("first_{way}"));
-        let mut terminal = itself(&place, test);
+        let mut terminal = start_this_test_in_a_terminal(&place, test);
         leave(&mut terminal);
         let has = |name: &str| place.join(name).exists();
         wait("the work to begin", || has("begun"));
-        // A picture that was on its way when the program was asked to end may still arrive.
+        // A picture may still arrive that was being drawn when the program was asked to exit.
         thread::sleep(Duration::from_millis(100));
         let before = terminal.written_bytes();
         assert!(!has("done"), "{way}: the work is too short for this test");
@@ -209,8 +212,14 @@ fn nothing_ends_the_program_before_what_comes_first_is_done() {
                 break;
             }
             assert!(runs, "{way}: the program ended too early");
-            assert_eq!(written, before, "{way}: a picture came too late");
-            assert!(shown.on_other_screen(), "{way}: given back too early");
+            assert_eq!(
+                written, before,
+                "{way}: a picture was drawn during the exit"
+            );
+            assert!(
+                shown.on_other_screen(),
+                "{way}: the terminal was restored too early"
+            );
             thread::sleep(Duration::from_millis(5));
         }
         wait("the end of the program", || !terminal.runs());
@@ -221,8 +230,8 @@ fn nothing_ends_the_program_before_what_comes_first_is_done() {
     }
 }
 
-/// Shows a model, and has something to do that takes a while before it leaves.
-fn do_something_before_leaving(file: &Path) {
+/// Shows a model and registers slow work that has to finish before the program exits.
+fn run_with_registered_work(file: &Path) {
     static DONE: OnceLock<()> = OnceLock::new();
     let model = tt_model::open(file).unwrap();
     let work = || {
@@ -238,9 +247,10 @@ fn do_something_before_leaving(file: &Path) {
     }
 }
 
-/// An engine does not wait until somebody looks, so whatever listens to it must not wait either.
+/// The engine keeps running while the terminal is blocked, so the session must keep reading its
+/// events.
 #[test]
-fn a_terminal_that_nobody_reads_does_not_hold_up_the_session() {
+fn blocked_terminal_does_not_block_the_session() {
     let mut terminal = play("unread", 100, 50, &[]);
     terminal.wait_for("pass 1");
     terminal.stop_reading();
@@ -250,42 +260,45 @@ fn a_terminal_that_nobody_reads_does_not_hold_up_the_session() {
     wait("the end of the recording", || {
         !terminal.has_open("recording")
     });
-    assert_eq!(terminal.written_bytes(), before, "somebody has read");
+    assert_eq!(
+        terminal.written_bytes(),
+        before,
+        "the terminal still accepts output"
+    );
     terminal.read_on();
     terminal.wait_for("pass 100");
     terminal.press("q");
-    left_as_it_was(terminal, "0");
+    assert_terminal_restored(terminal, "0");
 }
 
 #[test]
-fn a_recording_begins_at_the_pass_that_was_asked_for() {
+fn replay_starts_at_the_requested_pass() {
     let mut terminal = play("begin_at", 9, 1000, &["--pass", "3"]);
     terminal.wait_for("PAUSED");
     let text = terminal.shown().text();
     assert!(text.contains("pass 3 "), "{text}");
     terminal.press("q");
-    left_as_it_was(terminal, "0");
+    assert_terminal_restored(terminal, "0");
 }
 
-/// Whoever looks at the last picture learns at once why nothing comes after it, and not only when
-/// they quit.
+/// The screen must say immediately why the recording has stopped, not only after the user has quit.
 #[test]
-fn a_recording_that_ends_too_early_says_so_on_the_screen() {
+fn truncated_recording_is_reported_on_the_screen() {
     let whole = recording::text(3, 20);
-    // What the last pass read from the disk is missing, so the one before it is the last whole one.
+    // The disk reads of the last pass are cut off, so the previous pass is the last complete one.
     let half_a_line = &whole[..whole.len() - 20];
     let without_fields = format!("{whole}{{\"begin\":4}}\n");
-    let cannot = "tensortop could not play recording to its end: line ";
+    let cannot = "Could not play recording to the end: line ";
     let table = [
         (
             half_a_line,
-            "The recording breaks off here.",
+            "The recording is truncated here.",
             "pass 2 ",
             "0",
         ),
         (
             &without_fields,
-            "The recording cannot be played further: line ",
+            "Playback has stopped: line ",
             "pass 3 ",
             "1",
         ),
@@ -296,45 +309,46 @@ fn a_recording_that_ends_too_early_says_so_on_the_screen() {
         let shown = terminal.shown().text();
         assert!(shown.contains(pass), "{shown}");
         terminal.press("q");
-        let left = left_as_it_was(terminal, status);
+        let left = assert_terminal_restored(terminal, status);
         assert_eq!(left.contains(cannot), status == "1", "{left}");
     }
 }
 
-/// Whoever looks at a pass of one engine keeps it on the screen when another one comes.
+/// If the user has selected a pass of one engine, it stays on the screen when the next engine
+/// starts.
 #[test]
-fn a_recording_goes_on_with_the_next_engine() {
+fn replay_continues_with_the_next_engine() {
     let other = recording::text(2000, 50).replace("Small", "Other");
-    // Nobody has asked the first one anything.
+    // The first engine has no passes.
     let mut terminal = play_text("next_engine", &(recording::text(0, 50) + &other), &[]);
     terminal.wait_for("Small");
-    // What the user has chosen stays from picture to picture.
+    // The selected cell is kept from picture to picture.
     terminal.press("\u{1b}[B");
     terminal.wait_for(">");
     terminal.wait_for("Other");
     terminal.press("q");
-    left_as_it_was(terminal, "0");
+    assert_terminal_restored(terminal, "0");
 
-    // The passes of the first one lie minutes apart, and the next one has a clock of its own.
+    // The passes of the first engine are minutes apart. The second engine has its own clock.
     let both = recording::text(3, 100_000) + &other;
     let mut terminal = play_text("next_engine", &both, &["--pass", "2"]);
-    terminal.wait_for("Another engine has come. Press End to see it.");
+    terminal.wait_for("Another engine is active. Press End to switch to it.");
     let text = terminal.shown().text();
     assert!(text.contains("Small") && text.contains("pass 2 "), "{text}");
     terminal.press("\u{1b}[F");
     terminal.wait_for("Other");
-    // It begins at once, and has 100 seconds to go.
+    // The second part starts immediately and takes 100 seconds.
     terminal.wait_for("tokens/s");
     thread::sleep(Duration::from_millis(500));
     let text = terminal.shown().text();
     assert!(!text.contains("pass 2000 "), "played too fast: {text}");
     terminal.press("q");
-    left_as_it_was(terminal, "0");
+    assert_terminal_restored(terminal, "0");
 }
 
-/// Terminals do not agree on what the End key sends.
+/// Terminals send different sequences for the End key.
 #[test]
-fn the_end_key_returns_to_the_latest_pass() {
+fn end_key_returns_to_the_latest_pass() {
     let mut terminal = play("end_key", 600, 50, &[]);
     terminal.wait_for("pass 1");
     for end in ["\u{1b}[F", "\u{1b}[4~", "\u{1b}OF"] {
@@ -346,5 +360,5 @@ fn the_end_key_returns_to_the_latest_pass() {
         });
     }
     terminal.press("q");
-    left_as_it_was(terminal, "0");
+    assert_terminal_restored(terminal, "0");
 }

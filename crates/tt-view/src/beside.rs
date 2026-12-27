@@ -1,5 +1,5 @@
-//! The words beside the cells of a running model: at the start of a row, behind the name of a
-//! table, and in the room that a model without experts leaves free.
+//! Text next to the cells of a running model: at the start of a row, after the name of an embedding
+//! table, and to the right of the cells if the model has no experts.
 
 use std::cmp::Reverse;
 
@@ -19,24 +19,24 @@ use crate::words::{bytes, percent, several};
 pub(crate) struct Beside<'a> {
     pub loaded: &'a Loaded<'a>,
     pub map: &'a Map<'a>,
-    /// The map shows the last passes together.
+    /// Whether the map shows all passes in the window instead of a single one.
     pub window: bool,
 }
 
 /// Why the location of a tensor is unknown.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Unnamed {
-    /// The engine has given back the memory of the model.
+    /// The engine has unloaded the model.
     NotLoaded,
     /// No pass has begun since the model was loaded.
     NoPass,
-    /// No pass has used it since then.
+    /// Passes have run since then, but none has used the tensor.
     NotUsed,
 }
 
 impl Unnamed {
-    /// `whole` is about all of the model. Every pass has a list, so where one has begun or was chosen,
-    /// some of it has a name.
+    /// `whole` contains the facts about the entire model. Once a pass has started, its compute
+    /// graph provides the location of at least some tensors.
     pub(crate) fn of(loaded: &Loaded, whole: &Facts) -> Unnamed {
         match loaded.presence {
             _ if named_bytes(whole) > 0 => Unnamed::NotUsed,
@@ -45,16 +45,16 @@ impl Unnamed {
         }
     }
 
-    /// It stands where another tensor has the name of a home.
+    /// Shown in place of the name of a location.
     fn word(self) -> &'static str {
         match self {
-            Unnamed::NotLoaded => "not now",
-            Unnamed::NoPass | Unnamed::NotUsed => "not yet",
+            Unnamed::NotLoaded => "unloaded",
+            Unnamed::NoPass | Unnamed::NotUsed => "unknown",
         }
     }
 }
 
-/// What stands at the start of a row when there are no colours.
+/// Letter at the start of a row, for terminals without colors.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Letter {
     Copy,
@@ -62,16 +62,18 @@ pub(crate) enum Letter {
 }
 
 impl Beside<'_> {
-    /// All lines, each with what is known about everything in it. Only some maps show that, and for
-    /// a model with many experts the question takes long.
+    /// Returns the lines of the map, each with the facts about everything in it. They aren't
+    /// queried in advance, because only some maps need them and it takes long for a model with many
+    /// experts.
     fn lines(&self) -> impl Iterator<Item = (&layout::Line, Facts)> {
         let ask = |line| (self.loaded.facts)(&pieces_of(self.loaded.model, line));
         let lines = self.map.layout.lines.iter();
         lines.map(move |line| (line, ask(line)))
     }
 
-    /// Without colours, a letter says where most of the bytes of a row are: `c` for a copy, `g` for
-    /// the memory of the GPU, nothing for the file. Returns the letters that it has written.
+    /// Writes a letter at the start of each row, which shows where most of its bytes are if there
+    /// are no colors: `c` for repacked or copied, `g` for GPU memory, and no letter for the file.
+    /// Returns the letters that are in use.
     pub(crate) fn letters(&self, paper: &mut Paper) -> Vec<Letter> {
         let mut written = Vec::new();
         for (line, facts) in self.lines() {
@@ -85,7 +87,7 @@ impl Beside<'_> {
             } else {
                 continue;
             };
-            // The mark of the chosen row stands in the same column.
+            // The marker of the selected row is in the same column.
             if self.map.chosen != Some(line.place) {
                 paper.text(0, self.map.row_of(line), sign, PLAIN);
             }
@@ -96,7 +98,8 @@ impl Beside<'_> {
         written
     }
 
-    /// Where nobody knows which rows of a table were read, numbers stand in the place of its cells.
+    /// Writes text instead of cells for embedding tables whose rows are hidden (see
+    /// [`rows_are_hidden`]).
     pub(crate) fn tables(&self, paper: &mut Paper) {
         for line in &self.map.layout.lines {
             let hidden = |no: &TensorNo| rows_are_hidden(self.loaded.model, *no);
@@ -118,40 +121,41 @@ impl Beside<'_> {
         let facts = (self.loaded.facts)(&table);
         let in_ram = match share_in_ram(&facts.homes) {
             Some(share) => format!("{share} in RAM"),
-            None => "in RAM: not known".to_owned(),
+            None => "in RAM: unknown".to_owned(),
         };
         if self.window {
             let passes = self.loaded.window.passes;
             let used = match (self.loaded.uses)(&table) {
                 Uses { used, unknown: 0 } => format!("used by {used} of {passes} passes"),
-                Uses { used: 0, .. } => "used by how many passes: not known".to_owned(),
+                Uses { used: 0, .. } => "number of passes unknown".to_owned(),
                 Uses { used, .. } => format!("used by at least {used} of {passes} passes"),
             };
             return format!("{used}, {in_ram}");
         }
         let mut parts = vec![looked_up(tensor, &facts.used), in_ram];
         if let Some(disk) = facts.disk.filter(|disk| disk.read_bytes > 0) {
-            parts.push(format!("{} from disk", bytes(disk.read_bytes)));
+            parts.push(format!("{} read from disk", bytes(disk.read_bytes)));
         }
         parts.join(", ")
     }
 
-    /// A model without experts uses all of its layers for every token, so what is left to see is
-    /// where the bytes are.
+    /// Writes how much of each layer is in RAM, how much was read from disk, and where the engine
+    /// reads it. This is for models without experts: they use all layers for every token, so the
+    /// cells alone don't show much.
     pub(crate) fn layers(&self, paper: &mut Paper, unnamed: Unnamed, colours: Colours) {
         let at = self.map.layout.columns.words;
         let [in_ram_at, disk_at, reads_at] = [at, at + 10, at + 21];
         let above = self.map.row;
         paper.text(in_ram_at, above, "in RAM", FAINT);
         paper.text(disk_at, above, "from disk", FAINT);
-        paper.text(reads_at, above, "the engine reads", FAINT);
+        paper.text(reads_at, above, "location", FAINT);
         let room = paper.width().saturating_sub(reads_at + 1);
         for (line, facts) in self.lines() {
             let About::Layer(_) = line.about else {
                 continue;
             };
             let row = self.map.row_of(line);
-            let unknown = || "not known".to_owned();
+            let unknown = || "unknown".to_owned();
             let in_ram = share_in_ram(&facts.homes).unwrap_or_else(unknown);
             paper.text(in_ram_at, row, &in_ram, PLAIN);
             let disk = facts.disk.map(|disk| bytes(disk.read_bytes));
@@ -184,7 +188,8 @@ pub(crate) fn names_of(homes: &Homes, unnamed: Unnamed, colours: Colours) -> Lin
     line
 }
 
-/// The names of the homes that hold anything, and the word for what has none.
+/// Returns the name and size of every location with any bytes, largest first. Bytes whose location
+/// is unknown are included with the text for `unnamed`.
 fn largest_first(homes: &Homes, unnamed: Unnamed, colours: Colours) -> Vec<(Span<'static>, u64)> {
     let of_home = |(home, at): (Home, AtHome)| {
         let bytes = match home {
@@ -200,8 +205,8 @@ fn largest_first(homes: &Homes, unnamed: Unnamed, colours: Colours) -> Vec<(Span
     parts
 }
 
-/// Size of the tensors that a compute graph has used since the model was loaded. The other tensors were
-/// only found by a memory search, or their location is unknown.
+/// Size of the tensors that a compute graph has used since the model was loaded. The other tensors
+/// were only found by a memory search, or their location is unknown.
 pub(crate) fn named_bytes(whole: &Facts) -> u64 {
     let homes = &whole.homes;
     whole
@@ -227,28 +232,28 @@ fn home_name(home: Home, colours: Colours) -> Span<'static> {
 pub(crate) fn home_word(home: Home) -> &'static str {
     match home {
         Home::File => "file",
-        Home::Converted => "converted",
+        Home::Converted => "repacked",
         Home::Copied => "copied",
         Home::Gpu => "GPU",
-        Home::Unknown => "not known",
+        Home::Unknown => "unknown",
     }
 }
 
-/// How many rows of a table the engine looked up. It does not tell which, so some of them can be the
-/// same one.
+/// Describes how many rows of an embedding table were looked up. Which ones isn't recorded, so a
+/// row that was looked up twice counts twice.
 fn looked_up(tensor: &Tensor, used: &Use) -> String {
     let (Reading::ByRow { rows } | Reading::ByRowAndWhole { rows }) = tensor.reading else {
         return String::new();
     };
     let size_bytes = tensor.range.len_bytes();
     let row_bytes = (size_bytes / rows.max(1)).max(1);
-    let looked_up = |bytes: u64| several(bytes / row_bytes, "row looked up", "rows looked up");
+    let looked_up = |bytes: u64| several(bytes / row_bytes, "row used", "rows used");
     match used {
         Use::No => "not used".to_owned(),
-        // However often somebody looks into a table, no more bytes count than it has.
+        // The session caps the byte count at the size of the table, so it's a lower bound there.
         Use::Yes(Amount::Exactly(bytes)) if *bytes < size_bytes => looked_up(*bytes),
         Use::Yes(amount) => format!("at least {}", looked_up(amount.bytes())),
-        Use::Unknown(_) => "rows looked up: not known".to_owned(),
+        Use::Unknown(_) => "number of rows unknown".to_owned(),
     }
 }
 
@@ -260,8 +265,8 @@ fn share_in_ram(homes: &Homes) -> Option<String> {
     })
 }
 
-/// How many of these bytes are in RAM, or None when nobody knows anything about it. What the GPU has
-/// in its memory counts as well.
+/// Returns how many of these bytes are in RAM, which includes GPU memory. `None` if some are
+/// unknown and the others are not in RAM.
 pub(crate) fn in_ram(homes: &Homes) -> Option<Amount> {
     let sum =
         |bytes: fn(&AtHome) -> u64| -> u64 { homes.all().iter().map(|(_, at)| bytes(at)).sum() };

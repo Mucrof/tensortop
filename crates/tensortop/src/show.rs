@@ -1,4 +1,4 @@
-//! Follows a running engine until it is known where each of its tensors is, and prints that.
+//! Prints the location of each tensor and how much of it is in RAM.
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -27,7 +27,7 @@ pub fn show(which: &Which) -> anyhow::Result<End> {
     let (leaving, gone) = leaving(&stop)?;
     let mut session = Session::new(KEEP_BYTES);
     let (mut since, mut wrong, mut has_ended) = (Instant::now(), None, false);
-    // Which experts are used is not printed, and seeing them costs the engine time.
+    // The table has no expert usage, and tracing the experts slows down the engine.
     let end = engine.without_experts().follow(&stop, |observation| {
         match observation {
             Observation::Start(_) => since = Instant::now(),
@@ -53,7 +53,7 @@ pub fn show(which: &Which) -> anyhow::Result<End> {
     }
     end.map_err(|why| cannot_follow(pid, &why))?;
     if has_ended {
-        bail!("The engine ended before tensortop had seen where its tensors are");
+        bail!("The engine exited before its tensors were located");
     }
     let models = models(&session);
     if models.is_empty() {
@@ -64,9 +64,7 @@ pub fn show(which: &Which) -> anyhow::Result<End> {
         say::say(&sentence);
     }
     if let Some(wrong) = wrong {
-        say::say(&format!(
-            "Something in this table was wrong, because tensortop contradicts itself: {wrong}."
-        ));
+        say::say(&format!("Internal error, the table may be wrong: {wrong}."));
     }
     Ok(printed)
 }

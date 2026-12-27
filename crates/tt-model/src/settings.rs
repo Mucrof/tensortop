@@ -1,4 +1,4 @@
-//! The settings in the header of a GGUF file: names with a number, a text or a list.
+//! GGUF metadata: key-value pairs whose values are numbers, strings or arrays.
 
 use std::collections::HashMap;
 use std::io::{Read, Seek};
@@ -7,55 +7,57 @@ use crate::Error;
 use crate::error::shown;
 use crate::input::Input;
 
-/// One setting of a file, whose value has not been read yet.
+/// A key-value pair whose value hasn't been read yet.
 pub(crate) struct Setting {
     pub key: String,
     storage: Storage,
-    /// How many values it has.
+    /// Number of values: the length of an array, otherwise 1.
     count: u64,
 }
 
-/// The settings that somebody asks for. The others, such as the list of words, are passed over
-/// without being kept.
+/// The metadata that this crate needs (see `wanted`). Everything else, such as the vocabulary, is
+/// skipped.
 pub(crate) struct Settings(HashMap<String, Value>);
 
 enum Value {
-    /// One number, or a list of them.
+    /// An integer or an array of integers, none of them negative.
     Numbers(Vec<u64>),
     Text(String),
-    /// Anything else, such as a fraction, and why it cannot be used as a number.
+    /// Any other value, such as a float, with the reason why it can't be used as a number.
     Other(&'static str),
 }
 
-/// How a value is stored, or each value of a list.
+/// Storage type of a value, or of the elements of an array.
 #[derive(Clone, Copy)]
 enum Storage {
     Whole {
         bytes: u8,
         signed: bool,
     },
-    /// A fraction, or a yes or no.
+    /// A float or a bool.
     Other {
         bytes: u8,
     },
     Text,
 }
 
-/// More than any name that is kept. Engines allow 63 bytes for the name of a tensor.
+/// Maximum length of a string to keep. llama.cpp allows 63 bytes for a tensor name.
 pub(crate) const LONGEST_NAME_BYTES: usize = 1024;
-/// More than a list with one number for each layer needs: the engine stops at 512 layers.
+/// Maximum length of an array of numbers. The arrays that we need have one number per layer, and
+/// llama.cpp allows 512 layers.
 // ENGINE(llama.cpp b13710): src/llama-hparams.h LLAMA_MAX_LAYERS
 const LONGEST_LIST: u64 = 1024;
-/// Files have a few dozen settings. One made for it could otherwise keep its reader busy with
-/// millions of them.
+/// Maximum number of key-value pairs. Real files have a few dozen, but a malicious one could keep
+/// the parser busy with millions of them.
 const MOST: u64 = 1 << 16;
-/// Many more than one model has. A file made for it could otherwise state thousands of such lists,
-/// which take up to eight times as much memory as room in the file.
+/// Maximum number of key-value pairs to keep, far more than one model has. Without this limit, a
+/// malicious file could contain thousands of arrays, and those take up to eight times more space in
+/// memory than in the file.
 const MOST_KEPT: usize = 64;
-/// The length of the name, the kind of the value, and a value of one byte.
+/// Minimum size of a key-value pair: length of the key, type of the value and a one-byte value.
 pub(crate) const LEAST_SETTING_BYTES: u64 = 8 + 4 + 1;
 
-/// Whether anybody asks for this setting. A new question has to be added here.
+/// Returns whether a key is kept. Every key that is looked up in [`Settings`] must be listed here.
 fn wanted(key: &str) -> bool {
     const KEYS: [&str; 8] = [
         "general.alignment",
@@ -67,12 +69,13 @@ fn wanted(key: &str) -> bool {
         "split.count",
         "split.tensors.count",
     ];
-    // These begin with the name of the architecture, which can stand anywhere in the file.
+    // The prefix of these keys is the architecture. It may still be unknown, because
+    // `general.architecture` can be anywhere in the metadata.
     const ENDINGS: [&str; 2] = [".expert_used_count", ".attention.value_expert_used_count"];
     KEYS.contains(&key) || ENDINGS.iter().any(|ending| key.ends_with(ending))
 }
 
-/// Hands over so many settings, one after the other. Each has to be read or skipped.
+/// Calls `take` for each of the `count` key-value pairs. `take` has to read or skip the value.
 pub(crate) fn each<R: Read + Seek>(
     input: &mut Input<R>,
     count: u64,
@@ -80,7 +83,7 @@ pub(crate) fn each<R: Read + Seek>(
 ) -> Result<(), Error> {
     if count > MOST {
         return Err(Error::new(format!(
-            "it states {count} settings, which is more than any model needs"
+            "it has {count} metadata keys, more than any model needs"
         )));
     }
     (0..count).try_for_each(|_| {
@@ -100,7 +103,8 @@ impl Setting {
         skip(input, self.storage, self.count)
     }
 
-    /// The texts of a list. One that is far too long for a word or a name is empty.
+    /// Reads a string or an array of up to `most` strings. A string that is longer than
+    /// `LONGEST_NAME_BYTES` is replaced with an empty one.
     pub(crate) fn texts<R: Read + Seek>(
         &self,
         input: &mut Input<R>,
@@ -110,11 +114,11 @@ impl Setting {
             Storage::Text if self.count <= most => (0..self.count)
                 .map(|_| Ok(input.text(LONGEST_NAME_BYTES)?.unwrap_or_default()))
                 .collect(),
-            _ => Err(unusable(&self.key, "is no list of words")),
+            _ => Err(unusable(&self.key, "is not an array of strings")),
         }
     }
 
-    /// The numbers of a list, as four bytes each, whatever their sign.
+    /// Reads an array of up to `most` 32-bit integers. Signed ones are reinterpreted as unsigned.
     pub(crate) fn numbers<R: Read + Seek>(
         &self,
         input: &mut Input<R>,
@@ -124,7 +128,7 @@ impl Setting {
             Storage::Whole { bytes: 4, .. } if self.count <= most => {
                 (0..self.count).map(|_| input.u32()).collect()
             }
-            _ => Err(unusable(&self.key, "is no list of numbers")),
+            _ => Err(unusable(&self.key, "is not an array of numbers")),
         }
     }
 
@@ -136,7 +140,7 @@ impl Setting {
             )),
             _ => {
                 self.skip(input)?;
-                Ok(Value::Other("is no whole number"))
+                Ok(Value::Other("is not an integer"))
             }
         }
     }
@@ -152,56 +156,57 @@ impl Settings {
             let value = setting.value(input)?;
             if kept.insert(setting.key.clone(), value).is_some() {
                 let key = shown(&setting.key);
-                return Err(Error::new(format!("it states {key} twice")));
+                return Err(Error::new(format!("duplicate key {key}")));
             }
             if kept.len() > MOST_KEPT {
-                return Err(Error::new("it has the settings of too many models"));
+                return Err(Error::new("it has metadata for too many architectures"));
             }
             Ok(())
         })?;
         Ok(Settings(kept))
     }
 
-    /// Empty when the file does not state it.
+    /// Returns the number or the array for a key. Empty if the file doesn't have the key.
     pub(crate) fn numbers(&self, key: &str) -> Result<&[u64], Error> {
         match self.get(key) {
             None => Ok(&[]),
             Some(Value::Numbers(numbers)) => Ok(numbers),
-            Some(Value::Text(_)) => Err(unusable(key, "is no whole number")),
+            Some(Value::Text(_)) => Err(unusable(key, "is not an integer")),
             Some(Value::Other(why)) => Err(unusable(key, why)),
         }
     }
 
-    /// None when the file does not state it.
+    /// Returns the number for a key, or `None` if the file doesn't have the key.
     pub(crate) fn number(&self, key: &str) -> Result<Option<u64>, Error> {
         match self.numbers(key)? {
             [] => Ok(None),
             [number] => Ok(Some(*number)),
-            _ => Err(unusable(key, "is a list")),
+            _ => Err(unusable(key, "is an array")),
         }
     }
 
-    /// None when the file does not state it, or when it is empty or far too long.
+    /// Returns the string for a key, without surrounding whitespace. `None` if the file doesn't
+    /// have the key, or if the string is empty or too long.
     pub(crate) fn text(&self, key: &str) -> Result<Option<&str>, Error> {
         match self.get(key) {
             None => Ok(None),
             Some(Value::Text(text)) => Ok(Some(text.trim()).filter(|text| !text.is_empty())),
-            Some(_) => Err(unusable(key, "is no text")),
+            Some(_) => Err(unusable(key, "is not a string")),
         }
     }
 
     fn get(&self, key: &str) -> Option<&Value> {
-        debug_assert!(wanted(key), "{key} is not kept");
+        debug_assert!(wanted(key), "{key} isn't stored");
         self.0.get(key)
     }
 }
 
 fn unusable(key: &str, why: &str) -> Error {
-    Error::new(format!("its setting {} {why}", shown(key)))
+    Error::new(format!("metadata key {} {why}", shown(key)))
 }
 
-/// How the values are stored, and how many there are. Fails for a kind that is not known, because
-/// nobody knows then where the next setting begins.
+/// Reads the type of a value and the number of values. An unknown type is an error, because its
+/// size is unknown, and so is the start of the next key.
 // ENGINE(llama.cpp b13710): ggml/include/gguf.h enum gguf_type
 fn read_storage<R: Read + Seek>(input: &mut Input<R>, key: &str) -> Result<(Storage, u64), Error> {
     const LIST: u32 = 9;
@@ -220,18 +225,15 @@ fn read_storage<R: Read + Seek>(input: &mut Input<R>, key: &str) -> Result<(Stor
         5 => (whole(4, true), 4),
         6 => (Storage::Other { bytes: 4 }, 4),
         7 => (Storage::Other { bytes: 1 }, 1),
-        // The length of an empty text.
+        // An empty string consists of only its length.
         8 => (Storage::Text, 8),
-        // The format has them, but no engine reads them.
-        LIST => return Err(unusable(key, "is a list of lists")),
+        // The GGUF specification allows nested arrays, but llama.cpp rejects them.
+        LIST => return Err(unusable(key, "is a nested array")),
         10 => (whole(8, false), 8),
         11 => (whole(8, true), 8),
         12 => (Storage::Other { bytes: 8 }, 8),
         _ => {
-            return Err(unusable(
-                key,
-                &format!("is of the unknown kind {number}, so nothing behind it can be read"),
-            ));
+            return Err(unusable(key, &format!("has the unknown type {number}")));
         }
     };
     let count = if is_list {
@@ -242,8 +244,8 @@ fn read_storage<R: Read + Seek>(input: &mut Input<R>, key: &str) -> Result<(Stor
     Ok((storage, count))
 }
 
-/// The numbers, or why nobody can use them. A model can be read without this setting when nobody
-/// asks for it.
+/// Reads integers. Unusable ones are returned as `Value::Other` instead of an error, because they
+/// don't matter unless the key is looked up.
 fn read_numbers<R: Read + Seek>(
     input: &mut Input<R>,
     count: u64,
@@ -252,7 +254,7 @@ fn read_numbers<R: Read + Seek>(
 ) -> Result<Value, Error> {
     if count > LONGEST_LIST {
         input.skip(count * u64::from(bytes))?;
-        return Ok(Value::Other("has more numbers than a model has layers"));
+        return Ok(Value::Other("has more values than a model has layers"));
     }
     let mut numbers = Vec::new();
     for _ in 0..count {
@@ -269,7 +271,7 @@ fn read_numbers<R: Read + Seek>(
 
 fn skip<R: Read + Seek>(input: &mut Input<R>, storage: Storage, count: u64) -> Result<(), Error> {
     match storage {
-        // The count was compared with the rest of the file.
+        // This can't overflow, because `read_storage` checked the count against the file size.
         Storage::Whole { bytes, .. } | Storage::Other { bytes } => {
             input.skip(count * u64::from(bytes))
         }

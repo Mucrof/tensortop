@@ -1,4 +1,4 @@
-//! Writes an observation as one line of a recording.
+//! Formats an observation as one line of a recording.
 
 use std::fmt::{Display, Write};
 
@@ -10,7 +10,7 @@ use crate::{
     PassBegan, PassEnded, Placed, Reason, Source, SourceState, Start, Target, WorkList,
 };
 
-/// The line for an observation, without a line break.
+/// Returns the line for an observation, without a line break.
 pub fn to_line(observation: &Observation) -> String {
     let mut line = Object::default();
     match observation {
@@ -318,7 +318,7 @@ fn home_word(home: Home) -> &'static str {
     }
 }
 
-/// A JSON object that grows key by key, in the order in which the keys are written.
+/// Builds a JSON object. The keys are written in the order in which they are added.
 #[derive(Default)]
 struct Object {
     text: String,
@@ -344,12 +344,12 @@ impl Object {
         push_string(self.key(key), string);
     }
 
-    /// One of a few words, none of which needs a code for a character.
+    /// Adds a string that is one of a few fixed words.
     fn word(&mut self, key: &str, word: &str) {
         self.string(key, word);
     }
 
-    /// A value that JSON itself has a word for.
+    /// Adds a JSON literal, such as `true`.
     fn word_value(&mut self, key: &str, word: &str) {
         self.key(key).push_str(word);
     }
@@ -374,7 +374,7 @@ impl Object {
 }
 
 fn push(text: &mut String, value: impl Display) {
-    // Writing into a string cannot fail.
+    // Writing into a string can't fail.
     let _ = write!(text, "{value}");
 }
 
@@ -389,8 +389,8 @@ fn push_list<T>(text: &mut String, entries: &[T], entry: impl Fn(&mut String, &T
     text.push(']');
 }
 
-/// A string in quotes. What a terminal could obey is written as a code, because people look at
-/// recordings with ordinary tools, and a name comes from a file that somebody else wrote.
+/// Appends a quoted string. Control characters are escaped, because names come from untrusted files
+/// and people may view a recording in a terminal.
 fn push_string(text: &mut String, string: &str) {
     text.push('"');
     for character in string.chars() {

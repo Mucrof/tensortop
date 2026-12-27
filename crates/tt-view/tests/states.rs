@@ -1,9 +1,11 @@
-//! What a reader is told in every state of the engine, and what must never be said at once.
+//! Tests of the messages for every state of the engine, and of combinations that must never be
+//! shown together.
 
-// The setting that lets tests unwrap does not reach the functions beside them.
+// The clippy option that allows unwrap in tests only covers functions marked `#[test]`, not the
+// helpers in this file.
 #![allow(clippy::unwrap_used)]
 
-// Every program of tests uses another part of it.
+// Each test binary only uses part of this module.
 #[allow(dead_code)]
 mod made_up;
 
@@ -39,8 +41,8 @@ fn shown(scene: &Scene, look: &mut Look, width: u16, height: u16) -> Vec<String>
     ))
 }
 
-/// The word at the right of the first line, and the line above the keys.
-fn told(scene: &Scene) -> (String, String) {
+/// Returns the label at the right end of the title and the message above the key hints.
+fn status(scene: &Scene) -> (String, String) {
     let rows = drawn(scene);
     let (_, word) = rows[0].rsplit_once("  ").unwrap();
     let below = rows[1..23].iter().rev().find(|row| !row.is_empty());
@@ -48,32 +50,32 @@ fn told(scene: &Scene) -> (String, String) {
 }
 
 #[test]
-fn every_state_of_the_engine_has_a_word_and_a_sentence_of_its_own() {
+fn every_engine_state_has_a_label_and_a_message() {
     for (scene, word, sentence) in [
         (
             scenes::waiting(),
             "WAITING",
-            "Attached. Send the engine a request and the map fills.",
+            "Attached. Send a request to the engine to see its passes.",
         ),
         (
             scenes::working(),
             "WORKING 12 s",
-            "This pass still runs, and its numbers grow until it ends.",
+            "This pass is still running, so its numbers are incomplete.",
         ),
         (
             scenes::idle(),
             "IDLE 3 min",
-            "The engine waits for a request. The map shows the last pass.",
+            "Waiting for a request. The map shows the last pass.",
         ),
         (
             scenes::no_passes(),
             "NO PASSES",
-            "The engine is busy, but tensortop sees no pass. It may be loading a model.",
+            "The engine is busy, but no pass was detected. It may be loading a model.",
         ),
         (
             scenes::no_model(),
             "NO MODEL",
-            "ollama has no model loaded. Ask it something and the map appears.",
+            "ollama has no model loaded. Send it a request to load one.",
         ),
         (
             scenes::asleep(),
@@ -83,22 +85,22 @@ fn every_state_of_the_engine_has_a_word_and_a_sentence_of_its_own() {
         (
             scenes::loading(),
             "LOADING",
-            "The engine loads the model. The map shows what is in RAM so far.",
+            "The engine is loading the model. The map shows what is in RAM so far.",
         ),
         (
             scenes::loading_again(),
             "LOADING",
-            "The engine loads the model again. The map shows the last pass.",
+            "The engine is reloading the model. The map shows the last pass.",
         ),
         (
             scenes::loaded_again(),
             "WAITING",
-            "The engine waits for a request. The map shows the last pass.",
+            "Waiting for a request. The map shows the last pass.",
         ),
         (
             scenes::ended(),
             "ENDED",
-            "The engine ended after 1,842 passes. You can go back as far as pass 943.",
+            "The engine exited after 1,842 passes. Passes from 943 on are still available.",
         ),
         (
             scenes::paused(),
@@ -108,65 +110,66 @@ fn every_state_of_the_engine_has_a_word_and_a_sentence_of_its_own() {
         (
             scenes::end_not_seen(),
             "LIVE",
-            "Nobody saw the end of this pass, so what it used is not known.",
+            "The end of this pass was not recorded, so its usage is unknown.",
         ),
         (
             scenes::not_followed(),
-            "NOT FOLLOWED",
-            "tensortop no longer follows the engine: a program in the kernel ended.",
+            "DETACHED",
+            "Tracing has stopped: the kernel rejected a ring buffer read: EIO.",
         ),
         (
             scenes::cut_recording(),
             "REPLAY",
-            "The recording breaks off here. Its end is missing.",
+            "The recording is truncated here.",
         ),
     ] {
-        assert_eq!(told(&scene), (word.to_owned(), sentence.to_owned()));
+        assert_eq!(status(&scene), (word.to_owned(), sentence.to_owned()));
     }
-    let (word, legend) = told(&scenes::low_memory());
+    let (word, legend) = status(&scenes::low_memory());
     assert_eq!(word, "LIVE");
     assert!(legend.starts_with("█ used"), "{legend}");
 }
 
-/// Some programs start an engine for every model and end it when nobody has asked for some time.
+/// Some programs start an engine for every model and stop it when it hasn't been used for a while.
 #[test]
-fn a_map_that_goes_on_with_another_engine_says_so() {
+fn next_engine_is_announced() {
     let mut scene = scenes::ended();
     scene.awaits_next = true;
-    let sentence = "The engine ended after 1,842 passes. The map goes on with the next one.";
-    assert_eq!(told(&scene), ("ENDED".to_owned(), sentence.to_owned()));
+    let sentence = "The engine exited after 1,842 passes. Waiting for the next one.";
+    assert_eq!(status(&scene), ("ENDED".to_owned(), sentence.to_owned()));
     scene.paused = true;
     assert_eq!(
-        told(&scene).1,
-        "This is the latest pass. Press End to follow the engine again."
+        status(&scene).1,
+        "This is the latest pass. Press End to resume."
     );
     scene.has_next = true;
-    let sentence = "Another engine has come. Press End to see it.";
+    let sentence = "Another engine is active. Press End to switch to it.";
     assert_eq!(
-        told(&scene),
+        status(&scene),
         ("PAUSED ENDED".to_owned(), sentence.to_owned())
     );
-    // One sentence about the key is enough, however much room there is.
+    // The End key is mentioned only once, even if there's room for more.
     let text = shown(&scene, &mut Look::default(), 80, 40).join("\n");
     assert_eq!(text.matches("Press End").count(), 1, "{text}");
-    // It can end before anybody has asked it anything.
+    // The engine can also exit before its first pass.
     let mut scene = scenes::no_model();
     scene.state(EngineState::Ended, 1);
     scene.awaits_next = true;
     assert_eq!(
-        told(&scene).1,
-        "The engine ended. The map goes on with the next one."
+        status(&scene).1,
+        "The engine exited. Waiting for the next one."
     );
 }
 
-/// The map can show a model that the engine has already, and nobody has to know what is in RAM.
+/// The map may show a different model than the one that is being loaded, and it may be unknown what
+/// is in RAM.
 #[test]
-fn a_load_is_only_told_of_the_model_that_loads() {
+fn loading_message_matches_what_the_map_shows() {
     let another = scenes::loading_another();
     let text = shown(&another, &mut Look::default(), 80, 40).join("\n");
     for sentence in [
-        "The engine loads another model.",
-        "Model 1 of 2. Press m to see the other.",
+        "The engine is loading another model.",
+        "Model 1 of 2. Press m to switch.",
     ] {
         assert!(text.contains(sentence), "{text}");
     }
@@ -174,56 +177,59 @@ fn a_load_is_only_told_of_the_model_that_loads() {
     let missing = SourceState::Missing(Reason::NeedsRoot);
     scene.sources.insert(Source::Ram, missing);
     let text = drawn(&scene).join("\n");
-    assert!(text.contains(" The engine loads the model.\n"), "{text}");
+    assert!(
+        text.contains(" The engine is loading the model.\n"),
+        "{text}"
+    );
 }
 
 #[test]
-fn a_recording_and_a_pause_say_so_beside_the_state() {
+fn replay_and_pause_are_shown_next_to_the_state() {
     let mut scene = scenes::ended();
     scene.origin = Origin::Recording;
-    assert_eq!(told(&scene).0, "REPLAY ENDED");
+    assert_eq!(status(&scene).0, "REPLAY ENDED");
     scene.paused = true;
     scene.start.made_up = true;
-    assert_eq!(told(&scene).0, "MADE UP REPLAY PAUSED ENDED");
+    assert_eq!(status(&scene).0, "SYNTHETIC REPLAY PAUSED ENDED");
 }
 
-/// The engine of a recording can be gone since long, and nobody can send it a request.
+/// The engine of a recording may be long gone, so the user can't send it a request.
 #[test]
-fn a_recording_gives_no_advice_about_the_engine() {
+fn replay_does_not_suggest_using_the_engine() {
     let mut latest = scenes::low_memory();
     latest.paused = true;
     for (mut scene, live, recorded) in [
         (
             scenes::waiting(),
-            "Attached. Send the engine a request and the map fills.",
-            "No pass has begun yet.",
+            "Attached. Send a request to the engine to see its passes.",
+            "No passes yet.",
         ),
         (
             scenes::no_model(),
-            "ollama has no model loaded. Ask it something and the map appears.",
+            "ollama has no model loaded. Send it a request to load one.",
             "ollama has no model loaded.",
         ),
         (
             scenes::loaded_again(),
-            "The engine waits for a request. The map shows the last pass.",
-            "The engine waits for a request. The map shows the last pass.",
+            "Waiting for a request. The map shows the last pass.",
+            "Waiting for a request. The map shows the last pass.",
         ),
         (
             latest,
-            "This is the latest pass. Press End to follow the engine again.",
-            "This is the latest pass. Press End to go on.",
+            "This is the latest pass. Press End to resume.",
+            "This is the latest pass. Press End to resume.",
         ),
     ] {
-        assert_eq!(told(&scene).1, live);
+        assert_eq!(status(&scene).1, live);
         scene.origin = Origin::Recording;
-        assert_eq!(told(&scene).1, recorded);
+        assert_eq!(status(&scene).1, recorded);
     }
 }
 
-/// Nobody can press a key on paper, and a pass that was chosen is shown as it was, whatever the
-/// engine did after it.
+/// Printed output can't react to keys. If a single pass was selected, what the engine did later is
+/// irrelevant.
 #[test]
-fn a_printed_picture_names_no_key_and_tells_no_later_state() {
+fn printed_picture_has_no_key_hints_and_no_later_state() {
     for scene in scenes::ALL {
         for paused in [false, true] {
             let mut scene = scene();
@@ -231,30 +237,33 @@ fn a_printed_picture_names_no_key_and_tells_no_later_state() {
             scene.printed = true;
             scene.paused = paused;
             let text = shown(&scene, &mut Look::default(), 80, 60).join("\n");
-            for word in ["Press", "PAUSED", "go back", "quit"] {
-                assert!(!text.contains(word), "{word} stands in {text}");
+            for word in ["Press", "PAUSED", "still available", "quit"] {
+                assert!(!text.contains(word), "found {word} in {text}");
             }
         }
     }
     let mut scene = scenes::ended();
     scene.origin = Origin::Recording;
     scene.printed = true;
-    let ended = "The engine ended after 1,842 passes.";
-    assert_eq!(told(&scene), ("REPLAY ENDED".to_owned(), ended.to_owned()));
+    let ended = "The engine exited after 1,842 passes.";
+    assert_eq!(
+        status(&scene),
+        ("REPLAY ENDED".to_owned(), ended.to_owned())
+    );
     scene.paused = true;
-    assert_eq!(told(&scene).0, "REPLAY");
+    assert_eq!(status(&scene).0, "REPLAY");
     assert!(!drawn(&scene).join("\n").contains("The engine"));
 
-    // Nor can anybody look up what the signs mean.
+    // There's no help page either, so the legend uses the long descriptions.
     let mut scene = scenes::low_memory();
     for printed in [false, true] {
         scene.printed = printed;
         let text = shown(&scene, &mut Look::default(), 80, 60).join("\n");
-        let in_full = text.contains("● used, at least partly from the disk");
+        let in_full = text.contains("● used, at least partly read from disk");
         assert_eq!(in_full, printed, "{text}");
     }
 
-    // On a screen a short text has rows left in which it can grow.
+    // On a screen, the rows below a short text stay empty, so that it can grow.
     let mut scene = Scene::new(models::olmoe(), 1 << 30).run(3, ONE_TOKEN);
     scene.sources.insert(Source::Text, SourceState::Working);
     for (printed, free) in [(false, true), (true, false)] {
@@ -265,51 +274,55 @@ fn a_printed_picture_names_no_key_and_tells_no_later_state() {
         assert_eq!(words.contains("\n\n\n"), free, "{text}");
     }
 
-    // Where a reason cannot be looked up, it stands there, however long it is.
+    // The sources page isn't available in printed output, so even long reasons are shown in full.
     let mut scene = scenes::sources_missing();
     scene.printed = true;
     let text = shown(&scene, &mut Look::default(), 80, 60).join("\n");
     let words: Vec<&str> = text.split_whitespace().collect();
-    let sentence = "Which experts ran is not known: the engine's structures are not the known ones";
+    let sentence = "Expert usage is unknown: unknown layout of the engine's data structures";
     assert!(words.join(" ").contains(sentence), "{text}");
 }
 
-/// The map does not grow with the window, and the words below it need not stop where it does.
+/// The map doesn't get wider with the window, but the legend below it can.
 #[test]
-fn a_wide_window_has_room_for_all_words_about_the_signs() {
+fn wide_window_shows_the_full_legend() {
     let rows = shown(&scenes::low_memory(), &mut Look::default(), 110, 24);
     let map = rows.iter().find(|row| row.starts_with("   0 ")).unwrap();
     assert!(map.chars().count() < 80, "{map}");
-    let words = " █ used  ● used, from disk  ○ read, not used  ▒ used lately  · in RAM  \
+    let words = " █ used  ● used, from disk  ○ read, not used  ▒ used recently  · in RAM  \
                  - partly in RAM  blank: not in RAM";
     assert!(rows.iter().any(|row| row == words), "{rows:#?}");
 }
 
-/// The first passes after attaching can end before anybody looks for it, and nothing is wrong with
-/// them. So no page says that an error ended the pass.
+/// Right after attaching, a pass can end before the probe for its end is in place. That's not an
+/// error, and no page may call it one.
 #[test]
-fn a_pass_whose_end_nobody_saw_is_not_called_broken() {
+fn missed_pass_end_is_not_reported_as_an_error() {
     let mut scene = scenes::end_not_seen();
     let head = &drawn(&scene)[1];
     assert!(
-        head.starts_with(" pass 122    end not seen  1 token "),
+        head.starts_with(" pass 122    end missing  1 token "),
         "{head}"
     );
-    assert!(head.contains(" used: not known "), "{head}");
+    assert!(head.contains(" used: unknown "), "{head}");
     scene.paused = true;
     let text = shown(&scene, &mut Look::default(), 80, 30).join("\n");
-    assert!(text.contains("Nobody saw the end of this pass"), "{text}");
+    assert!(
+        text.contains("The end of this pass was not recorded"),
+        "{text}"
+    );
     let mut look = Look::default();
     look.page = Page::Passes;
     let rows = shown(&scene, &mut look, 80, 24);
     let pass = rows.iter().find(|row| row.starts_with(">")).unwrap();
-    let words: Vec<&str> = pass.split_whitespace().take(5).collect();
-    assert_eq!(words, [">", "122", "not", "seen", "1"], "{pass}");
+    let words: Vec<&str> = pass.split_whitespace().take(4).collect();
+    assert_eq!(words, [">", "122", "missing", "1"], "{pass}");
 }
 
-/// What a pass read last is told after its end. Until then nobody knows a share of it either.
+/// The last disk reads of a pass are reported after its end. Until then, the amount is marked as
+/// incomplete, and the list doesn't show a percentage.
 #[test]
-fn an_amount_that_can_still_grow_is_marked_on_every_page() {
+fn incomplete_disk_reads_are_marked_on_every_page() {
     let mut scene = scenes::low_memory();
     scene.disk_so_far = true;
     let on = |page| {
@@ -323,7 +336,7 @@ fn an_amount_that_can_still_grow_is_marked_on_every_page() {
     };
     let map = of_disk(on(Page::Map));
     assert!(map[0].contains("   85 MiB so far   "), "{map:?}");
-    // The first line is about the whole model, and the second one about the tensor.
+    // The first line is about the whole model, the second one about the tensor.
     let tensor = of_disk(on(Page::Tensor));
     assert_eq!(tensor[0], map[0]);
     assert!(tensor[1].ends_with(" so far in this pass"), "{tensor:?}");
@@ -331,18 +344,18 @@ fn an_amount_that_can_still_grow_is_marked_on_every_page() {
     let list = on(Page::Passes);
     assert!(list[3].starts_with(">    122 "), "{list:#?}");
     assert!(list[3].ends_with(" 18 %     85 MiB   so far"), "{list:#?}");
-    // Of the pass before it everything is told.
+    // The disk reads of the pass before it are complete.
     assert!(list[4].ends_with(" 18 %     53 MiB      7 %"), "{list:#?}");
 }
 
-/// An engine that is swapped out is slow without reading a byte of the model.
+/// An engine that was swapped out is slow even if it doesn't read any of the model from disk.
 #[test]
-fn what_the_engine_read_beside_the_model_is_named_when_it_counts() {
+fn large_reads_from_outside_the_model_are_shown() {
     let mut scene = scenes::low_memory();
     for (other_bytes, text) in [
         (0, "85 MiB, 80 MiB of it used"),
         (1 << 20, "85 MiB, 80 MiB of it used"),
-        (512 << 20, "85 MiB, 80 MiB used, 512 MiB not of the model"),
+        (512 << 20, "85 MiB, 80 MiB used, 512 MiB other data"),
     ] {
         scene.other_bytes = other_bytes;
         let line = &drawn(&scene)[2];
@@ -353,68 +366,67 @@ fn what_the_engine_read_beside_the_model_is_named_when_it_counts() {
     }
 }
 
-/// The passes that share a zero, and what lies in RAM for nothing meanwhile, stand in one line.
+/// If nothing was read from disk, the line has room for how much of the file is in RAM although the
+/// engine only reads the copies.
 #[test]
-fn nothing_from_the_disk_leaves_room_for_the_file_that_nobody_reads() {
+fn unused_page_cache_is_shown_if_nothing_was_read_from_disk() {
     let mut scene = scenes::copies();
-    scene.share_the_disk(2);
+    scene.share_disk_reads(2);
     let line = &drawn(&scene)[2];
     let start = " from disk   0 in passes 69 and 70  ";
     assert!(line.starts_with(start), "{line}");
-    let end = "  2.94 GiB of the file unused in RAM";
+    let end = "  2.94 GiB of the file cached but unused";
     assert!(line.ends_with(end), "{line}");
     scene.beside_at_least = true;
     let line = &drawn(&scene)[2];
-    let end = "  ≥ 2.94 GiB of the file unused in RAM";
+    let end = "  ≥ 2.94 GiB of the file cached but unused";
     assert!(line.ends_with(end), "{line}");
 }
 
-/// That a file lies unused is said when nothing comes from the disk, and not when there is no room
-/// to show what came.
+/// The unused page cache is only shown if nothing was read from disk, not whenever there's no room
+/// for the bars.
 #[test]
-fn a_pass_that_has_read_something_does_not_stand_beside_an_unused_file() {
+fn unused_page_cache_is_hidden_if_the_pass_read_from_disk() {
     let model = models::olmoe();
     let copy = model.converted_at_load().next().unwrap();
-    let scene = Scene::new(model, 1 << 30).at_home(Home::Converted, &[copy]);
+    let scene = Scene::new(model, 1 << 30).with_location(Home::Converted, &[copy]);
     let mut scene = scene.counted_from(10_000_000_000).run(3, ONE_TOKEN);
-    scene.share_the_disk(2);
+    scene.share_disk_reads(2);
     let line = &drawn(&scene)[2];
     assert!(line.contains(", 136 MiB used  "), "{line}");
     assert!(!line.contains("unused"), "{line}");
 }
 
-/// What the engine reads elsewhere can be the reason why a pass takes long, so the bars for the
-/// passes before give way to it.
+/// Reads from outside the model can be the reason for a slow pass, so they take precedence over the
+/// bars of the previous passes.
 #[test]
-fn what_else_the_engine_read_is_told_however_little_room_there_is() {
+fn reads_from_outside_the_model_are_never_cut_off() {
     for sharing in [1, 2, 3, 40] {
         for first in [1, 12_345_678] {
             let scene = Scene::new(models::olmoe(), 1 << 30).counted_from(first);
             let mut scene = scene.run(60, ONE_TOKEN);
             scene.other_bytes = 1010 << 20;
-            scene.share_the_disk(sharing);
+            scene.share_disk_reads(sharing);
             let row = &drawn(&scene)[2];
-            assert!(row.contains(" 1010 MiB not of the model"), "{row}");
+            assert!(row.contains(" 1010 MiB other data"), "{row}");
         }
     }
 }
 
-/// The engine tells how many rows it looked up. Whether they were different ones it does not tell.
+/// We only know how many lookups there were, not whether they were for different rows.
 #[test]
-fn rows_that_were_looked_up_are_not_told_as_so_many_different_ones() {
+fn embedding_lookups_are_counted_per_token() {
     let row = |scene: Scene| drawn(&scene)[21].clone();
     let of_a_prompt = row(scenes::prompt());
-    assert!(
-        of_a_prompt.contains("  512 rows looked up, "),
-        "{of_a_prompt}"
-    );
+    assert!(of_a_prompt.contains("  512 rows used, "), "{of_a_prompt}");
     let of_a_token = row(scenes::low_memory());
-    assert!(of_a_token.contains("  1 row looked up, "), "{of_a_token}");
+    assert!(of_a_token.contains("  1 row used, "), "{of_a_token}");
 }
 
-/// The smallest window can have room for a single sentence, and another one takes it.
+/// The smallest window may only have room for one message, and that can be a different one. The
+/// title always has room.
 #[test]
-fn every_page_of_every_window_says_that_numbers_are_missing() {
+fn lost_observations_are_shown_in_the_title_of_every_page() {
     let mut scene = scenes::losses();
     for paused in [false, true] {
         scene.paused = paused;
@@ -423,40 +435,37 @@ fn every_page_of_every_window_says_that_numbers_are_missing() {
                 let mut look = Look::default();
                 look.page = page;
                 let title = &shown(&scene, &mut look, width, height)[0];
-                assert!(title.ends_with(", NUMBERS MISSING"), "{page:?}: {title}");
+                assert!(title.ends_with(", DATA LOST"), "{page:?}: {title}");
             }
         }
     }
     scene.losses = [(Source::Disk, 0)].into();
     let rows = drawn(&scene).join("\n");
-    assert!(!rows.contains("MISSING"), "{rows}");
+    assert!(!rows.contains("DATA LOST"), "{rows}");
 }
 
-/// A sentence that ends in the middle says something else, or nothing.
+/// A truncated message could be misleading, so a long reason is only shown on the sources page.
 #[test]
-fn a_reason_that_is_too_long_for_the_smallest_window_is_looked_up() {
+fn long_reasons_are_moved_to_the_sources_page() {
     let mut scene = scenes::sources_missing();
-    let (_, sentence) = told(&scene);
-    assert_eq!(
-        sentence,
-        "Which experts ran is not known. Press s to see why."
-    );
+    let (_, sentence) = status(&scene);
+    assert_eq!(sentence, "Expert usage is unknown. Press s for details.");
     scene.experts_hidden = Some(Reason::NotAsked);
-    let (_, sentence) = told(&scene);
+    let (_, sentence) = status(&scene);
     assert_eq!(
         sentence,
-        "Which experts ran is not known: they were left out with --no-experts."
+        "Expert usage is unknown: disabled by --no-experts."
     );
 }
 
-/// The kernel tells about both in the same way, so one reason is the usual case.
+/// Both sources usually fail for the same reason, which is then only mentioned once.
 #[test]
-fn every_page_about_a_model_says_why_nobody_knows_what_is_in_ram_or_comes_from_the_disk() {
+fn every_model_page_explains_missing_ram_and_disk_numbers() {
     let root = || SourceState::Missing(Reason::NeedsRoot);
     let kernel = || SourceState::Missing(Reason::KernelLacks("cachestat".into()));
-    let both = "What is in RAM and what comes from the disk is not known: that needs root.";
-    let ram = "What is in RAM is not known: that needs root.";
-    let disk = "What comes from the disk is not known: this kernel has no cachestat.";
+    let both = "RAM usage and disk reads are unknown: root is required.";
+    let ram = "RAM usage is unknown: root is required.";
+    let disk = "Disk reads are unknown: this kernel has no cachestat.";
     for (in_ram, from_disk, expected) in [
         (root(), root(), vec![both]),
         (root(), SourceState::Working, vec![ram]),
@@ -472,54 +481,52 @@ fn every_page_about_a_model_says_why_nobody_knows_what_is_in_ram_or_comes_from_t
             look.page = page;
             let rows = shown(&scene, &mut look, 100, 40);
             let about = rows.iter().map(|row| row.trim());
-            let about: Vec<&str> = about.filter(|row| row.starts_with("What ")).collect();
+            let about: Vec<&str> = about.filter(|row| row.contains(" unknown: ")).collect();
             assert_eq!(about, expected, "{page:?}: {rows:#?}");
         }
     }
 }
 
 #[test]
-fn without_the_right_to_look_a_waiting_engine_is_not_said_to_be_ready() {
+fn missing_permissions_are_reported_while_waiting() {
     let mut scene = scenes::waiting();
     let missing = SourceState::Missing(Reason::NeedsRoot);
     scene.sources.insert(Source::Tensors, missing);
-    let (_, sentence) = told(&scene);
-    assert_eq!(
-        sentence,
-        "tensortop cannot see what the engine uses: that needs root."
-    );
+    let (_, sentence) = status(&scene);
+    assert_eq!(sentence, "Tensor usage is unavailable: root is required.");
 }
 
-/// The engine computes something, and nobody knows from which file. That is so before any model was
-/// seen, and after one went away.
+/// The engine runs a model whose file wasn't found. This can happen before any model was found, and
+/// after one was unloaded.
 #[test]
-fn a_model_whose_file_is_unknown_is_not_said_to_be_missing_in_the_engine() {
+fn missing_model_file_is_not_reported_as_no_model() {
     let bad = Reason::BadFile("a.gguf: it ends early".into());
     for mut scene in [scenes::no_model(), scenes::no_passes(), scenes::asleep()] {
         let missing = |why| SourceState::Missing(why);
         scene
             .sources
             .insert(Source::Tensors, missing(Reason::NoFile));
-        let sentence = "The file of the engine's model was not found. Name it with --model.";
-        assert_eq!(told(&scene).1, sentence);
+        let sentence = "The model file was not found. Pass its path with --model.";
+        assert_eq!(status(&scene).1, sentence);
         scene.sources.insert(Source::Tensors, missing(bad.clone()));
-        let sentence = "tensortop cannot see what the engine uses. Press s to see why.";
-        assert_eq!(told(&scene).1, sentence);
-        // Nobody can give a name to what is recorded already.
+        let sentence = "Tensor usage is unavailable. Press s for details.";
+        assert_eq!(status(&scene).1, sentence);
+        // For a recording, it's too late to pass --model.
         scene.origin = Origin::Recording;
         scene
             .sources
             .insert(Source::Tensors, missing(Reason::NoFile));
-        let sentence = "tensortop cannot see what the engine uses: its model file was not found.";
-        assert_eq!(told(&scene).1, sentence);
+        let sentence = "Tensor usage is unavailable: the model file was not found.";
+        assert_eq!(status(&scene).1, sentence);
     }
 }
 
-/// In a large window there is room for all sentences, so all that can meet do.
+/// This window is large enough for all messages.
 #[test]
-fn sentences_come_in_the_order_of_their_weight() {
+fn messages_are_sorted_by_importance() {
     let mut scene = scenes::losses();
-    scene.notes = vec!["The disk is full, so the recording ended.".into()];
+    scene.notes =
+        vec!["The recording has stopped: no space left on device. The map continues.".into()];
     let rows = shown(&scene, &mut Look::default(), 100, 40);
     let sentences: Vec<&str> = rows[21..39]
         .iter()
@@ -529,23 +536,22 @@ fn sentences_come_in_the_order_of_their_weight() {
     assert_eq!(
         sentences,
         [
-            "The disk is full, so the recording ended.",
-            "13 observations are missing. Press s to see of what.",
-            "Some of what came from the disk may have been read for something else.",
-            "Model 1 of 2. Press m to see the other.",
+            "The recording has stopped: no space left on device. The map continues.",
+            "13 events were lost. Press s for details.",
+            "Some of these disk reads may belong to other passes or programs.",
+            "Model 1 of 2. Press m to switch.",
         ]
     );
 }
 
-/// A setting of the disk decides how much is read that no pass uses. It is named below the map when it
-/// is another one than most have and the pass that is shown read something, and always among the
-/// sources.
+/// The read-ahead setting of the disk affects how much is read that no pass uses. The sources page
+/// always shows it. The map only does if it's not the default and the shown pass read something.
 #[test]
-fn how_far_the_kernel_reads_ahead_is_named_when_it_explains_something() {
-    let usual = "The disk is set to read 128 KiB ahead, as usual.";
-    let far = "The disk is set to read 8 MiB ahead. The usual value is 128 KiB.";
-    let not = "The disk is set to read nothing ahead. The usual value is 128 KiB.";
-    let told = |scene: &Scene, page| {
+fn unusual_read_ahead_setting_is_shown_below_the_map() {
+    let usual = "The disk read-ahead is 128 KiB, the default.";
+    let far = "The disk read-ahead is 8 MiB. The default is 128 KiB.";
+    let not = "The disk read-ahead is off. The default is 128 KiB.";
+    let page_text = |scene: &Scene, page| {
         let mut look = Look::default();
         look.page = page;
         let text = shown(scene, &mut look, 100, 40);
@@ -555,28 +561,28 @@ fn how_far_the_kernel_reads_ahead_is_named_when_it_explains_something() {
     for (bytes, sentence) in [(128 << 10, usual), (8 << 20, far), (0, not)] {
         let mut scene = scenes::low_memory();
         scene.read_ahead_bytes = Some(bytes);
-        let below = told(&scene, Page::Map).contains(sentence);
+        let below = page_text(&scene, Page::Map).contains(sentence);
         assert_eq!(below, sentence != usual, "{bytes}");
-        assert!(told(&scene, Page::Sources).contains(sentence), "{bytes}");
+        assert!(
+            page_text(&scene, Page::Sources).contains(sentence),
+            "{bytes}"
+        );
     }
-    // Everything is in RAM, and nothing was read.
+    // Everything is in RAM, so nothing was read.
     let mut scene = scenes::copies();
     scene.read_ahead_bytes = Some(8 << 20);
-    assert!(!told(&scene, Page::Map).contains("ahead"));
+    assert!(!page_text(&scene, Page::Map).contains("read-ahead"));
     scene.read_ahead_bytes = None;
-    assert!(!told(&scene, Page::Sources).contains("ahead"));
+    assert!(!page_text(&scene, Page::Sources).contains("read-ahead"));
 }
 
 #[test]
-fn a_note_stands_on_every_page_that_can_hide_the_map() {
+fn notes_are_also_shown_on_pages_that_hide_the_map() {
     let mut next = scenes::paused();
     next.has_next = true;
     for (scene, note) in [
-        (
-            scenes::not_followed(),
-            "tensortop no longer follows the engine",
-        ),
-        (next, "Another engine has come. Press End to see it."),
+        (scenes::not_followed(), "Tracing has stopped"),
+        (next, "Another engine is active. Press End to switch to it."),
     ] {
         for page in [Page::Map, Page::Passes, Page::Sources] {
             let mut look = Look::default();
@@ -587,9 +593,9 @@ fn a_note_stands_on_every_page_that_can_hide_the_map() {
     }
 }
 
-/// When it is over, nobody knows what the engine does, unless it had ended before.
+/// After tracing has stopped, the state of the engine is unknown, unless it had already exited.
 #[test]
-fn an_engine_that_is_no_longer_followed_is_not_called_live_or_idle() {
+fn engine_is_not_shown_as_live_or_idle_after_tracing_stopped() {
     for state in [
         EngineState::Waiting,
         EngineState::Live,
@@ -600,41 +606,41 @@ fn an_engine_that_is_no_longer_followed_is_not_called_live_or_idle() {
         let mut scene = scenes::low_memory();
         scene.state(state, 1);
         scene.over = true;
-        assert_eq!(told(&scene).0, "NOT FOLLOWED", "{state:?}");
+        assert_eq!(status(&scene).0, "DETACHED", "{state:?}");
     }
     let mut scene = scenes::ended();
     scene.over = true;
-    assert_eq!(told(&scene).0, "ENDED");
+    assert_eq!(status(&scene).0, "ENDED");
 }
 
 #[test]
-fn what_is_not_known_is_never_drawn_as_nothing() {
+fn unknown_values_are_not_shown_as_zero_or_blank() {
     let rows = drawn(&scenes::sources_missing());
-    assert!(rows[1].ends_with("in RAM: not known"), "{}", rows[1]);
-    assert_eq!(rows[2], " from disk   not known");
+    assert!(rows[1].ends_with("in RAM: unknown"), "{}", rows[1]);
+    assert_eq!(rows[2], " from disk   unknown");
     assert!(rows[3].contains("need ≥ "), "{}", rows[3]);
-    // The experts of the first layer, and what is read whole.
+    // The experts of the first layer are unknown. Its other tensors are always read completely.
     assert_eq!(rows[5], format!("   0 █ ████ {}", "?".repeat(64)));
     assert!(
-        rows[21].ends_with("  1 row looked up, in RAM: not known"),
+        rows[21].ends_with("  1 row used, in RAM: unknown"),
         "{}",
         rows[21]
     );
 }
 
 #[test]
-fn keys_that_do_nothing_now_are_not_offered() {
+fn key_hints_only_list_usable_keys() {
     let keys = |scene: &Scene| drawn(scene)[23].clone();
     assert_eq!(keys(&scenes::no_model()), " s sources   ? help   q quit");
     assert!(!keys(&scenes::waiting()).contains("space"));
-    assert!(!keys(&scenes::low_memory()).contains("other model"));
-    assert!(keys(&scenes::losses()).contains("m other model"));
-    assert!(keys(&scenes::paused()).contains("space go on"));
+    assert!(!keys(&scenes::low_memory()).contains("next model"));
+    assert!(keys(&scenes::losses()).contains("m next model"));
+    assert!(keys(&scenes::paused()).contains("space resume"));
 }
 
-/// A number that is cut off at its end is another number.
+/// A truncated number would look like a different number.
 #[test]
-fn no_number_about_a_pass_is_cut_however_much_there_is_to_say() {
+fn numbers_in_the_pass_line_are_never_truncated() {
     let prompt = Like {
         tokens: 131_072,
         kind: PassKind::Prompt,
@@ -657,7 +663,7 @@ fn no_number_about_a_pass_is_cut_however_much_there_is_to_say() {
                 .collect();
             let mut scene = Scene::new(model, 1 << 30)
                 .counted_from(12_345_678)
-                .at_home(Home::Gpu, &on_gpu);
+                .with_location(Home::Gpu, &on_gpu);
             if hidden {
                 scene.experts_hidden = Some(Reason::ComputedOnGpu);
             }

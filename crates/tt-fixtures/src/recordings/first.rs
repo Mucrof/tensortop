@@ -1,11 +1,11 @@
-//! The simplest story.
+//! The smallest recording.
 
 use super::{Head, Story, Teller, all_parts, known, pages, quiet, reads, stack, tensor};
 use crate::story::{Disk, Home, How, List, Model, Ram, Set};
 
-/// One layer with four experts, a prompt of three tokens and two passes that generate. An expert
-/// has one and a half pages in each of two tensors, so experts 0 and 1 share a page, and so do
-/// experts 2 and 3.
+/// One layer with four experts. A prompt of three tokens is followed by two generating passes. An
+/// expert has one and a half pages in each of two tensors, so experts 0 and 1 share a page, and so
+/// do experts 2 and 3.
 pub(super) fn first() -> Story {
     let model = Model {
         number: 1,
@@ -72,7 +72,8 @@ pub(super) fn first() -> Story {
     });
     let pass = tell.begin(1, 1, 1);
     tell.end(pass, vec![known(&[1, 2])], vec![(0, 1)]);
-    // Page 13 belongs to expert 3, which this pass does not use. Page 5 was used and is gone.
+    // Page 13 belongs to expert 3, which this pass doesn't use. Page 5 is evicted after it was
+    // used.
     tell.disk(Disk {
         read: vec![pages(11, 3), pages(17, 2)],
         gone: vec![pages(5, 1)],

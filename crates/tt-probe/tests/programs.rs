@@ -1,10 +1,11 @@
-//! The programs, with this process in the place of the engine: it calls functions of its own that
-//! have the engine's arguments, with records that the test has made up. So every answer is known.
+//! Tests the engine probes with this process as the engine. It calls its own functions, which have
+//! the same arguments as the engine's, with tensors made by the test, so the expected events are
+//! known.
 //!
-//! They need root: `./check --root`. When the programs have changed, run them in a virtual machine
-//! first.
+//! These tests need root: `./check --root`. After changing the eBPF programs, run them in a virtual
+//! machine first.
 
-#![allow(clippy::unwrap_used, reason = "a test may stop where it stands")]
+#![allow(clippy::unwrap_used, reason = "panicking is fine in tests")]
 
 mod common;
 
@@ -13,7 +14,7 @@ use std::{cell::RefCell, hint::black_box};
 use common::attach;
 use tt_probe::{Counts, Event, Fields, Numbers, Program, Text, What, with};
 
-/// Not the engine's places, so that a place that is built in would be noticed.
+/// Different from the real offsets, to catch hard-coded ones.
 const FIELDS: Fields = Fields {
     sources: 40,
     sizes: 8,
@@ -22,7 +23,7 @@ const FIELDS: Fields = Fields {
 };
 const ROOM_BYTES: u32 = 1 << 20;
 
-/// A tensor record of 128 bytes in the layout above.
+/// A `ggml_tensor` of 128 bytes with the layout above.
 #[repr(C)]
 struct Tensor([u64; 16]);
 
@@ -34,7 +35,7 @@ impl Tensor {
         Tensor(words)
     }
 
-    /// The bytes from one number of a row to the next.
+    /// Sets the distance between the values of a row, in bytes.
     fn with_stride(mut self, stride: u64) -> Tensor {
         self.0[9] = stride;
         self
@@ -50,7 +51,7 @@ impl Tensor {
     }
 }
 
-/// What the row look-up is given: the first field is the number of the compute thread.
+/// Stands in for `ggml_compute_params`. The first field is the index of the compute thread.
 #[repr(C)]
 struct Parameters {
     thread: i32,
@@ -67,7 +68,7 @@ extern "C" fn reset(scheduler: u64) -> u64 {
     black_box(scheduler + 1)
 }
 
-/// What a pass looks up, thread by thread.
+/// The `GET_ROWS` operations of a pass, with the thread that runs them.
 struct LookUps<'a>(&'a [(Parameters, &'a Tensor)]);
 
 #[inline(never)]
@@ -79,14 +80,14 @@ extern "C" fn compute(scheduler: u64, list: u64, look_ups: &LookUps<'_>) -> i32 
     -3
 }
 
-/// Every pass calls the compute function from the same place, as an engine does.
+/// Calls the compute function from the same place in every pass, like an engine.
 #[inline(never)]
 fn pass(look_ups: &[(Parameters, &Tensor)]) {
     black_box(compute(5, 6, &LookUps(look_ups)));
 }
 
-/// One event in words, with the experts of every token.
-fn told(event: &Event<'_>) -> String {
+/// Formats an event, including the experts of each token.
+fn describe(event: &Event<'_>) -> String {
     match event.what {
         What::LookUp(e) => {
             let numbers: Vec<Vec<i32>> = e.of_tokens().map(Iterator::collect).collect();
@@ -112,8 +113,8 @@ fn told(event: &Event<'_>) -> String {
     }
 }
 
-/// The numbers of `tokens` tokens with two experts each, four numbers apart, as an engine that has
-/// sorted four experts for each token holds them.
+/// Row indices for `tokens` tokens with two experts each. The rows are four values apart, like in
+/// an engine that has sorted all four experts of each token.
 fn chosen(tokens: i32) -> Vec<i32> {
     (0..tokens)
         .flat_map(|t| [t % 4, (t + 1) % 4, 80, 90])
@@ -131,7 +132,7 @@ const SECOND: Parameters = Parameters {
 
 #[test]
 #[ignore = "needs root"]
-fn root_the_programs_report_every_pass_and_its_experts() {
+fn root_passes_and_their_experts_are_reported() {
     let (few, many) = (chosen(1), chosen(300));
     let gates = Tensor::new([1, 4], 4, 0);
     let words = Tensor::new([64, 1000], 256, 0);
@@ -152,7 +153,7 @@ fn root_the_programs_report_every_pass_and_its_experts() {
             if let What::Begin { returns_to, .. } = event.what {
                 *back.borrow_mut() = returns_to;
             }
-            seen.borrow_mut().push(told(&event));
+            seen.borrow_mut().push(describe(&event));
         });
         let reader = reader.unwrap();
         let mut attached = vec![
@@ -171,7 +172,7 @@ fn root_the_programs_report_every_pass_and_its_experts() {
             (SECOND, &prompt),
         ]);
         reader.read().unwrap();
-        // Now it is known where a compute call returns to.
+        // Now the return address of the compute call is known.
         attached.push(attach(programs, Program::Return, *back.borrow()));
         let resets = programs.resets().unwrap();
         assert!(resets.still(0));
@@ -193,7 +194,7 @@ fn root_the_programs_report_every_pass_and_its_experts() {
         "call 2 5 6 after 1 resets",
     ];
     assert_eq!(seen[..4], begin);
-    // 300 tokens come in three records, and together they hold what the engine had.
+    // 300 tokens are split into three events. Together they contain all of the engine's indices.
     let pieces: Vec<&str> = seen[4..7]
         .iter()
         .map(|s| s.split(") ").next().unwrap())
@@ -219,10 +220,10 @@ fn root_the_programs_report_every_pass_and_its_experts() {
     assert_eq!(counts.unwrap(), known);
 }
 
-/// The words stand in one column, and only somebody who asks for the text gets them.
+/// Token IDs are one row index per token. They are only sent with text enabled.
 #[test]
 #[ignore = "needs root"]
-fn root_the_words_come_when_somebody_asks_for_the_text() {
+fn root_token_ids_are_only_sent_with_text_enabled() {
     let words: Vec<i32> = (1000..1300).collect();
     let table = Tensor::new([64, 32000], 4, 0);
     let ids = Tensor::new([300, 1], 1200, words.as_ptr() as u64).with_stride(4);
@@ -252,13 +253,13 @@ fn root_the_words_come_when_somebody_asks_for_the_text() {
 
 #[test]
 #[ignore = "needs root"]
-fn root_what_finds_no_room_is_counted() {
+fn root_events_dropped_from_a_full_buffer_are_counted() {
     let numbers = chosen(1);
     let gates = Tensor::new([1, 4], 4, 0);
     let one = Tensor::new([2, 1], 16, numbers.as_ptr() as u64);
     let one = Tensor::new([1, 1], 4, 0).with_sources([&gates, &one]);
     let arrived = RefCell::new((0, 0, 0));
-    // The smallest buffer there is: one page.
+    // The smallest possible ring buffer: one page.
     let counts = with(FIELDS, Text::Unread, 4096, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|event| {
@@ -280,7 +281,7 @@ fn root_what_finds_no_room_is_counted() {
             pass(&[(FIRST, &one)]);
         }
         reader.read().unwrap();
-        // There is room again, and the next record says what was lost before it.
+        // Now there is room again, and the next event contains the number of lost ones.
         pass(&[]);
         reader.read().unwrap();
         drop((rows, calls));
@@ -295,7 +296,7 @@ fn root_what_finds_no_room_is_counted() {
 
 #[test]
 #[ignore = "needs root"]
-fn root_the_numbers_leave_room_for_the_calls() {
+fn root_expert_events_leave_room_for_call_events() {
     const PASSES: u64 = 40;
     const LAYERS: u64 = 8;
     let numbers = chosen(1);
@@ -303,7 +304,7 @@ fn root_the_numbers_leave_room_for_the_calls() {
     let ids = Tensor::new([2, 1], 16, numbers.as_ptr() as u64);
     let layer = Tensor::new([1, 1], 4, 0).with_sources([&gates, &ids]);
     let arrived = RefCell::new((0, 0));
-    // The numbers of all these passes do not fit, and nobody reads until the last one is over.
+    // The buffer is too small for the experts of all these passes, and it isn't read until the end.
     let counts = with(FIELDS, Text::Unread, 1 << 16, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|event| {
@@ -332,8 +333,8 @@ fn root_the_numbers_leave_room_for_the_calls() {
 }
 
 #[test]
-fn without_root_the_reason_is_named() {
-    // As root this loads the programs, and that is right too.
+fn loading_without_root_returns_not_allowed() {
+    // As root, the programs load successfully, which is fine too.
     if let Err(why) = with(FIELDS, Text::Unread, ROOM_BYTES, |_| ()) {
         assert_eq!(why, tt_probe::Error::NotAllowed);
     }

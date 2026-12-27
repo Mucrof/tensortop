@@ -1,16 +1,16 @@
-//! How long one picture takes in a large window, with the largest of the made-up models and as many
-//! passes as a session keeps.
+//! Measures how long it takes to draw a picture in a large window, for the largest example model
+//! and as many passes as a session keeps.
 //!
 //!     cargo run --release -p tt-view --example speed
 //!
-//! The session and the screen are real ones. What the session is told is made up: chance chooses
-//! the experts, once with all of them in RAM, and once with a few. Then nearly every pass reads
-//! some from the disk.
+//! The session and the screen are the real ones, but the engine is simulated. It picks random
+//! experts, once with all of them in RAM and once with only a tenth, so that nearly every pass
+//! reads some from disk.
 
-// Whoever measures with this wants to see at once what is wrong.
+// Panicking is fine in an example.
 #![allow(clippy::unwrap_used)]
 
-// This needs one of the models, and none of the scenes.
+// This only uses the models, not the scenes.
 #[allow(dead_code)]
 #[path = "../tests/made_up/mod.rs"]
 mod made_up;
@@ -29,22 +29,22 @@ use tt_session::{
 use tt_view::{Colours, Key, Origin, Screen};
 
 const MODEL: ModelNo = ModelNo(1);
-/// As much of the past as the program keeps.
+/// The amount of memory that the program uses for the history.
 const KEEP_BYTES: usize = 256 << 20;
-/// As large as a window on a large screen gets.
+/// The size of a terminal on a large monitor.
 const WINDOW: (u16, u16) = (420, 110);
 const PICTURES: usize = 50;
 
 fn main() {
     println!(
-        "One picture of {} by {} cells, in microseconds, out of {PICTURES}",
+        "Time to draw one picture of {}x{} cells in microseconds ({PICTURES} pictures each)",
         WINDOW.0, WINDOW.1
     );
     let model = model();
-    // Each time a few more passes than are kept.
+    // Slightly more passes than the session can keep.
     for (about, in_ram, passes) in [
         ("all experts in RAM", 256, 130_000),
-        ("a tenth of them", 26, 3_000),
+        ("10 % of the experts in RAM", 26, 3_000),
     ] {
         let mut session = Session::new(KEEP_BYTES);
         let mut engine = Engine::new(&model, in_ram);
@@ -60,7 +60,7 @@ fn main() {
     }
 }
 
-/// The last layer has a stack of 10 GiB.
+/// Creates a model with a stacked expert tensor of 10 GiB in its last layer.
 fn model() -> Model {
     let mut table = models::deepseek().table().clone();
     let stack = "blk.60.ffn_up_exps.weight";
@@ -76,7 +76,7 @@ fn model() -> Model {
     Model::new(table).unwrap()
 }
 
-/// Draws every page that shows something of the passes, at the latest one and far back.
+/// Measures all pages that show data from passes, for the latest pass and for one far back.
 fn measure(about: &str, session: &Session) {
     let kept: Vec<PassNo> = session.passes(MODEL).map(|pass| pass.no).collect();
     println!("\n{about}, {} passes kept", kept.len());
@@ -87,18 +87,18 @@ fn measure(about: &str, session: &Session) {
     let to_the_stack = [Key::Down; 61].into_iter().chain([Key::Enter]);
     let to_the_stack = to_the_stack.chain([Key::Down; 16]).chain([Key::Enter]);
     for (page, keys) in [
-        ("the map", Vec::new()),
-        ("the map of 64 passes", vec![Key::Character('w')]),
-        ("the list of passes", vec![Key::Character('p')]),
-        ("a layer", vec![Key::Down, Key::Enter]),
-        ("a stack of 10 GiB", to_the_stack.collect()),
+        ("map", Vec::new()),
+        ("map of 64 passes", vec![Key::Character('w')]),
+        ("list of passes", vec![Key::Character('p')]),
+        ("layer", vec![Key::Down, Key::Enter]),
+        ("stacked tensor of 10 GiB", to_the_stack.collect()),
     ] {
-        for (when, pass) in [("", None), (", far back", Some(kept[kept.len() / 2]))] {
+        for (when, pass) in [("", None), (", old pass", Some(kept[kept.len() / 2]))] {
             let mut screen = Screen::new(Colours::Full, Origin::Live);
             if let Some(pass) = pass {
                 screen.stay_at(MODEL, pass);
             }
-            // The keys go through the layers that the first picture has shown.
+            // The keys need to know the layers, so draw once first.
             draw(&mut screen, session);
             for key in &keys {
                 screen.press(*key, session);
@@ -115,7 +115,7 @@ fn measure(about: &str, session: &Session) {
     }
 }
 
-/// Gives the time that it took.
+/// Returns the time in microseconds.
 fn draw(screen: &mut Screen, session: &Session) -> u128 {
     let start = Instant::now();
     black_box(screen.picture(session, WINDOW.0, WINDOW.1));
@@ -126,16 +126,17 @@ struct Engine<'a> {
     model: &'a Model,
     page: PageSize,
     start: Start,
-    /// The experts of every set that are in RAM. The one that came first leaves first.
+    /// The experts of each set that are in RAM. The first one is evicted next.
     in_ram: Vec<VecDeque<u32>>,
-    /// So many of every set find room.
+    /// Number of experts per set that fit into RAM.
     room: usize,
     chance: Chance,
     call: u64,
 }
 
 impl Engine<'_> {
-    /// The first so many experts of every set are in RAM.
+    /// `room` is the number of experts per set that fit into RAM. At the start, these are the first
+    /// ones.
     fn new(model: &Model, room: u32) -> Engine<'_> {
         let start = Scene::new(models::olmoe(), 0).start;
         let working = [Source::Tensors, Source::Experts, Source::Ram, Source::Disk];
@@ -153,7 +154,7 @@ impl Engine<'_> {
         }
     }
 
-    /// The pages that hold nothing but these experts of a set.
+    /// Returns the pages that only contain these experts of a set.
     fn pages(&self, set: usize, experts: &[u32]) -> Vec<PageRun> {
         let mut pages = Vec::new();
         for tensor in &self.model.expert_sets()[set].tensors {
@@ -178,7 +179,7 @@ impl Engine<'_> {
         pages.collect()
     }
 
-    /// What is told before the first pass.
+    /// Returns the observations before the first pass.
     fn before(&self) -> Vec<Observation> {
         let tensors = || self.model.tensors();
         let how = |reading| match reading {
@@ -232,13 +233,13 @@ impl Engine<'_> {
         ]
     }
 
-    /// What is told about one more pass.
+    /// Returns the observations of the next pass.
     fn pass(&mut self) -> Vec<Observation> {
         self.call += 1;
         let (mut read, mut gone, mut experts) = (Vec::new(), Vec::new(), Vec::new());
         for set in 0..self.in_ram.len() {
             let all = u64::from(self.model.expert_sets()[set].experts);
-            // The product of two numbers is small more often than not, so some experts are common.
+            // The product of two random numbers favors small ones, so some experts are common.
             let mut one = || self.chance.below(all) * self.chance.below(all) / all;
             let chosen: BTreeSet<u64> = (0..8).map(|_| one()).collect();
             let chosen: Vec<u32> = chosen

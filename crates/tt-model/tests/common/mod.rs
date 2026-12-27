@@ -1,6 +1,6 @@
-//! What several of these tests need.
+//! Helpers for several test files.
 
-// Every file of tests is a program of its own, and none of them uses all of this.
+// Every test file is a separate crate that includes this module, and none of them uses all of it.
 #![allow(dead_code)]
 
 pub mod bytes;
@@ -12,18 +12,18 @@ use std::sync::OnceLock;
 
 use tt_fixtures::Made;
 
-/// An empty directory with this name, inside of the build directory.
+/// Creates an empty directory with this name inside the target directory.
 pub fn directory(name: &str) -> PathBuf {
     let directory = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(env!("CARGO_CRATE_NAME"))
         .join(name);
-    // It is there when the test ran before.
+    // It still exists if the test has run before.
     let _ = fs::remove_dir_all(&directory);
     fs::create_dir_all(&directory).unwrap();
     directory
 }
 
-/// Every model file that the generator knows. They are written once and then only read.
+/// Returns all generated models. The tests share the files, so they must not be modified.
 pub fn models() -> &'static [Made] {
     static MODELS: OnceLock<Vec<Made>> = OnceLock::new();
     MODELS.get_or_init(|| tt_fixtures::models(&directory("generated")).unwrap())

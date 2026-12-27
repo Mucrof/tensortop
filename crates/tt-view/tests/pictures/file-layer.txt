@@ -1,14 +1,14 @@
- tensortop   OLMoE-1B-7B Q4_K_M   3.92 GiB               computed, not measured
+ tensortop   OLMoE-1B-7B Q4_K_M   3.92 GiB              estimated, not measured
 
- layer 0             type        size         first byte
+ layer 0             type        size             offset
 >attn_norm           F32        8 KiB         60,047,360
  attn_q              Q4_K     2.3 MiB         60,055,552
  attn_k              Q4_K     2.3 MiB         62,414,848
  attn_v              Q6_K     3.3 MiB         64,774,144
 --------------------------------------------------------------------------------
- aaaaaaaaa   bbbbbbbbbbb bbbbbb   .... ...               ......... ... ........
+ aaaaaaaaa   bbbbbbbbbbb bbbbbb   .... ...              .......... ... ........
 
- bbbbb b             aaaa        aaaa         aaaaa aaaa
+ bbbbb b             aaaa        aaaa             aaaaaa
 bbbbbbbbbb           ...        . ...         ..........
  ......              ....     ... ...         ..........
  ......              ....     ... ...         ..........

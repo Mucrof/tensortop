@@ -1,5 +1,5 @@
-//! Everything that one picture says about a running model. A session gives it. A test makes it up,
-//! and so does whoever wants to try a new look without an engine.
+//! The data from which one picture of a running model is drawn. It normally comes from a session.
+//! Tests and examples fill it with synthetic data, so a new design can be tried without an engine.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -15,112 +15,114 @@ use crate::Origin;
 use crate::notes::Noted;
 use crate::signs::WINDOW;
 
-/// What is known at one moment. The same moment always gives the same picture.
+/// The input for one picture. The same input always produces the same picture.
 pub struct Moment<'a> {
     pub origin: Origin,
     pub start: Option<&'a Start>,
     pub engine: Engine,
     pub sources: &'a BTreeMap<Source, SourceState>,
-    /// How many observations of each source are missing.
+    /// Number of lost observations per source.
     pub losses: &'a BTreeMap<Source, u64>,
-    /// The user looks at one pass and does not follow the latest.
+    /// The user has selected a pass, so the screen stays on it instead of showing the latest one.
     pub paused: bool,
-    /// The picture goes to a file or a pipe, so nobody can press a key.
+    /// The picture is written to a file or a pipe, so key hints make no sense.
     pub printed: bool,
-    /// Sentences that do not come from the session. The first is the most important.
+    /// Messages that don't come from the session, most important first.
     pub notes: Vec<String>,
-    /// Nothing more will be observed, so nobody knows what the engine does now.
+    /// No more observations will arrive, so the current state of the engine is unknown.
     pub over: bool,
-    /// Another engine can come when this one has ended.
+    /// Another engine may follow after this one has exited.
     pub awaits_next: bool,
-    /// Another one has come. It is shown as soon as the user no longer looks back.
+    /// Another engine has started. The screen switches to it once the user returns to the latest
+    /// pass.
     pub has_next: bool,
-    /// None as long as nobody has seen a model.
+    /// `None` until a model has been found.
     pub model: Option<Loaded<'a>>,
 }
 
-/// Answers a question about some pieces of a model.
+/// A query about some pieces of the model, taken together.
 pub type Ask<'a, Answer> = Box<dyn Fn(&[Piece]) -> Answer + 'a>;
 
-/// Answers a question about what a pass did with the whole model.
+/// A query about one pass and all tensors of the model.
 pub type AskPass<'a, Answer> = Box<dyn Fn(PassNo) -> Answer + 'a>;
 
-/// A model, and what is known about it at the pass that is shown.
+/// A model, and what is known about it as of the shown pass.
 pub struct Loaded<'a> {
     pub model: &'a Model,
-    /// Whether the engine has it now.
+    /// Whether the engine has the model loaded right now, no matter which pass is shown.
     pub presence: Presence,
-    /// The place of this model among those that can be shown, counted from 1. These are the ones that
-    /// the engine has, or when it has none, those that went away last. None for a model that is only
-    /// shown because the user has chosen a pass of it.
+    /// Position of this model among those that the user can switch between, counted from 1. These
+    /// are the loaded models or, if there are none, the ones that were unloaded last. `None` for a
+    /// model that is only shown because one of its passes is selected.
     pub place: Option<usize>,
-    /// How many models can be shown.
+    /// Number of models that the user can switch between.
     pub models: usize,
-    /// None when no pass was seen yet.
+    /// `None` if there hasn't been a pass yet.
     pub pass: Option<&'a Pass>,
-    /// The oldest pass that is kept, and the latest.
+    /// The oldest and the latest pass that the session still keeps.
     pub kept: Option<(PassNo, PassNo)>,
-    /// The last passes that generated, up to this one.
+    /// The last generating passes up to this one.
     pub window: Total,
-    /// The passes that read the same prompt, when this one reads a prompt.
+    /// The passes that processed the same prompt, up to this one. `None` if this pass generates
+    /// text.
     pub prompt: Option<Total>,
     pub cache_bytes: Option<u64>,
-    /// So many bytes the kernel reads at once where a page of the model's files is missing. None when
-    /// nobody knows it.
+    /// How many bytes the kernel reads at once if a page of the model files is missing. `None` if
+    /// unknown.
     pub read_ahead_bytes: Option<u64>,
-    /// How far the work list of the pass agrees with the model file.
+    /// How well the compute graph of the pass matches the model file.
     pub matched: Option<Matched>,
-    /// About these pieces together, as it was after the pass that is shown.
+    /// The state after the shown pass.
     pub facts: Ask<'a, Facts>,
-    /// In how many passes of the window any of these pieces was used.
+    /// How many passes of the window used any of the pieces.
     pub uses: Ask<'a, Uses>,
-    /// The pass that is shown, and passes before and behind it, oldest first.
+    /// The shown pass and its neighbors, oldest first.
     pub around: Vec<&'a Pass>,
-    /// What one of these used, read from the disk, and what was read between it and the next one.
+    /// What one of these passes used, what it read from disk, and what was read between it and the
+    /// next one.
     pub used: AskPass<'a, Use>,
     pub disk: AskPass<'a, Option<ReadByPass>>,
     pub afterwards: AskPass<'a, Option<ReadByPass>>,
 }
 
-/// Everything that was read from the disk for a pass, or for all passes that share its numbers, or
+/// Everything that was read from disk by a pass, by several passes that share an interval, or
 /// between two passes.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct ReadByPass {
-    /// Of the tensors, together.
+    /// Sum over all tensors.
     pub of_tensors: FromDisk,
     pub of_none: OfNoPiece,
 }
 
 impl ReadByPass {
-    /// What was read of the model. A page that came twice counts twice, because it took the time of
-    /// two.
+    /// Bytes read from the model files. A page that was read twice counts twice, because it also
+    /// took twice as long.
     pub fn of_model_bytes(&self) -> u64 {
-        // A recording can name any number.
+        // A corrupt recording can contain any number, so avoid an overflow.
         let again = self.of_none.again_bytes;
         self.of_tensors.read_bytes.saturating_add(again)
     }
 }
 
-/// Several passes together.
+/// What several passes used together.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Total {
     pub passes: u32,
     pub used: WorkingSet,
 }
 
-/// What the user chose to look at.
+/// The model and the pass that the user has selected.
 #[derive(Clone, Copy, Default, Debug)]
 pub(crate) struct Choice {
-    /// None for the one that most of the work reads.
+    /// `None` shows the model that the engine reads the most of.
     pub model: Option<ModelNo>,
-    /// None for the latest one. Every model counts its own passes, so a number alone would mean
-    /// another pass as soon as another model is shown.
+    /// `None` shows the latest pass. The model is included because each model numbers its own
+    /// passes, so the number alone would refer to a different pass after switching models.
     pub pass: Option<(ModelNo, PassNo)>,
 }
 
 impl Choice {
-    /// What is left of a choice. A session forgets a model some time after it went away, and then
-    /// nobody can show the pass of it that was chosen.
+    /// Clears the selected pass if the session no longer keeps its model.
     pub(crate) fn as_far_as_known(self, session: &Session) -> Choice {
         let is_known = |(model, _): &(ModelNo, PassNo)| session.model(*model).is_some();
         Choice {
@@ -129,7 +131,8 @@ impl Choice {
         }
     }
 
-    /// The model that is shown. That of a chosen pass stays when the engine gives it back.
+    /// Returns the model to show. If a pass is selected, its model stays on the screen even after
+    /// the engine has unloaded it.
     pub(crate) fn model(self, session: &Session) -> Option<ModelNo> {
         if let Some((model, _)) = self.pass {
             return Some(model);
@@ -139,8 +142,8 @@ impl Choice {
         chosen.or(models.first().copied())
     }
 
-    /// The pass that is shown: the one that the user chose, as long as it is kept, or the oldest
-    /// one after it. Otherwise the latest.
+    /// Returns the pass to show: the selected one or, if it's no longer kept, the oldest one after
+    /// it. Without a selection, this is the latest pass.
     pub(crate) fn pass(self, session: &Session, model: ModelNo) -> Option<&Pass> {
         let Some((_, wanted)) = self.pass else {
             return latest(session, model);
@@ -151,7 +154,8 @@ impl Choice {
             .or_else(|| kept().next_back())
     }
 
-    /// The model as it was after the pass that is shown.
+    /// Returns the state after the shown pass. If the latest pass is shown without being selected,
+    /// this is the current state.
     fn after<'a>(self, session: &'a Session, model: ModelNo) -> Option<After<'a>> {
         let now = session.now(model);
         let newest = now.and_then(|now| now.pass()).map(|pass| pass.no);
@@ -164,15 +168,15 @@ impl Choice {
     }
 }
 
-/// A pass that is kept. There can be a hundred thousand of them, so nothing searches through them:
-/// their numbers have no gaps.
+/// Returns a pass if the session still keeps it. This is a lookup by index, because pass numbers
+/// have no gaps. A search would be slow, since a session can keep a hundred thousand passes.
 pub(crate) fn find(session: &Session, model: ModelNo, no: PassNo) -> Option<&Pass> {
     session.after(model, no)?.pass()
 }
 
-/// The latest pass of which all is known that somebody will know. Passes follow each other so
-/// quickly that one nearly always runs, and what a pass read from the disk is told only when the
-/// next one has begun. A pass that takes long is shown while it runs.
+/// Returns the latest pass whose numbers are complete. While the engine generates text, a pass is
+/// nearly always running, and the disk reads of a pass are only reported after the next one has
+/// begun. In any other state, for example during a very long pass, this is simply the last pass.
 fn latest(session: &Session, model: ModelNo) -> Option<&Pass> {
     let mut passes = session.passes(model).rev();
     let last = passes.next()?;
@@ -194,7 +198,7 @@ fn latest(session: &Session, model: ModelNo) -> Option<&Pass> {
     }
 }
 
-/// So many passes around the one that is shown are wanted.
+/// How many passes before and after the shown one a page needs.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Around {
     pub before: u64,
@@ -202,7 +206,7 @@ pub(crate) struct Around {
 }
 
 impl Around {
-    /// As many as the head can show from the disk.
+    /// Enough for the disk bars in the head, which have one column per pass.
     pub(crate) fn for_bars(width: u16) -> Around {
         Around {
             before: u64::from(width),
@@ -297,12 +301,12 @@ impl<'a> Loaded<'a> {
         }
     }
 
-    /// Whether other models can be shown.
+    /// Whether the user can switch to another model.
     pub(crate) fn has_others(&self) -> bool {
         self.models > usize::from(self.place.is_some())
     }
 
-    /// The passes up to the one that is shown.
+    /// The passes up to and including the shown one.
     pub(crate) fn up_to_this(&self) -> impl DoubleEndedIterator<Item = &'a Pass> {
         let shown = self.pass.map(|pass| pass.no);
         let around = self.around.iter().copied();
@@ -317,9 +321,9 @@ fn passes(session: &Session, model: ModelNo, shown: PassNo, around: Around) -> V
     numbers.filter_map(|no| find(session, model, no)).collect()
 }
 
-/// What passes read from the disk. A picture shows hundreds of them, and the session has to count for
-/// each. So an answer that cannot change any more is kept, also when the session has forgotten what
-/// it rests on.
+/// Cache of what each pass read from disk. A picture shows hundreds of passes, and the session has
+/// to add up the reads of each one. A result is cached once it can't change anymore. It remains
+/// valid after the session has dropped the data behind it.
 #[derive(Default, Debug)]
 pub(crate) struct Told(RefCell<BTreeMap<CallNo, ReadByPass>>);
 
@@ -335,7 +339,7 @@ impl Told {
             of_none: after.read_of_no_piece()?,
         };
         let has_ended = matches!(pass.end, PassEnd::Took { .. });
-        // Another pass that ran at the same time can still tell what it used.
+        // A lower bound can still change when another pass in the same interval ends.
         let is_known = matches!(read.of_tensors.used, Amount::Exactly(_));
         if has_ended && !read.of_tensors.so_far && is_known {
             self.0.borrow_mut().insert(pass.call, read);
@@ -343,14 +347,14 @@ impl Told {
         Some(read)
     }
 
-    /// Only the passes from this one on are shown now.
+    /// Drops the results of all passes before this one, because they are no longer shown.
     fn forget_before(&self, pass: &Pass) {
         let mut told = self.0.borrow_mut();
         *told = told.split_off(&pass.call);
     }
 }
 
-/// All tensors of a model.
+/// Returns all tensors of a model.
 pub fn everything(model: &Model) -> Vec<Piece> {
     model.tensors().map(|(no, _)| Piece::Tensor(no)).collect()
 }
@@ -361,10 +365,10 @@ mod tests {
 
     use super::*;
 
-    /// The second pass takes two seconds. What it read in the first of them is told while it runs,
-    /// and the rest only when the third one has begun.
+    /// Pass 2 takes two seconds and spans two intervals. The first one is reported while the pass
+    /// is running, the second one only after pass 3 has begun.
     #[test]
-    fn the_latest_pass_is_shown_as_soon_as_all_that_it_read_is_told() {
+    fn latest_pass_is_shown_once_its_disk_reads_are_complete() {
         let mut session = Session::new(usize::MAX);
         for (line, shown) in [
             (
@@ -416,10 +420,11 @@ mod tests {
         }
     }
 
-    /// The first pass is broken off, and the last thing that it read is told after that. The second
-    /// one runs together with a pass of another scheduler, which has read the other expert.
+    /// Pass 1 has no end event, and its last disk reads are reported after pass 2 has begun. Its
+    /// result must not be cached, because it could be incomplete. Pass 2 shares an interval with a
+    /// pass of another scheduler, which used the other expert.
     #[test]
-    fn what_a_pass_has_read_is_remembered_when_it_cannot_change_any_more() {
+    fn disk_reads_are_cached_only_once_final() {
         let (mut session, told) = (Session::new(usize::MAX), Told::default());
         for line in [
             r#"{"tensortop":1,"version":"0.1.0","page":4096,"sources":{"tensors":"working","ram":"working","disk":"working"}}"#,

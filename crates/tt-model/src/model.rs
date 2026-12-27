@@ -1,4 +1,4 @@
-//! The model, and the questions that can be asked about it.
+//! The model with its layers and expert sets, and the byte ranges of its pieces.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -7,49 +7,50 @@ use crate::header::check_count;
 use crate::kind::{Family, Name, family, guesses_ahead, never_loaded, scores_with_token_table};
 use crate::{ByteRange, Error, Kind, ModelFile, Reading, SetNo, Table, Tensor, TensorNo};
 
-/// The tensors that share a block number.
+/// Tensors with the same block number (`blk.N.`).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Layer {
     pub number: u32,
-    /// In the order of the files.
+    /// In file order.
     pub tensors: Vec<TensorNo>,
     pub expert_sets: Vec<SetNo>,
 }
 
-/// The stacked tensors of one layer that are read by the same expert numbers. A layer can have two
-/// such sets with different numbers of experts.
+/// Stacked tensors of one layer that are indexed by the same expert IDs. A layer can have several
+/// sets with different numbers of experts.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ExpertSet {
     pub layer: Option<u32>,
-    /// Read from the shape of the tensors, never from the settings in the file, which can speak of
-    /// another set.
+    /// Number of experts. It comes from the tensor shapes, because the number in the metadata may
+    /// be that of another set.
     pub experts: u32,
-    /// None when the file does not say it. Never more than there are.
+    /// Number of experts selected per token, at most `experts`. `None` if the file doesn't specify
+    /// it.
     pub used_per_token: Option<u32>,
     pub tensors: Vec<TensorNo>,
 }
 
-/// A part of the model that one can ask about.
+/// Part of a model whose byte ranges can be looked up with [`Model::ranges`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Piece {
     Tensor(TensorNo),
-    /// One expert with its slice of every tensor of the set.
+    /// One expert: its slice of every tensor in the set.
     Expert {
         set: SetNo,
         expert: u32,
     },
-    /// One expert's slice of one tensor.
+    /// One expert's slice of a single tensor.
     Slice {
         tensor: TensorNo,
         expert: u32,
     },
-    /// Rows of a table.
+    /// Rows of a tensor that is read by row.
     Rows {
         tensor: TensorNo,
         first: u64,
         count: u64,
     },
-    /// Bytes of a tensor, counted from its start.
+    /// Bytes of a tensor, relative to its start.
     Bytes {
         tensor: TensorNo,
         start: u64,
@@ -57,18 +58,18 @@ pub enum Piece {
     },
 }
 
-/// What a pass over one token reads, as far as the file says it. Tensors that the engine skips do
-/// not count.
+/// Number of bytes that a pass over one token reads, predicted from the file. Tensors that the
+/// engine doesn't load are not counted.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct OneToken {
-    /// Tensors that every token reads from end to end.
+    /// Tensors that every pass reads completely.
     pub whole_bytes: u64,
-    /// The slices of the chosen experts.
+    /// Slices of the selected experts.
     pub expert_bytes: u64,
-    /// One row of every table that is read by row.
+    /// One row of each tensor that is read by row.
     pub row_bytes: u64,
-    /// The file does not say how many experts of some set are used, or where the bytes of each one
-    /// are. So the true number is higher.
+    /// Set if the file doesn't specify how many experts are selected, or if the slices of the
+    /// experts can't be located. The numbers above are then a lower bound.
     pub incomplete: bool,
 }
 
@@ -78,7 +79,7 @@ impl OneToken {
     }
 }
 
-/// A model: its files, its tensors, its layers and its sets of experts.
+/// A model with its files, tensors, layers and expert sets.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Model {
     table: Table,
@@ -89,9 +90,10 @@ pub struct Model {
 }
 
 impl Model {
-    /// Fails when the table lists more tensors than any engine can load, or contradicts itself: a
-    /// tensor outside of its file, two tensors that share a byte, a name that stands twice, tensors
-    /// that are not in the order of the files.
+    /// Builds a model from its tensor table.
+    ///
+    /// Fails if the table has too many tensors or is inconsistent: a tensor outside its file,
+    /// overlapping tensors, duplicate names, or tensors that are not in file order.
     pub fn new(table: Table) -> Result<Model, Error> {
         check_count(u64::try_from(table.entries.len()).unwrap_or(u64::MAX))?;
         let places = table.places()?;
@@ -99,7 +101,7 @@ impl Model {
         for (no, entry) in (0..).map(TensorNo).zip(&table.entries) {
             if by_name.insert(entry.name.clone(), no).is_some() {
                 let name = shown(&entry.name);
-                return Err(Error::new(format!("it lists the tensor {name} twice")));
+                return Err(Error::new(format!("duplicate tensor {name}")));
             }
         }
         let scores_with_table =
@@ -125,7 +127,7 @@ impl Model {
         })
     }
 
-    /// The table that this model was made of.
+    /// The table that the model was built from.
     pub fn table(&self) -> &Table {
         &self.table
     }
@@ -138,7 +140,7 @@ impl Model {
         &self.table.files
     }
 
-    /// The size of all files together.
+    /// Total size of all files.
     pub fn size_bytes(&self) -> u64 {
         self.table.files.iter().map(|file| file.size_bytes).sum()
     }
@@ -147,8 +149,8 @@ impl Model {
         (0..).map(TensorNo).zip(&self.tensors)
     }
 
-    /// None when the model has no tensor with this number. Numbers can come from a recording, so
-    /// this is no fault of the caller.
+    /// Returns `None` if there is no such tensor. The number may come from a recording, so this
+    /// isn't necessarily a bug in the caller.
     pub fn tensor(&self, no: TensorNo) -> Option<&Tensor> {
         self.tensors.get(usize::try_from(no.0).ok()?)
     }
@@ -157,7 +159,7 @@ impl Model {
         self.by_name.get(name).copied()
     }
 
-    /// In the order of their numbers. A number can be missing.
+    /// Layers sorted by number. There can be gaps in the numbers.
     pub fn layers(&self) -> &[Layer] {
         &self.layers
     }
@@ -170,7 +172,7 @@ impl Model {
         self.expert_sets.get(usize::try_from(no.0).ok()?)
     }
 
-    /// The bytes of the model files that belong to a piece. Empty when the model has no such piece.
+    /// Returns the byte ranges of a piece. Empty if the model doesn't have it.
     pub fn ranges(&self, piece: Piece) -> Vec<ByteRange> {
         let one = |range: Option<ByteRange>| range.into_iter().collect();
         match piece {
@@ -199,8 +201,8 @@ impl Model {
         self.ranges(piece).iter().map(ByteRange::len_bytes).sum()
     }
 
-    /// What a pass over one token reads. A table that is the output matrix as well is read from end
-    /// to end.
+    /// Predicts how much a pass over one token reads. An embedding table that is also the output
+    /// matrix is counted completely.
     pub fn one_token(&self) -> OneToken {
         let mut sum = OneToken::default();
         for tensor in self.tensors.iter().filter(|tensor| !tensor.skipped) {
@@ -222,11 +224,11 @@ impl Model {
     }
 }
 
-/// Marks what the engine does not load with default options.
+/// Marks the tensors that llama.cpp doesn't load with default options.
 // ENGINE(llama.cpp b13710): src/llama-model-loader.cpp llama_model_loader::create_tensor
 fn mark_skipped(tensors: &mut [Tensor]) {
-    // The layers that guess the tokens after the next one are the last of the model. A file that
-    // holds nothing else is a helper of its own, and then the engine loads them.
+    // MTP layers come after all other layers and are not loaded by default. If a file has no other
+    // layers, it is a draft model, and then they are loaded.
     let first = tensors.iter().filter_map(|tensor| tensor.layer).min();
     let first_guessing = tensors
         .iter()
@@ -240,7 +242,7 @@ fn mark_skipped(tensors: &mut [Tensor]) {
     }
 }
 
-/// Joins the stacked tensors that share expert numbers, and tells each tensor its set.
+/// Groups the stacked tensors into expert sets, and stores the number of its set in each tensor.
 fn join_experts(tensors: &mut [Tensor], table: &Table) -> Vec<ExpertSet> {
     let mut sets: Vec<ExpertSet> = Vec::new();
     let mut known: BTreeMap<(Option<u32>, Family, u32), usize> = BTreeMap::new();
@@ -254,7 +256,7 @@ fn join_experts(tensors: &mut [Tensor], table: &Table) -> Vec<ExpertSet> {
         let place = *known
             .entry((tensor.layer, family, experts))
             .or_insert(sets.len());
-        // There are at most as many sets as tensors, and those were counted.
+        // This always fits: there are no more sets than tensors, and `check_count` limits those.
         tensor.expert_set = u32::try_from(place).ok().map(SetNo);
         if let Some(set) = sets.get_mut(place) {
             set.tensors.push(no);
@@ -263,8 +265,7 @@ fn join_experts(tensors: &mut [Tensor], table: &Table) -> Vec<ExpertSet> {
         let stated = match family {
             Family::FeedForward => used_in(&table.experts_used, tensor.layer),
             Family::AttentionValue => used_in(&table.value_experts_used, tensor.layer),
-            // Two chosen experts can lie in one group, so the number of groups in use is not known
-            // beforehand.
+            // Two selected experts can share a chunk expert, so the number in use varies.
             Family::Grouped => None,
         };
         sets.push(ExpertSet {
@@ -277,8 +278,9 @@ fn join_experts(tensors: &mut [Tensor], table: &Table) -> Vec<ExpertSet> {
     sets
 }
 
-/// A list has one number for each layer, and zero for a layer without experts. So a zero for a
-/// layer that has some says nothing.
+/// Returns how many experts a layer uses. `stated` has one number for all layers or one per layer,
+/// with 0 for layers without experts. If the layer does have experts, 0 means that the number is
+/// unknown.
 // ENGINE(llama.cpp b13710): src/llama-model.cpp llama_model_base::load_hparams
 fn used_in(stated: &[u32], layer: Option<u32>) -> Option<u32> {
     let used = match stated {
@@ -301,7 +303,7 @@ fn join_layers(tensors: &[Tensor], sets: &[ExpertSet]) -> Vec<Layer> {
         }
     }
     for (no, set) in (0..).map(SetNo).zip(sets) {
-        // The layer of a set is the layer of its tensors, so it is there.
+        // The layer always exists, because the set got its number from one of the layer's tensors.
         if let Some(layer) = set.layer.and_then(|number| layers.get_mut(&number)) {
             layer.expert_sets.push(no);
         }

@@ -1,4 +1,4 @@
-//! One tensor of a model: where its bytes are, and which of its pages are in RAM.
+//! The page about one tensor: where its bytes are, and which of its pages are in RAM.
 
 use std::collections::BTreeSet;
 use std::slice;
@@ -22,24 +22,24 @@ use crate::strip::Strip;
 use crate::words::{self, bytes, count, plain, several};
 use crate::{Colours, file, legend};
 
-/// The column of the values, behind their names.
+/// Column of the values, after their labels.
 const VALUES: u16 = 13;
-/// So many rows are left to the words below the strip. It is always the same number, so that the
-/// strip does not change when a sentence comes.
+/// Number of rows reserved for the legend and the messages below the strip. It's fixed, so that the
+/// strip doesn't change when a message appears.
 const WORDS: u16 = 5;
-/// Every cell is a question about its pages, so a large window does not get all that it has room
-/// for.
+/// Maximum height of the strip. Every cell needs a query about its pages, so the strip doesn't fill
+/// a very large window.
 const ROWS_MOST: u16 = 24;
-/// Between two experts, and at both ends of a strip.
+/// Drawn between two experts, and at both ends of the strip.
 const LINE: &str = "|";
 
-/// Such a table can be the output matrix as well. Until a pass has read all of it, it is one that
-/// is read by row.
+/// Shown for embedding tables. One that also serves as the output matrix is treated like the others
+/// until a pass has read all of it.
 const ROWS_NOT_TOLD: &str =
-    "Which of its rows are in RAM is not told, because they are the text itself.";
-/// No pass has shown yet how the engine reads this one.
+    "Only the total is shown, because individual rows would reveal the text.";
+/// Shown if no pass has used the tensor yet, so that it's unknown how the engine reads it.
 const ONLY_THE_SUM: &str =
-    "Only the sum is told so far: this can be a table whose rows are the text itself.";
+    "Only the total is shown for now, because this may be an embedding table.";
 
 pub(crate) fn page(
     paper: &mut Paper,
@@ -64,7 +64,7 @@ pub(crate) fn page(
     let found = Found {
         whole: &whole,
         unknown_use: unknown,
-        // The numbers of this page stand in sentences of their own.
+        // This page describes in its own words how many passes used the tensor.
         counts: false,
     };
     let mut below = Below {
@@ -107,7 +107,7 @@ pub(crate) fn page(
             let why = if table { ROWS_NOT_TOLD } else { ONLY_THE_SUM };
             below.sentences.push(why.to_owned());
         }
-        // A copy has pages of its own.
+        // This only matters if the engine reads the file. A copy has its own pages.
         if facts.homes.file.bytes() > 0 {
             below.sentences.extend(on_its_pages(model, no, start.page));
         }
@@ -115,7 +115,7 @@ pub(crate) fn page(
     below.draw(paper, row, width);
 }
 
-/// Draws the strip, and returns the signs and the places that can be seen on it.
+/// Draws the strip. Returns the symbols on it, and the locations whose colors are visible.
 fn pages(
     paper: &mut Paper,
     top: u16,
@@ -139,7 +139,7 @@ fn pages(
         let character = sign.entry().character;
         paper.sign(cell.column, top + cell.row, character, style);
         signs.insert(sign);
-        // Nobody sees the colour of a blank.
+        // A blank cell has no color.
         if character != ' ' {
             places.insert(place);
         }
@@ -147,7 +147,7 @@ fn pages(
     (signs, places)
 }
 
-/// Without an engine only the file is known.
+/// Draws the page for a model file without an engine.
 pub(crate) fn of_a_file(paper: &mut Paper, model: &Model, look: &mut Look) {
     let (place, all) = look.open_layer(model);
     file::title(paper, model, 80);
@@ -158,15 +158,9 @@ pub(crate) fn of_a_file(paper: &mut Paper, model: &Model, look: &mut Look) {
         let mut said = in_file(model, tensor);
         if let Reading::ByExpert { experts } = tensor.reading {
             let each = bytes(tensor.range.len_bytes() / u64::from(experts));
-            said.push((
-                "experts",
-                Line::from(format!("{experts}, each with {each}")),
-            ));
+            said.push(("experts", Line::from(format!("{experts}, {each} each"))));
         }
-        for (name, other) in ["before it", "behind it"]
-            .into_iter()
-            .zip(beside(model, no))
-        {
+        for (name, other) in ["previous", "next"].into_iter().zip(beside(model, no)) {
             said.extend(other.map(|other| (name, Line::from(plain(&other.name)))));
         }
         row = values(paper, row + 1, &said);
@@ -182,7 +176,7 @@ pub(crate) fn of_a_file(paper: &mut Paper, model: &Model, look: &mut Look) {
     below.draw(paper, row, 80);
 }
 
-/// The name of the tensor, and where it belongs.
+/// Draws the name of the tensor and the layer it belongs to.
 fn title(paper: &mut Paper, row: u16, width: u16, tensor: &Tensor, layer: &str) {
     let name = cut(&plain(&tensor.name), width.saturating_sub(24));
     let parts = [
@@ -192,7 +186,7 @@ fn title(paper: &mut Paper, row: u16, width: u16, tensor: &Tensor, layer: &str) 
     paper.parts(row, width, &parts, &[]);
 }
 
-/// Names and values below each other. Returns the first free row.
+/// Draws a label and a value in each row. Returns the first free row.
 fn values(paper: &mut Paper, row: u16, said: &[(&'static str, Line)]) -> u16 {
     let mut rows = row..;
     for ((name, value), row) in said.iter().zip(&mut rows) {
@@ -214,16 +208,13 @@ fn in_file(model: &Model, tensor: &Tensor) -> Vec<(&'static str, Line<'static>)>
     vec![
         (
             "stored as",
-            format!("{}, {shape} numbers, {size}", tensor.ty).into(),
+            format!("{}, {shape}, {size}", tensor.ty).into(),
         ),
-        (
-            "in the file",
-            format!("from byte {first} on{of_file}").into(),
-        ),
+        ("in the file", format!("at byte {first}{of_file}").into()),
     ]
 }
 
-/// The work list of a pass says where the engine reads a tensor.
+/// Describes from where the engine reads the tensor, or why that's unknown.
 fn read_from(at: &Homes, unnamed: Unnamed, colours: Colours) -> Line<'static> {
     let why = match unnamed {
         _ if at.unnamed_bytes == 0 => return homes(at, unnamed, colours),
@@ -240,14 +231,14 @@ fn amount_in_ram(facts: &Facts) -> String {
         Some(Amount::AtLeast(in_ram)) => {
             format!("at least {}", words::part(in_ram, facts.size_bytes))
         }
-        None => "not known".to_owned(),
+        None => "unknown".to_owned(),
     }
 }
 
 /// `9.0 MiB 13 % in this pass, and by 64 of the last 64 passes`
 fn used(loaded: &Loaded, no: TensorNo, now: &Use) -> String {
     if loaded.pass.is_none() {
-        return "no pass seen yet".to_owned();
+        return "no passes yet".to_owned();
     }
     let piece = [Piece::Tensor(no)];
     let whole = loaded.model.piece_bytes(piece[0]);
@@ -257,15 +248,15 @@ fn used(loaded: &Loaded, no: TensorNo, now: &Use) -> String {
         Use::Yes(Amount::AtLeast(bytes)) => {
             format!("at least {} in this pass", words::part(*bytes, whole))
         }
-        Use::Unknown(_) => "not known of this pass".to_owned(),
+        Use::Unknown(_) => "unknown in this pass".to_owned(),
     };
     let uses = (loaded.uses)(&piece);
     let passes = several(loaded.window.passes.into(), "pass", "passes");
     match (loaded.window.passes, uses.used, uses.unknown) {
         (0, ..) => now,
-        (_, 0, 1..) => format!("{now}, and of the last {passes} it is not known"),
-        (_, used, 0) => format!("{now}, and by {used} of the last {passes}"),
-        (_, used, _) => format!("{now}, and by at least {used} of the last {passes}"),
+        (_, 0, 1..) => format!("{now}, unknown for the last {passes}"),
+        (_, used, 0) => format!("{now}, and in {used} of the last {passes}"),
+        (_, used, _) => format!("{now}, and in at least {used} of the last {passes}"),
     }
 }
 
@@ -275,11 +266,11 @@ fn from_disk(facts: &Facts) -> String {
             let so_far = if disk.so_far { " so far" } else { "" };
             format!("{}{so_far} in this pass", bytes(disk.read_bytes))
         }
-        None => "not known".to_owned(),
+        None => "unknown".to_owned(),
     }
 }
 
-/// The tensors that stand before and behind this one in the same file.
+/// Returns the tensors before and after this one in the same file.
 fn beside(model: &Model, no: TensorNo) -> [Option<&Tensor>; 2] {
     let file = model.tensor(no).map(|tensor| tensor.range.file);
     [no.0.checked_sub(1), no.0.checked_add(1)].map(|no| {
@@ -288,21 +279,18 @@ fn beside(model: &Model, no: TensorNo) -> [Option<&Tensor>; 2] {
     })
 }
 
-/// The first and the last page of a tensor often hold bytes of its neighbours, and nobody can tell
-/// for whom the kernel keeps them in RAM.
+/// Returns a message if the first or the last page also contains bytes of an adjacent tensor. Such
+/// a page may be in RAM because of either tensor.
 fn on_its_pages(model: &Model, no: TensorNo, page: PageSize) -> Option<String> {
     let pages = page.touched(&model.tensor(no)?.range);
     let shares = |other: &&Tensor| page.shared_bytes(pages, &other.range) > 0;
     let [before, behind] = beside(model, no).map(|other| other.filter(shares).map(short));
     match (before, behind) {
         (None, None) => None,
-        (Some(before), None) => Some(format!("The first page holds the end of {before} as well.")),
-        (None, Some(behind)) => Some(format!(
-            "The last page holds the start of {behind} as well."
-        )),
+        (Some(before), None) => Some(format!("The first page is shared with {before}.")),
+        (None, Some(behind)) => Some(format!("The last page is shared with {behind}.")),
         (Some(before), Some(behind)) => Some(format!(
-            "The first page holds the end of {before} as well, and the last one the start of \
-             {behind}."
+            "The first page is shared with {before}, and the last one with {behind}."
         )),
     }
 }

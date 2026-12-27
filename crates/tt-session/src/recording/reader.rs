@@ -1,4 +1,4 @@
-//! Reads a recording, which somebody else may have written.
+//! Reads recordings. They are untrusted input, because they can come from other people.
 
 use std::io::{self, BufRead, BufReader, Chain, Cursor, Read};
 
@@ -8,20 +8,20 @@ use super::json::Json;
 use super::{LineError, from_line};
 use crate::Observation;
 
-/// The longest line that is read. The longest that a session needs lists the pages of a model that
-/// are in RAM, with about 20 bytes for a run of pages. Three million runs have room here, which are
-/// 50 GiB when the kernel keeps four pages together. A file can claim more only to use up memory.
+/// Maximum length of a line. The longest lines in practice list all pages of a model that are in
+/// RAM, with about 20 bytes per page run. This is enough for three million runs, or 50 GiB of
+/// scattered 16 KiB folios. A longer line can only be an attempt to use up memory.
 const LONGEST_LINE_BYTES: usize = 64 << 20;
 
-/// So much text is unpacked from one recording. An engine with 25 passes a second fills it in some
-/// days. A compressed file of a megabyte can unpack to 30 gigabytes, so without a limit a file from
-/// somebody else could keep this program busy for as long as it likes.
+/// Maximum amount of uncompressed text in a recording. An engine with 25 passes per second takes
+/// days to reach it. A compressed file of 1 MB can expand to 30 GB, so without a limit, a malicious
+/// file could keep the program busy indefinitely.
 const MOST_TEXT_BYTES: usize = 16 << 30;
 
-/// The first bytes of everything that zstd compresses.
+/// Magic number at the start of zstd data.
 const COMPRESSED: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
-/// Why reading a recording ended early.
+/// Why a recording could not be read to its end.
 #[derive(Debug)]
 pub enum ReadError {
     Io(io::Error),
@@ -43,12 +43,12 @@ impl std::fmt::Display for ReadError {
 
 impl std::error::Error for ReadError {}
 
-/// Reads a recording, compressed or not. It hands out one observation after another and stops after
-/// the first error. A file that was cut off, as after a crash, ends without an error, and
-/// [`Reader::cut_off`] says so.
+/// Iterator over the observations in a recording, which can be compressed or plain text. It stops
+/// after the first error. A truncated file, for example after a crash, isn't an error, but
+/// [`Reader::cut_off`] returns true.
 pub struct Reader<R: Read> {
     text: Text<R>,
-    /// The line that was read last, and its number.
+    /// The current line and its number.
     line: Vec<u8>,
     number: u64,
     read_bytes: usize,
@@ -56,7 +56,7 @@ pub struct Reader<R: Read> {
     cut_off: bool,
 }
 
-/// The first bytes were read already, to see what follows. They are read once more.
+/// The input with its first bytes put back, which were read to check for compression.
 type Whole<R> = BufReader<Chain<Cursor<Vec<u8>>, R>>;
 
 enum Text<R: Read> {
@@ -85,21 +85,21 @@ impl<R: Read> Reader<R> {
         })
     }
 
-    /// The number of the line that was read last, counted from 1.
+    /// Number of the current line, counted from 1.
     pub fn number(&self) -> u64 {
         self.number
     }
 
-    /// Whether the file ended in the middle of a line, or before zstd had closed it. Known once
-    /// everything was read.
+    /// Whether the file ended in the middle of a line or before the end of the zstd data. Only
+    /// valid after everything has been read.
     pub fn cut_off(&self) -> bool {
         self.cut_off
     }
 
-    /// Reads the next line, with the line break when there is one. The number of its bytes, 0 at the
-    /// end of the file.
+    /// Reads the next line, including the line break if there is one. Returns its length, which is
+    /// 0 at the end of the file.
     fn read_line(&mut self) -> io::Result<usize> {
-        // One byte more shows that a line is too long.
+        // Read one byte more than allowed, to detect lines that are too long.
         let limit = u64::try_from(LONGEST_LINE_BYTES + 1).unwrap_or(u64::MAX);
         self.line.clear();
         match &mut self.text {
@@ -108,33 +108,33 @@ impl<R: Read> Reader<R> {
         }
     }
 
-    /// What the line says that was read last.
+    /// Parses the current line. `None` if its kind is unknown.
     fn observation(&self) -> Result<Option<Observation>, LineError> {
         if self.line.len() > LONGEST_LINE_BYTES {
             let limit = LONGEST_LINE_BYTES >> 20;
-            return Err(LineError(format!("it is longer than {limit} MiB")));
+            return Err(LineError(format!("longer than {limit} MiB")));
         }
         if self.read_bytes > MOST_TEXT_BYTES {
             let limit = MOST_TEXT_BYTES >> 30;
             return Err(LineError(format!(
-                "the recording has more than {limit} GiB of text"
+                "the recording is larger than {limit} GiB uncompressed"
             )));
         }
         let text = std::str::from_utf8(&self.line);
-        let text = text.map_err(|_| LineError("it is no text".to_owned()));
+        let text = text.map_err(|_| LineError("invalid UTF-8".to_owned()));
         if self.number > 1 {
             return from_line(text?);
         }
-        // A file of another kind is told from a recording by its first line. All later lines of an
-        // unknown kind are passed over.
+        // The first line has to identify the file as a recording. Unknown kinds are only skipped in
+        // later lines.
         let first_key = text.and_then(|text| Ok((text, Json::new(text).first_key()?)));
         match first_key {
             Ok((text, key)) if key == "tensortop" => from_line(text),
-            _ => Err(LineError("no recording begins like this".to_owned())),
+            _ => Err(LineError("this is not a tensortop recording".to_owned())),
         }
     }
 
-    /// Whether the last line can be the beginning of one that was longer.
+    /// Whether the current line may be the start of a longer one that was cut off.
     fn is_cut_off(&self) -> bool {
         let first = b"{\"tensortop\"";
         let begins_well = self.line.starts_with(first) || first.starts_with(&self.line);
@@ -158,7 +158,7 @@ impl<R: Read> Iterator for Reader<R> {
                     self.number += 1;
                     self.read_bytes = self.read_bytes.saturating_add(bytes);
                 }
-                // zstd misses the rest of what it was unpacking.
+                // The zstd data ends too early.
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
                     self.ended = true;
                     self.cut_off = true;

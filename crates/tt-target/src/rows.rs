@@ -1,9 +1,10 @@
-//! The probe on the function that looks up rows of a table. It shows which experts are used, and which
-//! words go into a pass.
+//! Manages the probe on ggml's `GET_ROWS` implementation, which reports the chosen experts and the
+//! input tokens of a pass.
 //!
-//! The function lies in the library for the processor, and an engine can bring a dozen of those. When it
-//! starts it tries them one after the other, and it keeps the best. So whoever looks early finds one
-//! that is gone a moment later, or none at all. The probe follows the library.
+//! The function is in the CPU backend library, and an engine can ship a dozen variants of that
+//! library. At startup, it loads one after the other to find the best one for this CPU. If we
+//! attach that early, the library may not be there yet, or the engine may unload it again, so the
+//! probe has to move with it.
 //! ENGINE(llama.cpp b13710): ggml/src/ggml-backend-reg.cpp ggml_backend_load_best
 
 use std::{
@@ -20,11 +21,12 @@ use crate::{
     place::{self, Place},
 };
 
-/// Looks up rows of a table, and the weights of the experts that a token uses.
+/// Reads rows of an embedding table. llama.cpp also uses it to look up the routing weights of the
+/// chosen experts.
 /// ENGINE(llama.cpp b13710): ggml/src/ggml-cpu/ops.h
 const LOOK_UP: &str = "ggml_compute_forward_get_rows";
 
-/// Why nobody sees which experts are used, when nobody does.
+/// Why the experts can't be traced. `None` if the probe is attached.
 #[derive(Default)]
 pub struct Unseen(Mutex<Option<Reason>>);
 
@@ -38,7 +40,7 @@ impl Unseen {
         why.clone()
     }
 
-    /// Whether this is news.
+    /// Sets the reason and returns whether it has changed.
     fn set(&self, why: Option<Reason>) -> bool {
         let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let is_new = *known != why;
@@ -50,9 +52,9 @@ impl Unseen {
 pub struct Rows<'a> {
     process: Process,
     unseen: &'a Unseen,
-    /// The program and the libraries among which the function was sought last.
+    /// The executable files that were mapped during the last search for the function.
     among: HashSet<FileId>,
-    /// The library that holds it, and the probe.
+    /// The library that contains the function, and the probe.
     probe: Option<(Mapping, Attached)>,
 }
 
@@ -66,8 +68,8 @@ impl Rows<'_> {
         }
     }
 
-    /// Puts the probe where the function is now. The answer is whether something new is known about why
-    /// nobody sees the experts.
+    /// Moves the probe if the engine has loaded or unloaded libraries since the last call. Returns
+    /// whether the reason in `unseen` has changed.
     pub fn follow(
         &mut self,
         maps: &Mappings,
@@ -84,18 +86,18 @@ impl Rows<'_> {
             let probe = attach(&place)?;
             Ok((library, probe))
         });
-        // An engine that ends has no memory any more, and then nothing is news.
+        // An exiting process has no mappings left. Don't report that as an error.
         let is_over = || self.process.mappings().is_ok_and(|maps| maps.is_empty());
         if probe.is_err() && is_over() {
             return false;
         }
         let is_new = self.unseen.set(probe.as_ref().err().cloned());
-        // The one before goes only now, because that takes a while.
+        // This drops the old probe. It comes last because detaching takes a while.
         self.probe = probe.ok();
         is_new
     }
 
-    /// The probe, for whoever takes it out.
+    /// Returns the probe, so that the caller can detach it together with the others.
     pub fn into_probe(self) -> Option<Attached> {
         self.probe.map(|(_, probe)| probe)
     }

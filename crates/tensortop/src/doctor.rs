@@ -1,4 +1,4 @@
-//! Says what this machine lets tensortop see.
+//! Reports which data sources work on this machine.
 
 use tt_session::Source;
 use tt_target::{Error, Trials, is_root, trials};
@@ -6,7 +6,7 @@ use tt_view::doctor::{Tried, page};
 
 use crate::engines;
 
-/// What came of trying every source, and the engines that run.
+/// Tries every data source and returns the results, followed by the list of running engines.
 pub fn doctor() -> String {
     let Trials {
         kernel,
@@ -21,7 +21,7 @@ pub fn doctor() -> String {
         };
         (source, tried)
     });
-    // Without this one no engine can be followed. Without root it was not tried.
+    // Engines can't be traced without this source. Without root it is not tried.
     let is_missing = |tried: &Tried| match tried {
         Tried::Works => false,
         Tried::NeedsRoot => is_root(),

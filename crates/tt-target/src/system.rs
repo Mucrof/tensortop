@@ -1,4 +1,4 @@
-//! The few system calls that the standard library does not have.
+//! Wrappers for system calls that the standard library doesn't provide.
 
 #![allow(unsafe_code, reason = "each call says why it is sound")]
 
@@ -21,36 +21,36 @@ fn clock_ns(clock: libc::clockid_t) -> u64 {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    // SAFETY: `time` is a valid place for the answer.
+    // SAFETY: `time` is valid for writes.
     unsafe { libc::clock_gettime(clock, &raw mut time) };
     time.tv_sec.unsigned_abs() * 1_000_000_000 + time.tv_nsec.unsigned_abs()
 }
 
-/// `CLOCK_MONOTONIC`, which is also the clock of the programs in the kernel.
+/// `CLOCK_MONOTONIC`, the clock that the eBPF programs use as well.
 pub fn now_ns() -> u64 {
     clock_ns(libc::CLOCK_MONOTONIC)
 }
 
-/// `CLOCK_BOOTTIME`, in which the kernel says when a process was started.
+/// `CLOCK_BOOTTIME`, the clock that the kernel uses for the start times of processes.
 pub fn boot_ns() -> u64 {
     clock_ns(libc::CLOCK_BOOTTIME)
 }
 
-/// The number of the process or thread that was started last on this machine.
+/// Returns the ID of the most recently created process or thread on this machine.
 /// KERNEL(7.0, 7.4): fs/proc/loadavg.c loadavg_proc_show
 pub fn latest_process() -> Option<u32> {
     let line = std::fs::read_to_string("/proc/loadavg").ok()?;
     line.split_whitespace().last()?.parse().ok()
 }
 
-/// The present day and time in the ISO 8601 form.
+/// Current UTC time in ISO 8601 format.
 pub fn date() -> Option<String> {
     let mut now = 0;
-    // SAFETY: `now` is a valid place for the answer.
+    // SAFETY: `now` is valid for writes.
     unsafe { libc::time(&raw mut now) };
-    // SAFETY: all fields are plain numbers or an address, for which zero is a value.
+    // SAFETY: all fields are integers or a pointer, so zero is a valid value.
     let mut date: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: both places are valid.
+    // SAFETY: both pointers are valid.
     let done = unsafe { libc::gmtime_r(&raw const now, &raw mut date) };
     let (year, month, day) = (date.tm_year + 1900, date.tm_mon + 1, date.tm_mday);
     let (hour, minute, second) = (date.tm_hour, date.tm_min, date.tm_sec);
@@ -58,28 +58,28 @@ pub fn date() -> Option<String> {
     (!done.is_null()).then_some(text)
 }
 
-/// The size of a page of memory.
+/// Size of a memory page.
 pub fn page_bytes() -> Option<u64> {
-    // SAFETY: the call takes a number and gives one back.
+    // SAFETY: the call takes an integer and returns one.
     let bytes = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     u64::try_from(bytes).ok()
 }
 
-/// How many times a second the kernel counts, in the files that tell the time in such steps.
+/// Clock ticks per second. `/proc/PID/stat` contains times in this unit.
 fn ticks_per_second() -> Option<u64> {
-    // SAFETY: the call takes a number and gives one back.
+    // SAFETY: the call takes an integer and returns one.
     let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     u64::try_from(ticks).ok().filter(|t| *t > 0)
 }
 
-/// So much time this many of these steps are.
+/// Converts clock ticks to a duration.
 pub fn time_of(ticks: u64) -> Duration {
     let in_a_second = ticks_per_second().unwrap_or(100);
     Duration::from_nanos(ticks.saturating_mul(1_000_000_000 / in_a_second))
 }
 
-/// Puts the calling thread before all ordinary ones, or back among them. An engine keeps every
-/// processor busy, and a thread without priority then wakes up to three milliseconds late.
+/// Gives the calling thread real-time priority, or returns it to normal scheduling. An engine keeps
+/// all CPUs busy, and a thread with normal priority then wakes up to 3 ms late.
 pub fn go_first(first: bool) -> io::Result<()> {
     let (policy, sched_priority) = if first {
         (libc::SCHED_FIFO, 1)
@@ -87,7 +87,7 @@ pub fn go_first(first: bool) -> io::Result<()> {
         (libc::SCHED_OTHER, 0)
     };
     let parameter = libc::sched_param { sched_priority };
-    // SAFETY: 0 names the calling thread, and `parameter` is valid.
+    // SAFETY: 0 is the calling thread, and `parameter` is valid.
     checked(unsafe { libc::sched_setscheduler(0, policy, &raw const parameter) }).map(drop)
 }
 
@@ -101,26 +101,27 @@ fn checked(result: i32) -> io::Result<RawFd> {
 
 fn owned(result: i32) -> io::Result<File> {
     let fd = checked(result)?;
-    // SAFETY: the kernel has just made this descriptor for us, and nobody else has it.
+    // SAFETY: the kernel has just created this descriptor, and nothing else owns it.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-/// Becomes readable when the process has ended.
+/// Returns a pidfd, which becomes readable when the process exits.
 pub fn end_of(pid: i32) -> io::Result<File> {
-    // SAFETY: the call takes two numbers.
+    // SAFETY: the call only takes integers.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
     owned(i32::try_from(fd).unwrap_or(-1))
 }
 
-/// Which pages of our own memory are in RAM with their bytes: the lowest bit of one byte for each
-/// page from `at` on. For a file this holds only when we may write to it. Otherwise the kernel says
-/// that all of them are.
+/// Checks with `mincore` which pages of our own memory are resident, starting at `at`. There is one
+/// byte per page, and its lowest bit is set if the page is in RAM and its data has been read. For a
+/// file mapping, this only works if we may write to the file. Otherwise the kernel reports all
+/// pages as resident.
 /// KERNEL(7.0, 7.4): mm/mincore.c can_do_mincore
 pub fn in_ram(at: Address, pages: &mut [u8], page_bytes: u64) -> io::Result<()> {
     let number = |n: u64| usize::try_from(n).map_err(|_| io::ErrorKind::InvalidInput);
     let bytes = pages.len().saturating_mul(number(page_bytes)?);
     let start = std::ptr::without_provenance_mut(number(at.0)?);
-    // SAFETY: the kernel checks the addresses, and writes one byte for each page. `pages` has as many.
+    // SAFETY: the kernel checks the addresses, and `pages` has one byte for each page.
     checked(unsafe { libc::mincore(start, bytes, pages.as_mut_ptr()) }).map(drop)
 }
 
@@ -133,28 +134,28 @@ pub fn make_read_only(at: Address, bytes: usize) -> io::Result<()> {
     checked(unsafe { libc::mprotect(start, bytes, libc::PROT_READ) }).map(drop)
 }
 
-/// Waits until everything has ended that ran in the kernel without interruption when this was called:
-/// a program for a page event, or the removal of a page whose event had just been raised.
+/// Waits for an RCU grace period. When it returns, all eBPF programs that were running have
+/// finished, and pages whose eviction event had already been raised are gone from the page cache.
 /// KERNEL(7.0, 7.4): kernel/sched/membarrier.c MEMBARRIER_CMD_GLOBAL calls synchronize_rcu
 pub fn grace_period() -> io::Result<()> {
-    // SAFETY: the call takes three numbers.
+    // SAFETY: the call only takes integers.
     let done = unsafe { libc::syscall(libc::SYS_membarrier, libc::MEMBARRIER_CMD_GLOBAL, 0, 0) };
     checked(i32::try_from(done).unwrap_or(-1)).map(drop)
 }
 
-/// Opens an ordinary file, and nothing else: a pipe would hold us up for ever, and a device can do
-/// something when it is opened. Whoever has made the path can change what lies there at any moment, so
-/// it is followed only once.
+/// Opens a regular file and nothing else: opening a FIFO could block forever, and opening a device
+/// can have side effects. The path is only resolved once, because its owner can change what it
+/// leads to at any time.
 pub fn open_file(path: &Path) -> io::Result<File> {
     open_found(&find(path)?)
 }
 
-/// The same for a path that begins at `root`, as if this were the root directory of everything. So no
-/// link in the path leads out of it, and `..` does not either.
+/// Like [`open_file`], but treats `root` as the root directory while it resolves the path, so
+/// neither a symlink nor `..` can lead out of it.
 pub fn open_in_root(root: &Path, path: &Path) -> io::Result<File> {
     let root = find(root)?;
     let found = match find_in_root(&root, path) {
-        // An old kernel does not know the call, and a sandbox can refuse it.
+        // Old kernels don't have openat2, and a sandbox may block it.
         Err(why) if matches!(why.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
             find(&link_to(&root).join(path))
         }
@@ -163,7 +164,7 @@ pub fn open_in_root(root: &Path, path: &Path) -> io::Result<File> {
     open_found(&found?)
 }
 
-/// Finds what lies at this path without opening it.
+/// Resolves a path without opening the file (`O_PATH`).
 fn find(path: &Path) -> io::Result<File> {
     let mut how = File::options();
     how.read(true).custom_flags(libc::O_PATH).open(path)
@@ -172,19 +173,19 @@ fn find(path: &Path) -> io::Result<File> {
 fn find_in_root(root: &File, path: &Path) -> io::Result<File> {
     const TRIES: u32 = 1000;
     let path = CString::new(path.as_os_str().as_bytes())?;
-    // SAFETY: all fields are plain numbers, for which zero is a value.
+    // SAFETY: all fields are integers, so zero is a valid value.
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
     how.flags = u64::from((libc::O_PATH | libc::O_CLOEXEC).unsigned_abs());
     how.resolve = libc::RESOLVE_IN_ROOT;
     let (root, path, how) = (root.as_raw_fd(), path.as_ptr(), &raw const how);
     let find = || {
         let call = libc::SYS_openat2;
-        // SAFETY: the path ends with a zero, `how` has the size that is told, and both outlive the call.
+        // SAFETY: the path is NUL-terminated, the size is that of `how`, and both outlive the call.
         let fd = unsafe { libc::syscall(call, root, path, how, size_of::<libc::open_how>()) };
         owned(i32::try_from(fd).unwrap_or(-1))
     };
-    // When anybody renames anything while the kernel follows a `..`, it does not know for sure where
-    // that has led, and wants to be asked again.
+    // If there was any rename or mount while the kernel resolved a `..`, it can't be sure that the
+    // path is still inside the root, and returns EAGAIN.
     // KERNEL(7.0, 7.4): fs/namei.c handle_dots
     let is_sure = |found: &io::Result<File>| {
         let why = found.as_ref().err().and_then(io::Error::raw_os_error);
@@ -196,49 +197,50 @@ fn find_in_root(root: &File, path: &Path) -> io::Result<File> {
         .unwrap_or_else(|| Err(io::ErrorKind::WouldBlock.into()))
 }
 
-/// Opens what was found when it is an ordinary file.
+/// Opens a file returned by [`find`] if it's a regular file.
 fn open_found(found: &File) -> io::Result<File> {
     if !found.metadata()?.is_file() {
-        return Err(io::Error::other("it is no ordinary file"));
+        return Err(io::Error::other("not a regular file"));
     }
-    // The owner of a file can let everybody wait for up to 45 seconds who opens it, unless they say
-    // that they do not wait. KERNEL(7.0, 7.4): fs/locks.c __break_lease
+    // If another process holds a lease on the file, open() without O_NONBLOCK blocks for up to
+    // 45 seconds. KERNEL(7.0, 7.4): fs/locks.c __break_lease
     File::options()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(link_to(found))
 }
 
-/// The link of the kernel to a file that we have. It leads to this very file, whatever lies under its
-/// path by now.
+/// Path in `/proc/self/fd` that always leads to this open file, even if there is another file at
+/// its original path by now.
 pub fn link_to(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
-/// Whether the file system of this file keeps its files in memory only. False when it does not say
-/// what it is.
+/// Whether the file is on a file system that only exists in RAM, such as tmpfs. Returns false if
+/// that can't be determined.
 pub fn lies_in_memory(file: &File) -> bool {
-    // SAFETY: all fields are plain numbers, for which zero is a value.
+    // SAFETY: all fields are integers, so zero is a valid value.
     let mut about: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: the descriptor is open, and `about` is a valid place for the answer.
+    // SAFETY: the descriptor is open, and `about` is valid for writes.
     let answered = checked(unsafe { libc::fstatfs(file.as_raw_fd(), &raw mut about) }).is_ok();
     // KERNEL(7.0, 7.4): include/uapi/linux/magic.h TMPFS_MAGIC, RAMFS_MAGIC, HUGETLBFS_MAGIC
     answered && [0x0102_1994, 0x8584_58f6, 0x9584_58f6].contains(&about.f_type)
 }
 
-/// The first bytes of a file in our own memory. Nobody reads them.
+/// A mapping of the first bytes of a file. It's never accessed. We only need it to query the kernel
+/// about the file, for example with `mincore`.
 pub struct Mapped {
     place: std::ptr::NonNull<libc::c_void>,
     bytes: usize,
 }
 
-// SAFETY: this is only the address of a mapping, and any thread may take the mapping away.
+// SAFETY: this only contains the address of a mapping, and any thread may unmap it.
 unsafe impl Send for Mapped {}
 
 impl Mapped {
     pub fn new(file: &File, bytes: usize) -> io::Result<Mapped> {
         let (none, fd) = (std::ptr::null_mut(), file.as_raw_fd());
-        // SAFETY: the kernel chooses a place where nothing is, and nobody may read or write there.
+        // SAFETY: the kernel chooses an unused address, and `PROT_NONE` prevents any access.
         let place = unsafe { libc::mmap(none, bytes, libc::PROT_NONE, libc::MAP_SHARED, fd, 0) };
         if place == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
@@ -254,22 +256,22 @@ impl Mapped {
 
 impl Drop for Mapped {
     fn drop(&mut self) {
-        // SAFETY: the place came from `mmap` with this length, and nothing points there.
+        // SAFETY: address and length come from `mmap`, and there are no references to the memory.
         unsafe { libc::munmap(self.place.as_ptr(), self.bytes) };
     }
 }
 
-/// Wakes a thread that waits with [`wait`].
+/// Wakes a thread that is blocked in [`wait`].
 pub struct Bell(File);
 
 impl Bell {
     pub fn new() -> io::Result<Bell> {
-        // SAFETY: the call takes two numbers.
+        // SAFETY: the call only takes integers.
         owned(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) }).map(Bell)
     }
 
     pub fn ring(&self) {
-        // This can only fail when it was rung 2^64 times without an answer.
+        // This only fails if the counter would overflow.
         let _ = (&self.0).write_all(&1_u64.to_ne_bytes());
     }
 
@@ -284,8 +286,8 @@ impl AsFd for Bell {
     }
 }
 
-/// Waits until one of the files is readable or at its end, or until the time is up, and says which
-/// ones are.
+/// Waits until at least one of the files is ready to read, or until the timeout. Returns which ones
+/// are ready.
 pub fn wait<const N: usize>(
     files: [BorrowedFd<'_>; N],
     longest: Option<Duration>,
@@ -300,15 +302,15 @@ pub fn wait<const N: usize>(
     let milliseconds =
         |t: Duration| i32::try_from(t.as_micros().div_ceil(1000)).unwrap_or(i32::MAX);
     let milliseconds = longest.map_or(-1, milliseconds);
-    // SAFETY: `list` has as many entries as the call is told.
+    // SAFETY: `list` has `count` entries.
     match checked(unsafe { libc::poll(list.as_mut_ptr(), count, milliseconds) }) {
         Err(why) if why.kind() != io::ErrorKind::Interrupted => Err(why),
         _ => Ok(list.map(|f| f.revents != 0)),
     }
 }
 
-/// Reads pieces of the memory of another process, one behind the other. A piece is where it begins
-/// and how many bytes it has. Everything arrives, or it is an error.
+/// Reads several pieces of another process's memory into one buffer. A piece is a start address and
+/// a length in bytes. Fails unless all of them can be read completely.
 pub fn read_memory(pid: i32, pieces: &[(u64, usize)], into: &mut [u8]) -> io::Result<()> {
     // KERNEL(7.0, 7.4): include/uapi/linux/uio.h UIO_MAXIOV
     const MOST_PIECES: usize = 1024;
@@ -326,14 +328,14 @@ pub fn read_memory(pid: i32, pieces: &[(u64, usize)], into: &mut [u8]) -> io::Re
     Ok(())
 }
 
-/// Reads what lies at this address of another process, up to the first page that is not there, and says
-/// how many bytes have arrived. It is an error when the first page is not there.
+/// Reads another process's memory up to the first page that isn't mapped, and returns the number of
+/// bytes. Fails if the first page isn't mapped.
 /// KERNEL(7.0, 7.4): mm/process_vm_access.c process_vm_rw_core
 pub fn read_up_to(pid: i32, address: u64, into: &mut [u8]) -> io::Result<usize> {
     read_from(pid, &[(address, into.len())], into)
 }
 
-/// One call. The pieces have as many bytes together as `into`.
+/// A single `process_vm_readv` call. The pieces must add up to the length of `into`.
 fn read_from(pid: i32, pieces: &[(u64, usize)], into: &mut [u8]) -> io::Result<usize> {
     let local = libc::iovec {
         iov_base: into.as_mut_ptr().cast(),
@@ -349,8 +351,8 @@ fn read_from(pid: i32, pieces: &[(u64, usize)], into: &mut [u8]) -> io::Result<u
     };
     let remote: Vec<libc::iovec> = pieces.iter().map(there).collect::<io::Result<_>>()?;
     let count = libc::c_ulong::try_from(remote.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
-    // SAFETY: `local` covers `into`, which nothing else uses. The kernel checks the addresses in the
-    // other process.
+    // SAFETY: `local` covers `into`, which we have exclusive access to. The kernel checks the
+    // addresses in the other process.
     let got =
         unsafe { libc::process_vm_readv(pid, &raw const local, 1, remote.as_ptr(), count, 0) };
     usize::try_from(got).map_err(|_| io::Error::last_os_error())
@@ -372,7 +374,7 @@ mod tests {
 
     use super::*;
 
-    /// A new directory with an ordinary file in it.
+    /// Creates a directory with a regular file in it.
     fn directory(name: &str) -> (PathBuf, PathBuf) {
         let name = format!("tensortop-system-{}-{name}", std::process::id());
         let dir = std::env::temp_dir().join(name);
@@ -382,7 +384,7 @@ mod tests {
         (dir, file)
     }
 
-    /// Opens this so many times and says how often it could. That must not take long.
+    /// Tries to open a file this many times and returns how often that worked. Panics if it blocks.
     fn opened(path: PathBuf, times: usize) -> usize {
         let (done, count) = mpsc::channel();
         thread::spawn(move || {
@@ -390,12 +392,12 @@ mod tests {
             done.send(could).unwrap();
         });
         let count = count.recv_timeout(Duration::from_secs(20));
-        count.expect("it waits for ever")
+        count.expect("open_file blocked")
     }
 
-    /// Whoever has made the path can change what lies there at any moment.
+    /// The owner of a path can replace the file with a FIFO at any time.
     #[test]
-    fn a_pipe_is_never_opened_in_the_place_of_a_file() {
+    fn open_file_never_blocks_on_a_fifo() {
         const TIMES: usize = 50_000;
         let (dir, _) = directory("pipe");
         let made = Command::new("mkfifo").arg(dir.join("pipe")).status();
@@ -423,7 +425,7 @@ mod tests {
     }
 
     #[test]
-    fn no_link_leads_out_of_a_root_directory() {
+    fn open_in_root_never_leaves_the_root() {
         let (dir, outside) = directory("root");
         let root = dir.join("root");
         let inside = root.join(outside.strip_prefix("/").unwrap());
@@ -463,14 +465,15 @@ mod tests {
         assert_eq!(texts.each_ref().map(|text| text.as_deref()), expected);
     }
 
-    /// The owner of a file can ask the kernel to let everybody wait who opens it.
+    /// With a lease, the owner of a file can make other processes wait when they open it.
     #[test]
-    fn a_file_that_others_have_to_wait_for_is_not_opened() {
+    fn open_file_does_not_wait_for_a_lease() {
         let (dir, path) = directory("lease");
         let file = File::options().read(true).write(true).open(&path).unwrap();
-        // SAFETY: the kernel tells the owner by a signal when somebody waits, and we do not need it.
+        // SAFETY: this only ignores SIGIO, which the kernel sends to the owner of a lease when the
+        // file is opened. By default it ends the process.
         unsafe { libc::signal(libc::SIGIO, libc::SIG_IGN) };
-        // SAFETY: the descriptor is open, and the rest are numbers.
+        // SAFETY: the descriptor is open, and the other arguments are integers.
         let asked = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) };
         assert_eq!(asked, 0, "{}", io::Error::last_os_error());
         assert_eq!(opened(path, 1), 0);

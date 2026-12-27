@@ -1,7 +1,8 @@
-//! Model files and recordings whose contents are known beforehand.
+//! Test data with known contents: GGUF model files, and synthetic recordings together with the
+//! answers that a session has to give for them. [`Server`] starts a real llama-server for tests.
 //!
-//! The tests of the other crates compare what they find with the tables here. This crate uses none
-//! of them, so that a mistake in the reader or in the session cannot hide in the files that test it.
+//! This crate doesn't depend on the crates it tests. Otherwise the same bug could be in the code
+//! and in the test data, and no test would notice it.
 
 #![forbid(unsafe_code)]
 
@@ -23,34 +24,35 @@ pub use recordings::recordings;
 pub use routed::{Routed, routed};
 pub use server::Server;
 
-/// The row of the map that a tensor belongs to.
+/// Row of the map in which a tensor is shown.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Row {
     Layer(u32),
-    /// What no layer holds: the token table, the last norm, the output matrix, and the rest.
+    /// Everything outside the layers, such as the embedding table, the final norm and the output
+    /// matrix.
     End,
 }
 
-/// The place in that row.
+/// Position of a tensor within its row.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Place {
-    /// The one place for everything small: norms, the router, and names that nobody knows.
+    /// Shared by all small tensors: norms, the MoE router and tensors with unknown names.
     Small,
-    /// The attention matrix with this number, counted from the left.
+    /// Attention matrix with this number, counted from the left.
     Attention(u32),
-    /// The experts that every token uses.
+    /// Shared experts, which are used for every token.
     Shared,
-    /// The feed-forward matrix with this number, in a layer without experts.
+    /// Feed-forward matrix with this number, in a layer without experts.
     FeedForward(u32),
-    /// A stack with one matrix per expert.
+    /// Stacked expert tensor, with one matrix per expert.
     Experts,
-    /// The token table, drawn by rows.
+    /// Embedding table, shown as ranges of rows.
     Table,
-    /// The output matrix.
+    /// Output matrix.
     Output,
 }
 
-/// Which part of its bytes a pass over one token reads.
+/// The part of a tensor that a pass over one token reads.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Read {
     Whole,
@@ -59,80 +61,79 @@ pub enum Read {
     ByRowAndWhole { rows: u64 },
 }
 
-/// One tensor as it was written.
+/// A tensor as it was written to the file.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct MadeTensor {
     pub name: String,
     pub type_number: u32,
     pub shape: Vec<u64>,
-    /// The number of the file, counted from 0.
+    /// Index of the file that contains it, starting at 0.
     pub file: u32,
-    /// Counted from the start of that file.
+    /// Relative to the start of that file.
     pub offset_bytes: u64,
     pub size_bytes: u64,
     pub row: Row,
     pub place: Place,
     pub read: Read,
-    /// Whether the engine loads it when nobody asks for more than usual. It skips the layers that
-    /// only guess further tokens, so no token reads anything of them.
+    /// Whether llama.cpp loads it by default. It skips NextN/MTP layers, which only predict
+    /// additional tokens, so a pass reads nothing from them.
     pub loaded: bool,
 }
 
-/// A model that was written to the disk, and what it holds.
+/// A generated model and its contents.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Made {
-    /// What is special about it, in a word that can stand in the name of a file.
+    /// Names what is special about this model. Can be part of a file name.
     pub label: String,
     pub files: Vec<PathBuf>,
     pub architecture: String,
-    /// Whether an engine loads it. The others are files that a reader has to open all the same.
+    /// Whether llama.cpp can load the model. A reader has to open the others too.
     pub engine_loads: bool,
     pub tensors: Vec<MadeTensor>,
-    /// The bytes that a pass over one token reads. A token table counts with one row.
+    /// Bytes that a pass over one token reads, including one row of the embedding table.
     pub one_token_bytes: u64,
 }
 
-/// A file that a reader has to refuse.
+/// A malformed file that a reader has to reject.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Broken {
-    /// What is special about it, in a word that can stand in the name of a file.
+    /// Names what is special about this file. Can be part of a file name.
     pub label: String,
     pub bytes: Vec<u8>,
-    /// What is wrong with it: the end of a sentence that begins with "The file is broken: ".
+    /// What is wrong with it. Test failures print this as "{label} opens, but {wrong}".
     pub wrong: String,
 }
 
-/// A recording that no engine made, and what has to be known from it.
+/// A synthetic recording, and what a session has to report after reading it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct MadeRecording {
-    /// What is special about it, in a word that can stand in the name of a file.
+    /// Names what is special about this recording. Can be part of a file name.
     pub label: String,
-    /// One line for each observation, not compressed.
+    /// One line per observation, uncompressed.
     pub text: String,
-    /// The passes of all models, in the order in which they began.
+    /// Passes of all models, in the order in which they began.
     pub passes: Vec<MadePass>,
-    /// What has to be known about parts of a model as it was after these passes. A long recording has
-    /// answers about some of them only.
+    /// Expected answers as of each of these passes. Long recordings only have them for some passes.
     pub answers: Vec<Answer>,
-    /// The same after the last line, for the latest pass of each of these models.
+    /// Expected answers after the last line, as of the latest pass of each model in `models`.
     pub now: Vec<Answer>,
-    /// The models that are loaded at the end, a helper behind the model that it helps. When there is
-    /// none, those that went away last.
+    /// Models that are loaded at the end. A draft model comes after the model it drafts for. If
+    /// none is loaded, the one that was unloaded last.
     pub models: Vec<u32>,
-    /// The state of every source at the end. A source has the word that the recording has for it.
+    /// State of every source at the end, by the name that the source has in the recording.
     pub sources: Vec<(String, MadeState)>,
-    /// How many observations of a source are missing.
+    /// Number of lost observations per source.
     pub lost: Vec<(String, u64)>,
-    /// What the engine does after some of the lines.
+    /// Expected engine state after some of the lines.
     pub engine: Vec<MadeEngine>,
-    /// How much of the engine is swapped out, by the last line that says it.
+    /// How much of the engine is swapped out, according to the last line that reports it.
     pub swap_bytes: Option<u64>,
 }
 
-/// What has to be known about the engine itself when a recording has come so far.
+/// Expected engine state at one point of a recording.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MadeEngine {
-    /// The last line that is played, the first line of the recording being 1.
+    /// Last line that was read, counted from 1.
     pub line: u64,
     pub does: Doing,
     pub since_ns: u64,
@@ -140,59 +141,61 @@ pub struct MadeEngine {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Doing {
-    /// It has no model.
+    /// No model is loaded.
     NoModel,
-    /// It has one, and no pass has begun since that was loaded.
+    /// A model is loaded, but no pass has begun since.
     Waiting,
     /// Passes follow each other without a long pause.
     Live,
-    /// A long pass runs.
+    /// A long pass is running.
     Working,
-    /// The last pass is over, and it does nothing.
+    /// The last pass is over, and the process is inactive.
     Idle,
-    /// It computes, and that is no pass.
+    /// The process uses the CPU, but not for a pass.
     NoPasses,
-    /// It reads a model in.
+    /// A model is being loaded.
     Loading,
     Ended,
 }
 
-/// What has to be known about a pass itself, once the whole recording was played.
+/// Expected facts about a pass once the whole recording was read.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct MadePass {
-    /// The number of its model in the recording. The passes of a model that went away stand here as
-    /// well.
+    /// Model number in the recording. Passes of unloaded models are included.
     pub model: u32,
-    /// Counted from 1 for every model. Where several schedulers work with one model, only the passes
-    /// of one of them count, the main one at the end of the recording.
+    /// Counted from 1 for each model. If several schedulers run the same model, only the passes of
+    /// the main one count, meaning the scheduler that is the main one at the end of the recording.
     pub pass: u64,
-    /// The number that its lines have. It counts the calls of all schedulers.
+    /// Compute call number, as in its lines. All schedulers share this counter.
     pub call: u64,
-    /// The last line about this pass, the first line of the recording being 1. When it shares a
-    /// period with other passes, the end of these is about it too: it says what they used of what was
-    /// read. When the scheduler of the pass becomes the main one after that, it is the line that says
-    /// so. The answers about the pass hold from there on, as long as the model is loaded.
+    /// Last line that affects the answers about this pass, counted from 1. From there on they stay
+    /// the same while the model is loaded.
+    ///
+    /// If the pass shares an interval with others, their end lines matter too, because they show
+    /// how much of the data read from disk was used. If its scheduler only becomes the main one
+    /// later, this is the line where that happens.
     pub last_line: u64,
     pub began_ns: u64,
     pub ended: Ended,
     pub tokens: u32,
     pub outputs: u32,
-    /// Whether every token asks for an output. Otherwise the pass reads a prompt.
+    /// Whether every token requests logits. Otherwise the pass processes a prompt.
     pub generates: bool,
-    /// Passes of helpers since the pass before this one.
+    /// Number of helper passes (draft model or MTP head) since the previous pass.
     pub helpers: u32,
-    /// The other passes of this model that share a period with it.
+    /// Other passes of this model that share an interval with it.
     pub disk_shared_with: Vec<u64>,
-    /// What was read in its periods that belongs to no part of the model. None when it has none.
+    /// Disk reads in its intervals that can't be assigned to a part of the model. None if it has no
+    /// interval.
     pub read_of_no_piece: Option<OfNoPiece>,
-    /// What was read of the whole model between this pass and the next one, also while a helper ran.
-    /// None where no line is about this time.
+    /// Disk traffic of the whole model between this pass and the next one, including the time in
+    /// which helper passes ran. None if no line covers this time.
     pub read_afterwards: Option<Traffic>,
-    /// What was read in the same time that belongs to no part of the model.
+    /// Disk reads in the same time that can't be assigned to a part of the model.
     pub of_no_piece_afterwards: Option<OfNoPiece>,
-    /// The size of the engine's memory of the text.
+    /// Size of the KV cache.
     pub cache_bytes: Option<u64>,
-    /// How much is read at once where a page of the model's files is missing.
+    /// How much the kernel reads at once if a page of the model files is missing.
     pub read_ahead_bytes: Option<u64>,
     pub text: Option<String>,
 }
@@ -203,7 +206,7 @@ pub enum Ended {
     Took {
         ns: u64,
     },
-    /// The next pass began, and no line has told the end of this one.
+    /// Over, because the next pass has begun, but its end was never reported.
     BrokenOff,
 }
 
@@ -214,7 +217,7 @@ pub enum MadeState {
     Missing(Why),
 }
 
-/// Why something is not known.
+/// Why something is unknown.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Why {
     NeedsRoot,
@@ -233,60 +236,62 @@ pub enum Why {
     NotAsked,
 }
 
-/// What has to be known about one part of a model as it was after one pass.
+/// Expected answer about one part of a model as of one pass.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Answer {
     pub model: u32,
-    /// Counted from 1, as in [`MadePass`]. 0 when there was no pass yet.
+    /// Counted from 1, as in [`MadePass`]. 0 if there hasn't been a pass yet.
     pub pass: u64,
     pub part: Part,
     pub size_bytes: u64,
-    /// At the file, converted, copied, in a buffer of the GPU, and at an unknown place.
+    /// Bytes per location: model file, repacked, copied to anonymous memory, GPU buffer, unknown.
     pub homes: [InMemory; 5],
-    /// So many of the bytes at the file belong to tensors of which nobody knows yet where they are.
+    /// Bytes that are only assumed to be read from the file, because the location of their tensors
+    /// is still unknown.
     pub unnamed_bytes: u64,
-    /// So many bytes belong to tensors that somebody has seen in the engine's memory, and that no work
-    /// list has named yet.
+    /// Bytes of tensors that were found in the engine's memory, but that no graph has contained
+    /// yet.
     pub only_placed_bytes: u64,
     /// Bytes of the file that are in RAM although the engine reads a copy instead.
     pub beside_copy_bytes: u64,
-    /// There can be more of them: nobody knows whether some pages are in RAM, or whether the engine
-    /// reads a copy instead of some that are.
+    /// There may be more of them, because it's unknown whether some pages are in RAM or whether the
+    /// engine reads a copy of them.
     pub beside_at_least: bool,
     pub used: Used,
-    /// What the pass read from the disk. None when that is not known.
+    /// What the pass read from disk. None if unknown.
     pub traffic: Option<Traffic>,
-    /// The latest pass, up to this one, that is known to have used it.
+    /// Latest pass, up to and including this one, that is known to have used the part.
     pub last_use: Option<u64>,
-    /// The last 64 generating passes up to this one.
+    /// The last 64 generating passes, up to and including this one.
     pub window: PassRun,
-    /// The passes that read the same prompt, up to this one. None of them when this pass generates.
+    /// The passes that processed the same prompt, up to and including this one. Empty if this pass
+    /// generates text.
     pub prompt: PassRun,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Part {
     Everything,
-    /// The tensor of this name.
+    /// Tensor with this name.
     Tensor(String),
-    /// One expert with its slice of each of these tensors.
+    /// One expert: its slice of each of these tensors.
     Expert {
         tensors: Vec<String>,
         expert: u32,
     },
-    /// Some rows of a table.
+    /// Range of rows of an embedding table.
     Rows {
         tensor: String,
         first: u64,
         rows: u64,
     },
-    /// Some bytes of a tensor, counted from its start.
+    /// Byte range within a tensor.
     Bytes {
         tensor: String,
         start: u64,
         end: u64,
     },
-    /// All of these taken together. A byte that belongs to two of them counts once.
+    /// Union of several parts. Overlapping bytes count once.
     Several(Vec<Part>),
 }
 
@@ -302,56 +307,59 @@ pub enum Used {
     No,
     Yes {
         bytes: u64,
-        /// More may have been used.
+        /// `bytes` is a lower bound.
         at_least: bool,
     },
     Unknown(Why),
 }
 
-/// Bytes of the model file that came from the disk or left RAM.
+/// Bytes of the model file that were read from disk or evicted.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct Traffic {
     pub read_bytes: u64,
-    /// How many of these are known to have been used from the file, by a pass that ran while they
-    /// were read. A row that a pass looked up counts once, also when it had several periods.
+    /// How many of the bytes read are known to have been used from the file, by a pass that ran in
+    /// the same interval. A row that a pass looked up counts once, even if the pass spans several
+    /// intervals.
     pub used_bytes: u64,
-    /// More of them may have been used.
+    /// `used_bytes` is a lower bound.
     pub at_least: bool,
     pub dropped_bytes: u64,
-    /// Some of it may have been read for something else than these passes. Never so when nothing came
-    /// or went.
+    /// Some of the data may have been read for something other than these passes. Never set if
+    /// nothing was read or evicted.
     pub uncertain: bool,
-    /// A pass that is asked about still runs, or no line tells of the time in which it ended.
+    /// The numbers can still grow, because a pass is running or the interval in which it ended
+    /// hasn't been reported yet.
     pub so_far: bool,
 }
 
-/// Bytes that came from the disk and belong to no part of the model.
+/// Bytes read from disk that can't be assigned to a part of the model.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct OfNoPiece {
-    /// Pages of the model that came more than once in a period, every time after the first one.
+    /// Pages of the model that were read more than once within an interval, not counting the first
+    /// read.
     pub again_bytes: u64,
-    /// What the engine itself read elsewhere.
+    /// What the engine itself read from elsewhere, such as another file.
     pub other_bytes: u64,
-    /// The same as in [`Traffic`].
+    /// As in [`Traffic`].
     pub so_far: bool,
 }
 
-/// Some passes of one model, taken together.
+/// Totals over several passes of one model.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct PassRun {
     pub passes: u32,
-    /// In how many of them it was used, and in how many further ones nobody knows.
+    /// Number of these passes that used the part, and number of further ones that may have used it.
     pub used_in: u32,
     pub unknown_in: u32,
-    /// The bytes used in at least one of them.
+    /// Bytes used by at least one of them.
     pub used_bytes: u64,
-    /// More may have been used.
+    /// `used_bytes` is a lower bound.
     pub at_least: bool,
-    /// So much RAM it takes to keep them: the kernel's units in which those of the file lie, and the
-    /// used bytes themselves where they lie elsewhere or where nobody knows the units. None when no
-    /// line told the size of a unit.
+    /// RAM needed to keep the used bytes resident: whole folios for bytes in the file, or just the
+    /// bytes if they are elsewhere or if their folios are unknown. None if no line has reported a
+    /// folio size.
     pub need_bytes: Option<u64>,
-    /// What these passes read from the disk. A period that two of them share counts once. None when
-    /// that is not known of one of them.
+    /// What these passes read from disk. An interval shared by two of them counts once. None if
+    /// this is unknown for one of them.
     pub traffic: Option<Traffic>,
 }

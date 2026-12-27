@@ -1,5 +1,5 @@
-//! The lines above the map of a running model: which pass is shown, what it read from the disk, and
-//! what the last passes used together.
+//! The lines above the map of a running model: the shown pass, its disk reads, and what the last
+//! passes used in total.
 
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -14,16 +14,16 @@ use crate::sources::memory;
 use crate::state;
 use crate::words::{self, bytes, duration, list, percent, plain, rate, several};
 
-/// The column of the first value in a line, behind the name of the line.
+/// Column of the first value in each line, after the label.
 const VALUES: u16 = 13;
-/// Blank columns between what one pass read from the disk and the bars for the last passes.
+/// Empty columns between the text about the shown pass and the bars for the last passes.
 const BEFORE_BARS: u16 = 3;
-/// When fewer bars than these find room, the words beside them get shorter.
+/// If there's room for fewer bars than this, the text next to them is shortened.
 const LEAST_BARS: u16 = 16;
-/// From nothing to the largest amount that is shown.
+/// From zero to the largest amount shown.
 const BARS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
-/// The first line of every view: what is observed, and what it does.
+/// Draws the title line of every page: the traced process, the model and the state of the engine.
 pub(crate) fn title(paper: &mut Paper, moment: &Moment, width: u16) {
     let target = moment.start.and_then(|start| start.target.as_ref());
     let program = target.map(|target| format!("{} {}", plain(&target.program), target.pid));
@@ -41,27 +41,28 @@ pub(crate) fn title(paper: &mut Paper, moment: &Moment, width: u16) {
     paper.parts(0, width, &parts, &[2, 0, 1, 2]);
 }
 
-/// What the lines below the title are about.
+/// The lines below the title.
 pub(crate) struct Head<'a> {
     pub loaded: &'a Loaded<'a>,
-    /// Stands above the others when the engine reads the whole model from the GPU's memory.
+    /// If the engine reads the whole model from GPU memory, a line about the memory of this machine
+    /// replaces the lines about the disk and the last passes.
     pub machine: Option<&'a Machine>,
-    /// About all tensors together.
+    /// Facts about all tensors, taken together.
     pub whole: &'a Facts,
     pub colours: Colours,
     pub width: u16,
 }
 
 impl Head<'_> {
-    /// How many lines there are. It is the same for all pictures of a model, so that the map stays
-    /// in its place.
+    /// Number of lines. It only depends on where the tensors are, so the map doesn't move from pass
+    /// to pass.
     pub(crate) fn rows(&self) -> u16 {
         if self.on_gpu() { 2 } else { 3 }
     }
 
-    /// The GPU has everything that a pass reads from end to end or by expert. An engine leaves the
-    /// token table where the processor can read it. Then hardly anything comes from the disk, and
-    /// how the memory is shared out matters more.
+    /// Whether the GPU holds everything except the embedding table, which llama.cpp always keeps in
+    /// CPU memory. Hardly anything is read from disk in this case, so the memory of the machine is
+    /// more interesting.
     // ENGINE(llama.cpp b13710): src/llama-model.cpp llama_model_base::load_tensors
     fn on_gpu(&self) -> bool {
         let read = |tensor: &Tensor| match tensor.reading {
@@ -98,7 +99,7 @@ impl Head<'_> {
     fn pass(&self, paper: &mut Paper, row: u16) {
         let in_ram = Part::at_end(self.in_ram());
         let Some(pass) = self.loaded.pass else {
-            let none = Part::at(VALUES, [Line::from("none seen yet")]);
+            let none = Part::at(VALUES, [Line::from("none yet")]);
             let name = Part::at(1, [Line::styled("pass", FAINT)]);
             return paper.parts(row, self.width, &[name, none, in_ram], &[2]);
         };
@@ -122,7 +123,7 @@ impl Head<'_> {
         let end = self.width.saturating_sub(1);
         let left = |text: &str, gap: u16| end.checked_sub(VALUES + columns(text) + gap);
         let room = |text: &str| left(text, BEFORE_BARS).unwrap_or(0);
-        // After the first passes there are not even so many bars.
+        // There may be fewer passes than that.
         let passes = self.loaded.up_to_this().take(usize::from(LEAST_BARS));
         let least = in_window(passes.count());
         let forms = from_disk(pass, (self.loaded.disk)(pass.no));
@@ -130,7 +131,7 @@ impl Head<'_> {
         let text = if room(full) >= least {
             full
         } else if left(short, 0).is_some() {
-            // Fewer bars say less than fewer words would.
+            // Shorten the text rather than drop bars.
             short
         } else {
             shortest
@@ -149,7 +150,7 @@ impl Head<'_> {
         ];
         let beside = self.whole.beside_copy;
         if read.iter().all(Option::is_none) {
-            // Nobody knows, or there is no room for a single bar.
+            // All disk reads are unknown, or there's no room for a single bar.
         } else if beside.bytes() > 0 && read.iter().all(|read| *read == Some(0)) {
             parts.push(Part::at_end(self.unused(beside)));
         } else {
@@ -160,7 +161,8 @@ impl Head<'_> {
         paper.parts(row, self.width, &parts, &[2, 2]);
     }
 
-    /// What lies in RAM for nothing, in full, in short, and not at all.
+    /// The part of the file that is in the page cache although the engine reads a copy instead.
+    /// Returns a long form, a short one and an empty one.
     fn unused(&self, beside: Amount) -> [Line<'static>; 3] {
         let named = |name, place| Span::styled(name, of_word(place, self.colours, PLAIN));
         let [mut full, mut short] = at_least(beside).map(|least| {
@@ -168,13 +170,14 @@ impl Head<'_> {
             line.push_span(named("the file", Place::File));
             line
         });
-        full.push_span(" lie unused in RAM beside ");
+        full.push_span(" is cached, but only ");
         full.push_span(named("the copy", Place::Copy));
-        short.push_span(" unused in RAM");
+        full.push_span(" is used");
+        short.push_span(" cached but unused");
         [full, short, Line::default()]
     }
 
-    /// `last 64 passes   used 3.16 GiB 81 %  need 3.19 GiB 81 %      K/V cache 128 MiB`
+    /// `last 64 passes   used 3.16 GiB 81 %  need 3.19 GiB 81 %      KV cache 128 MiB`
     fn last_passes(&self, paper: &mut Paper, row: u16) {
         let cache = self.loaded.cache_bytes.map(bytes);
         let mut parts = Vec::new();
@@ -189,8 +192,8 @@ impl Head<'_> {
         }
         if let Some(cache) = cache {
             parts.push(Part::at_end([
-                named("K/V cache", &cache),
-                named("K/V", &cache),
+                named("KV cache", &cache),
+                named("KV", &cache),
                 Line::default(),
             ]));
         }
@@ -198,7 +201,7 @@ impl Head<'_> {
         paper.parts(row, self.width, &parts, &[cache, need, cache, used]);
     }
 
-    /// The passes that are added up, with the name of the line.
+    /// Returns the label of the last line and the passes that it adds up.
     fn run(&self) -> Option<(String, Total)> {
         let several = |total: Total| several(total.passes.into(), "pass", "passes");
         match self.loaded.prompt {
@@ -214,7 +217,7 @@ impl Head<'_> {
         }
     }
 
-    /// How much of what the engine reads is in RAM, or in the memory of the GPU.
+    /// How much of the data that the engine reads is in RAM or in GPU memory.
     fn in_ram(&self) -> Vec<Line<'static>> {
         let homes = &self.whole.homes;
         let sum =
@@ -224,7 +227,7 @@ impl Head<'_> {
         let ram = sum(|at| at.in_ram_bytes).saturating_sub(homes.gpu.in_ram_bytes);
         let unknown = sum(|at| at.unknown_bytes);
         if unknown == whole {
-            return vec![named("in RAM:", "not known")];
+            return vec![named("in RAM:", "unknown")];
         }
         let copies = homes.converted.in_ram_bytes + homes.copied.in_ram_bytes;
         let most = if copies > homes.file.in_ram_bytes {
@@ -252,7 +255,7 @@ impl Head<'_> {
             _ => vec![
                 both(in_ram(full, part(ram)), gpu_memory("on the GPU", part(gpu))),
                 both(in_ram(short, percent(ram)), gpu_memory("GPU", percent(gpu))),
-                // One of the two says nothing wrong without the other.
+                // If only one of them fits, show the larger one.
                 if ram >= gpu {
                     in_ram(short, percent(ram))
                 } else {
@@ -262,12 +265,12 @@ impl Head<'_> {
         }
     }
 
-    /// The style of a word that names a place, at the start of a value.
+    /// Style of a label that names a location.
     fn word(&self, place: Place) -> Style {
         of_word(place, self.colours, FAINT)
     }
 
-    /// The name of a place in its colour, and an amount.
+    /// A location in its color, followed by an amount.
     fn placed(&self, name: &'static str, place: Place, value: String) -> Line<'static> {
         Line::from(vec![
             Span::styled(name, self.word(place)),
@@ -279,7 +282,7 @@ impl Head<'_> {
         let whole = self.whole.size_bytes;
         let ([full, short], bytes) = match used {
             Use::No => return vec![named("used", "0")],
-            Use::Unknown(_) => return vec![named("used:", "not known")],
+            Use::Unknown(_) => return vec![named("used:", "unknown")],
             Use::Yes(amount) => (at_least(*amount), amount.bytes()),
         };
         let forms = [
@@ -291,10 +294,10 @@ impl Head<'_> {
     }
 }
 
-/// Before an amount that can be larger, in full and in short.
+/// Prefix of a lower bound, long and short.
 const AT_LEAST: [&str; 2] = ["at least ", "≥ "];
 
-/// What has to stand before this amount.
+/// Returns the prefix for this amount. It's empty if the amount is exact.
 fn at_least(amount: Amount) -> [&'static str; 2] {
     match amount {
         Amount::Exactly(_) => ["", ""],
@@ -302,7 +305,7 @@ fn at_least(amount: Amount) -> [&'static str; 2] {
     }
 }
 
-/// A word and its value. The word stands back, so that the eye finds the value.
+/// A label and its value. The label is dimmed to make the value stand out.
 fn named(name: &str, value: &str) -> Line<'static> {
     Line::from(vec![
         Span::styled(format!("{name} "), FAINT),
@@ -313,13 +316,14 @@ fn named(name: &str, value: &str) -> Line<'static> {
 fn time(pass: &Pass) -> String {
     match pass.end {
         PassEnd::Took { ns } => duration(ns),
-        PassEnd::Running => "still runs".to_owned(),
-        PassEnd::BrokenOff => "end not seen".to_owned(),
+        PassEnd::Running => "running".to_owned(),
+        PassEnd::BrokenOff => "end missing".to_owned(),
     }
 }
 
-/// What the pass worked on. Tokens in a second are given only when every token is one of the
-/// answer: with a helper model some are only proposed, and thrown away again.
+/// What the pass worked on, longest form first. Tokens per second are only shown if every token is
+/// part of the answer. With a draft model, some of the tokens are only proposals and may be
+/// rejected.
 fn work(pass: &Pass) -> Vec<String> {
     let tokens = several(pass.tokens.into(), "token", "tokens");
     let rate = |thing: &str| match pass.end {
@@ -327,10 +331,7 @@ fn work(pass: &Pass) -> Vec<String> {
         PassEnd::Running | PassEnd::BrokenOff => None,
     };
     if pass.kind == PassKind::Prompt {
-        return vec![
-            format!("reading the prompt, {tokens}"),
-            format!("{tokens} of a prompt"),
-        ];
+        return vec![several(pass.tokens.into(), "prompt token", "prompt tokens")];
     }
     if pass.tokens == 1 && pass.helpers == 0 {
         return vec![rate("tokens/s").unwrap_or(tokens)];
@@ -339,22 +340,22 @@ fn work(pass: &Pass) -> Vec<String> {
     if pass.helpers == 0 || pass.tokens < 2 {
         return vec![format!("{speed}{tokens} each"), format!("{speed}{tokens}")];
     }
-    let helpers = several(pass.helpers.into(), "helper pass", "helper passes");
+    let helpers = several(pass.helpers.into(), "draft pass", "draft passes");
     vec![
-        format!("{speed}{tokens} each, some only proposed in {helpers}"),
-        format!("{speed}{tokens} each, some only proposed"),
-        format!("{tokens}, some only proposed"),
+        format!("{speed}{tokens} each, incl. drafts from {helpers}"),
+        format!("{speed}{tokens} each, incl. drafts"),
+        format!("{tokens}, incl. drafts"),
     ]
 }
 
-/// `100 MiB, 90 MiB of it used`, `210 MiB in passes 121 and 122, all of it used`, `0, and 12 MiB not
-/// of the model`: in full and in short, and without the part that was used, for a line in which
-/// nothing else fits.
+/// What the pass read from disk, such as `100 MiB, 90 MiB of it used`,
+/// `210 MiB in passes 121 and 122, all of it used` or `0, and 12 MiB of other data`. Returns a
+/// long form, a short one, and one without the used part for lines that have no room for more.
 fn from_disk(pass: &Pass, read: Option<ReadByPass>) -> [String; 3] {
     let Some(read) = read else {
         let text = match pass.end {
-            PassEnd::Running => "not known yet",
-            PassEnd::Took { .. } | PassEnd::BrokenOff => "not known",
+            PassEnd::Running => "not available yet",
+            PassEnd::Took { .. } | PassEnd::BrokenOff => "unknown",
         };
         return [text; 3].map(str::to_owned);
     };
@@ -363,7 +364,7 @@ fn from_disk(pass: &Pass, read: Option<ReadByPass>) -> [String; 3] {
     let text = format!("{}{so_far}{}", bytes(of_model), shared(pass));
     let of_it = |least: &str, used| format!(", {least}{} of it used", bytes(used));
     let used = match disk.used {
-        // Some pages came more than once, and nobody knows whether they are among the used ones.
+        // Some pages were read more than once, and it's unknown whether those are the used ones.
         Amount::Exactly(used @ 1..) if read.of_none.again_bytes > 0 && used < disk.read_bytes => {
             Amount::AtLeast(used)
         }
@@ -376,18 +377,19 @@ fn from_disk(pass: &Pass, read: Option<ReadByPass>) -> [String; 3] {
             [", all of it used", ", all used"].map(str::to_owned)
         }
         Amount::Exactly(used) => [of_it("", used), format!(", {} used", bytes(used))],
-        Amount::AtLeast(0) => [
-            ", how much of it was used is not known",
-            ", used: not known",
-        ]
-        .map(str::to_owned),
+        Amount::AtLeast(0) => {
+            [", unknown how much of it was used", ", used: unknown"].map(str::to_owned)
+        }
         Amount::AtLeast(used) => AT_LEAST.map(|least| of_it(least, used)),
     };
-    // Every program reads a little of its own files now and then, and that explains nothing.
+    // Ignore small amounts. Every process reads a bit of its own files now and then.
     let other = read.of_none.other_bytes;
     let [and_other, other] = if other > 0 && other >= of_model / 10 {
-        let other = format!("{} not of the model", bytes(other));
-        [format!(", and {other}"), format!(", {other}")]
+        let other = bytes(other);
+        [
+            format!(", and {other} of other data"),
+            format!(", {other} other data"),
+        ]
     } else {
         [String::new(), String::new()]
     };
@@ -398,7 +400,7 @@ fn from_disk(pass: &Pass, read: Option<ReadByPass>) -> [String; 3] {
     ]
 }
 
-/// Names all passes that share these numbers.
+/// Names all passes that share these disk reads. Empty if there is only one.
 fn shared(pass: &Pass) -> String {
     let mut passes: Vec<u64> = pass.disk_shared_with.iter().map(|pass| pass.0).collect();
     passes.push(pass.no.0);
@@ -421,7 +423,7 @@ fn shared(pass: &Pass) -> String {
 fn need(used: &WorkingSet, whole: u64) -> Vec<Line<'static>> {
     let [full, short] = at_least(used.used);
     match used.need_bytes {
-        None => vec![named("need:", "not known"), Line::default()],
+        None => vec![named("need:", "unknown"), Line::default()],
         Some(need) => vec![
             named("need", &format!("{full}{}", words::part(need, whole))),
             named("need", &format!("{short}{}", words::like(need, whole))),
@@ -429,7 +431,7 @@ fn need(used: &WorkingSet, whole: u64) -> Vec<Line<'static>> {
     }
 }
 
-/// One character for each amount, in proportion to the largest. What is not known is a `?`.
+/// Draws one character per amount, scaled to the largest one. An unknown amount is drawn as `?`.
 fn bars(amounts: &[Option<u64>]) -> String {
     let largest = amounts.iter().flatten().max().copied().unwrap_or(0);
     let bar = |amount: &Option<u64>| match amount {
@@ -450,17 +452,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bars_are_in_proportion_and_the_smallest_amount_is_not_nothing() {
+    fn bars_are_proportional_and_nonzero_amounts_are_visible() {
         let read = [Some(0), Some(1), Some(400), Some(800), None];
         assert_eq!(bars(&read), " ▁▄█?");
         assert_eq!(bars(&[Some(0), Some(0)]), "  ");
         assert_eq!(bars(&[Some(u64::MAX)]), "█");
     }
 
-    /// "None of it used" says that the kernel reads in vain. Nobody may say that of a pass whose
-    /// experts were not seen.
+    /// "None of it used" means that the reads were useless. It must not be shown for a pass whose
+    /// experts are unknown.
     #[test]
-    fn only_what_is_known_of_a_pass_is_said_of_the_bytes_that_it_read() {
+    fn disk_text_only_claims_what_is_known() {
         let pass = |end| Pass {
             no: PassNo(3),
             call: CallNo(3),
@@ -506,21 +508,21 @@ mod tests {
         assert_eq!(
             said(&ended, 9, Amount::AtLeast(0)),
             [
-                "9 MiB, how much of it was used is not known",
-                "9 MiB, used: not known",
+                "9 MiB, unknown how much of it was used",
+                "9 MiB, used: unknown",
                 "9 MiB"
             ]
         );
         let mut so_far = of_tensors(9, nothing);
         so_far.of_tensors.so_far = true;
-        // It has ended, and what it read last is not told yet.
+        // The pass has ended, but its last interval hasn't been reported yet.
         assert_eq!(from_disk(&ended, Some(so_far)), ["9 MiB so far"; 3]);
         let running = pass(PassEnd::Running);
         assert_eq!(from_disk(&running, Some(so_far)), ["9 MiB so far"; 3]);
-        assert_eq!(from_disk(&running, None), ["not known yet"; 3]);
-        assert_eq!(from_disk(&ended, None), ["not known"; 3]);
+        assert_eq!(from_disk(&running, None), ["not available yet"; 3]);
+        assert_eq!(from_disk(&ended, None), ["unknown"; 3]);
 
-        // What came twice took the time of two, and was used if it was used once.
+        // Pages that were read again add to the total.
         let with = |again, other, read: ReadByPass| ReadByPass {
             of_none: OfNoPiece {
                 again_bytes: again * MIB,
@@ -533,16 +535,16 @@ mod tests {
         let twice = |used| said(with(3, 0, of_tensors(9, used)))[0].clone();
         assert_eq!(twice(all), "12 MiB, all of it used");
         assert_eq!(twice(nothing), "12 MiB, none of it used");
-        // Which pages those were nobody knows.
+        // It's unknown which pages were read again.
         assert_eq!(twice(some), "12 MiB, at least 8 MiB of it used");
         let from_swap = said(with(0, 7, of_tensors(0, nothing)));
-        assert_eq!(from_swap[0], "0, and 7 MiB not of the model");
+        assert_eq!(from_swap[0], "0, and 7 MiB of other data");
         assert_eq!(
             said(with(0, 7, of_tensors(9, some))),
             [
-                "9 MiB, 8 MiB of it used, and 7 MiB not of the model",
-                "9 MiB, 8 MiB used, 7 MiB not of the model",
-                "9 MiB, 7 MiB not of the model",
+                "9 MiB, 8 MiB of it used, and 7 MiB of other data",
+                "9 MiB, 8 MiB used, 7 MiB other data",
+                "9 MiB, 7 MiB other data",
             ]
         );
         let hardly_any = said(with(0, 7, of_tensors(900, nothing)));

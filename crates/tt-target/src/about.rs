@@ -1,4 +1,4 @@
-//! What is told about the machine, the target and its engine before anything is observed.
+//! Collects the description of the machine, the traced process and its engine for a session.
 
 use std::{fs, path::Path};
 
@@ -6,8 +6,8 @@ use tt_session::{About, Machine, Target};
 
 use crate::memory::Process;
 
-/// The options whose values stand in a recording. They decide where the weights lie and how a pass
-/// is computed, and none can hold anything private.
+/// Options whose values are recorded. They affect where the weights are and how a pass is computed,
+/// and their values can't contain anything private.
 /// ENGINE(llama.cpp b13710): common/arg.cpp
 const WITH_VALUE: [&str; 24] = [
     "-lm",
@@ -35,11 +35,12 @@ const WITH_VALUE: [&str; 24] = [
     "--cache-type-v",
     "--sleep-idle-seconds",
 ];
-/// The short names of options that take no value.
+/// Flags whose short name has more than one letter.
 const SHORT: [&str; 4] = ["-nr", "-cmoe", "-kvu", "-no-kvu"];
 
-/// The names of all options, and the values of a few. A value can be a prompt or a password, and a
-/// short option can have one attached to it, so what is not known to be harmless is left out.
+/// Returns the names of all options, and the values of those in [`WITH_VALUE`]. Other values are
+/// dropped because they can be private, such as a prompt or an API key. Unknown short options with
+/// several letters are dropped entirely, because a value may be attached, as in `-pSECRET`.
 fn options(arguments: &[String]) -> Vec<(String, Option<String>)> {
     let mut options = Vec::new();
     let mut arguments = arguments.iter().skip(1).peekable();
@@ -76,7 +77,8 @@ pub fn target(process: Process) -> Option<Target> {
     })
 }
 
-/// `library` holds the compute function, and `version` is what it says about itself.
+/// `library` is the path of the library that contains the compute function, and `version` is what
+/// that library reports.
 pub fn engine(process: Process, library: &str, version: Option<String>) -> About {
     let library = Path::new(library)
         .file_name()
@@ -104,7 +106,8 @@ pub fn machine() -> Option<Machine> {
     };
     let kernel = read("/proc/sys/kernel/osrelease")?.trim().to_owned();
     let processor = field(&read("/proc/cpuinfo")?, "model name").unwrap_or_default();
-    // Linux keeps a part of the memory for itself, and `MemTotal` does not count it.
+    // MemTotal excludes memory that the kernel reserves for itself, so add up the memory blocks in
+    // sysfs and only use MemTotal as a fallback.
     let blocks = fs::read_dir("/sys/devices/system/memory")
         .into_iter()
         .flatten()
@@ -140,7 +143,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nothing_private_is_kept_of_the_options() {
+    fn private_option_values_are_not_recorded() {
         let line = "llama-server -m /home/me/a.gguf -t 7 --no-repack --api-key SECRET --api-key=SECRET \
                     -pSECRET --ctx-size=4096 -c --port 80 --alias=SECRET SECRET -nr -ngl -1";
         let line: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
@@ -165,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn this_machine_can_be_described() {
+    fn machine_has_a_kernel_version_and_memory_size() {
         let machine = machine().unwrap();
         assert!(machine.memory_bytes > 1 << 28 && !machine.kernel.is_empty());
     }

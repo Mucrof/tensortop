@@ -1,4 +1,4 @@
-//! The engines that run here: the list of them, and the one that is meant.
+//! Lists the running engines and selects the one to trace.
 
 use std::ops::ControlFlow;
 use std::time::Duration;
@@ -11,8 +11,8 @@ use tt_view::engines as view;
 use crate::options::{Wanted, Which};
 use crate::say;
 
-/// All of them, and what can be done with them. On a machine that lacks something for it, no engine
-/// can be followed.
+/// Returns the list of running engines as text. If the machine lacks a required feature, no engine
+/// can be traced and the list says so.
 pub fn all(machine_lacks_something: bool) -> String {
     let found = find(None, &[]);
     let is_closed = |found: &Found| matches!(found.engine, Err(Error::NeedsRoot));
@@ -24,7 +24,7 @@ pub fn all(machine_lacks_something: bool) -> String {
     let mut shown = shown(&engines(&found));
     if machine_lacks_something {
         for engine in shown.iter_mut().filter(|engine| engine.why_not.is_none()) {
-            engine.why_not = Some("this machine lacks what it takes, see above".to_owned());
+            engine.why_not = Some("not supported on this machine, see above".to_owned());
         }
     }
     view::page(&shown, seen)
@@ -32,7 +32,7 @@ pub fn all(machine_lacks_something: bool) -> String {
 
 fn shown(engines: &[Running]) -> Vec<view::Running> {
     let shown = |engine: &Running| {
-        // What all of them need is said once, below the list.
+        // All engines need root, so this is printed only once, below the list.
         let known = |why: &&Error| is_root() || **why != Error::NeedsRoot;
         view::Running {
             pid: engine.pid,
@@ -44,44 +44,44 @@ fn shown(engines: &[Running]) -> Vec<view::Running> {
     engines.iter().map(shown).collect()
 }
 
-/// Why an engine cannot be followed, as the end of a sentence.
+/// Why an engine can't be traced, worded as the end of a sentence.
 fn reason(why: &Error) -> String {
     match why {
         Error::NeedsRoot if is_root() => {
-            "root has fewer rights here than that takes, which is usual in a container".to_owned()
+            "root lacks the required capabilities, which is normal in a container".to_owned()
         }
         why => why.to_string(),
     }
 }
 
 pub fn cannot_follow(pid: u32, why: &Error) -> anyhow::Error {
-    anyhow!("tensortop cannot follow process {pid}: {}", reason(why))
+    anyhow!("Cannot attach to process {pid}: {}", reason(why))
 }
 
-/// The only engine that fits, with its experts and without the text.
+/// Returns the only matching engine. By default its experts are traced, but not its text.
 pub fn the_one(which: &Which) -> anyhow::Result<(u32, Engine)> {
     let process = which.process.as_deref();
     only_one(process, find(process, &which.model))
 }
 
-/// The same, as somebody wants it who follows it for longer. When a process was named that runs no engine
-/// yet, this waits until it has started one that has a model. The user can end that with Ctrl+C.
+/// Like `the_one`, but applies the tracing options. If the named process has not started an engine
+/// yet, this waits until it has started one that has a model loaded. Ctrl+C ends the wait.
 pub fn choose(wanted: &Wanted) -> anyhow::Result<(u32, Engine)> {
     let Which { process, model } = &wanted.engine;
     let found = find(process.as_deref(), model);
-    // Some of those that it has started can have ended just now.
+    // Child processes may have exited since the search.
     let runs_none = |one: &Found| matches!(one.engine, Err(Error::NoEngine | Error::Gone));
     let is_there = |one: &&Found| matches!(one.engine, Err(Error::NoEngine));
     let (pid, engine) = match (process, found.first().filter(is_there)) {
         (Some(name), Some(first)) if found.iter().all(runs_none) => {
             say::say(&format!(
-                "{} has no model loaded. tensortop waits until it has one.",
+                "{} has no model loaded. Waiting for one.",
                 first.program
             ));
             let mut next = Next::new(Some(name), model);
             let stop = Stop::new().map_err(|why| anyhow!("{why}"))?;
             let engine = wait_for(&mut next, Span::Endless, &stop);
-            engine.ok_or_else(|| anyhow!("Process {name} has ended"))?
+            engine.ok_or_else(|| anyhow!("Process {name} has exited"))?
         }
         _ => only_one(process.as_deref(), found)?,
     };
@@ -90,8 +90,8 @@ pub fn choose(wanted: &Wanted) -> anyhow::Result<(u32, Engine)> {
     Ok((pid, engine))
 }
 
-/// Leaves out what is not wanted. The error says why the text that is wanted cannot be read, and without
-/// it the engine can be followed all the same.
+/// Applies `--no-experts` and `--text`. The error says why the text can't be read. The engine can
+/// still be traced without it.
 fn as_wanted(wanted: &Wanted, engine: Engine) -> (Engine, Result<(), Error>) {
     let mut engine = match wanted.no_experts {
         true => engine.without_experts(),
@@ -104,16 +104,16 @@ fn as_wanted(wanted: &Wanted, engine: Engine) -> (Engine, Result<(), Error>) {
     (engine, text)
 }
 
-/// How long tensortop follows the engines that were asked for.
+/// When to stop tracing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Span {
-    /// Until somebody ends the program. An engine that was named can be started again.
+    /// When the user quits. An engine that exits may be started again.
     Endless,
-    /// Until none of the processes is there any more.
+    /// When all selected processes have exited.
     WhileTheyLast,
 }
 
-/// The next engine. None when none can come any more, or when somebody ends the program.
+/// Waits for the next engine. Returns `None` if no other engine can appear or the user quits.
 fn wait_for(next: &mut Next, span: Span, stop: &Stop) -> Option<(u32, Engine)> {
     let mut pause = Duration::ZERO;
     while !stop.wait(pause) {
@@ -132,11 +132,12 @@ fn wait_for(next: &mut Next, span: Span, stop: &Stop) -> Option<(u32, Engine)> {
     None
 }
 
-/// Follows this engine. When it does nothing or has ended, another one that was asked for takes its
-/// place as soon as that one works. The first observation of each is its start.
-/// `awaits_next` is told whether another one can come after the engine that is followed now. The answer
-/// is whether this ends because no engine is left, and not because somebody has said so. An error comes
-/// with the number of the process that cannot be followed.
+/// Traces an engine. When it exits, or is idle while another selected engine is working, this
+/// switches to the other one. The first observation of each engine is its `Start`.
+///
+/// `awaits_next` is called with whether another engine can take over from the current one. Returns
+/// true if tracing ended because no engine is left, and false if the user stopped it. An error
+/// contains the PID of the process that can't be traced.
 pub fn follow(
     wanted: &Wanted,
     first: (u32, Engine),
@@ -147,7 +148,7 @@ pub fn follow(
 ) -> Result<bool, (u32, Error)> {
     let (mut pid, mut engine) = first;
     let which = match (&wanted.engine.process, span) {
-        // Nobody has named one, so it is the first.
+        // Without a name, only the first engine is recorded.
         (None, Span::WhileTheyLast) => Some(pid.to_string()),
         (which, _) => which.clone(),
     };
@@ -172,7 +173,7 @@ pub fn follow(
         );
         let has_ended = match end {
             Ok(()) => is_gone,
-            // One that was found just now can end before everything is attached to it.
+            // A new engine can exit before all probes are attached.
             Err(Error::Ended) if !is_first => true,
             Err(why) => return Err((pid, why)),
         };
@@ -183,13 +184,13 @@ pub fn follow(
             awaits_next(false);
             return Ok(has_ended && !stop.wait(Duration::ZERO));
         };
-        // Its model can be one without words.
+        // The text of the new model may be unreadable. Trace the engine anyway.
         (pid, engine) = (found, as_wanted(wanted, new).0);
         is_first = false;
     }
 }
 
-/// Whether nobody has to choose. An engine with a model comes before all that have none.
+/// Whether the choice is unambiguous. Engines with a model take precedence over those without.
 fn is_one_meant(engines: &[Running]) -> bool {
     let can_be = engines.iter().filter(|engine| engine.why_not.is_none());
     let (with, without): (Vec<_>, Vec<_>) = can_be.partition(|engine| !engine.models.is_empty());
@@ -199,17 +200,17 @@ fn is_one_meant(engines: &[Running]) -> bool {
     }
 }
 
-/// The only one among these processes that can be followed and has a model. When none has one, the only
-/// one that can be followed.
+/// Returns the only traceable engine that has a model. If none has a model, returns the only
+/// traceable engine.
 fn only_one(which: Option<&str>, found: Vec<Found>) -> anyhow::Result<(u32, Engine)> {
     let there = engines(&found);
     if !is_one_meant(&there) {
         for line in view::list(&shown(&there)) {
             say::say(&line);
         }
-        bail!("Several engines run, and these are they. Name one of them by its number");
+        bail!("Several engines are running. Select one of them by its PID");
     }
-    // The one that is meant comes first, and a process before those that it has started.
+    // The best match is first in the list, and a process comes before its children.
     let first = found
         .into_iter()
         .next()
@@ -220,9 +221,9 @@ fn only_one(which: Option<&str>, found: Vec<Found>) -> anyhow::Result<(u32, Engi
         (Some((pid, Ok(engine))), ..) => return Ok((pid, engine)),
         (_, Some(there), _) => there,
         (Some((pid, Err(why))), None, Some(_)) => (pid, why),
-        (None, None, Some(which)) => bail!("No process has the number or name {which}"),
-        (_, None, None) if is_root() => bail!("No engine runs here that tensortop knows"),
-        (_, None, None) => bail!("Only root can follow an engine, so start tensortop with sudo"),
+        (None, None, Some(which)) => bail!("No process has the PID or name \"{which}\""),
+        (_, None, None) if is_root() => bail!("No supported engine is running"),
+        (_, None, None) => bail!("Attaching to an engine requires root. Run tensortop with sudo"),
     };
     Err(cannot_follow(pid, &why))
 }
@@ -232,14 +233,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_engine_with_a_model_is_meant_before_those_without() {
+    fn engines_with_a_model_take_precedence() {
         let engine = |sign| Running {
             pid: 1,
             program: "llama-server".to_owned(),
             models: Vec::from_iter((sign == 'm').then(|| ("a.gguf".to_owned(), 1))),
             why_not: (sign == 'x').then_some(Error::NeedsRoot),
         };
-        // m has a model, o has none, and x cannot be followed.
+        // m has a model, o has none, x can't be traced.
         for (engines, expected) in [
             ("", true),
             ("x", true),

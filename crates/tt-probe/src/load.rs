@@ -1,10 +1,10 @@
-//! Brings the programs into the kernel and puts them on the functions of an engine.
+//! Loads the engine probes and attaches them to the functions of an engine.
 //!
-//! Nothing is pinned, and everything hangs on descriptors of this process. So the kernel takes the
-//! programs and their probes away when it ends, also when it is killed. There is one exception: a
-//! probe that is being taken away at the moment when the process ends stays in the engine.
-//! KERNEL(7.0, 7.4): mm/gup.c gives up with a deadly signal, and then kernel/events/uprobes.c
-//! uprobe_unregister_nosync leaves the probe where it is
+//! Nothing is pinned. The programs and probes are tied to file descriptors of this process, so the
+//! kernel removes them when it exits, even if it is killed. There is one exception: a probe that is
+//! being removed at the moment the process is killed stays in the engine.
+//! KERNEL(7.0, 7.4): mm/gup.c gives up if a fatal signal is pending, and kernel/events/uprobes.c
+//! uprobe_unregister_nosync then leaves the breakpoint in place
 
 use std::{
     mem::MaybeUninit,
@@ -28,34 +28,35 @@ use crate::{
     programs::{EngineSkel, EngineSkelBuilder},
 };
 
-/// Why the programs do not run.
+/// Why the eBPF programs couldn't be used.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Error {
     /// Only a privileged user may load them.
     NotAllowed,
-    /// The kernel refused something. `log` is all that was said about it, and can have many lines.
+    /// The kernel rejected something. `log` contains all messages of libbpf and the verifier and
+    /// can have many lines.
     Refused {
         what: &'static str,
         why: String,
         log: String,
     },
-    /// This has not come to an end within ten seconds.
+    /// This didn't finish within ten seconds.
     NotFinished(&'static str),
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::NotAllowed => f.write_str("the kernel lets only root load programs"),
-            Error::Refused { what, why, .. } => write!(f, "the kernel refused {what}: {why}"),
-            Error::NotFinished(who) => write!(f, "{who} does not come to an end"),
+            Error::NotAllowed => f.write_str("loading eBPF programs requires root"),
+            Error::Refused { what, why, .. } => write!(f, "the kernel rejected {what}: {why}"),
+            Error::NotFinished(who) => write!(f, "timeout while waiting for {who}"),
         }
     }
 }
 
 impl std::error::Error for Error {}
 
-/// What libbpf says while it works. It has one ear for the whole process.
+/// Messages of libbpf. It only supports one callback per process.
 static SAID: Mutex<String> = Mutex::new(String::new());
 
 fn listen(_: PrintLevel, text: String) {
@@ -70,8 +71,8 @@ pub(crate) fn refused(what: &'static str) -> impl Fn(libbpf_rs::Error) -> Error 
             .lock()
             .map(|mut said| std::mem::take(&mut *said))
             .unwrap_or_default();
-        // The kernel gives the same answer to somebody without the right and for a program that breaks
-        // its rules. But only in the second case it has looked at the program, and says so.
+        // The kernel returns the same error if we lack the privileges and if the verifier rejects a
+        // program. Only in the second case libbpf prints a verifier log.
         let was_read = log.contains("PROG LOAD LOG");
         if why.kind() == libbpf_rs::ErrorKind::PermissionDenied && !was_read {
             return Error::NotAllowed;
@@ -84,72 +85,74 @@ pub(crate) fn refused(what: &'static str) -> impl Fn(libbpf_rs::Error) -> Error 
     }
 }
 
-/// Where the fields of a tensor record lie in this engine, in bytes from its start.
+/// Byte offsets of the fields of `ggml_tensor` in this engine.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Fields {
     pub sources: u32,
-    /// The four sizes, and the four distances from one element of a dimension to the next.
+    /// `ne`, the four dimensions, and `nb`, their strides in bytes.
     pub sizes: u32,
     pub strides: u32,
     pub data: u32,
 }
 
-/// Whether the numbers of the words are read that go into a pass. They are the text itself.
+/// Whether to read the token IDs of each pass. They reveal the text.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Text {
-    /// The kernel then loads no instruction that would read them.
+    /// The verifier removes the code that reads them.
     Unread,
     Read,
 }
 
-/// One of the programs, by the place where it belongs.
+/// A probe, named after the location where it belongs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Program {
-    /// The start of the function that computes a work list.
+    /// Entry of the function that computes a graph.
     Compute,
-    /// An address that this function returns to.
+    /// Return address of that function.
     Return,
-    /// The start of the function that resets a scheduler.
+    /// Entry of the function that resets a scheduler.
     Reset,
-    /// The start of the function that looks up rows.
+    /// Entry of the function that computes a `GET_ROWS`.
     RowLookUp,
 }
 
-/// How often something happened since the programs were loaded.
+/// Event counts since the programs were loaded.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct Counts {
     pub compute_calls: u64,
-    /// Records that found no room, without those of row look-ups.
+    /// Events dropped because the buffer was full, not counting `GET_ROWS`.
     pub lost: u64,
-    /// Row look-ups, those of them that choose no experts, and those of which a record found no room.
+    /// `GET_ROWS` operations, how many of them have nothing to do with experts, and how many had a
+    /// dropped event.
     pub look_ups: u64,
     pub other_look_ups: u64,
     pub lost_look_ups: u64,
 }
 
-/// The programs, loaded and not yet attached.
+/// The loaded programs, before they are attached.
 pub struct Loaded<'a> {
     programs: EngineSkel<'a>,
 }
 
-/// Keeps one program where it was put. Dropping it takes the program away again.
-pub struct Attached(#[allow(dead_code, reason = "it works by being dropped")] pub(crate) Link);
+/// An attached probe. Dropping it detaches the probe.
+pub struct Attached(#[allow(dead_code, reason = "only held for its Drop")] pub(crate) Link);
 
-/// Takes these away, all at the same time. For each one the kernel first waits until none of its
-/// programs runs any more, which takes some 40 ms, and only then changes an engine back. When this
-/// program is killed before that, a probe stays in the engine.
+/// Detaches all these probes in parallel. For each one, the kernel waits about 40 ms until no
+/// program is running any more, and only then restores the engine's code. If this process is killed
+/// before that, the breakpoint stays in the engine.
 /// KERNEL(7.0, 7.4): kernel/trace/bpf_trace.c perf_event_detach_bpf_prog
 pub fn take_out(probes: impl IntoIterator<Item = Attached>) {
     thread::scope(|scope| {
         for probe in probes {
-            // When there is no thread for it, it is taken out here.
+            // If no thread can be created, the closure is dropped, which detaches the probe right
+            // here.
             let _ = thread::Builder::new().spawn_scoped(scope, move || drop(probe));
         }
     });
 }
 
-/// Loads the programs, does the work with them, and takes them away. `room_bytes` is the size of the
-/// buffer in which their records wait: a power of two, and whole pages.
+/// Loads the programs, calls `work` with them, and unloads them. `room_bytes` is the size of the
+/// ring buffer: a power of two and a multiple of the page size.
 pub fn with<R>(
     fields: Fields,
     text: Text,
@@ -160,26 +163,26 @@ pub fn with<R>(
     let mut storage = MaybeUninit::uninit();
     let mut open = EngineSkelBuilder::default()
         .open(&mut storage)
-        .map_err(refused("the programs"))?;
+        .map_err(refused("the engine probes"))?;
     open.maps
         .events
         .set_max_entries(room_bytes)
-        .map_err(refused("the size of the buffer"))?;
+        .map_err(refused("the ring buffer size"))?;
     if let Some(known) = open.maps.rodata_data.as_deref_mut() {
         (known.at_sources, known.at_ne) = (fields.sources, fields.sizes);
         (known.at_nb, known.at_data) = (fields.strides, fields.data);
         known.with_text = text == Text::Read;
-        // The rest is room for what arrives until the reader is awake.
+        // The rest is headroom for events that arrive before the reader wakes up.
         known.wake_bytes = u64::from(room_bytes / 4);
         known.numbers_bytes = u64::from(room_bytes - room_bytes / 16);
     }
-    let programs = open.load().map_err(refused("the programs"))?;
+    let programs = open.load().map_err(refused("the engine probes"))?;
     Ok(work(&Loaded { programs }))
 }
 
 impl Loaded<'_> {
-    /// Puts a program on this place of a file, for one process and all its threads. Where the place
-    /// is, and that an instruction begins there, is for the caller to make sure of.
+    /// Attaches a program at an offset of a file, for one process and all of its threads. The
+    /// caller has to make sure that an instruction starts there.
     pub fn attach(
         &self,
         program: Program,
@@ -189,29 +192,29 @@ impl Loaded<'_> {
     ) -> Result<Attached, Error> {
         let all = &self.programs.progs;
         let (program, what) = match program {
-            Program::Compute => (&all.on_compute, "a probe on the compute function"),
-            Program::Return => (&all.on_return, "a probe behind a compute call"),
-            Program::Reset => (&all.on_reset, "a probe on the reset of a scheduler"),
-            Program::RowLookUp => (&all.on_rows, "a probe on the row look-up"),
+            Program::Compute => (&all.on_compute, "the probe on the compute function"),
+            Program::Return => (&all.on_return, "the probe on its return address"),
+            Program::Reset => (&all.on_reset, "the probe on the scheduler reset"),
+            Program::RowLookUp => (&all.on_rows, "the probe on GET_ROWS"),
         };
         let link = program.attach_uprobe_with_opts(pid, file, offset, UprobeOpts::default());
         link.map(Attached).map_err(refused(what))
     }
 
-    /// The periods of page events, for the programs that are loaded later.
+    /// The map with the intervals of page events, for programs that are loaded later.
     pub(crate) fn periods(&self) -> Result<MapHandle, Error> {
-        MapHandle::try_from(&self.programs.maps.periods).map_err(refused("the periods"))
+        MapHandle::try_from(&self.programs.maps.periods).map_err(refused("the interval map"))
     }
 
-    /// The buffer with the records. It can go to another thread.
+    /// The ring buffer. It can be sent to another thread.
     pub fn events(&self) -> Result<Events, Error> {
         MapHandle::try_from(&self.programs.maps.events)
             .map(Events)
-            .map_err(refused("the buffer"))
+            .map_err(refused("the ring buffer"))
     }
 
-    /// Reads the counters. They lie in memory that is shared with the kernel, because a system call
-    /// for them would make it skip other programs at that moment.
+    /// Reads the counters through mmap, because the kernel skips tracepoint programs on a CPU that
+    /// is executing a map syscall.
     pub fn counts(&self) -> Counts {
         let Some(all) = self.programs.maps.bss_data.as_deref() else {
             return Counts::default();
@@ -226,7 +229,7 @@ impl Loaded<'_> {
         }
     }
 
-    /// The counter of resets, for the thread that copies lists.
+    /// The reset counter, for the thread that copies compute graphs.
     pub fn resets(&self) -> Option<Resets<'_>> {
         self.programs
             .maps
@@ -236,35 +239,36 @@ impl Loaded<'_> {
     }
 }
 
-/// How many times the engine has reset a scheduler, at this moment.
+/// Number of times the engine has reset a scheduler.
 ///
-/// It does that before it writes a new list over an old one. So a list that was copied during a
-/// call is whole when the counter still has the value that the beginning of the call reported.
+/// The engine does this before it overwrites an old graph with a new one. A graph that was copied
+/// during a call is therefore intact if the counter still has the value from the begin event of
+/// that call.
 #[derive(Clone, Copy)]
 pub struct Resets<'a>(&'a AtomicU64);
 
 impl Resets<'_> {
-    /// Whether nothing was reset since the counter had this value. What was read from the engine
-    /// before this question was read before the answer.
+    /// Returns whether nothing has been reset since the counter had this value. Everything that was
+    /// read from the engine before this call was read before the counter.
     pub fn still(&self, value: u32) -> bool {
-        // The records hold the lower half. It comes round after four thousand million lists.
+        // The events contain the lower 32 bits. They wrap around after four billion graphs.
         self.0.load(Ordering::Acquire) & u64::from(u32::MAX) == u64::from(value)
     }
 }
 
-#[allow(unsafe_code, reason = "the kernel changes this memory at any time")]
+#[allow(unsafe_code, reason = "the kernel can change this memory at any time")]
 fn shared(counter: &u64) -> &AtomicU64 {
     let place = std::ptr::from_ref(counter).cast_mut();
-    // SAFETY: the place is aligned and stays as long as the reference. The programs change it only
-    // with atomic operations, and nobody writes to it here.
+    // SAFETY: the pointer is aligned and valid as long as the reference. The eBPF programs only
+    // change the counter atomically, and user space never writes to it.
     unsafe { AtomicU64::from_ptr(place) }
 }
 
-/// The buffer in which the records of the programs wait.
+/// The ring buffer with the events of the programs.
 pub struct Events(MapHandle);
 
 impl Events {
-    /// Hands every record to `take`, whenever [`Reader::read`] is called.
+    /// Returns a reader that passes every event to `take` when [`Reader::read`] is called.
     pub fn reader<'t>(&self, mut take: impl FnMut(Event<'_>) + 't) -> Result<Reader<'t>, Error> {
         let mut builder = RingBufferBuilder::new();
         let one = move |bytes: &[u8]| {
@@ -275,15 +279,16 @@ impl Events {
         };
         builder
             .add(&self.0, one)
-            .map_err(refused("reading the buffer"))?;
+            .map_err(refused("a ring buffer reader"))?;
         builder
             .build()
             .map(Reader)
-            .map_err(refused("reading the buffer"))
+            .map_err(refused("a ring buffer reader"))
     }
 }
 
-/// Can be waited for. It wakes when a compute call begins, or when much is waiting.
+/// For `poll`. The descriptor becomes readable when a compute call begins or when the buffer fills
+/// up.
 impl AsFd for Events {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.as_fd()
@@ -293,17 +298,17 @@ impl AsFd for Events {
 pub struct Reader<'t>(RingBuffer<'t>);
 
 impl Reader<'_> {
-    /// Takes out what is there now, in the order in which it happened.
+    /// Processes all available events in order.
     pub fn read(&self) -> Result<(), Error> {
-        self.0.consume().map_err(refused("reading the buffer"))
+        self.0.consume().map_err(refused("a ring buffer read"))
     }
 
-    /// How far the buffer has been read, and how far it has been reserved.
-    #[allow(unsafe_code, reason = "the library has no other way")]
+    /// Returns how far the buffer has been read, and how far space has been reserved in it.
+    #[allow(unsafe_code, reason = "libbpf-rs has no safe API for this")]
     pub(crate) fn positions(&self) -> (u64, u64) {
-        // SAFETY: the pointer belongs to `self`, and there is one ring in it.
+        // SAFETY: the pointer belongs to `self`, and the ring buffer manager has exactly one ring.
         let ring = unsafe { libbpf_sys::ring_buffer__ring(self.0.as_libbpf_object().as_ptr(), 0) };
-        // SAFETY: `ring` stays as long as `self`.
+        // SAFETY: `ring` is valid as long as `self`.
         let read = unsafe { libbpf_sys::ring__consumer_pos(ring) };
         // SAFETY: as above.
         let reserved = unsafe { libbpf_sys::ring__producer_pos(ring) };

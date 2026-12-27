@@ -1,4 +1,4 @@
-//! Short recordings that somebody wrote by hand, and what has to be known after some of their lines.
+//! Short hand-written recordings, with the expected state after some of their lines.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -10,8 +10,8 @@ use tt_session::{
 
 const START: &str = r#"{"tensortop":1,"version":"0.1.0","page":4096,"sources":{"tensors":"working","experts":"working","ram":"working","disk":"working"}}"#;
 
-/// A token table on pages 1 to 8, a router on page 9, a stack of four experts that begins on page 9
-/// and ends on page 17, and a norm on page 17.
+/// An embedding table on pages 1 to 8, a router on page 9, a stacked tensor of four experts on
+/// pages 9 to 17, and a norm on page 17.
 const MODEL: &str = r#"{"model":1,"at":0,"name":"Tiny","architecture":"llama","experts_used":[2],"value_experts_used":[],"files":[["tiny.gguf",73728]],"tensors":[["token_embd.weight",0,[64,128],0,4096,32768],["blk.0.ffn_gate_inp.weight",0,[64,4],0,36864,1024],["blk.0.ffn_up_exps.weight",0,[64,32,4],0,37888,32768],["output_norm.weight",0,[64],0,70656,256]]}"#;
 
 const LIST: &str = r#"{"list":7,"model":1,"scheduler":1,"reads":[[0,"rows","file"],[1,"whole","file"],[2,"experts","file"],[3,"whole","file"]],"experts":[[2,2]],"matched":4}"#;
@@ -36,10 +36,10 @@ fn everything() -> Vec<Piece> {
     (0..4).map(|no| Piece::Tensor(TensorNo(no))).collect()
 }
 
-/// What a list has said since the load counts more than what somebody sees in the engine's memory, also
-/// when that comes later. A model that is not loaded lies nowhere.
+/// A location from a graph takes precedence over one that a memory search has found, even if the
+/// search came later. A model that isn't loaded has no locations.
 #[test]
-fn only_tensors_that_no_list_names_are_where_they_were_seen() {
+fn graph_locations_take_precedence_over_memory_search() {
     let mut session = after(&[
         START,
         MODEL,
@@ -79,10 +79,10 @@ fn only_tensors_that_no_list_names_are_where_they_were_seen() {
     }
 }
 
-/// A pass of five seconds has a period that ends after three. The other one is told when the next
-/// pass has begun.
+/// A pass of five seconds with two intervals. The first one ends after three seconds, and the
+/// second one is reported after the next pass has begun.
 #[test]
-fn what_a_long_pass_read_is_not_complete_before_its_last_period() {
+fn disk_reads_are_partial_until_last_interval_is_reported() {
     let mut session = after(&[START, MODEL, LIST]);
     play(
         &mut session,
@@ -114,7 +114,7 @@ fn what_a_long_pass_read_is_not_complete_before_its_last_period() {
         play(&mut session, line);
         assert_eq!(told(&session), Some(wanted), "after {line}");
     }
-    // Both passes together, as long as the second one runs.
+    // The sum of both passes is partial while the second one is running.
     play(
         &mut session,
         r#"{"disk":[2],"at":5000002500,"model":1,"read":[],"gone":[],"tables":[]}"#,
@@ -122,7 +122,7 @@ fn what_a_long_pass_read_is_not_complete_before_its_last_period() {
     let both = session.now(THIS).unwrap().window(64).disk(&everything());
     let wanted = FromDisk {
         read_bytes: 16384,
-        // The router and expert 0. Expert 2 lies behind these pages.
+        // The router and expert 0. Expert 2 is on later pages.
         used: Amount::Exactly(1024 + 8192),
         so_far: true,
         ..FromDisk::default()
@@ -130,10 +130,10 @@ fn what_a_long_pass_read_is_not_complete_before_its_last_period() {
     assert_eq!(both, Some(wanted));
 }
 
-/// The engine reads the rows of the table in a copy. What of the table is in RAM at the file nobody
-/// knows at first, and then only how much of it.
+/// The engine reads the rows of the embedding table from a copy. At first it's unknown how much of
+/// the table is also in the page cache. After a snapshot, only the total is known.
 #[test]
-fn what_lies_unused_beside_a_copy_can_be_unknown() {
+fn page_cache_bytes_beside_a_copy_can_be_unknown() {
     let list = LIST.replace(r#"[0,"rows","file"]"#, r#"[0,"rows","copied"]"#);
     assert_ne!(list, LIST);
     let mut session = after(&[
@@ -167,10 +167,10 @@ fn what_lies_unused_beside_a_copy_can_be_unknown() {
     }
 }
 
-/// Contexts A and B read the whole model, C leaves one tensor out. Beside the passes stands whose
-/// passes count once each of them has begun.
+/// Contexts A and B read the whole model, C leaves out one tensor. Each case contains the contexts
+/// of consecutive passes, and the main context after each of them.
 #[test]
-fn a_context_that_is_not_used_any_more_makes_room_for_another() {
+fn new_context_becomes_main_when_old_one_is_abandoned() {
     let reads = r#"[1,"whole","file"],[2,"experts","file"]"#;
     let list = |number: u32, reads: &str| {
         format!(
@@ -182,11 +182,11 @@ fn a_context_that_is_not_used_any_more_makes_room_for_another() {
     let of = |context: &str, passes: usize| context.repeat(passes);
     let (sixty_four, all_a) = (of("C", 64), of("A", 65));
     for (passes, counted) in [
-        // In turns, and then the second one twice in a row.
+        // They take turns, then B runs twice in a row.
         ("AABABBBAA".to_owned(), "AAAAABBBA".to_owned()),
-        // What a helper does between them changes nothing.
+        // Helper passes in between make no difference.
         ("ACBCCBCACA".to_owned(), "AAAAABBBBA".to_owned()),
-        // A helper of the first pass, and one that reads a prompt before it.
+        // A helper runs before the first pass of A, as if to read the prompt, and after it.
         ("CCAC".to_owned(), "CCAA".to_owned()),
         (format!("A{sixty_four}C"), format!("{all_a}C")),
         (
@@ -213,16 +213,16 @@ fn a_context_that_is_not_used_any_more_makes_room_for_another() {
             assert_eq!(
                 calls.collect::<Vec<u64>>(),
                 wanted.map(|(call, _)| call).collect::<Vec<u64>>(),
-                "{counted} counts after pass {call} of {passes}"
+                "{counted} is the main context after pass {call} of {passes}"
             );
         }
     }
 }
 
-/// A pass whose input is no text looks up no rows, and still the token table is one. So nobody knows
-/// which part of its copy is in RAM. The norm has no rows.
+/// If the input isn't text, no rows of the embedding table are looked up, and the graph reads it as
+/// a whole. Still, only the total is used for its copy. For the norm, the ranges are used.
 #[test]
-fn a_copy_of_a_table_is_only_counted_whatever_a_list_says() {
+fn copy_of_embedding_table_is_only_counted() {
     let mut session = after(&[
         START,
         MODEL,
@@ -255,11 +255,11 @@ fn a_copy_of_a_table_is_only_counted_whatever_a_list_says() {
     }
 }
 
-/// Two lists take turns, and one of them has the router in another place. Without room for the past
-/// nobody knows any more what was in RAM after the older passes, but where each of them read the router
-/// does not change.
+/// Two graphs with different locations for the router take turns. Without memory for history, it's
+/// unknown what was in RAM after the older passes, but the location from which each of them read
+/// the router must stay the same.
 #[test]
-fn a_pass_that_is_kept_keeps_the_places_of_its_time() {
+fn kept_passes_remember_their_tensor_locations() {
     let list = |number: u64, home: &str| {
         format!(
             r#"{{"list":{number},"model":1,"scheduler":1,"reads":[[1,"whole","{home}"]],"experts":[],"matched":1}}"#
@@ -285,9 +285,10 @@ fn a_pass_that_is_kept_keeps_the_places_of_its_time() {
     }
 }
 
-/// Whatever holds experts is no table, so its pages are listed before any list has named it.
+/// A stacked expert tensor is never an embedding table, so its pages are listed even before a graph
+/// has named it.
 #[test]
-fn the_pages_of_experts_can_be_listed_from_the_start() {
+fn expert_pages_can_be_listed_before_any_graph() {
     let mut session = after(&[START, MODEL]);
     for line in [
         r#"{"ram":1,"at":0,"pages":[[0,9,2,0]],"copies":[],"tables":[]}"#,
@@ -295,7 +296,7 @@ fn the_pages_of_experts_can_be_listed_from_the_start() {
     ] {
         play(&mut session, line);
     }
-    // The first expert ends within page 11, and the second one within page 13.
+    // The first expert ends on page 11, the second one on page 13.
     let expert = |expert| {
         let slice = [Piece::Slice {
             tensor: TensorNo(2),
@@ -310,10 +311,10 @@ fn the_pages_of_experts_can_be_listed_from_the_start() {
     );
 }
 
-/// The first look came before any list, so it only counted the pages of a tensor without experts. That
-/// stays so until the next look, also when a list has named it meanwhile.
+/// The first snapshot comes before any graph, so it only contains a total for the tensor without
+/// experts. This applies until the next snapshot, even if a graph names the tensor in between.
 #[test]
-fn pages_that_are_only_counted_cannot_be_listed() {
+fn listing_pages_of_a_counted_tensor_is_rejected() {
     let without_experts = |line: &str| {
         let line = line.replace(
             r#"ffn_up_exps.weight",0,[64,32,4]"#,
@@ -335,7 +336,7 @@ fn pages_that_are_only_counted_cannot_be_listed() {
     let is_refused = |session: &mut Session, read: &str, gone: &str| {
         let told = from_line(&line(read, gone)).unwrap().unwrap();
         let why = session.observe(told).unwrap_err().to_string();
-        assert_eq!(why, "listed pages of a tensor that is only counted");
+        assert_eq!(why, "it lists pages of a tensor that may only have a total");
     };
     let in_ram = |session: &Session| {
         let matrix = [Piece::Tensor(TensorNo(2))];
@@ -343,7 +344,7 @@ fn pages_that_are_only_counted_cannot_be_listed() {
         assert_eq!(file.unknown_bytes, 0);
         file.in_ram_bytes
     };
-    // Pages 10 to 16 hold nothing but this matrix.
+    // Pages 10 to 16 only contain this matrix.
     for (read, gone) in [
         ("[0,10,1,0]", ""),
         ("", "[0,10,7,0]"),
@@ -354,10 +355,11 @@ fn pages_that_are_only_counted_cannot_be_listed() {
         is_refused(&mut session, read, gone);
         assert_eq!(in_ram(&session), 3072 + 16384);
     }
-    // Pages 9 and 17 belong to others as well.
+    // Pages 9 and 17 are shared with other tensors.
     play(&mut session, &line("[0,17,1,0]", "[0,9,1,0]"));
     assert_eq!(in_ram(&session), 16384 + 1024);
-    // The next look knows how the matrix is read. The token table is still only counted.
+    // At the next snapshot, it's known how the matrix is read. The embedding table still only has a
+    // total.
     play(
         &mut session,
         r#"{"ram":1,"at":2000,"pages":[[0,9,3,0]],"copies":[],"tables":[]}"#,
@@ -368,11 +370,11 @@ fn pages_that_are_only_counted_cannot_be_listed() {
     is_refused(&mut session, "[0,8,1,0]", "");
 }
 
-/// An engine can make a new context for every question and never come back to the old ones. Each has a
-/// scheduler of its own, and what its last pass chose among this many experts takes some memory. Only
-/// the last 16 passes and the one that counts always stay.
+/// An engine can create a new context for every request and never use the old ones again. Each of
+/// them has its own scheduler, and with this many experts, its last pass needs some memory. Only
+/// the last 16 passes and the last one of the main scheduler may stay.
 #[test]
-fn contexts_that_are_not_used_any_more_take_no_memory() {
+fn abandoned_contexts_are_freed() {
     const ROOM: usize = 80_000;
     let mut session = Session::new(ROOM);
     play(&mut session, START);
@@ -402,12 +404,12 @@ fn contexts_that_are_not_used_any_more_take_no_memory() {
         pass(&mut session, context);
     }
     assert_eq!(counted(&session), [(1, 1)]);
-    // Everybody has forgotten call 5, and still its context cannot begin it again.
+    // Call 5 has been dropped, but its context still can't begin it again.
     let again = r#"{"begin":5,"at":200000,"list":5,"tokens":1,"outputs":1}"#;
     let told = from_line(again).unwrap().unwrap();
     assert!(session.observe(told).is_err());
-    // The second context comes back and takes the place of the first one. Nobody remembers its first
-    // pass, but it was one.
+    // The second context is used again and becomes the main one. Its first pass has been dropped
+    // but still counts.
     pass(&mut session, 2);
     assert_eq!(counted(&session), [(2, 101)]);
     pass(&mut session, 2);
@@ -420,7 +422,7 @@ fn contexts_that_are_not_used_any_more_take_no_memory() {
     assert_eq!(now.facts(&[expert(2)]).last_use, Some(PassNo(3)));
     assert_eq!(now.window(64).uses(&[expert(2), expert(3)]).used, 2);
     assert_eq!(now.window(64).uses(&[expert(3)]).used, 0);
-    // Now nothing holds the first one any more.
+    // The first pass of context 1 was kept while that was the main one. Now it's dropped.
     for _ in 0..40 {
         pass(&mut session, 3);
     }
@@ -429,11 +431,11 @@ fn contexts_that_are_not_used_any_more_take_no_memory() {
     assert_eq!(counted(&session), [(2, 143), (3, 144)]);
 }
 
-/// A context has a pass that reads little, and much later one that reads more than those of the other.
-/// So its passes count, also the first one. That one is older than what is kept of the other context,
-/// and still everybody knows what was in RAM after it.
+/// A second context runs a pass that reads little, and much later one that reads more than the
+/// first context. This makes it the main one, so its early pass counts as well. That pass is older
+/// than all kept passes of the first context, but it must still be known what was in RAM after it.
 #[test]
-fn the_past_reaches_back_to_the_oldest_pass_of_any_context() {
+fn history_covers_passes_of_all_contexts() {
     let list = |number: u32, scheduler: u32, reads: &str| {
         format!(
             r#"{{"list":{number},"model":1,"scheduler":{scheduler},"reads":[{reads}],"experts":[],"matched":1}}"#
@@ -453,7 +455,7 @@ fn the_past_reaches_back_to_the_oldest_pass_of_any_context() {
         }
         for call in 1..=20 {
             let (at, list) = (1000 * call, if call == 2 { 2 } else { 1 });
-            // The first pass takes more memory than any other.
+            // The first pass needs more memory than the others.
             let text = "a".repeat(if call == 1 { 1_000 } else { 1 });
             let gone = if call == 3 { "[0,9,1,0]" } else { "" };
             for line in [
@@ -472,11 +474,7 @@ fn the_past_reaches_back_to_the_oldest_pass_of_any_context() {
     let all = play_until_the_last(usize::MAX).kept_bytes();
     let mut session = play_until_the_last(all - 500);
     let oldest = |session: &Session| session.passes(THIS).next().map(|pass| pass.call.0);
-    assert_eq!(
-        oldest(&session),
-        Some(3),
-        "only the first pass is forgotten"
-    );
+    assert_eq!(oldest(&session), Some(3), "only the first pass is dropped");
     let all_of_it = format!(r#"{router},[2,"whole","file"],[3,"whole","file"]"#);
     play(&mut session, &list(3, 2, &all_of_it));
     play(
@@ -492,10 +490,10 @@ fn the_past_reaches_back_to_the_oldest_pass_of_any_context() {
     assert_eq!(in_ram(2).not_in_ram_bytes, 1024);
 }
 
-/// While one model answers, the engine loads another one. That is what the engine does as soon as no
-/// pass runs.
+/// The engine loads another model while the first one is running passes. Its state is `Loading`
+/// only as long as no pass is running.
 #[test]
-fn passes_say_more_than_the_load_of_another_model() {
+fn passes_take_precedence_over_loading_another_model() {
     let mut session = after(&[START, MODEL, LIST]);
     let other = MODEL.replace(r#""model":1"#, r#""model":2"#);
     for (line, state, since) in [
@@ -549,10 +547,10 @@ fn passes_say_more_than_the_load_of_another_model() {
     assert_eq!(session.models(), [THIS, ModelNo(2)]);
 }
 
-/// The record of a pass can arrive when its model has gone already, and then it brings nothing back. A
-/// pass that begins later shows that the model is there again.
+/// A pass can be reported after its model was unloaded. That doesn't mean that the model is loaded
+/// again, but a pass that begins later does.
 #[test]
-fn a_pass_that_is_told_late_does_not_bring_its_model_back() {
+fn late_pass_event_does_not_mark_model_as_loaded() {
     let mut session = after(&[START, MODEL, LIST, r#"{"model_gone":1,"at":5000}"#]);
     let begin = |call: u64, at: u64| {
         format!(r#"{{"begin":{call},"at":{at},"list":7,"tokens":1,"outputs":1}}"#)
@@ -573,10 +571,10 @@ fn a_pass_that_is_told_late_does_not_bring_its_model_back() {
     assert_eq!(now(&session), back);
 }
 
-/// A pass without an end is over when its model is loaded again, also when it was told late. So the
-/// engine waits, whatever it computes.
+/// A pass without an end event is over once its model is loaded again, even if the pass is reported
+/// late. It must not make the engine look busy after that.
 #[test]
-fn a_pass_from_before_a_load_does_not_run_any_more() {
+fn pass_from_before_reload_counts_as_broken_off() {
     let other_list = LIST.replace(r#""list":7"#, r#""list":8"#);
     let other_list = other_list.replace(r#""scheduler":1"#, r#""scheduler":2"#);
     let begin = r#"{"begin":1,"at":4000,"list":7,"tokens":1,"outputs":1}"#;
@@ -589,8 +587,8 @@ fn a_pass_from_before_a_load_does_not_run_any_more() {
         assert_eq!((engine.state, engine.since.0), (EngineState::Waiting, 6000));
         let end = |session: &Session| session.passes(THIS).next().unwrap().end;
         assert_eq!(end(&session), PassEnd::BrokenOff);
-        // A context that does not break it off has a pass. After that the engine computes for more than
-        // three seconds.
+        // Run a pass in another context, which doesn't end the first one. Then use the CPU for more
+        // than three seconds.
         for line in [
             r#"{"begin":2,"at":7000,"list":8,"tokens":1,"outputs":1}"#,
             r#"{"pass":2,"ns":1000,"experts":[[0,2]],"rows":[[0,1]]}"#,
@@ -608,10 +606,10 @@ fn a_pass_from_before_a_load_does_not_run_any_more() {
     }
 }
 
-/// A server can load and free models for months. Of those that went away the last 16 are known, and
-/// only these can come back.
+/// A server can load and unload models for months. Only the last 16 unloaded models are kept, and
+/// only these can be loaded again.
 #[test]
-fn models_that_went_away_long_ago_are_forgotten() {
+fn only_last_16_unloaded_models_are_kept() {
     let of = |line: &str, number: u32| {
         let line = line.replace(r#""list":7"#, &format!(r#""list":{number}"#));
         line.replace(r#""model":1"#, &format!(r#""model":{number}"#))
@@ -635,7 +633,7 @@ fn models_that_went_away_long_ago_are_forgotten() {
         assert_eq!(session.after(no, PassNo(1)).is_some(), is_known);
         assert_eq!(session.now(no).is_some(), is_known);
     }
-    // What is still told about an old one is no mistake.
+    // Observations about a dropped model are ignored without an error.
     for line in [
         r#"{"pass":1,"ns":900,"experts":[[0,1]],"rows":[[0,1]]}"#,
         r#"{"disk":[1],"at":21000,"model":1,"read":[[0,9,2,0]],"gone":[],"tables":[]}"#,
@@ -650,7 +648,7 @@ fn models_that_went_away_long_ago_are_forgotten() {
         play(&mut session, line);
     }
     assert_eq!(session.engine().now, Time(22000));
-    // Its number is not free, and it cannot go away again.
+    // The number of a dropped model can't be reused, and it can't be loaded or unloaded again.
     let is_refused = |session: &mut Session, line: &str| {
         let told = from_line(line).unwrap().unwrap();
         assert!(session.observe(told).is_err(), "{line}");
@@ -659,7 +657,8 @@ fn models_that_went_away_long_ago_are_forgotten() {
     for kind in ["model_gone", "model_loading", "model_loaded"] {
         is_refused(&mut session, &format!(r#"{{"{kind}":1,"at":23000}}"#));
     }
-    // The fifth is the oldest that is known. When it has come back, another one can go first.
+    // Model 5 is the oldest one that is kept. Once it has been loaded and unloaded again, it's the
+    // newest one.
     play(&mut session, r#"{"model_loading":5,"at":23000}"#);
     is_refused(&mut session, r#"{"model_loading":5,"at":23000}"#);
     play(&mut session, r#"{"model_loaded":5,"at":23000}"#);
@@ -670,7 +669,7 @@ fn models_that_went_away_long_ago_are_forgotten() {
         let presence = session.presence(ModelNo(number));
         assert_eq!(presence.is_some(), is_known, "model {number}");
     }
-    // Those that are loaded are never forgotten, so there is an end to it.
+    // Loaded models are never dropped, so their number is limited.
     for number in 101..=164 {
         play(&mut session, &of(MODEL, number));
     }

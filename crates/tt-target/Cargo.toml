@@ -1,6 +1,6 @@
 [package]
 name = "tt-target"
-description = "What is learned from a running engine: its passes, the tensors and experts they use, and where these are"
+description = "Attaches to a running llama.cpp and reports its passes, tensors and experts"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

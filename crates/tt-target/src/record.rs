@@ -1,25 +1,25 @@
-//! The record that an engine has of a tensor: what it is, and where its numbers are.
+//! Parses `ggml_tensor` structs that were copied from the engine's memory.
 
 use crate::{
     ggml::{SWITCHED_ON, tensor},
     memory::Address,
 };
 
-/// A weight as the engine describes it.
+/// The fields of a weight's `ggml_tensor` struct that we need.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Weight {
     pub name: String,
-    /// The number of its type.
+    /// The `ggml_type` number.
     pub ty: u32,
     pub size_bytes: u64,
     pub data: Address,
-    /// The engine has rearranged it for faster computing.
+    /// The engine has repacked it into a faster layout.
     pub converted: bool,
-    /// How many experts it holds, when it holds experts.
+    /// Size of the third dimension, which is the number of experts in a stacked expert tensor.
     pub experts: u32,
 }
 
-/// In a copy of the engine's memory.
+/// Bytes of a struct that was copied from the engine's memory, usually a `ggml_tensor`.
 #[derive(Clone, Copy)]
 pub struct Record<'a>(pub &'a [u8]);
 
@@ -48,8 +48,8 @@ impl<'a> Record<'a> {
         [0, 1, 2, 3].map(|i| self.u64(tensor::SIZES + 8 * i))
     }
 
-    /// All its bytes when no gaps lie between its rows, which holds for every weight: the last
-    /// distance times the last size. This needs no table of the types.
+    /// Total size, computed as `nb[3] * ne[3]`. This is correct for contiguous tensors, which all
+    /// weights are, and doesn't need a table of block sizes per type.
     pub fn size_bytes(&self) -> u64 {
         self.u64(tensor::STRIDES + 24)
             .saturating_mul(self.sizes()[3])
@@ -76,7 +76,6 @@ impl<'a> Record<'a> {
         &field[..field.iter().position(|b| *b == 0).unwrap_or(field.len())]
     }
 
-    /// What it says about the weight that it describes.
     pub fn weight(&self) -> Weight {
         Weight {
             name: String::from_utf8_lossy(self.name()).into_owned(),
@@ -89,7 +88,7 @@ impl<'a> Record<'a> {
     }
 }
 
-/// A size out of a record. What does not fit is no size of anything real.
+/// Narrows a dimension to 32 bits. Larger values are garbage, so they are clamped.
 pub fn small(size: u64) -> u32 {
     u32::try_from(size).unwrap_or(u32::MAX)
 }

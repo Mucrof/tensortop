@@ -1,7 +1,8 @@
-//! What a cell of the map says: a sign and a colour, made of what the session knows.
+//! Chooses the symbol and the color of a map cell from the facts in the session.
 //!
-//! The sign says whether something was used. The colour says where its bytes are. The map can be
-//! read without colours, so for what was not used lately the sign says where the bytes are as well.
+//! The symbol shows whether something was used, and the color shows where its bytes are. The map
+//! also has to work without colors, so if something wasn't used recently, its symbol shows whether
+//! it's in RAM.
 
 use tt_session::{Amount, AtHome, Facts, Homes, PassNo, Use, Uses};
 
@@ -21,30 +22,31 @@ pub(crate) enum Sign {
     NotInRam,
 }
 
-/// Everything about a sign except when it applies, which [`of_piece`] and [`of_place`] say.
+/// Properties of a symbol. [`of_piece`] and [`of_place`] decide when it applies.
 pub(crate) struct Entry {
     pub sign: Sign,
     pub character: char,
-    /// A cell with several pieces shows the sign with the lowest number that applies to any of
-    /// them. The signs without a number are about all bytes of the cell together.
+    /// If a cell has several pieces, it shows the symbol with the lowest rank that applies to any
+    /// of them. `None` if the symbol describes all bytes of the cell together.
     rank: Option<u8>,
-    /// When it was used, as the brightness says it. None when that is not known.
+    /// Brightness, which shows when something was used. `None` if that's unknown.
     pub light: Option<Light>,
-    /// For the legend, and in fewer letters when there are many signs.
+    /// Description for the legend, and a shorter one in case there isn't enough room.
     pub words: [&'static str; 2],
-    /// For the help, and for a legend on paper, where nobody can press a key for the help.
+    /// Description for the help page, and for the legend of printed output, where the help page
+    /// isn't available.
     pub meaning: &'static str,
 }
 
 impl Entry {
-    /// The other signs only say how much is in RAM.
+    /// Whether the symbol describes use. The others only show how much is in RAM.
     pub(crate) fn is_about_the_use(&self) -> bool {
         self.rank.is_some()
     }
 }
 
-/// All signs, in the order of the legend: first those that say something about the use, then those
-/// that say how much is in RAM.
+/// All symbols in legend order: first those that describe use, then those that show how much is in
+/// RAM.
 pub(crate) const SIGNS: [Entry; 10] = [
     Entry {
         sign: Sign::Used,
@@ -60,7 +62,7 @@ pub(crate) const SIGNS: [Entry; 10] = [
         rank: Some(1),
         light: Some(Light::Bright),
         words: ["used, from disk", "from disk"],
-        meaning: "used, at least partly from the disk",
+        meaning: "used, at least partly read from disk",
     },
     Entry {
         sign: Sign::ReadAhead,
@@ -68,31 +70,31 @@ pub(crate) const SIGNS: [Entry; 10] = [
         rank: Some(4),
         light: Some(Light::Dim),
         words: ["read, not used", "unused"],
-        meaning: "read from the disk, but not used",
+        meaning: "read from disk but not used",
     },
     Entry {
         sign: Sign::UseUnknown,
         character: '?',
         rank: Some(3),
         light: None,
-        words: ["use not known", "not known"],
-        meaning: "nobody knows whether it was used",
+        words: ["usage unknown", "unknown"],
+        meaning: "unknown whether it was used",
     },
     Entry {
         sign: Sign::UsedLately,
         character: '▒',
         rank: Some(6),
         light: Some(Light::Normal),
-        words: ["used lately", "lately"],
-        meaning: "used one to three passes ago",
+        words: ["used recently", "recent"],
+        meaning: "used 1 to 3 passes ago",
     },
     Entry {
         sign: Sign::Dropped,
         character: 'x',
         rank: Some(5),
         light: Some(Light::Normal),
-        words: ["used lately, dropped", "dropped"],
-        meaning: "used lately, but no longer in RAM",
+        words: ["used recently, evicted", "evicted"],
+        meaning: "used recently, evicted from RAM",
     },
     Entry {
         sign: Sign::InRam,
@@ -100,7 +102,7 @@ pub(crate) const SIGNS: [Entry; 10] = [
         rank: None,
         light: Some(Light::Dim),
         words: ["in RAM", "in RAM"],
-        meaning: "not used lately, in RAM",
+        meaning: "not used recently, in RAM",
     },
     Entry {
         sign: Sign::PartlyInRam,
@@ -108,15 +110,15 @@ pub(crate) const SIGNS: [Entry; 10] = [
         rank: None,
         light: Some(Light::Dim),
         words: ["partly in RAM", "partly"],
-        meaning: "not used lately, partly in RAM",
+        meaning: "not used recently, partly in RAM",
     },
     Entry {
         sign: Sign::PlaceUnknown,
         character: '_',
         rank: None,
         light: Some(Light::Dim),
-        words: ["place not known", "where?"],
-        meaning: "not used lately, place not known",
+        words: ["location unknown", "where?"],
+        meaning: "not used recently, location unknown",
     },
     Entry {
         sign: Sign::NotInRam,
@@ -124,34 +126,35 @@ pub(crate) const SIGNS: [Entry; 10] = [
         rank: None,
         light: Some(Light::Dim),
         words: ["blank: not in RAM", "blank: not in RAM"],
-        meaning: "blank: not used lately, not in RAM",
+        meaning: "blank: not used recently, not in RAM",
     },
 ];
 
-/// So many passes after its last use, something still counts as used lately.
+/// Something counts as recently used for this many passes after its last use.
 const LATELY: u64 = 3;
 
-// Neighbouring experts share their first and last page, so a small share says nothing about an
-// expert itself.
-/// From this share on, in percent, something that was used counts as read from the disk, and
-/// something counts as being in RAM at all.
+// Adjacent experts share the pages at their boundaries, so a small percentage says nothing about
+// the expert itself.
+/// Minimum percentage for something to count as read from disk, or as partly in RAM.
 const SOME: u64 = 5;
-/// Above this share something counts as wholly in RAM.
+/// Above this percentage, something counts as completely in RAM.
 const NEARLY_ALL: u64 = 95;
-/// Above this share of its bytes in the file, something counts as read without being used.
+/// An unused piece counts as read ahead if more than this percentage of its bytes in the file was
+/// read from disk.
 const READ_AHEAD: u64 = 50;
 
-/// What a cell shows.
+/// Symbol and location of a cell. The location determines the color.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Mark {
     pub sign: Sign,
     pub place: Place,
 }
 
-/// The sign and the place of a cell. The facts are asked for each of its pieces, because the sum of
-/// two experts does not say whether the one that was read is the one that was used. A reader takes
-/// the sign and its colour for one statement, so the colour is about the pieces that the sign is
-/// about: a used expert is not grey because the others in its cell are not in RAM.
+/// Returns what a cell with these pieces shows. Each piece has its own facts, because the sum of
+/// two experts doesn't show whether the one that was read from disk is the one that was used.
+///
+/// The color only describes the pieces that the symbol is about. A used expert isn't gray just
+/// because the others in its cell are not in RAM.
 pub(crate) fn mark(pieces: &[Facts], pass: Option<PassNo>) -> Mark {
     let signs = || pieces.iter().map(|facts| of_piece(facts, pass));
     let Some(sign) = signs().flatten().min_by_key(|sign| sign.entry().rank) else {
@@ -171,7 +174,8 @@ pub(crate) fn mark(pieces: &[Facts], pass: Option<PassNo>) -> Mark {
     Mark { sign, place }
 }
 
-/// The sign for the use of one piece. None when it was not used lately.
+/// Returns the symbol for the use of one piece. `None` if it was neither used recently nor read
+/// ahead.
 fn of_piece(facts: &Facts, pass: Option<PassNo>) -> Option<Sign> {
     let ago = |last: PassNo| Some(pass?.0.saturating_sub(last.0));
     match facts.used {
@@ -194,9 +198,9 @@ fn of_piece(facts: &Facts, pass: Option<PassNo>) -> Option<Sign> {
     }
 }
 
-/// Whether enough of a piece came from the disk in this pass to say so. The kernel reads more of the
-/// file than somebody asked for, also of a tensor that the engine reads from a copy. So of what was
-/// used only that counts which was read and used.
+/// Whether enough of a piece was read from disk in this pass to show it. Read-ahead also loads file
+/// pages that the engine doesn't need, even those of a tensor that it reads from a copy. For a used
+/// piece, only the bytes that were both read and used count.
 fn from_disk(facts: &Facts) -> bool {
     let Some(disk) = facts.disk else {
         return false;
@@ -206,8 +210,8 @@ fn from_disk(facts: &Facts) -> bool {
     match facts.used {
         Use::Yes(_) => some(disk.used.bytes()),
         Use::Unknown(_) => in_file > 0 && some(disk.read_bytes),
-        // Of several passes that share these numbers another one can have used it. When nobody knows
-        // whether one did, it is not called read for nothing.
+        // If several passes share these numbers, another one may have used the bytes. If that's
+        // unknown, don't show them as read ahead.
         Use::No => match disk.used {
             Amount::Exactly(used) => {
                 let unused = disk.read_bytes.saturating_sub(used);
@@ -218,7 +222,7 @@ fn from_disk(facts: &Facts) -> bool {
     }
 }
 
-/// The sign for the share of all bytes that is in RAM.
+/// Returns the symbol that shows how much of these pieces is in RAM.
 pub(crate) fn of_place(pieces: &[Facts]) -> Sign {
     let sum = |bytes: fn(&AtHome) -> u64| {
         let homes = pieces.iter().flat_map(|facts| facts.homes.all());
@@ -236,7 +240,7 @@ pub(crate) fn of_place(pieces: &[Facts]) -> Sign {
             Sign::NotInRam
         }
     };
-    // What is not known can lie in RAM or not. It matters only when the two give another sign.
+    // Unknown bytes only matter if the symbol depends on whether they are in RAM.
     let least = sign(in_ram);
     if least == sign(in_ram + unknown) {
         least
@@ -245,7 +249,7 @@ pub(crate) fn of_place(pieces: &[Facts]) -> Sign {
     }
 }
 
-/// The place that holds most of the bytes.
+/// Returns the location of most of the bytes.
 pub(crate) fn place_of(pieces: &[Facts]) -> Place {
     let sum = |bytes: fn(&Homes) -> u64| pieces.iter().map(|f| bytes(&f.homes)).sum::<u64>();
     let places = [
@@ -261,7 +265,7 @@ pub(crate) fn place_of(pieces: &[Facts]) -> Place {
         (sum(|h| copies(h).in_ram_bytes), Place::Copy),
         (sum(|h| h.file.in_ram_bytes), Place::File),
     ];
-    // Of two that hold the same, the last one in this list.
+    // On a tie, `max_by_key` returns the last entry of this list.
     let most = places.into_iter().max_by_key(|(bytes, _)| *bytes);
     most.map_or(Place::Unknown, |(_, place)| place)
 }
@@ -274,7 +278,7 @@ fn copies(homes: &Homes) -> AtHome {
     }
 }
 
-/// Whether a part is more than so many percent of a whole.
+/// Whether `part` is more than `percent` percent of `whole`.
 fn above(part: u64, whole: u64, percent: u64) -> bool {
     u128::from(part) * 100 > u128::from(whole) * u128::from(percent)
 }
@@ -285,7 +289,7 @@ fn at_least(part: u64, whole: u64, percent: u64) -> bool {
 
 impl Sign {
     pub(crate) fn entry(self) -> &'static Entry {
-        // The test below holds every sign against the table.
+        // Every symbol has an entry, so the fallback is never used.
         SIGNS
             .iter()
             .find(|entry| entry.sign == self)
@@ -293,8 +297,8 @@ impl Sign {
     }
 }
 
-/// How many of the last passes used something, as a bar. Every step stands for twice as many: on
-/// an even scale most of what is used at all would stand on the lowest one.
+/// Returns a bar for the number of passes in the window that used something. Each step stands for
+/// twice as many passes, because on a linear scale most used experts would be on the lowest step.
 pub(crate) fn bar(uses: Uses) -> char {
     match uses {
         Uses {
@@ -309,8 +313,8 @@ pub(crate) fn bar(uses: Uses) -> char {
     }
 }
 
-/// How bright something is by the number of the last passes that used it, where there is no room
-/// for a bar. None when nobody knows it.
+/// Returns the brightness for the number of passes in the window that used something, for cells
+/// without room for a bar. `None` if the number is unknown.
 pub(crate) fn light_of(uses: Uses) -> Option<Light> {
     match uses.used {
         OFTEN.. => Some(Light::Bright),
@@ -320,12 +324,12 @@ pub(crate) fn light_of(uses: Uses) -> Option<Light> {
     }
 }
 
-/// So many of the last passes, or more, count as often.
+/// Minimum number of passes in the window for something to count as used often.
 pub(crate) const OFTEN: u32 = 8;
 
-/// For one pass, two, four, and so on.
+/// Bars for 1, 2, 4, ... and 64 passes.
 pub(crate) const BARS: [char; 7] = ['▁', '▂', '▃', '▄', '▅', '▆', '█'];
-/// The passes that a bar can count.
+/// Number of passes in the window.
 pub(crate) const WINDOW: u32 = 64;
 
 #[cfg(test)]
@@ -336,7 +340,7 @@ mod tests {
 
     const PASS: u64 = 10;
 
-    /// 100 bytes in the file, all of them in RAM. Nobody has used them.
+    /// 100 bytes in the file, all of them in RAM and not used.
     fn idle() -> Facts {
         in_ram(100)
     }
@@ -402,7 +406,7 @@ mod tests {
             }
         }
 
-        /// Whoever has used it has used these bytes, too.
+        /// Reads some bytes from disk. If the piece was used, these bytes were used as well.
         fn read(self, read_bytes: u64) -> Facts {
             let used = matches!(self.used, Use::Yes(_));
             let disk = FromDisk {
@@ -437,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sign_says_what_the_words_about_it_say() {
+    fn symbol_and_location_match_the_facts() {
         let gpu = Homes {
             gpu: known(100),
             ..Homes::default()
@@ -449,13 +453,13 @@ mod tests {
         for (what, facts, sign, place) in [
             ("used", idle().used(), '█', Place::File),
             (
-                "used, from the disk",
+                "used, read from disk",
                 idle().used().read(100),
                 '●',
                 Place::Disk,
             ),
             (
-                "used, and nobody watched the disk",
+                "used, disk reads unknown",
                 Facts {
                     disk: None,
                     ..idle().used()
@@ -478,35 +482,30 @@ mod tests {
                 Place::File,
             ),
             (
-                "used lately, now dropped",
+                "used recently, now evicted",
                 in_ram(0).last_used(9),
                 'x',
                 Place::NotInRam,
             ),
             (
-                "used lately, half of it dropped",
+                "used recently, half of it evicted",
                 in_ram(50).last_used(9),
                 '▒',
                 Place::File,
             ),
             ("in RAM", idle(), '·', Place::File),
             ("not in RAM", in_ram(0), ' ', Place::NotInRam),
+            ("use unknown", idle().use_unknown(), '?', Place::File),
+            ("location unknown", at(lost), '_', Place::Unknown),
+            ("repacked", at(copied(0)).used(), '█', Place::Copy),
             (
-                "nobody knows whether it was used",
-                idle().use_unknown(),
-                '?',
-                Place::File,
-            ),
-            ("nobody knows where it is", at(lost), '_', Place::Unknown),
-            ("a copy", at(copied(0)).used(), '█', Place::Copy),
-            (
-                "two slices copied, one not",
+                "two thirds repacked",
                 at(copied(33)).used(),
                 '█',
                 Place::Copy,
             ),
             (
-                "one slice copied, two not",
+                "one third repacked",
                 at(copied(67)).used(),
                 '█',
                 Place::File,
@@ -517,9 +516,8 @@ mod tests {
         }
     }
 
-    /// Neighbouring experts share pages, so a few bytes say nothing about an expert.
     #[test]
-    fn a_small_share_does_not_count() {
+    fn small_percentages_are_ignored() {
         for (what, facts, sign) in [
             ("4 % read", idle().used().read(4), '█'),
             ("5 % read", idle().used().read(5), '●'),
@@ -534,16 +532,17 @@ mod tests {
         }
     }
 
-    /// What was read ahead can only be what the engine reads in the file.
+    /// The engine reads 30 of the 100 bytes from the file. The others are repacked.
     #[test]
-    fn read_ahead_counts_the_bytes_in_the_file_and_not_those_of_a_copy() {
+    fn read_ahead_is_relative_to_the_bytes_in_the_file() {
         assert_eq!(drawn(&[at(copied(30)).read(20)]).0, '○');
         assert_eq!(drawn(&[at(copied(30)).read(15)]).0, '·');
     }
 
-    /// The kernel reads the pages of the file for a neighbour, and the engine reads the copy.
+    /// Read-ahead for an adjacent tensor can also load the file pages of a repacked one, but the
+    /// engine doesn't use them.
     #[test]
-    fn what_arrives_of_the_file_says_nothing_about_a_copy() {
+    fn file_reads_are_ignored_for_repacked_tensors() {
         let arrives = Some(FromDisk {
             read_bytes: 100,
             ..FromDisk::default()
@@ -551,7 +550,7 @@ mod tests {
         for (what, facts, sign) in [
             ("used", at(copied(0)).used(), '█'),
             ("not used", at(copied(0)), '·'),
-            ("nobody knows", at(copied(0)).use_unknown(), '?'),
+            ("use unknown", at(copied(0)).use_unknown(), '?'),
         ] {
             let facts = Facts {
                 disk: arrives,
@@ -561,9 +560,9 @@ mod tests {
         }
     }
 
-    /// Two passes share what they read from the disk, and only one of them used this.
+    /// Two passes share their disk reads, and the other one may have used these bytes.
     #[test]
-    fn what_another_pass_has_used_was_not_read_for_nothing() {
+    fn bytes_used_by_another_pass_are_not_shown_as_read_ahead() {
         let shared = |used| Facts {
             disk: Some(FromDisk {
                 read_bytes: 100,
@@ -579,7 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cell_with_several_pieces_shows_the_first_sign_that_applies_to_one_of_them() {
+    fn cell_shows_the_symbol_with_the_lowest_rank() {
         let in_order = [
             idle().used().read(100),
             idle().used(),
@@ -598,16 +597,16 @@ mod tests {
     }
 
     #[test]
-    fn a_cell_that_nothing_used_shows_the_share_of_all_its_bytes() {
+    fn unused_cell_shows_how_much_of_all_pieces_is_in_ram() {
         assert_eq!(drawn(&[idle(), idle()]).0, '·');
         assert_eq!(drawn(&[idle(), in_ram(0)]).0, '-');
         assert_eq!(drawn(&[in_ram(0), in_ram(8)]).0, ' ');
         assert_eq!(drawn(&[idle(), in_ram(92)]).0, '·');
     }
 
-    /// Half of the experts of a cell can be on the disk while the used one is in RAM.
+    /// The other experts in the cell of a used one may be evicted or read ahead.
     #[test]
-    fn the_colour_is_that_of_the_pieces_that_the_sign_is_about() {
+    fn color_only_depends_on_pieces_with_the_shown_symbol() {
         let used = idle().used();
         assert_eq!(
             drawn(&[used.clone(), in_ram(0), in_ram(0)]),
@@ -620,9 +619,8 @@ mod tests {
         );
     }
 
-    /// Bytes at an unknown place change a sign only when they could.
     #[test]
-    fn a_place_that_is_not_known_shows_only_where_it_matters() {
+    fn unknown_bytes_only_matter_if_they_could_change_the_symbol() {
         let partly = |known, unknown_bytes| {
             let file = AtHome {
                 in_ram_bytes: known,
@@ -642,13 +640,13 @@ mod tests {
     }
 
     #[test]
-    fn before_the_first_pass_nothing_was_used_lately() {
+    fn nothing_is_recently_used_before_the_first_pass() {
         let mark = mark(&[idle()], None);
         assert_eq!(mark.sign, Sign::InRam);
     }
 
     #[test]
-    fn every_sign_stands_once_in_the_table_with_a_character_of_its_own() {
+    fn every_symbol_in_the_table_has_its_own_character() {
         for entry in &SIGNS {
             assert_eq!(entry.sign.entry().character, entry.character);
             let same = SIGNS
@@ -659,7 +657,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bar_doubles_with_every_step() {
+    fn each_bar_step_doubles_the_number_of_passes() {
         let known = |used| Uses { used, unknown: 0 };
         let bars: String = [0, 1, 2, 3, 4, 8, 16, 32, 63, 64]
             .map(|used| bar(known(used)))

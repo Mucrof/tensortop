@@ -1,25 +1,25 @@
-//! The colours of the map. They say where bytes are.
+//! Colors of the map, which show where the bytes are.
 
 use ratatui::style::{Color, Style};
 
 use crate::Colours;
 
-/// Where bytes are, as far as a colour says it.
+/// Location of bytes, as far as the colors distinguish it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) enum Place {
-    /// In RAM, from the model file.
+    /// In RAM, in the page cache of the model file.
     File,
-    /// In RAM, in a converted or plain copy.
+    /// In RAM, in a repacked or plain copy.
     Copy,
-    /// In a buffer of the GPU.
+    /// In a GPU buffer.
     Gpu,
-    /// In RAM, and read from the disk in this pass.
+    /// In RAM, and read from disk in this pass.
     Disk,
     NotInRam,
     Unknown,
 }
 
-/// How much something stands out. Where there is no room for a sign, this says when it was used.
+/// Brightness of a color. In cells without room for a symbol, it shows when something was used.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Light {
     Bright,
@@ -27,13 +27,13 @@ pub(crate) enum Light {
     Dim,
 }
 
-/// Everything about the colour of a place.
+/// The color of a location, in several shades, and its description.
 pub(crate) struct Paint {
     pub place: Place,
-    /// Bright, normal and dim: red, green and blue, then the nearest of the 256 colours.
+    /// Bright, normal and dim, each as RGB and as the closest of the 256 terminal colors.
     shades: [([u8; 3], u8); 3],
     of_16: Color,
-    /// For the legend and the help, and in fewer letters when there are many places.
+    /// Description for the legend and the help page, and a shorter one in case it doesn't fit.
     pub words: [&'static str; 2],
 }
 
@@ -56,7 +56,7 @@ pub(crate) const PAINTS: [Paint; 6] = [
             ([0x6c, 0x39, 0xb4], 55),
         ],
         of_16: Color::LightMagenta,
-        words: ["in RAM, a copy", "copy"],
+        words: ["in RAM, copied", "copy"],
     },
     Paint {
         place: Place::Gpu,
@@ -66,7 +66,7 @@ pub(crate) const PAINTS: [Paint; 6] = [
             ([0x1d, 0x73, 0x4d], 29),
         ],
         of_16: Color::Green,
-        words: ["in the GPU's memory", "GPU"],
+        words: ["in GPU memory", "GPU"],
     },
     Paint {
         place: Place::Disk,
@@ -76,7 +76,7 @@ pub(crate) const PAINTS: [Paint; 6] = [
             ([0x78, 0x3c, 0x01], 88),
         ],
         of_16: Color::LightYellow,
-        words: ["from the disk in this pass", "from disk"],
+        words: ["read from disk in this pass", "from disk"],
     },
     Paint {
         place: Place::NotInRam,
@@ -96,11 +96,11 @@ pub(crate) const PAINTS: [Paint; 6] = [
             ([0x95, 0x95, 0x95], 246),
         ],
         of_16: Color::Reset,
-        words: ["place not known", "place not known"],
+        words: ["location unknown", "location unknown"],
     },
 ];
 
-/// The colour of a sign. What is not known has the terminal's own colour.
+/// Returns the color of a symbol. For an unknown location, this is the terminal's default color.
 pub(crate) fn of_sign(place: Place, light: Light, colours: Colours) -> Color {
     match place {
         Place::Unknown => Color::Reset,
@@ -108,8 +108,9 @@ pub(crate) fn of_sign(place: Place, light: Light, colours: Colours) -> Color {
     }
 }
 
-/// The style of a word that names a place. Such words explain the colours of the map where there is
-/// no room for a legend. Without colours they look like the words beside them.
+/// Returns the style of a word that names a location. Such words explain the colors of the map
+/// where there is no room for a legend. Without colors they look like the text next to them, whose
+/// style is `beside`.
 pub(crate) fn of_word(place: Place, colours: Colours, beside: Style) -> Style {
     match (place, colours) {
         (Place::Unknown, _) | (_, Colours::None) => beside,
@@ -117,8 +118,9 @@ pub(crate) fn of_word(place: Place, colours: Colours, beside: Style) -> Style {
     }
 }
 
-/// The colour of a cell without a sign. The terminal's own colour is one for text and another for
-/// what lies behind it, so what is not known has a grey of its own here.
+/// Returns the color of a cell without a symbol. Unknown locations have a gray of their own here,
+/// because the terminal's default color isn't the same for text and background, and half-height
+/// cells use both.
 pub(crate) fn shade(place: Place, light: Light, colours: Colours) -> Color {
     let Some(paint) = PAINTS.iter().find(|paint| paint.place == place) else {
         return Color::Reset;
@@ -141,9 +143,9 @@ pub(crate) fn shade(place: Place, light: Light, colours: Colours) -> Color {
 mod tests {
     use super::*;
 
-    /// How people see who lack one kind of the three receptors: from red, green and blue light to
-    /// what they see of it. Machado, Oliveira and Fernandes, "A Physiologically-based Model for
-    /// Simulation of Color Vision Deficiency", 2009, for a complete lack.
+    /// Matrices that simulate color blindness on linear RGB, each for one completely missing type
+    /// of cone. From Machado, Oliveira and Fernandes, "A Physiologically-based Model for Simulation
+    /// of Color Vision Deficiency", 2009.
     const EYES: [(&str, [[f64; 3]; 3]); 4] = [
         (
             "all colours",
@@ -175,14 +177,14 @@ mod tests {
         ),
     ];
 
-    fn times(matrix: &[[f64; 3]; 3], vector: [f64; 3]) -> [f64; 3] {
+    fn multiply(matrix: &[[f64; 3]; 3], vector: [f64; 3]) -> [f64; 3] {
         matrix.map(|row| row.iter().zip(vector).map(|(m, v)| m * v).sum())
     }
 
-    /// A colour as somebody sees it, in the space OKLab: distances there are about as large as the
-    /// differences that people see. Björn Ottosson, "A perceptual color space for image
-    /// processing", 2020.
-    fn seen(rgb: [u8; 3], eyes: &[[f64; 3]; 3]) -> [f64; 3] {
+    /// Converts a color, as seen with this type of vision, to OKLab. Distances in this color space
+    /// roughly match the differences that people perceive. From Björn Ottosson, "A perceptual color
+    /// space for image processing", 2020.
+    fn to_oklab(rgb: [u8; 3], eyes: &[[f64; 3]; 3]) -> [f64; 3] {
         let light = rgb.map(|part| {
             let part = f64::from(part) / 255.0;
             if part <= 0.04045 {
@@ -191,8 +193,8 @@ mod tests {
                 ((part + 0.055) / 1.055).powf(2.4)
             }
         });
-        let light = times(eyes, light).map(|part| part.clamp(0.0, 1.0));
-        let receptors = times(
+        let light = multiply(eyes, light).map(|part| part.clamp(0.0, 1.0));
+        let receptors = multiply(
             &[
                 [0.4122214708, 0.5363325363, 0.0514459929],
                 [0.2119034982, 0.6806995451, 0.1073969566],
@@ -200,7 +202,7 @@ mod tests {
             ],
             light,
         );
-        times(
+        multiply(
             &[
                 [0.2104542553, 0.7936177850, -0.0040720468],
                 [1.9779984951, -2.4285922050, 0.4505937099],
@@ -211,12 +213,12 @@ mod tests {
     }
 
     fn distance(a: [u8; 3], b: [u8; 3], eyes: &[[f64; 3]; 3]) -> f64 {
-        let (a, b) = (seen(a, eyes), seen(b, eyes));
+        let (a, b) = (to_oklab(a, eyes), to_oklab(b, eyes));
         let squares = a.iter().zip(b).map(|(a, b)| (a - b).powi(2));
         100.0 * squares.sum::<f64>().sqrt()
     }
 
-    /// The colour behind one of the numbers from 16 to 255, as xterm defined them.
+    /// Returns the RGB value of a color from the xterm palette. `number` is at least 16.
     fn of_256(number: u8) -> [u8; 3] {
         if number >= 232 {
             return [8 + 10 * (number - 232); 3];
@@ -239,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn places_can_be_told_apart_by_people_who_do_not_see_all_colours() {
+    fn location_colors_are_distinguishable_with_color_blindness() {
         for (depth, places) in both_depths() {
             for light in 0..3 {
                 for (i, (a, shades_a)) in places.iter().enumerate() {
@@ -259,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn the_brightness_of_a_place_can_be_told_apart_as_well() {
+    fn shades_of_a_location_are_distinguishable() {
         for (depth, places) in both_depths() {
             for (place, [bright, normal, dim]) in places {
                 for (who, eyes) in &EYES {
@@ -268,7 +270,7 @@ mod tests {
                         steps.iter().all(|step| *step >= 7.0),
                         "{depth}, {place:?}, {who}: {steps:.1?}"
                     );
-                    let [bright, normal, dim] = [bright, normal, dim].map(|c| seen(c, eyes)[0]);
+                    let [bright, normal, dim] = [bright, normal, dim].map(|c| to_oklab(c, eyes)[0]);
                     assert!(bright > normal && normal > dim, "{depth}, {place:?}, {who}");
                 }
             }
@@ -276,15 +278,15 @@ mod tests {
     }
 
     #[test]
-    fn the_test_for_colour_blindness_notices_colours_that_look_the_same() {
-        // A red and a green that somebody without the receptors for green cannot tell apart.
+    fn color_blindness_check_detects_similar_colors() {
+        // A red and a green that are hard to distinguish without green cones.
         let (red, green) = ([0xb0, 0x50, 0x30], [0x70, 0x78, 0x20]);
         assert!(distance(red, green, &EYES[0].1) > 15.0);
         assert!(distance(red, green, &EYES[2].1) < 8.0);
     }
 
     #[test]
-    fn sixteen_colours_have_one_for_every_place() {
+    fn every_location_has_its_own_color_in_16_color_mode() {
         let mut names: Vec<Color> = PAINTS.iter().map(|paint| paint.of_16).collect();
         names.sort_by_key(|colour| format!("{colour:?}"));
         names.dedup();

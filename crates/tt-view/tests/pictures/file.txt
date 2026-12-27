@@ -1,15 +1,15 @@
- tensortop   OLMoE-1B-7B Q4_K_M   3.92 GiB               computed, not measured
- one token   reads 0.69 GiB 18 %: 8 of 64 experts in each layer, one row of the
-             token table, and everything else whole
- at load     default options on x86 without a GPU copy 2.94 GiB of it
+ tensortop   OLMoE-1B-7B Q4_K_M   3.92 GiB              estimated, not measured
+ one token   reads 0.69 GiB 18 %: 8 of 64 experts in each layer, one row of
+             token_embd, and all other tensors
+ at load     by default, llama.cpp on x86 without a GPU repacks 2.94 GiB of it
      n qkvo 0       8       16      24      32      40      48      56    63
    0 ▁ ▃▃▃▃ ▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃
    1 ▁ ▃▃▃▃ ▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃
 --------------------------------------------------------------------------------
- aaaaaaaaa   bbbbbbbbbbb bbbbbb   .... ...               ......... ... ........
- aaa aaaaa   ..... .... ... .. .. . .. .. ....... .. .... ...... ... ... .. ...
-             ..... ...... ... .......... .... .....
- aa aaaa     ....... ....... .. ... ....... . ... .... .... ... .. ..
+ aaaaaaaaa   bbbbbbbbbbb bbbbbb   .... ...              .......... ... ........
+ aaa aaaaa   ..... .... ... .. .. . .. .. ....... .. .... ...... ... ... ..
+             ........... ... ... ..... .......
+ aa aaaa     .. ........ ......... .. ... ....... . ... ....... .... ... .. ..
      a aaaa a       a       aa      aa      aa      aa      aa      aa    aa
    . b bbbb aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
    . b bbbb aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa

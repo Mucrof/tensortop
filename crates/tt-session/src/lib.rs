@@ -1,9 +1,10 @@
-//! What is known about a running model, pass by pass.
+//! State of a tracing session: what each pass of a running model used, where the bytes are, and
+//! what was read from disk.
 //!
-//! Sources report observations: a pass began, these pages were read. The [`Session`] takes them in,
-//! whether they come from a running engine, a recording or a test, and answers questions about any
-//! part of the model and any pass that it still keeps. An answer is an amount, a count, a pass, a
-//! time or a reason. How it looks and which words describe it is decided elsewhere.
+//! Sources emit [`Observation`]s such as "a pass began" or "these pages were read". A [`Session`]
+//! consumes them, whether they come from a live engine, a recording or a test, and answers queries
+//! about any part of the model for any pass that it still keeps. Answers are plain data: byte
+//! counts, pass numbers, times and reasons. Formatting and wording are up to the caller.
 
 #![forbid(unsafe_code)]
 

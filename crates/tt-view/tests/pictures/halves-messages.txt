@@ -1,0 +1,16 @@
+ end █ █        token_embd   1 row used, 33 % in RAM
+ █ used  █ used recently  █ not used recently
+ █ in RAM, from the file  █ read from disk in this pass  █ not in RAM
+ Each cell represents 4 experts.
+--------------------------------------------------------------------------------
+ ... a a        bbbbbbbbbb   . ... ..... .. . .. ...
+ a bbbb  c bbbb bbbbbbbb  d bbb bbbb bbbbbbbb
+ a bb bbbb bbbb bbb bbbb  e bbbb bbbb bbbb bb bbbb bbbb  f bbb bb bbb
+ .... .... .......... . ........
+--------------------------------------------------------------------------------
+a: 69
+b: faint
+c: 26
+d: 24
+e: 208
+f: 59

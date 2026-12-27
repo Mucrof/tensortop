@@ -1,43 +1,46 @@
-/* The records that the programs send. The build writes the Rust side of them from here. */
+/* Events that the eBPF programs send. The build script generates the Rust types from this file. */
 #pragma once
 
 enum tt_kind {
-	TT_BEGIN = 0,   /* a compute call begins */
-	TT_BACK = 1,    /* the engine is where a compute call returns to */
-	TT_RESET = 2,   /* the engine is about to write a new work list */
-	TT_NUMBERS = 3, /* which experts some tokens use, or which words they are: a tt_numbers */
+	TT_BEGIN = 0,   /* the engine has entered the compute function */
+	TT_BACK = 1,    /* a compute call has returned */
+	TT_RESET = 2,   /* the engine resets a scheduler before it writes a new graph */
+	TT_NUMBERS = 3, /* row indices of a GET_ROWS, see tt_numbers */
 };
 
 enum tt_room {
-	TT_USED = 16,  /* the most experts for one token that are copied */
-	TT_FEW = 4,    /* the tokens in a small record. A pass over one token sends one of these per layer */
-	TT_MANY = 128, /* the tokens in a large one */
+	TT_USED = 16,  /* maximum number of experts per token */
+	TT_FEW = 4,    /* tokens in a small event. A pass over one token sends one per layer */
+	TT_MANY = 128, /* tokens in a large event */
 };
 
 struct tt_event {
 	__u64 t_ns;    /* CLOCK_MONOTONIC */
-	__u64 call;    /* begin: the number of this compute call, from 1. Otherwise how many have begun */
-	__u64 sched;   /* begin, reset: the scheduler */
-	__u64 record;  /* begin: the work list. numbers: the tensor record that holds them */
-	__u64 address; /* begin: where the call will return to. back: where the engine is */
-	__u64 stack;   /* the stack pointer, on entry to the function or just after the return */
-	__u64 period;  /* begin: the first period of page events that belongs to the call. back: the last one */
+	__u64 call;    /* begin: number of this compute call, starting at 1. Others: calls so far */
+	__u64 sched;   /* begin, reset: address of the scheduler */
+	__u64 record;  /* begin: the compute graph. numbers: the ggml_tensor with the row indices */
+	__u64 address; /* begin: return address of the call. back: instruction pointer */
+	__u64 stack;   /* stack pointer at the function entry or right after the return */
+	__u64 period;  /* begin: first interval of page events for this call. back: the last one */
 	enum tt_kind kind;
 	__u32 thread;
-	__s32 status;  /* back: what the call has returned */
-	__u32 lost;    /* how many records without experts have found no room before this one */
-	__u32 resets;  /* how many times a scheduler has been reset */
-	__u32 switched; /* begin: whether this call has ended the period before */
+	__s32 status;   /* back: return value of the call */
+	__u32 lost;     /* events dropped so far, not counting tt_numbers */
+	__u32 resets;   /* scheduler resets so far */
+	__u32 switched; /* begin: whether this call ended the previous interval */
 };
 
-/* The experts that some tokens use, from one row look-up. Behind it stand TT_USED numbers for each token. The words of the text come
- * in the same form, with one number for each token. */
+/*
+ * Row indices of a GET_ROWS for some of its tokens: either the IDs of the experts selected for each
+ * token, or the token IDs themselves, with one number per token. The struct is followed by TT_USED
+ * numbers per token, of which the first n_used are valid.
+ */
 struct tt_numbers {
 	struct tt_event event;
-	__u32 look_up;  /* which look-up of this call it was, from 1 */
-	__u32 n_used;   /* how many experts one token uses */
-	__u32 n_tokens; /* for how many tokens the look-up has numbers */
-	__u32 first;    /* the first token in this record */
-	__u32 tokens;   /* how many tokens could be read into it */
+	__u32 look_up;  /* number of the GET_ROWS within its compute call, starting at 1 */
+	__u32 n_used;   /* experts per token, or 1 for token IDs */
+	__u32 n_tokens; /* tokens in the whole operation */
+	__u32 first;    /* first token in this event */
+	__u32 tokens;   /* tokens in this event, up to the first one that could not be read */
 	__u32 unused;
 };

@@ -1,4 +1,4 @@
-//! What the kernel counts for every process, and what follows from it for the engine.
+//! Per-process counters from `/proc`: CPU time, memory usage and disk reads.
 
 use std::{
     fs::{self, File},
@@ -13,7 +13,7 @@ use crate::{
     system,
 };
 
-/// The counters of the process. None when it has just ended.
+/// Returns the current counters of the process, or `None` if it has exited.
 pub fn alive(process: Process, at: Time) -> Option<Alive> {
     let read = |name: &str| fs::read_to_string(process.file(name)).ok();
     let field = |file: &str, name: &str| field(&read(file)?, name);
@@ -26,8 +26,8 @@ pub fn alive(process: Process, at: Time) -> Option<Alive> {
     })
 }
 
-/// How much memory of its own a process has, in RAM or swapped out. What a GPU holds for it is not
-/// counted anywhere, so with one this is the largest number.
+/// Returns the size of the process's anonymous and shared memory, resident or swapped out. GPU
+/// memory isn't counted anywhere, so for a process that uses a GPU this returns `u64::MAX`.
 /// KERNEL(7.0, 7.4): fs/proc/task_mmu.c task_mem, mm/hugetlb.c hugetlb_report_usage
 pub fn own_bytes(process: Process, maps: &Mappings) -> u64 {
     let of_gpu = ["/dev/dri/", "/dev/kfd", "/dev/nvidia"];
@@ -45,17 +45,17 @@ pub fn own_bytes(process: Process, maps: &Mappings) -> u64 {
         .saturating_mul(1024)
 }
 
-/// How much the engine reads that does not end up in the pages of its model files: what comes back
-/// from swap, parts of its own program that had left RAM, and all that it reads past the cache. It is
-/// never too much. It is too little where a page costs less than its size, as on a file system that
-/// compresses.
+/// Measures what the engine reads from disk besides the pages of its model files: swapped-out
+/// memory, evicted pages of its own code, and direct I/O. The result is never too high. It can be
+/// too low on file systems with compression, where a page takes less I/O than its size.
 pub struct Elsewhere {
-    /// Its own counters. None when they cannot be read.
+    /// `/proc/PID/io` of the engine. `None` if it can't be opened.
     counters: Option<File>,
     page_bytes: u64,
-    /// How many pages of the model files it has added in the periods that were taken.
+    /// Number of model file pages that the engine read in the intervals collected so far.
     of_model: u64,
-    /// The most by which its own counter was ahead of that. None before the first period.
+    /// Largest difference so far between the `read_bytes` counter and the size of these pages.
+    /// `None` before the first interval.
     ahead_bytes: Option<u64>,
 }
 
@@ -69,12 +69,13 @@ impl Elsewhere {
         }
     }
 
-    /// How much it was since the last time. This period was just taken.
+    /// Returns the number of bytes read since the last call. `taken` is the interval that was just
+    /// collected.
     pub fn since(&mut self, taken: &Taken, pages: &Pages) -> u64 {
         let own = |file: &InFile| file.added.saturating_sub(file.added_by_others);
         self.of_model += taken.files.iter().map(own).sum::<u64>();
-        // The kernel adds a page first and counts its bytes a moment later. In this order nothing of
-        // the model is taken for something else.
+        // The kernel adds a page to the page cache before it counts the bytes. Because we read the
+        // byte counter first, a model page is never mistaken for another read.
         // KERNEL(7.0, 7.4): mm/readahead.c page_cache_ra_unbounded, block/blk-core.c submit_bio
         let Some(read_bytes) = self.counters.as_ref().and_then(read_bytes) else {
             return 0;
@@ -87,14 +88,14 @@ impl Elsewhere {
     }
 }
 
-/// What the process has caused to be read from any disk since it began.
+/// Returns how many bytes were read from disk on behalf of the process since it started.
 fn read_bytes(counters: &File) -> Option<u64> {
     let mut text = [0; 512];
     let len = counters.read_at(&mut text, 0).ok()?;
     field(str::from_utf8(&text[..len]).ok()?, "read_bytes")
 }
 
-/// The number behind this name, in a text with a line for each.
+/// Returns the value of a `name: value` line.
 fn field(text: &str, name: &str) -> Option<u64> {
     let line = text.lines().find_map(|line| line.strip_prefix(name))?;
     let number = line.strip_prefix(':')?.split_whitespace().next()?;

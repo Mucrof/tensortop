@@ -1,10 +1,11 @@
-//! Several contexts of the engine over one model, each with a scheduler of its own.
+//! Several llama.cpp contexts for one model, each with its own scheduler.
 
 use super::{Head, Story, Teller, all_parts, pages, quiet, reads, tensor};
 use crate::Part;
 use crate::story::{Disk, Home, How, List, Model, Ram, Read};
 
-/// Pages 1 and 2 hold the table, pages 3 to 5 the attention, pages 6 and 7 the output.
+/// Pages 1 and 2 contain the embedding table, pages 3 to 5 the attention matrix, and pages 6 and 7
+/// the output matrix.
 fn model(later: Vec<(u64, u32)>) -> Model {
     Model {
         number: 1,
@@ -46,7 +47,7 @@ fn everything() -> Vec<Read> {
     ])
 }
 
-/// All of the file is in RAM.
+/// Adds the model and the graph of the first context. The whole file is in RAM.
 fn start(tell: &mut Teller, later: Vec<(u64, u32)>) {
     tell.model(model(later));
     tell.list(list(1, everything()));
@@ -59,7 +60,7 @@ fn start(tell: &mut Teller, later: Vec<(u64, u32)>) {
     });
 }
 
-/// A whole pass of a scheduler, with what happened to the file meanwhile.
+/// Adds a complete pass of a scheduler, and the disk traffic during that pass.
 fn pass(tell: &mut Teller, scheduler: u32, tokens: u32, file: Disk) {
     let call = tell.begin(scheduler, tokens, 1);
     tell.end(call, Vec::new(), vec![(0, u64::from(tokens))]);
@@ -69,8 +70,8 @@ fn pass(tell: &mut Teller, scheduler: u32, tokens: u32, file: Disk) {
     });
 }
 
-/// Two contexts that read the same work in turns, as calls 2, 3 and 4 do. Then the first one is not
-/// used any more: with call 6 the second one has two passes in a row.
+/// Two contexts that read the same tensors take turns, as in calls 2, 3 and 4. Then the first one
+/// is no longer used. With call 6, the second one has run two passes in a row.
 pub(super) fn contexts() -> Story {
     let mut tell = Teller::new();
     start(&mut tell, vec![(6, 2)]);
@@ -78,7 +79,7 @@ pub(super) fn contexts() -> Story {
     pass(&mut tell, 1, 4, nothing());
     pass(&mut tell, 1, 1, nothing());
     tell.list(list(2, everything()));
-    // Another program needs memory.
+    // Other programs need memory.
     let drops = |page| Disk {
         gone: vec![pages(page, 1)],
         ..nothing()
@@ -103,8 +104,8 @@ pub(super) fn contexts() -> Story {
     }
 }
 
-/// A second context leaves the output out, so it could be one that helps the first. With call 67 it
-/// has 65 passes in a row, and no helper has so many.
+/// The second context doesn't read the output matrix, so it could be a helper of the first one.
+/// With call 67 it has run 65 passes in a row, more than any helper does.
 pub(super) fn smaller() -> Story {
     let mut tell = Teller::new();
     start(&mut tell, vec![(67, 2)]);
@@ -120,7 +121,8 @@ pub(super) fn smaller() -> Story {
     }
 }
 
-/// The same, and then the first context comes back. It reads more, so its passes count at once.
+/// The same, but then the first context is used again. It reads more of the model, so it becomes
+/// the main one right away.
 pub(super) fn back() -> Story {
     let mut tell = Teller::new();
     start(&mut tell, vec![(67, 2), (70, 1)]);

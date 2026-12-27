@@ -2,14 +2,14 @@
 //!
 //! Four threads share the work:
 //!
-//! - The reader receives the events, copies compute graphs out of the engine and collects page cache
-//!   activity. It must copy a graph before the pass ends, even if the engine keeps all CPUs busy, so
-//!   it runs with real-time priority and does nothing that can wait.
+//! - The reader receives the events, copies compute graphs out of the engine and collects page
+//!   cache activity. It must copy a graph before the pass ends, even if the engine keeps all CPUs
+//!   busy, so it runs with real-time priority and does nothing that can wait.
 //! - The asker queries which pages are resident. That can take a second for a large model.
 //! - The searcher scans the engine's memory for tensors while the engine is idle.
-//! - The caller of [`Engine::follow`] does the rest: it attaches a probe to every new return address of
-//!   the compute function, looks up tensors in the model file, polls the counters once a second, and
-//!   passes the observations on.
+//! - The caller of [`Engine::follow`] does the rest: it attaches a probe to every new return
+//!   address of the compute function, looks up tensors in the model file, polls the counters once a
+//!   second, and passes the observations on.
 
 use std::{
     cell::{Cell, RefCell},
@@ -48,33 +48,33 @@ use crate::{
     system::{self, Bell, now_ns, wait},
 };
 
-/// The buffer between the programs and the reader. A pass over 2,048 tokens of a model with 48
-/// layers of experts needs 6 MB in all, and the reader empties it meanwhile.
+/// Size of the ring buffer. A pass over 2,048 tokens of a model with 48 MoE layers produces 6 MB of
+/// events, but the reader empties the buffer during the pass.
 const ROOM_BYTES: u32 = 4 << 20;
 const SECOND: Duration = Duration::from_secs(1);
 
-/// Ends [`Engine::follow`] from another thread, or from the handler of a signal.
+/// Stops [`Engine::follow`] from another thread or from a signal handler.
 pub struct Stop(Bell);
 
 impl Stop {
     pub fn new() -> Result<Stop, Error> {
         Bell::new()
             .map(Stop)
-            .map_err(|why| Error::System(format!("a counter for events: {why}")))
+            .map_err(|why| Error::System(format!("cannot create an eventfd: {why}")))
     }
 
     pub fn now(&self) {
         self.0.ring();
     }
 
-    /// Waits until somebody has said it, but not longer than this. Whether somebody has.
+    /// Waits up to `longest` for a stop request. Returns whether there was one.
     pub fn wait(&self, longest: Duration) -> bool {
-        // When nobody can wait, nobody can be stopped either.
+        // If waiting fails, we'd never notice a stop request, so stop right away.
         wait([self.0.as_fd()], Some(longest)).map_or(true, |[stopped]| stopped)
     }
 }
 
-/// The engine as the thread sees it that reads its lists.
+/// Reads compute graphs out of the running engine.
 struct Live<'a> {
     lists: Lists,
     resets: Option<Resets<'a>>,
@@ -82,15 +82,15 @@ struct Live<'a> {
 
 impl calls::Lists for Live<'_> {
     fn read(&mut self, at: Address, resets: u32) -> (Option<List>, News) {
-        // The probe counts a reset before the engine writes. So a copy that was made before this
-        // question is whole when nothing was reset.
+        // The probe counts a reset before the engine starts to overwrite the graph. If the counter
+        // hasn't changed after copying the graph, the copy is intact.
         let whole = || self.resets.is_some_and(|counter| counter.still(resets));
         let (list, news) = self.lists.read(at, whole);
         (list.ok(), news)
     }
 }
 
-/// Rings when it goes away, so that whoever waits for it learns of every way out.
+/// Rings the bell on drop, so that the waiting thread also notices an early return or a panic.
 struct RingAtEnd<'a>(&'a Bell);
 
 impl Drop for RingAtEnd<'_> {
@@ -99,7 +99,7 @@ impl Drop for RingAtEnd<'_> {
     }
 }
 
-/// Is set when it goes away.
+/// Sets the flag on drop.
 struct SetAtEnd<'a>(&'a AtomicBool);
 
 impl Drop for SetAtEnd<'_> {
@@ -109,9 +109,10 @@ impl Drop for SetAtEnd<'_> {
 }
 
 impl Engine {
-    /// Follows the engine until it ends, until somebody stops it, or until `tell` has had enough. `tell`
-    /// is given every observation. The first is the start, and it comes when everything is attached.
-    /// What the engine has done before the end is still told after it.
+    /// Traces the engine until it exits, `stop` is triggered or `tell` returns `Break`. `tell` is
+    /// called for every observation. The first one is `Start`, once the probes are attached. Events
+    /// from before the end are still reported afterwards, so `tell` can be called again after it
+    /// has returned `Break`.
     pub fn follow(
         self,
         stop: &Stop,
@@ -120,9 +121,10 @@ impl Engine {
         self.follow_or_leave(stop, tell, |_| ControlFlow::Continue(SECOND))
     }
 
-    /// The same, but it also ends when another engine is worth more. As long as this one does nothing,
-    /// `leave` is asked about that. It ends the following, or says after which time to ask it again. It
-    /// can take some time for that, because nothing happens here meanwhile.
+    /// Like [`Engine::follow`], but the caller can also leave an idle engine, for example to trace
+    /// another one. `leave` is called while the engine is idle or has no model. It either ends the
+    /// trace or returns the delay until the next call. It may block for a while, because there is
+    /// nothing else to do meanwhile.
     pub fn follow_or_leave(
         self,
         stop: &Stop,
@@ -137,7 +139,7 @@ impl Engine {
         };
         let offset = |bytes: usize| {
             u32::try_from(bytes)
-                .map_err(|_| Error::UnknownLayout("a field lies far away".to_owned()))
+                .map_err(|_| Error::UnknownLayout("field offset out of range".to_owned()))
         };
         let fields = Fields {
             sources: offset(tensor::SOURCES)?,
@@ -165,7 +167,7 @@ impl Engine {
         let mut start = self.start()?;
         let (experts, text) = (self.experts, self.files.reads_words);
         let unseen = Unseen::because((!experts).then_some(Reason::NotAsked));
-        // One probe sees both.
+        // The same probe provides the experts and the text.
         let rows_state = |is_wanted: bool| match unseen.why() {
             _ if !is_wanted => SourceState::Off,
             None => SourceState::Working,
@@ -182,7 +184,7 @@ impl Engine {
         let page_bytes = start.page.bytes();
         let pages = programs.pages(process.0).and_then(|pages| {
             follow_pages(&pages, &mut files.found, page_bytes)?;
-            // Without the number of lost events, nobody knows whether to believe the others.
+            // Page events can't be trusted without the number of lost ones.
             pages.missed()?;
             Ok(pages)
         });
@@ -196,7 +198,7 @@ impl Engine {
         let pages = pages.ok();
 
         let bell =
-            || Bell::new().map_err(|why| Error::System(format!("a counter for events: {why}")));
+            || Bell::new().map_err(|why| Error::System(format!("cannot create an eventfd: {why}")));
         let (news, done, answered) = (bell()?, bell()?, bell()?);
         let (to_here, messages) = mpsc::channel();
         let (ask, questions) = mpsc::channel();
@@ -210,8 +212,9 @@ impl Engine {
         });
 
         thread::scope(|scope| {
-            // It goes away with this closure, whatever happens, and with it the ends of the channels
-            // on which the threads wait that ask and search.
+            // The story owns the senders for the asker and searcher threads. It has to be dropped
+            // when this closure returns, even if that's early, or the scope would wait for these
+            // threads forever.
             let mut story = Story::new(process, files, now_ns(), tell).searching(search);
             if let Some(follow) = &follow_later {
                 story = story.watching(Ram::new(start.page, ask), follow);
@@ -223,7 +226,7 @@ impl Engine {
             let send = {
                 let news = &news;
                 move |message| {
-                    // Nobody listens any more only when everything ends.
+                    // Sending only fails during shutdown, when the receiver is gone.
                     let _ = to_here.send(message);
                     news.ring();
                 }
@@ -285,10 +288,11 @@ impl Engine {
                     false => why.into(),
                 })
             };
-            // The resets come first: from the first call on, none may be missed. Then the experts, so
-            // that no call begins whose experts nobody sees.
+            // Attach the reset probe first, because no reset may be missed after the first compute
+            // call. The row lookup probe comes next, so that we see the experts of every call that
+            // we trace.
             let on_reset = attach(Program::Reset, &places.reset)?;
-            // Without this one the passes are seen all the same.
+            // This probe is optional. Passes can be traced without it.
             let attach_rows = |place: &Place| {
                 let probe =
                     programs.attach(Program::RowLookUp, process.0, &place.file, place.offset);
@@ -306,8 +310,9 @@ impl Engine {
                 (Source::Disk, disk),
                 (Source::Text, rows_state(text)),
             ];
-            // The probe on the address that the first call returns to has to be there before that
-            // call ends. Without the priority its end can be missed, and nothing else.
+            // The first compute call tells us its return address, and we have to attach a probe
+            // there before the call returns. Without real-time priority we may miss the end of this
+            // one call.
             let _ = system::go_first(true);
             story.begin(start, now_ns());
 
@@ -322,8 +327,8 @@ impl Engine {
                 let first = next.min(next_look).min(next_question);
                 let longest = first.saturating_duration_since(Instant::now());
                 let [ended, stopped, rung] = wait(files, Some(longest))
-                    .map_err(|why| Error::System(format!("waiting: {why}")))?;
-                // Whatever waits then is told after the probes are out.
+                    .map_err(|why| Error::System(format!("poll failed: {why}")))?;
+                // Messages that are still queued are handled after the probes are detached.
                 if ended || stopped || reader.is_finished() {
                     break ended;
                 }
@@ -343,7 +348,8 @@ impl Engine {
                         let _ = system::go_first(false);
                     }
                 }
-                // A look can take long when it finds a model, so what came before it is told already.
+                // This check can take a while if it finds a new model, so the queued messages are
+                // handled first.
                 if Instant::now() >= next_look {
                     let pause = story.look(now_ns);
                     next_look = Instant::now() + pause;
@@ -384,11 +390,12 @@ impl Engine {
             let starts = iter::once(on_compute).chain(on_rows);
             let others = iter::once(on_reset).chain(returns);
             if ended {
-                // Nothing happens any more, so all of them can go at the same time.
+                // The engine is gone, so all probes can be detached at the same time.
                 let pages = pages.as_ref().map(Pages::end);
                 take_out(starts.chain(others).chain(pages.unwrap_or_default()));
             } else {
-                // The starts go first, so that no call begins whose end nobody sees.
+                // Detach the probes at function entries first. Otherwise a call could start whose
+                // end we'd miss.
                 take_out(starts);
                 take_out(others);
             }
@@ -397,18 +404,18 @@ impl Engine {
             let _ = system::go_first(false);
             let read = reader
                 .join()
-                .map_err(|_| Error::System("reading the events failed".to_owned()));
+                .map_err(|_| Error::System("the event reader crashed".to_owned()));
             let asked = asker.map_or(Ok(()), |asker| asker.join());
-            asked.map_err(|_| Error::System("asking what is in RAM failed".to_owned()))?;
+            asked.map_err(|_| Error::System("the page query thread crashed".to_owned()))?;
             let searched = searcher.join();
-            searched.map_err(|_| Error::System("searching the memory failed".to_owned()))?;
+            searched.map_err(|_| Error::System("the memory search thread crashed".to_owned()))?;
             for message in messages.try_iter() {
                 story.take(message, now_ns());
             }
             if let Some(Ok(missed)) = pages.as_ref().map(Pages::missed) {
                 story.missed(missed, now_ns());
             }
-            // The last records can be among those that were lost.
+            // Events can also be lost after the last one that we received, so check the total.
             let told = read??;
             let count = programs.counts().lost.saturating_sub(u64::from(told));
             if count > 0 {
@@ -428,9 +435,9 @@ impl Engine {
     }
 }
 
-/// Notes from now on which pages of these models come and leave, and learns how much of them the kernel
-/// reads at once. The answer is the time since when. Without a model nothing is noted, and the kernel
-/// is not asked whether it could be.
+/// Starts tracing the page cache events of these models and sets their read-ahead size. Returns the
+/// time from which on no event is missed. If `models` is empty, this does nothing, so success
+/// doesn't show that tracing works.
 fn follow_pages(
     pages: &Pages,
     models: &mut [OnDisk],
@@ -451,15 +458,16 @@ fn follow_pages(
     Ok(since_ns)
 }
 
-/// Whether the engine has ended or is about to. Then a step here can fail in many ways, a moment
-/// before the kernel tells the end.
+/// Returns whether the engine has exited or is exiting. Attaching a probe can fail shortly before
+/// the kernel reports the exit.
 fn is_over(process: Process, end: &File) -> bool {
     let told = wait([end.as_fd()], Some(SECOND)).is_ok_and(|[told]| told);
-    // Its memory goes first, and that of a large engine takes a while.
+    // The kernel frees the memory before it reports the exit, which takes a while for a large
+    // engine.
     told || process.mappings().map_or(true, |maps| maps.is_empty())
 }
 
-/// Why a source is missing that the kernel has not given us.
+/// Converts a probe error to the reason why a source is unavailable.
 fn why_not(why: &tt_probe::Error) -> Reason {
     match why {
         tt_probe::Error::NotAllowed => Reason::NeedsRoot,
@@ -467,22 +475,22 @@ fn why_not(why: &tt_probe::Error) -> Reason {
             Reason::KernelRefused(format!("{what}: {why}"))
         }
         late @ tt_probe::Error::NotFinished(_) => {
-            Reason::KernelRefused(format!("a look at the page cache: {late}"))
+            Reason::KernelRefused(format!("a query of the page cache: {late}"))
         }
     }
 }
 
-/// What the kernel has told the program when it started. In it are addresses that are chosen anew
-/// for every start.
+/// Returns the auxiliary vector that the kernel passed to the program at startup. It contains
+/// randomized addresses, so it changes with every `exec`.
 /// KERNEL(7.0, 7.4): fs/binfmt_elf.c create_elf_tables
 fn started_as(process: Process) -> Option<Vec<u8>> {
     fs::read(process.file("auxv")).ok()
 }
 
-/// Whether the process has become another program since then. It keeps its number, so the kernel
-/// tells no end, but the engine is gone.
+/// Returns whether the process has called `exec` since `before` was read. The PID stays the same,
+/// so no exit is reported, but the engine is gone.
 fn is_another(before: Option<&[u8]>, process: Process) -> bool {
-    // A process that is ending has none any more.
+    // The auxiliary vector of an exiting process is empty.
     let now = started_as(process).filter(|now| !now.is_empty());
     now.is_some_and(|now| before.is_some_and(|before| before != now))
 }
@@ -490,13 +498,13 @@ fn is_another(before: Option<&[u8]>, process: Process) -> bool {
 fn place_of_return(process: Process, address: Address) -> Result<Place, Error> {
     let maps = process
         .mappings()
-        .map_err(|why| Error::System(format!("its memory: {why}")))?;
+        .map_err(|why| Error::System(format!("cannot read its memory map: {why}")))?;
     place::of_return(process, &maps, address).map_err(Error::NoPlace)
 }
 
-/// Reads what the programs send until the first bell rings, and once more after that. The second
-/// bell says that somebody waits for all periods that have begun by now. The answer is how many
-/// lost records were told.
+/// Reads events until `done` rings, and once more after that. `answered` rings when a page query
+/// has finished, and then all intervals that have begun must be collected. Returns the number of
+/// lost events that have been reported.
 fn read<L: calls::Lists>(
     events: &Events,
     pages: Option<&Pages>,
@@ -504,11 +512,13 @@ fn read<L: calls::Lists>(
     calls: Calls<'_, L, impl FnMut(Message)>,
     mut elsewhere: Elsewhere,
 ) -> Result<u32, Error> {
-    // Without the priority some lists come too late, and they are counted.
+    // Without real-time priority, some graphs are overwritten before we can copy them. They are
+    // counted as lost.
     let _ = system::go_first(true);
     let calls = RefCell::new(calls);
     let reader = events.reader(|event| calls.borrow_mut().take(&event))?;
-    // The lists come first, because the engine overwrites them. A period stays until it is taken.
+    // Read the events first, because the engine overwrites its graphs. Intervals wait until they
+    // are collected.
     let mut take = || -> Result<bool, Error> {
         reader.read()?;
         let Some(pages) = pages else {
@@ -524,7 +534,8 @@ fn read<L: calls::Lists>(
     };
     let mut last = Instant::now();
     loop {
-        // A call that begins ends the period before it. When none begins for a second, this does.
+        // A new compute call ends the current interval. If there is none for a second, we end it
+        // here.
         let longest = pages.map(|_| SECOND.saturating_sub(last.elapsed()));
         let files = [events.as_fd(), done.as_fd(), answered.as_fd()];
         let [_, stopped, wanted] = wait(files, longest).unwrap_or([false, true, false]);
@@ -560,19 +571,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_missing_source_says_what_the_kernel_has_said() {
+    fn reason_contains_the_kernel_error() {
         let refused = tt_probe::Error::Refused {
-            what: "the programs for the page cache",
+            what: "the page cache programs",
             why: "Permission denied (os error 13)".to_owned(),
             log: "many lines".to_owned(),
         };
-        let whole = "the programs for the page cache: Permission denied (os error 13)";
+        let whole = "the page cache programs: Permission denied (os error 13)";
         assert_eq!(why_not(&refused), Reason::KernelRefused(whole.to_owned()));
         assert_eq!(why_not(&tt_probe::Error::NotAllowed), Reason::NeedsRoot);
     }
 
     #[test]
-    fn a_process_that_becomes_another_program_is_noticed() {
+    fn exec_in_the_traced_process_is_detected() {
         let mut child = Command::new("sh")
             .args(["-c", "echo; read line; exec sleep 60"])
             .stdin(Stdio::piped())
@@ -580,7 +591,7 @@ mod tests {
             .spawn()
             .unwrap();
         let process = Process(i32::try_from(child.id()).unwrap());
-        // Once it says something, it has started for good.
+        // Once there is output, the `exec` that started the shell is over.
         let mut said = [0];
         child
             .stdout
@@ -594,7 +605,7 @@ mod tests {
         while !is_another(before.as_deref(), process) {
             thread::sleep(Duration::from_millis(1));
         }
-        // One that has ended tells it in another way.
+        // An exit isn't reported as an `exec`.
         child.kill().unwrap();
         while !fs::read(process.file("auxv"))
             .unwrap_or_default()

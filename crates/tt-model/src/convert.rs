@@ -1,11 +1,12 @@
-//! What an engine copies into ordinary memory when it loads a model, because it computes faster
-//! with the numbers in another order.
+//! Predicts which tensors llama.cpp repacks when it loads a model.
+//!
+//! Repacking interleaves the rows of a quantized matrix for faster CPU kernels. The result is a
+//! copy in anonymous memory, and the original in the model file is no longer read.
 
 use crate::kind::Name;
 use crate::{Model, Reading, Tensor, TensorNo, TensorType};
 
-/// The types for which the processor has a faster order, and how many rows are mixed with each
-/// other in it. A processor with AVX-512 has one for `Q2_K` as well.
+/// Types that are repacked on a CPU with AVX2. With AVX-512, `Q2_K` is repacked too.
 // ENGINE(llama.cpp b13710): ggml/src/ggml-cpu/repack.cpp ggml_repack_get_optimal_repack_type
 const TYPES: [TensorType; 4] = [
     TensorType::Q4_0,
@@ -13,14 +14,17 @@ const TYPES: [TensorType; 4] = [
     TensorType::IQ4_NL,
     TensorType::MXFP4,
 ];
+/// Number of rows that are interleaved. Matrices whose row count isn't a multiple of it are not
+/// repacked.
 const ROWS: u64 = 8;
 
 impl Model {
-    /// The tensors that llama.cpp converts when it loads this model with default options on an
-    /// x86-64 processor with AVX2, without AVX-512 and without a GPU. It keeps a converted copy of
-    /// the same size in ordinary memory and does not read these tensors in the file again. The only
-    /// exception is a token table that is the output matrix as well: its rows are still looked up
-    /// in the file.
+    /// Returns the tensors that llama.cpp repacks when it loads this model with default options on
+    /// an x86-64 CPU with AVX2 but without AVX-512, and without a GPU.
+    ///
+    /// The repacked copy has the same size as the original. These tensors are not read from the
+    /// file again, except for an embedding table that is also the output matrix: its rows are still
+    /// looked up in the file.
     pub fn converted_at_load(&self) -> impl Iterator<Item = TensorNo> {
         self.tensors()
             .filter(|(_, tensor)| self.converts(tensor))
@@ -28,20 +32,21 @@ impl Model {
     }
 
     fn converts(&self, tensor: &Tensor) -> bool {
-        // Another part of the engine loads what turns a picture into tokens, and copies it as it is.
+        // Multimodal encoders (mmproj files) are loaded by mtmd, which doesn't repack anything.
         // ENGINE(llama.cpp b13710): tools/mtmd/mtmd-model.cpp load_tensors
         let architecture = self.table().architecture.as_str();
         if architecture == "clip" {
             return false;
         }
-        // Only the factors of a product of matrices are converted: a matrix as such, or a stack of
-        // them when it holds experts. The other weights are never stored in one of these types.
+        // Repacking only supports the weights of MUL_MAT, which have two dimensions, and those of
+        // MUL_MAT_ID, which have one matrix per expert. Other weights are never quantized to one of
+        // these types.
         // ENGINE(llama.cpp b13710): ggml/src/ggml-cpu/repack.cpp extra_buffer_type::supports_op
         // ENGINE(llama.cpp b13710): src/llama-quant.cpp tensor_allows_quantization
         let dimensions = match tensor.reading {
             Reading::ByRow { .. } => return false,
-            // This model multiplies with the token table itself, where the others have a second
-            // tensor for it.
+            // Without an output tensor, most models load the embedding table a second time as the
+            // output matrix, and that copy is repacked. BitNet uses the embedding table itself.
             // ENGINE(llama.cpp b13710): src/models/bitnet.cpp llama_model_bitnet::graph
             Reading::ByRowAndWhole { .. } if architecture == "bitnet" => return false,
             Reading::Whole | Reading::ByRowAndWhole { .. } => 2,

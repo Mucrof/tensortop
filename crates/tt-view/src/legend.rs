@@ -1,5 +1,5 @@
-//! What the signs and the colours of a map mean, each in one line below it. The words themselves
-//! stand in the tables of the signs and of the colours.
+//! The legend below a map: one line for the symbols and one for the colors. The descriptions
+//! themselves are in [`SIGNS`] and [`PAINTS`].
 
 use std::collections::BTreeSet;
 
@@ -14,13 +14,14 @@ use crate::paper::{FAINT, PLAIN};
 use crate::seen::Seen;
 use crate::signs::{BARS, OFTEN, SIGNS, Sign, WINDOW};
 
-/// A sign or a colour, and the words for it, in full and in short.
+/// A symbol or color with its description, in full and shortened.
 struct Entry {
     mark: Span<'static>,
     words: [&'static str; 2],
 }
 
-/// The lines, the most important first. `passes` is the number of those that the window has.
+/// Returns the lines of the legend, the most important one first. `passes` is the number of passes
+/// in the window.
 pub(crate) fn lines(
     seen: &Seen,
     look: &Look,
@@ -49,8 +50,8 @@ pub(crate) fn lines(
     lines.filter(|line| line.width() > 0).collect()
 }
 
-/// The lines for the pages of one tensor. Its place stands in words above them, so without colours
-/// there is nothing more to say about it.
+/// Returns the legend for the pages of a tensor. Its location is also written above them, so
+/// without colors only the symbols need an explanation.
 pub(crate) fn of_pages(
     shown: &BTreeSet<Sign>,
     in_places: &BTreeSet<Place>,
@@ -65,8 +66,8 @@ pub(crate) fn of_pages(
     lines
 }
 
-/// What the legend leaves out first when it is too long: what a reader can guess, then what is
-/// seldom seen.
+/// Symbols that are left out if the legend is too long, in this order: first those whose meaning is
+/// easy to guess, then the rare ones.
 const LEFT_OUT: [Sign; 4] = [
     Sign::UseUnknown,
     Sign::PlaceUnknown,
@@ -92,16 +93,17 @@ fn signs(shown: &BTreeSet<Sign>, width: u16) -> Line<'static> {
     }
 }
 
-/// Everything about every sign, for a picture on paper: there nobody can look it up. What says
-/// something about the use stands at the left, and what only says where the bytes are at the right.
+/// Lists the symbols with their full descriptions, for printed output, where the help page isn't
+/// available. Symbols that describe use are on the left, those that only show how much is in RAM
+/// are on the right.
 ///
 /// ```text
-/// █ used in this pass                       · not used lately, in RAM
-/// ▒ used one to three passes ago              blank: not used lately, not in RAM
+/// █ used in this pass                     · not used recently, in RAM
+/// ▒ used 1 to 3 passes ago                  blank: not used recently, not in RAM
 /// ```
 fn in_full(shown: &BTreeSet<Sign>) -> Vec<Line<'static>> {
-    /// Where the right half begins, as on the page with the help.
-    const RIGHT: usize = 42;
+    /// Column of the right half. The longest description on the left ends two columns before it.
+    const RIGHT: usize = 40;
     let shown = SIGNS.iter().filter(|entry| shown.contains(&entry.sign));
     let (left, right): (Vec<_>, Vec<_>) = shown.partition(|entry| entry.is_about_the_use());
     let rows = 0..left.len().max(right.len());
@@ -122,7 +124,7 @@ fn in_full(shown: &BTreeSet<Sign>) -> Vec<Line<'static>> {
 fn of_sign(sign: Sign) -> Entry {
     let entry = sign.entry();
     let mark = match entry.character {
-        // The words say that it is a blank.
+        // The description itself says `blank`.
         ' ' => String::new(),
         character => format!("{character} "),
     };
@@ -132,8 +134,8 @@ fn of_sign(sign: Sign) -> Entry {
     }
 }
 
-/// The entries side by side. When they do not fit, the words get shorter, the last ones first, and
-/// then the gaps between them.
+/// Returns the entries next to each other. If they don't fit, the descriptions are shortened,
+/// starting with the last one, and then the gaps between them.
 fn one_line(entries: &[Entry], width: u16) -> Line<'static> {
     let line = |shortened: usize, gap: &'static str| -> Line<'static> {
         let in_full = entries.len().saturating_sub(shortened);
@@ -157,13 +159,15 @@ fn one_line(entries: &[Entry], width: u16) -> Line<'static> {
         .unwrap_or_else(|| line(entries.len(), " "))
 }
 
-/// `passes that used it:  ▁ 1  ▂ 2  ▃ 4  ▄ 8  ▅ 16  ▆ 32  █ all 64  blank: none`. Some bars can be too
-/// short, or a question mark can stand in their place.
+/// `passes using it:  ▁ 1  ▂ 2  ▃ 4  ▄ 8  ▅ 16  ▆ 32  █ all 64  blank: none`
+///
+/// `at_least` is set if some bars only show a lower bound, `unknown` if some cells have a question
+/// mark instead of a bar.
 fn bars(passes: u32, [at_least, unknown]: [bool; 2], width: u16) -> Line<'static> {
     let name = match (at_least, unknown) {
-        (false, _) => "passes that used it:",
-        (true, false) => "passes that used it, at least:",
-        // All of it together would not fit.
+        (false, _) => "passes using it:",
+        (true, false) => "passes using it, at least:",
+        // The full text wouldn't fit.
         (true, true) => "passes, at least:",
     };
     let mut line = Line::from(Span::styled(name, FAINT));
@@ -179,7 +183,7 @@ fn bars(passes: u32, [at_least, unknown]: [bool; 2], width: u16) -> Line<'static
         }
     }
     if unknown {
-        add('?', "not known".to_owned());
+        add('?', "unknown".to_owned());
     }
     let blank = Span::styled("  blank: none", FAINT);
     if line.width() + blank.width() <= usize::from(width) {
@@ -188,9 +192,9 @@ fn bars(passes: u32, [at_least, unknown]: [bool; 2], width: u16) -> Line<'static
     line
 }
 
-/// What the brightness means where there is no room for a sign.
+/// Explains the brightness of half-height cells, which have no room for a symbol.
 fn brightness(seen: &Seen, window: bool, colours: Colours) -> Line<'static> {
-    // Any place will do, as long as it has a colour.
+    // Any location with a color will do.
     let coloured = |place: &Place| !matches!(place, Place::Unknown | Place::NotInRam);
     let place = seen.places().into_iter().find(coloured);
     let place = place.unwrap_or(Place::File);
@@ -200,12 +204,12 @@ fn brightness(seen: &Seen, window: bool, colours: Colours) -> Line<'static> {
             false => "by fewer",
         };
         [
-            format!("used by {OFTEN} passes or more"),
+            format!("used by {OFTEN} or more passes"),
             fewer.into(),
             "by none".into(),
         ]
     } else {
-        ["used", "used lately", "not used lately"].map(str::to_owned)
+        ["used", "used recently", "not used recently"].map(str::to_owned)
     };
     let lights = [Light::Bright, Light::Normal, Light::Dim];
     let mut line = Line::default();
@@ -215,17 +219,17 @@ fn brightness(seen: &Seen, window: bool, colours: Colours) -> Line<'static> {
     }
     if seen.use_unknown() {
         line.push_span(block(Place::Unknown, Light::Normal, colours));
-        line.push_span(Span::styled("not known", FAINT));
+        line.push_span(Span::styled("unknown", FAINT));
     }
     line
 }
 
-/// `█ in RAM, from the file  █ from the disk in this pass  █ not in RAM`
+/// `█ in RAM, from the file  █ read from disk in this pass  █ not in RAM`
 fn places(places: &BTreeSet<Place>, window: bool, colours: Colours, width: u16) -> Line<'static> {
     let entries = PAINTS.iter().filter(|paint| places.contains(&paint.place));
     let entries = entries.map(|paint| Entry {
         mark: match paint.place {
-            // On the map of a pass, only small signs have this colour, and never the bright one.
+            // On the map of a single pass, only small symbols have this color, and none is bright.
             Place::NotInRam if !window => block(paint.place, Light::Normal, colours),
             _ => block(paint.place, Light::Bright, colours),
         },
@@ -244,16 +248,13 @@ fn places_by_letter(letters: &[Letter], width: u16) -> Line<'static> {
             Letter::Copy => (
                 "c ",
                 [
-                    "the engine reads most of this row from a copy",
+                    "most of this row is read from a copy",
                     "mostly read from a copy",
                 ],
             ),
             Letter::Gpu => (
                 "g ",
-                [
-                    "most of this row is in the GPU's memory",
-                    "mostly in the GPU's memory",
-                ],
+                ["most of this row is in GPU memory", "mostly in GPU memory"],
             ),
         };
         Entry {
@@ -268,10 +269,10 @@ fn places_by_letter(letters: &[Letter], width: u16) -> Line<'static> {
 mod tests {
     use super::*;
 
-    /// Of the smallest window, without its edges.
+    /// The smallest window has 80 columns, and the first one stays empty.
     const WIDTH: u16 = 79;
 
-    /// Every choice of signs that a map can show.
+    /// Returns every combination of symbols.
     fn choices() -> impl Iterator<Item = BTreeSet<Sign>> {
         (1_u32..1 << SIGNS.len()).map(|chosen| {
             let shown = SIGNS.iter().zip(0..);
@@ -281,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn whatever_the_map_shows_the_legend_fits_and_names_the_signs_that_matter() {
+    fn legend_fits_and_only_omits_unimportant_symbols() {
         for shown in choices() {
             let line = signs(&shown, WIDTH);
             assert!(line.width() <= usize::from(WIDTH), "{line}");
@@ -298,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn on_paper_every_sign_is_explained_in_a_column_of_its_own() {
+    fn printed_legend_has_the_full_descriptions_in_two_columns() {
         for shown in choices() {
             let lines = in_full(&shown);
             let text: Vec<String> = lines.iter().map(ToString::to_string).collect();
@@ -308,7 +309,7 @@ mod tests {
                     let before = line.find(&words)?;
                     Some(Span::raw(&line[..before]).width())
                 });
-                let column = if entry.is_about_the_use() { 0 } else { 42 };
+                let column = if entry.is_about_the_use() { 0 } else { 40 };
                 assert_eq!(begins, Some(column), "{words} in {text:#?}");
             }
             assert!(lines.iter().all(|line| line.width() <= usize::from(WIDTH)));
@@ -316,7 +317,7 @@ mod tests {
     }
 
     #[test]
-    fn what_is_seen_every_day_has_its_words_in_full() {
+    fn descriptions_are_only_shortened_as_far_as_necessary() {
         let shown = [
             Sign::Used,
             Sign::UsedFromDisk,
@@ -327,54 +328,53 @@ mod tests {
         ];
         assert_eq!(
             signs(&shown.into(), WIDTH).to_string(),
-            "█ used  ● used, from disk  ▒ used lately  · in RAM  - partly  blank: not in RAM"
+            "█ used  ● used, from disk  ▒ recent  · in RAM  - partly  blank: not in RAM"
         );
         assert_eq!(
             signs(&shown.into(), 100).to_string(),
-            "█ used  ● used, from disk  ▒ used lately  · in RAM  - partly in RAM  blank: not in RAM"
+            "█ used  ● used, from disk  ▒ used recently  · in RAM  - partly in RAM  blank: not in RAM"
         );
         let more = [Sign::ReadAhead].into_iter().chain(shown).collect();
         assert_eq!(
             signs(&more, WIDTH).to_string(),
-            "█ used  ● from disk  ○ unused  ▒ lately  · in RAM  - partly  blank: not in RAM"
+            "█ used  ● from disk  ○ unused  ▒ recent  · in RAM  - partly  blank: not in RAM"
         );
     }
 
     #[test]
-    fn the_bars_are_explained_as_far_as_there_are_passes() {
+    fn bar_legend_only_lists_steps_that_can_occur() {
         let text = |passes, unsure| bars(passes, unsure, WIDTH).to_string();
         assert_eq!(
             text(64, [false, false]),
-            "passes that used it:  ▁ 1  ▂ 2  ▃ 4  ▄ 8  ▅ 16  ▆ 32  █ all 64  blank: none"
+            "passes using it:  ▁ 1  ▂ 2  ▃ 4  ▄ 8  ▅ 16  ▆ 32  █ all 64  blank: none"
         );
         assert_eq!(
             text(5, [false, true]),
-            "passes that used it:  ▁ 1  ▂ 2  ▃ 4  ? not known  blank: none"
+            "passes using it:  ▁ 1  ▂ 2  ▃ 4  ? unknown  blank: none"
         );
-        // A reader can guess what a blank means.
+        // `blank: none` is left out if it doesn't fit.
         assert_eq!(
             text(64, [false, true]),
-            "passes that used it:  ▁ 1  ▂ 2  ▃ 4  ▄ 8  ▅ 16  ▆ 32  █ all 64  ? not known"
+            "passes using it:  ▁ 1  ▂ 2  ▃ 4  ▄ 8  ▅ 16  ▆ 32  █ all 64  ? unknown"
         );
         assert_eq!(
             text(64, [true, false]),
-            "passes that used it, at least:  ▁ 1  ▂ 2  ▃ 4  ▄ 8  ▅ 16  ▆ 32  █ all 64"
+            "passes using it, at least:  ▁ 1  ▂ 2  ▃ 4  ▄ 8  ▅ 16  ▆ 32  █ all 64"
         );
         assert_eq!(
             text(64, [true, true]),
-            "passes, at least:  ▁ 1  ▂ 2  ▃ 4  ▄ 8  ▅ 16  ▆ 32  █ all 64  ? not known"
+            "passes, at least:  ▁ 1  ▂ 2  ▃ 4  ▄ 8  ▅ 16  ▆ 32  █ all 64  ? unknown"
         );
     }
 
-    /// Without colours, letters say from where a row is read.
     #[test]
-    fn the_words_about_the_letters_fit_the_smallest_window() {
+    fn letter_legend_fits_the_smallest_window() {
         let text = |letters: &[Letter]| places_by_letter(letters, WIDTH).to_string();
-        let copy = "c the engine reads most of this row from a copy";
+        let copy = "c most of this row is read from a copy";
         assert_eq!(text(&[Letter::Copy]), copy);
         assert_eq!(
             text(&[Letter::Copy, Letter::Gpu]),
-            format!("{copy}  g mostly in the GPU's memory")
+            format!("{copy}  g most of this row is in GPU memory")
         );
     }
 }

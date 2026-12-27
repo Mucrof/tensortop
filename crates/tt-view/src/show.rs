@@ -1,7 +1,7 @@
-//! What `tensortop show` prints: a line for every tensor that an engine has loaded, with its size,
-//! how much of it is in RAM and where the engine reads it, and a line of sums. It is made for
-//! scripts and for reading, so every value is one word, every amount is in bytes, and the columns
-//! line up.
+//! The output of `tensortop show`: one line per tensor with its size, how much of it is in RAM and
+//! where the engine reads it from, followed by a line with totals. It's meant for scripts as well
+//! as for people, so the columns are aligned, all amounts are in bytes, and the values of a tensor
+//! contain no spaces.
 
 use tt_model::{Piece, TensorNo};
 use tt_session::{
@@ -12,15 +12,15 @@ use crate::beside::{home_word, in_ram};
 use crate::state::{name, why};
 use crate::words::{plain, several};
 
-/// Stands for what nobody knows. It is no number, because nothing is a number too.
+/// Printed for unknown values. It isn't a number, because 0 would be a valid value.
 const UNKNOWN: &str = "unknown";
-/// A name that is longer moves the rest of its own line to the right, and no other line.
+/// Maximum width of the name column. A longer name only shifts the rest of its own line.
 const LONGEST_NAME: usize = 64;
 
 type Row = [String; 5];
 
-/// Every tensor of these models, in the order of their files. More than one model get their names
-/// as titles.
+/// Lists all tensors of these models in file order. If there are several models, each table has the
+/// name of its model as the title.
 pub fn table(models: &[After<'_>]) -> String {
     let tables = models.iter().map(|model| {
         let title = match models.len() {
@@ -73,8 +73,8 @@ fn of(model: &After, tensor: TensorNo) -> Facts {
     model.facts(&[Piece::Tensor(tensor)])
 }
 
-/// Where the engine reads a tensor, and how many bytes it has there. One that it reads in two places
-/// has them twice.
+/// Returns the locations from which the engine reads a tensor, each with the number of bytes there.
+/// A tensor that it reads from two locations counts fully in both.
 fn homes(facts: &Facts) -> Vec<(&'static str, u64)> {
     // A tensor whose location is unknown is counted at the file.
     if facts.homes.unnamed_bytes > 0 {
@@ -102,7 +102,7 @@ fn one_word(text: &str) -> String {
     text.replace(' ', "_")
 }
 
-/// Numbers end below each other, and words begin there.
+/// Numbers are right-aligned and text is left-aligned.
 fn in_columns(rows: &[Row]) -> String {
     let mut widths = [0; 5];
     for row in rows {
@@ -118,7 +118,7 @@ fn in_columns(rows: &[Row]) -> String {
     lines.collect()
 }
 
-/// Whether the line of every tensor would be complete.
+/// Which columns of the table are complete.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Known {
     /// The location of every loaded tensor is known, or can't be determined.
@@ -151,7 +151,7 @@ pub fn known(session: &Session) -> Known {
     known
 }
 
-/// All that are loaded or load, as they are now.
+/// Returns all models that are loaded or loading, in their current state.
 pub fn models(session: &Session) -> Vec<After<'_>> {
     let models = session.models().into_iter();
     let models = models.filter(|no| session.presence(*no) != Some(Presence::Gone));
@@ -173,15 +173,15 @@ fn no_location_known(model: &After) -> bool {
     facts.homes.unnamed_bytes == facts.size_bytes
 }
 
-/// Why there is no table, because no model is loaded as far as anybody knows.
+/// Explains why there is no table if no loaded model was found.
 pub fn no_model(session: &Session) -> String {
     let what = match session.models().is_empty() {
-        true => "No model was found in the engine. If it has one, name the file with --model.",
+        true => "No model was found in the engine. If it has one, pass its path with --model.",
         false => "The engine has no model loaded.",
     };
     format!(
-        "{what} An engine can give its model back while nobody asks it anything, and then it loads \
-         it for the next request."
+        "{what} Some servers unload the model when they are idle and load it again for the next \
+         request."
     )
 }
 

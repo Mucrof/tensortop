@@ -1,5 +1,5 @@
-//! One layer of a model: its tensors below each other, and how often each of its experts was used.
-//! What belongs to no layer has such a page as well.
+//! The page about one layer: a list of its tensors, and how often each of its experts was used. The
+//! tensors outside the layers have such a page as well.
 
 use std::ops::Range;
 
@@ -20,7 +20,8 @@ use crate::state::{Found, sentences};
 use crate::words::{bytes, count, plain};
 use crate::{Colours, legend};
 
-/// Where a column begins, or behind which one it ends, so that numbers can be compared.
+/// Alignment of a column. `Left` is the position where the text starts, `Right` is the position
+/// after its end. Numbers are right-aligned so that they can be compared.
 #[derive(Clone, Copy)]
 enum Edge {
     Left(u16),
@@ -28,7 +29,7 @@ enum Edge {
 }
 
 impl Edge {
-    /// Writes a text so many columns further right.
+    /// Writes text, shifted to the right by `more` columns.
     fn put(self, paper: &mut Paper, more: u16, row: u16, text: &Line) {
         let width = in_window(text.width());
         match self {
@@ -49,7 +50,7 @@ impl Edge {
 
 type Column = (Edge, &'static str);
 
-/// The name of a tensor stands before these columns.
+/// The columns after the name of the tensor, for a running model.
 const LIVE: [Column; 6] = [
     (Edge::Left(21), "type"),
     (Edge::Right(37), "size"),
@@ -58,18 +59,19 @@ const LIVE: [Column; 6] = [
     (Edge::Right(69), "from disk"),
     (Edge::Left(71), "read from"),
 ];
+/// The same for a model file without an engine.
 const FILE: [Column; 3] = [
     (Edge::Left(21), "type"),
     (Edge::Right(37), "size"),
-    (Edge::Right(56), "first byte"),
+    (Edge::Right(56), "offset"),
 ];
-/// Only when the model has several files.
+/// Only shown if the model has several files.
 const OF_FILE: Column = (Edge::Left(58), "in file");
 
-/// The columns for a name in the smallest window. In a wider one it can take more, and the other
-/// columns move to the right.
+/// Width of the tensor names in the smallest window. In a wider one, long names get more room and
+/// the other columns move to the right.
 const NAME: u16 = 19;
-/// So many rows of the smallest window are left to the words below the list.
+/// Maximum number of rows reserved for the text below the list.
 const WORDS: usize = 3;
 
 pub(crate) fn page(
@@ -144,7 +146,7 @@ pub(crate) fn page(
             Line::from(used_by((loaded.uses)(&piece), passes)),
             Line::from(disk.unwrap_or_else(|| "?".to_owned())),
             match (facts.homes.unnamed_bytes, unnamed) {
-                // The work list of a pass says it.
+                // Unknown until the first pass has started.
                 (1.., Unnamed::NoPass) => Line::from("?"),
                 _ => names_of(&facts.homes, unnamed, colours),
             },
@@ -154,7 +156,7 @@ pub(crate) fn page(
         let map = Map {
             model,
             layout: &layout,
-            // A blank row keeps them apart, when there is one.
+            // Leave an empty row between the list and the bars if there is room.
             row: end.min(row + 1),
             chosen: None,
         };
@@ -177,7 +179,7 @@ fn used_by(uses: Uses, passes: u32) -> String {
     }
 }
 
-/// Without an engine only the file is known.
+/// Draws the page for a model file without an engine.
 pub(crate) fn of_a_file(paper: &mut Paper, model: &Model, look: &mut Look) {
     let (place, all) = look.open_layer(model);
     file::title(paper, model, paper.width().min(SMALLEST.0));
@@ -211,19 +213,20 @@ pub(crate) fn of_a_file(paper: &mut Paper, model: &Model, look: &mut Look) {
     below.draw(paper, row, paper.width());
 }
 
-/// A row for each tensor of a layer.
+/// A table with one row for each tensor of a layer.
 struct List<'a> {
     model: &'a Model,
-    /// That of the layer.
+    /// Index of the layer.
     place: usize,
     tensors: &'a [TensorNo],
-    /// The place of one of them.
+    /// Index of the selected tensor.
     chosen: usize,
     width: u16,
 }
 
 impl List<'_> {
-    /// Fills these rows, the first one with the names of the columns. Returns the first free one.
+    /// Draws the column headings into the first row of `rows` and the tensors below it. Returns the
+    /// first free row.
     fn draw(
         &self,
         paper: &mut Paper,
@@ -262,7 +265,7 @@ impl List<'_> {
         row
     }
 
-    /// The name without what the heading of the list says already.
+    /// Returns the name without the layer prefix, because the heading already shows the layer.
     fn name(&self, no: TensorNo) -> String {
         let name = self.model.tensor(no).map(short).unwrap_or_default();
         match self.model.layers().get(self.place) {
@@ -272,16 +275,16 @@ impl List<'_> {
     }
 }
 
-/// The name without the end that nearly all of them have.
+/// Returns the name without the `.weight` suffix that nearly all tensors have.
 pub(crate) fn short(tensor: &Tensor) -> String {
     let name = tensor.name.as_str();
     plain(name.strip_suffix(".weight").unwrap_or(name))
 }
 
-/// What the pages about a layer and about its tensors are called.
+/// Returns the heading for the pages about a layer and its tensors.
 pub(crate) fn heading(model: &Model, place: usize) -> String {
     match model.layers().get(place) {
         Some(layer) => format!("layer {}", layer.number),
-        None => "outside the layers".to_owned(),
+        None => "non-layer tensors".to_owned(),
     }
 }

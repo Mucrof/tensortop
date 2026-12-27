@@ -1,7 +1,8 @@
-//! Good files and good tables with something changed. Nobody knows beforehand what the right answer
-//! to each of them is, only that there is no panic and that no answer contradicts another.
+//! Random changes to valid files and tables. The correct result for each of them is unknown, so the
+//! tests only check that nothing panics and that every resulting model is consistent.
 
-// The setting that lets tests unwrap does not reach the functions beside them.
+// The clippy option that allows unwrap in tests only covers functions marked `#[test]`, not their
+// helper functions.
 #![allow(clippy::unwrap_used)]
 
 mod common;
@@ -13,11 +14,11 @@ use common::{bytes, consistent};
 use tt_fixtures::Made;
 use tt_model::{Error, FileNo, Model, Table, TensorType};
 
-/// For each part of each model, and for each table.
+/// Number of random changes per model file, and per table.
 const CHANGES: u32 = 100;
 
 #[test]
-fn no_change_of_a_good_file_confuses_the_reader() {
+fn randomly_changed_files_never_panic_or_give_inconsistent_models() {
     let directory = common::directory("changed");
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
     let mut seen = Seen::default();
@@ -37,12 +38,12 @@ fn no_change_of_a_good_file_confuses_the_reader() {
             part.write(&part.header);
         }
     }
-    seen.check_both_happened();
+    seen.assert_both_outcomes_are_common();
 }
 
-/// A recording states the same table as a file, and the reader of files has not looked at it.
+/// A table from a recording hasn't been checked by the file parser.
 #[test]
-fn no_change_of_a_good_table_confuses_the_model() {
+fn randomly_changed_tables_never_panic_or_give_inconsistent_models() {
     let mut random = Random(0xd1b5_4a32_d192_ed03);
     let mut seen = Seen::default();
     for made in common::models() {
@@ -53,10 +54,10 @@ fn no_change_of_a_good_table_confuses_the_model() {
             seen.check(Model::new(table));
         }
     }
-    seen.check_both_happened();
+    seen.assert_both_outcomes_are_common();
 }
 
-/// How often there was a model, and how often a reason why there is none.
+/// Counts how many inputs were accepted as a model and how many were rejected with a reason.
 #[derive(Default)]
 struct Seen {
     models: u32,
@@ -77,17 +78,18 @@ impl Seen {
         }
     }
 
-    /// Otherwise the changes are too small or too large to show anything.
-    fn check_both_happened(&self) {
-        assert!(self.models > 300, "only {} models", self.models);
-        assert!(self.reasons > 300, "only {} reasons", self.reasons);
+    /// If almost all inputs had the same outcome, the changes would be too small or too large to
+    /// be a useful test.
+    fn assert_both_outcomes_are_common(&self) {
+        assert!(self.models > 300, "only {} accepted", self.models);
+        assert!(self.reasons > 300, "only {} rejected", self.reasons);
     }
 }
 
-/// One file of a model.
+/// A model file, whose header gets changed.
 struct Part {
     path: PathBuf,
-    /// Everything in front of the first tensor.
+    /// Everything before the data of the first tensor.
     header: Vec<u8>,
     data_bytes: u64,
 }
@@ -115,7 +117,7 @@ fn parts(made: &Made, directory: &Path) -> Vec<Part> {
     (0..).zip(&made.files).map(read).collect()
 }
 
-/// Numbers that are the same in every run.
+/// Pseudorandom number generator (xorshift) that returns the same numbers in every run.
 struct Random(u64);
 
 impl Random {
@@ -130,7 +132,8 @@ impl Random {
         usize::try_from(self.number() % u64::try_from(end).unwrap()).unwrap()
     }
 
-    /// The borders of what the types of a file can hold, what lies beside them, and small numbers.
+    /// Returns a number that is likely to be an edge case: a power of two, one less than that, a
+    /// negative power of two, or a small number.
     fn border(&mut self) -> u64 {
         let power = 1u64 << self.below(64);
         match self.below(4) {

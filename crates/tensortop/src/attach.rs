@@ -1,4 +1,4 @@
-//! Follows a running engine, and shows what it does.
+//! Traces a running engine and shows the live map.
 
 use std::io::{self, IsTerminal};
 use std::ops::ControlFlow;
@@ -20,9 +20,7 @@ use crate::say;
 
 pub fn attach(wanted: &Wanted, record: Option<&Path>, colours: Colours) -> anyhow::Result<End> {
     if !io::stdout().is_terminal() {
-        bail!(
-            "The map of a running engine is drawn on a terminal, and the output does not go to one"
-        );
+        bail!("\"tensortop attach\" needs a terminal, but the output is redirected");
     }
     let first = choose(wanted)?;
     let mut recording = record.map(Recording::create).transpose()?;
@@ -35,7 +33,7 @@ pub fn attach(wanted: &Wanted, record: Option<&Path>, colours: Colours) -> anyho
         let (sessions, stop, notes) = (Arc::clone(&sessions), Arc::clone(&stop), screen.notes());
         let wanted = wanted.clone();
         move || {
-            // The recording is completed before that as well.
+            // Dropped at the end of the thread, after the recording is complete.
             let _at_the_end = gone;
             let (mut wrong, mut lost) = (None, None);
             let awaits_next = |awaits| notes.await_next(awaits);
@@ -52,7 +50,7 @@ pub fn attach(wanted: &Wanted, record: Option<&Path>, colours: Colours) -> anyho
                     {
                         let reason = say::reason(&why);
                         notes.say(&format!(
-                            "The recording broke off: {reason}. The map goes on without it."
+                            "The recording has stopped: {reason}. The map continues."
                         ));
                         lost = Some(why);
                     }
@@ -60,44 +58,45 @@ pub fn attach(wanted: &Wanted, record: Option<&Path>, colours: Colours) -> anyho
                     let taken = sessions.observe(observation);
                     wrong = wrong.take().or(taken.err());
                     if is_start {
-                        // Nobody waits any more only when everything ends.
+                        // Sending only fails during shutdown, when the receiver is gone.
                         let _ = started.send(());
                     }
                     ControlFlow::Continue(())
                 },
             );
             if let Err((_, why)) = &end {
-                notes.say_last(&format!("tensortop no longer follows the engine: {why}."));
+                notes.say_last(&format!("Tracing has stopped: {why}."));
             }
             let recorded = match (lost, recording) {
-                (Some(why), _) => Err(anyhow!("The recording broke off: {}", say::reason(&why))),
+                (Some(why), _) => Err(anyhow!("The recording has stopped: {}", say::reason(&why))),
                 (None, Some(recording)) => recording.finish(),
                 (None, None) => Ok(()),
             };
             (end, wrong, recorded)
         }
     });
-    // Without a start there is nothing to show, and the reason comes with the end of the thread.
+    // If tracing did not start, there is nothing to show. The thread returns the reason.
     let shown = starts
         .recv()
         .is_ok()
-        .then(|| terminal::follow(&sessions, screen).context("The screen has ended"));
+        .then(|| terminal::follow(&sessions, screen).context("Cannot use the terminal"));
     stop.now();
     let (end, wrong, recorded) = following
         .join()
-        .map_err(|_| anyhow!("Following the engine failed"))?;
+        .map_err(|_| anyhow!("The tracing thread has panicked"))?;
     end.map_err(|(pid, why)| cannot_follow(pid, &why))?;
     if let Some(wrong) = wrong {
         say::say(&format!(
-            "Something in the picture was wrong, because tensortop contradicts itself: {wrong}."
+            "Internal error, the map may have been wrong: {wrong}."
         ));
     }
     recorded?;
     shown.unwrap_or(Ok(End::Quit))
 }
 
-/// Whatever ends the program, the probes are taken out of the engine first: it must not end in the
-/// middle of that. `Gone` goes away when that is done.
+/// If the program exits while a probe is being detached, the kernel leaves the probe in the engine.
+/// So before a signal or the end of the screen ends the program, the tracing is stopped and `Gone`
+/// has to be dropped.
 pub fn leaving(stop: &Arc<Stop>) -> io::Result<(Before, Gone)> {
     let gone = Arc::new(OnceLock::new());
     let before = Before::leaving({
@@ -110,8 +109,7 @@ pub fn leaving(stop: &Arc<Stop>) -> io::Result<(Before, Gone)> {
     Ok((before, Gone(gone)))
 }
 
-/// Says that nothing of tensortop is left in the engine, whichever way the thread ends that followed
-/// it.
+/// Signals on drop that the probes are detached, no matter how the tracing thread ends.
 pub struct Gone(Arc<OnceLock<()>>);
 
 impl Drop for Gone {

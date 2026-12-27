@@ -1,8 +1,8 @@
- end █ █    token table  1 row looked up, 33 % in RAM
+ end █ █    token_embd   1 row used, 33 % in RAM
  text  …nd in the morning the river stood at the willow. The boat felt its rope
  ↑↓ layer  space pause  ←→ pass  w window  s sources  p passes  ? help  q quit
 --------------------------------------------------------------------------------
- ... a a    bbbbb bbbbb  . ... ...... ... .. . .. ...
+ ... a a    bbbbbbbbbb   . ... ..... .. . .. ...
  bbbb  b.. .. ... ....... ... ..... ..... .. ... ....... ... .... .... ... cccc
  cc bbbbb  ccccc bbbbb  cc bbbb  c bbbbbb  c bbbbbbb  c bbbbbb  c bbbb  c bbbb
 --------------------------------------------------------------------------------

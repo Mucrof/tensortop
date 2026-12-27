@@ -1,32 +1,39 @@
 /*
- * What happens to the pages of the model files is collected in periods, and each pass of the engine begins a new one. What
- * belongs to a period stands in one of two sets: the running period writes into one while user space takes the other. No bit and
- * no record comes late: a program is counted as a writer of its set until it has finished, and a set is taken only when its
- * period is over and that count is zero.
+ * The page cache events of the model files are collected in intervals, which the code calls
+ * periods. Normally every compute call of the engine starts a new one. There are two sets of
+ * events: the eBPF programs write to the set of the running interval while user space reads the
+ * other one.
  *
- * Both sides read and change this through a mapping, because a system call on a map makes the kernel skip the programs for page
- * events. It consists of 64-bit words, so that both can use atomic operations.
+ * A program is registered as a writer of its set until it has finished, and a set is only
+ * collected once its interval has ended and it has no writers left. So no bit and no event can
+ * arrive too late.
+ *
+ * Both sides access this memory through mmap, because the kernel skips tracepoint programs on a CPU
+ * that is executing a map syscall. All fields have 64 bits, so that both sides can use atomic
+ * operations.
  */
 #pragma once
 
 struct tt_set {
-	__u64 writers;    /* the programs that write into this set at this moment */
-	__u64 ended_ns;   /* when the period ended. Written by whoever ended it */
-	__u64 padding[6]; /* so that processors which write into different sets do not slow each other down */
+	__u64 writers;    /* programs that are writing to this set right now */
+	__u64 ended_ns;   /* end of the interval, set by the side that ended it */
+	__u64 padding[6]; /* keeps the two sets in different cache lines */
 };
 
 struct tt_periods {
-	/* The number of the running period, times two, plus one when the older set has been taken. The taking adds one, and so does
-	 * the switch to the next period. As long as nobody takes, it stays 0 and nobody switches. */
+	/* Twice the number of the running interval, plus 1 once the set of the previous interval has
+	 * been collected. An interval can only end while this is odd. Stays 0 until the first files
+	 * are traced. */
 	__u64 now;
-	__u64 missed; /* events that could not be noted */
-	__u64 target; /* the process that is followed. User space gives the number that it knows, and the first compute call corrects it */
+	__u64 missed; /* events that could not be recorded */
+	/* PID of the traced process. User space sets the PID that it knows, and the first compute call
+	 * replaces it with the one in the initial PID namespace. */
+	__u64 target;
 	__u64 padding[5];
 	struct tt_set sets[2];
 };
 
-/* The programs on the engine and those for the page cache are loaded one after the other. The second ones are given the map of
- * the first. */
+/* The engine probes are loaded first. The page cache programs then reuse their map. */
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(map_flags, BPF_F_MMAPABLE);
@@ -44,8 +51,8 @@ static __always_inline struct tt_periods *the_periods(void)
 	return bpf_map_lookup_elem(&periods, &only);
 }
 
-/* An addition that keeps its place among the reads and writes around it. On arm64 only the operations that return the old value
- * do, and the compiler takes the other form when nobody looks at that value. */
+/* Atomic add that is ordered with the reads and writes around it. On arm64 only the atomics that
+ * return the old value are, and the compiler uses the unordered form if that value is unused. */
 static __always_inline void add_in_order(__u64 *where, __s64 much)
 {
 	__u64 before = __sync_fetch_and_add(where, much);
@@ -54,14 +61,16 @@ static __always_inline void add_in_order(__u64 *where, __s64 much)
 }
 
 /*
- * Counts the caller as a writer of the running period. The period can end between the look at "now" and the counting. Therefore
- * the second look: either it shows the new number here, or whoever takes the set sees this writer and waits for it.
+ * Registers the caller as a writer of the running interval. The interval can end between reading
+ * "now" and registering, so "now" is read again: either it has changed, or the side that collects
+ * the set sees this writer and waits for it.
  */
 static __always_inline bool enter(struct tt_periods *p, __u64 *period)
 {
 	int i;
 
-	/* Between two turns a whole period has to be taken, so a few turns are plenty. */
+	/* An attempt only fails if the interval ends during it. The next interval can't end before a
+	 * set has been collected, so a few attempts are plenty. */
 	for (i = 0; i < 16; i++) {
 		*period = READ_ONCE(p->now) >> 1;
 		add_in_order(&p->sets[*period & 1].writers, 1);

@@ -1,7 +1,7 @@
-//! The header of one GGUF file: its settings, and what it says of its tensors.
+//! Parses the header of a GGUF file: its metadata and tensor infos.
 //!
-//! What an engine refuses is accepted here as long as nobody can misunderstand it: gaps between
-//! tensors, tensors in another order than the list, bytes behind the last one.
+//! Gaps between tensors are accepted, and so are tensors that are stored in a different order than
+//! listed. llama.cpp rejects both, but the location of every tensor is still unambiguous.
 
 use std::io::{Read, Seek};
 
@@ -13,20 +13,20 @@ use crate::{Error, FileNo, TableEntry, TensorType};
 
 pub(crate) struct Header {
     pub settings: Settings,
-    /// In the order of their place in the file, which has number 0 here.
+    /// Sorted by offset. The file number is always 0, and `read::join` replaces it.
     pub tensors: Vec<TableEntry>,
 }
 
-/// The length of the name, the number of dimensions, the type and the place.
+/// Minimum size of a tensor info: name length, number of dimensions, type and offset.
 const LEAST_TENSOR_BYTES: u64 = 8 + 4 + 4 + 8;
 
-/// How many tensors a file lists, and how many settings stand before them.
+/// Number of tensor infos and metadata entries in a file.
 pub(crate) struct Counts {
     pub tensors: u64,
     pub settings: u64,
 }
 
-/// Reads the beginning of a file. The settings follow.
+/// Reads the fixed part of the header: magic, version and counts. The metadata follows it.
 pub(crate) fn begin<R: Read + Seek>(input: &mut Input<R>) -> Result<Counts, Error> {
     check_version(input)?;
     let tensors = input.count("tensors", LEAST_TENSOR_BYTES)?;
@@ -35,7 +35,7 @@ pub(crate) fn begin<R: Read + Seek>(input: &mut Input<R>) -> Result<Counts, Erro
     Ok(Counts { tensors, settings })
 }
 
-/// Reads the header of a file of this size.
+/// Reads the complete header. `size_bytes` is the size of the file.
 // ENGINE(llama.cpp b13710): ggml/src/gguf.cpp gguf_init_from_reader
 pub(crate) fn read<R: Read + Seek>(from: R, size_bytes: u64) -> Result<Header, Error> {
     let mut input = Input::new(from, size_bytes);
@@ -49,12 +49,12 @@ pub(crate) fn read<R: Read + Seek>(from: R, size_bytes: u64) -> Result<Header, E
     Ok(Header { settings, tensors })
 }
 
-/// Bounds the memory that a file made for it could take. An engine allows 512 layers, and this is
-/// more than a hundred tensors in each of them.
+/// Limits the number of tensors, so that a malicious file can't make us allocate huge amounts of
+/// memory. llama.cpp allows 512 layers, and the limit leaves 128 tensors for each of them.
 pub(crate) fn check_count(tensors: u64) -> Result<(), Error> {
     if tensors > 1 << 16 {
         return Err(Error::new(format!(
-            "it lists {tensors} tensors, which is more than any engine can load"
+            "it has {tensors} tensors, more than any engine can load"
         )));
     }
     Ok(())
@@ -63,24 +63,20 @@ pub(crate) fn check_count(tensors: u64) -> Result<(), Error> {
 fn check_version<R: Read + Seek>(input: &mut Input<R>) -> Result<(), Error> {
     let mut magic = [0; 4];
     if input.fill(&mut magic).is_err() || magic != *b"GGUF" {
-        return Err(Error::new("it is no GGUF file"));
+        return Err(Error::new("not a GGUF file"));
     }
     match input.u32()? {
         2 | 3 => Ok(()),
-        // The numbers of such a file begin with their highest byte, so a small one looks huge here.
-        swapped if swapped != 0 && swapped.trailing_zeros() >= 16 => Err(Error::new(
-            "it was written for computers with the other order of bytes (big-endian)",
-        )),
-        old @ (0 | 1) => Err(Error::new(format!(
-            "it has version {old} of the GGUF format, which is too old"
-        ))),
-        new => Err(Error::new(format!(
-            "it has version {new} of the GGUF format, which is not known here"
-        ))),
+        // A small version number has its low 16 bits clear when read in the wrong byte order.
+        swapped if swapped != 0 && swapped.trailing_zeros() >= 16 => {
+            Err(Error::new("big-endian GGUF files are not supported"))
+        }
+        old @ (0 | 1) => Err(Error::new(format!("GGUF version {old} is too old"))),
+        new => Err(Error::new(format!("unknown GGUF version {new}"))),
     }
 }
 
-/// Where the bytes of the tensors begin. Their offsets count from there.
+/// Returns the start of the tensor data. The offsets in the tensor infos are relative to it.
 fn data_start(settings: &Settings, header_end: u64) -> Result<u64, Error> {
     let alignment = settings.number("general.alignment")?.unwrap_or(32);
     Some(alignment)
@@ -88,19 +84,19 @@ fn data_start(settings: &Settings, header_end: u64) -> Result<u64, Error> {
         .and_then(|alignment| header_end.checked_next_multiple_of(alignment))
         .ok_or_else(|| {
             Error::new(format!(
-                "its general.alignment is {alignment}, and it has to be a power of two"
+                "general.alignment is {alignment}, but it must be a power of two"
             ))
         })
 }
 
-/// What the list says of one tensor.
+/// A tensor info as stored in the file.
 struct Listed {
     name: String,
     ty: TensorType,
     shape: Vec<u64>,
-    /// Counted from the start of the data.
+    /// Relative to the start of the tensor data.
     offset_bytes: u64,
-    /// None for a type that is not known.
+    /// `None` if the type is unknown.
     size_bytes: Option<u64>,
 }
 
@@ -108,19 +104,19 @@ impl Listed {
     fn read<R: Read + Seek>(input: &mut Input<R>) -> Result<Listed, Error> {
         let name = input
             .text(LONGEST_NAME_BYTES)?
-            .ok_or_else(|| Error::new("the name of a tensor is far too long"))?;
-        let wrong = |what: String| Error::new(format!("the tensor {} {what}", shown(&name)));
+            .ok_or_else(|| Error::new("a tensor name is too long"))?;
+        let wrong = |what: String| Error::new(format!("tensor {} {what}", shown(&name)));
         let dimensions = input.u32()?;
         if dimensions > 4 {
             return Err(wrong(format!(
-                "has {dimensions} dimensions, and the format ends at 4"
+                "has {dimensions} dimensions, but the maximum is 4"
             )));
         }
         let mut shape = Vec::new();
         for _ in 0..dimensions {
             let length = input.u64()?;
             if i64::try_from(length).is_err() {
-                return Err(wrong("has a dimension with a negative length".to_owned()));
+                return Err(wrong("has a negative dimension".to_owned()));
             }
             shape.push(length);
         }
@@ -132,13 +128,13 @@ impl Listed {
             None => None,
             Some(block) if !row.is_multiple_of(block.numbers) => {
                 return Err(wrong(format!(
-                    "has rows of {row} numbers, and {ty} stores them in blocks of {}",
+                    "has rows of {row} values, but {ty} uses blocks of {}",
                     block.numbers
                 )));
             }
             Some(_) => Some(
                 ty.size_bytes(&shape)
-                    .ok_or_else(|| wrong("is larger than any file".to_owned()))?,
+                    .ok_or_else(|| wrong("is too large".to_owned()))?,
             ),
         };
         Ok(Listed {
@@ -151,16 +147,14 @@ impl Listed {
     }
 }
 
-/// Finds the place of every tensor in the file, and sorts them by it.
+/// Computes the file offset of every tensor, and sorts the tensors by it.
 fn place(listed: Vec<Listed>, data_start: u64, file_bytes: u64) -> Result<Vec<TableEntry>, Error> {
     let mut starts = Vec::new();
     for tensor in &listed {
         let start = data_start.checked_add(tensor.offset_bytes);
         starts.push(start.ok_or_else(|| {
             let name = shown(&tensor.name);
-            Error::new(format!(
-                "the tensor {name} begins beyond the end of any file"
-            ))
+            Error::new(format!("tensor {name} has an invalid offset"))
         })?);
     }
     let mut sorted = starts.clone();
@@ -174,7 +168,7 @@ fn place(listed: Vec<Listed>, data_start: u64, file_bytes: u64) -> Result<Vec<Ta
                 let end = sorted.get(next).copied().unwrap_or(file_bytes);
                 size_in(end.saturating_sub(start), &tensor.shape).ok_or_else(|| {
                     let name = shown(&tensor.name);
-                    Error::new(format!("the file has no room for the tensor {name}"))
+                    Error::new(format!("tensor {name} extends past the end of the file"))
                 })?
             }
         };
@@ -187,15 +181,16 @@ fn place(listed: Vec<Listed>, data_start: u64, file_bytes: u64) -> Result<Vec<Ta
             size_bytes,
         });
     }
-    // A tensor without bytes stands at the same place as the one behind it.
+    // An empty tensor has the same offset as the next one and has to come first.
     tensors.sort_by_key(|tensor| (tensor.offset_bytes, tensor.size_bytes));
     Ok(tensors)
 }
 
-/// The size of a tensor whose type is not known. It fills the room up to the next one, except for
-/// the few bytes that let the next one begin at a round number. All rows have the same size, so
-/// these bytes are what is left over, unless the tensor has very few rows. None when there is not
-/// even one byte for each row.
+/// Estimates the size of a tensor of unknown type from the space before the next tensor.
+///
+/// That space can end with alignment padding. All rows have the same size, so whatever doesn't
+/// divide evenly among them must be padding. The result is exact if the tensor has more rows than
+/// there are padding bytes. `None` if there is less than one byte per row.
 fn size_in(room_bytes: u64, shape: &[u64]) -> Option<u64> {
     let left_over = room_bytes.checked_rem(rows(shape)?)?;
     Some(room_bytes - left_over).filter(|size_bytes| *size_bytes > 0)

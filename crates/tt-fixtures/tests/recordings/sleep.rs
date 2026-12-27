@@ -1,5 +1,5 @@
-//! A server that gives its model back and loads it again. Everything is in RAM after each load, and
-//! while the server sleeps, other programs take some of it.
+//! A server that unloads its model and loads it again. After each load the whole file is in RAM.
+//! While the server is asleep, some of it is evicted.
 
 use tt_fixtures::{InMemory, Part};
 
@@ -8,7 +8,7 @@ use crate::{NOWHERE, after, at_the_end, expert, in_ram, pass, recording, tensor,
 const ATTENTION: &str = "blk.0.attn_output.weight";
 const STACK: &str = "blk.0.ffn_up_exps.weight";
 
-/// Where the attention is after a pass: at the file, or as a converted copy.
+/// Bytes of the attention matrix after a pass, in the file and in the repacked copy.
 fn attention(pass: u64) -> [InMemory; 2] {
     let homes = after("sleep", 1, pass, &tensor(ATTENTION)).homes;
     assert_eq!(homes[2..], [NOWHERE; 3]);
@@ -16,18 +16,19 @@ fn attention(pass: u64) -> [InMemory; 2] {
 }
 
 #[test]
-fn the_passes_before_and_after_a_sleep_are_those_of_one_model() {
+fn passes_continue_after_model_is_reloaded() {
     let sleep = recording("sleep");
     let passes: Vec<(u32, u64)> = sleep.passes.iter().map(|of| (of.model, of.pass)).collect();
     assert_eq!(passes, (1..=6).map(|no| (1, no)).collect::<Vec<_>>());
     assert!(sleep.passes.iter().all(|pass| pass.helpers == 0));
 }
 
-/// Pass 3 is the first one after a load, and its list says that the attention is read from a copy
-/// again. Somebody looks for that one in RAM before the last period of pass 4 is told. The server is
-/// loaded once more for pass 6.
+/// Pass 3 is the first one after a reload. According to its graph, the attention matrix is repacked
+/// again, but it's unknown whether the new copy is in RAM until the next snapshot. That one is
+/// taken before the last interval of pass 4 is reported. The model is reloaded once more for pass
+/// 6.
 #[test]
-fn a_copy_that_was_given_back_is_not_the_new_one() {
+fn residency_of_copy_is_unknown_after_reload() {
     let [all, none] = [in_ram(16384, 0), NOWHERE];
     assert_eq!(attention(1), [none, all]);
     assert_eq!(attention(2), [none, all]);
@@ -37,10 +38,11 @@ fn a_copy_that_was_given_back_is_not_the_new_one() {
     assert_eq!(attention(6), [none, unknown(16384)]);
 }
 
-/// Pages 7 to 10 left while the server slept: two of the attention and those of two experts. So did
-/// two pages of the token table. All of them came back with the load.
+/// While the server was asleep, pages 7 to 10 were evicted (two of the attention matrix, and two
+/// experts), and so were two pages of the embedding table. Loading the model read all of them
+/// again.
 #[test]
-fn what_a_load_reads_belongs_to_no_pass() {
+fn reads_during_load_are_not_attributed_to_a_pass() {
     let between = pass("sleep", 1, 2).read_afterwards.unwrap();
     assert_eq!(
         (between.read_bytes, between.dropped_bytes),
@@ -54,10 +56,11 @@ fn what_a_load_reads_belongs_to_no_pass() {
     );
 }
 
-/// The four pages of the attention at the file have left. Nobody reads them there, but while the
-/// server sleeps no list says so.
+/// The four pages of the attention matrix in the file were evicted. While the model is loaded, the
+/// engine reads a copy of that matrix. While the server is asleep there are no copies, so all
+/// tensors are assumed to be read from the file.
 #[test]
-fn a_sleeping_server_reads_its_model_nowhere() {
+fn locations_are_unknown_while_server_sleeps() {
     let whole = at_the_end("sleep", 1, 6, &Part::Everything);
     assert_eq!(whole.homes[0], in_ram(3 * 16384, 16384));
     assert_eq!(whole.homes[1..], [NOWHERE; 4]);

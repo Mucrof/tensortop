@@ -1,4 +1,4 @@
- end █ █    token table  1 row looked up, 33 % in RAM
+ end █ █    token_embd   1 row used, 33 % in RAM
 
  text  Once there was a small boat that had never seen the sea. It lay under a
        willow at the river, and every evening it asked the water where it was
@@ -6,15 +6,15 @@
        One night the rain did not stop, and in the morning the river stood at
        the willow. The boat felt its rope
 
- █ used  ● from disk  ○ unused  ▒ lately  · in RAM  - partly  blank: not in RAM
- █ in RAM, from the file  █ from the disk in this pass  █ not in RAM
+ █ used  ● from disk  ○ unused  ▒ recent  · in RAM  - partly  blank: not in RAM
+ █ in RAM, from the file  █ read from disk in this pass  █ not in RAM
 
 
 
 
  ↑↓ layer  space pause  ←→ pass  w window  s sources  p passes  ? help  q quit
 --------------------------------------------------------------------------------
- ... a a    bbbbb bbbbb  . ... ...... ... .. . .. ...
+ ... a a    bbbbbbbbbb   . ... ..... .. . .. ...
 
  bbbb  .... ..... ... . ..... .... .... ... ..... .... ... .... .. ... ..... .
        ...... .. ... ...... ... ..... ....... .. ..... ... ..... ..... .. ...
@@ -23,7 +23,7 @@
        ... ....... ... .... .... ... cccc
 
  . bbbb  . bbbb bbbb  . bbbbbb  . bbbbbb  . bb bbb  . bbbbbb  bbbbbb bbb bb bbb
- a bb bbbb bbbb bbb bbbb  d bbbb bbb bbbb bb bbbb bbbb  e bbb bb bbb
+ a bb bbbb bbbb bbb bbbb  d bbbb bbbb bbbb bb bbbb bbbb  e bbb bb bbb
 
 
 

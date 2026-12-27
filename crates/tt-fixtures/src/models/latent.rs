@@ -1,4 +1,5 @@
-//! Models whose attention keeps a short form of the keys and values, and has six matrices.
+//! Models with multi-head latent attention (MLA), as in DeepSeek-V2. It has six matrices and caches
+//! a compressed form of the keys and values.
 
 // ENGINE(llama.cpp b13710): src/models/deepseek2.cpp load_arch_tensors
 
@@ -13,12 +14,12 @@ const USED: u32 = 2;
 const QUERY_RANK: u64 = 32;
 const RANK: u64 = 48;
 const HEAD: u64 = 32;
-/// How many numbers of a head carry the position of the token.
+/// Dimensions per head that carry the rotary position embedding.
 const ROPE: u64 = 8;
 
-/// The first layer has no experts, the other two have experts and shared ones. Two matrices of the
-/// attention have three lengths without being experts. In the last layer one tensor holds the
-/// matrices `gate` and `up` of every expert.
+/// A dense layer, followed by two MoE layers with shared experts. Two of the attention matrices
+/// have three dimensions although they aren't stacked experts. In the last layer, a single tensor
+/// contains the `gate` and `up` matrices of all experts.
 pub(super) fn shared_experts() -> Plan {
     const SHARED: u64 = 2;
     let mut first = Layer::new(0);
@@ -40,8 +41,9 @@ pub(super) fn shared_experts() -> Plan {
     latent("shared-experts", [first, second, third], &more)
 }
 
-/// The last layer only guesses further tokens. The engine skips such a layer unless somebody asks
-/// for it, so nothing of it is read for a token. Its shared experts have a length of 0.
+/// The last layer is a NextN/MTP layer, which predicts additional tokens. llama.cpp doesn't load it
+/// by default, so a pass reads nothing from it. The tensors of its shared experts are empty,
+/// because one of their dimensions is 0.
 // ENGINE(llama.cpp b13710): src/llama-model.cpp llama_model_base::nextn_flags
 pub(super) fn skipped_layer() -> Plan {
     let mut first = Layer::new(0);
@@ -84,7 +86,7 @@ fn dense(layer: &mut Layer) {
     layer.feed_forward(2, "ffn_up.weight", Q8_0, &[WIDTH, DENSE_HIDDEN]);
 }
 
-/// What stands beside the matrices `gate` and `up` in a layer with experts.
+/// Adds everything that an MoE layer has besides the `gate` and `up` matrices of its experts.
 fn experts(layer: &mut Layer, shared: u64) {
     let shared = HIDDEN * shared;
     layer.small("exp_probs_b.bias", &[EXPERTS]);
@@ -118,7 +120,7 @@ fn latent(label: &'static str, layers: [Layer; 3], more: &[(&str, Value)]) -> Pl
         ("feed_forward_length", number(DENSE_HIDDEN)),
         ("attention.q_lora_rank", number(QUERY_RANK)),
         ("attention.kv_lora_rank", number(RANK)),
-        // The engine keeps the short form as if there were a single long head.
+        // llama.cpp caches the compressed form as if it were a single head.
         ("attention.head_count_kv", Value::u32(1)),
         ("attention.key_length", number(RANK + ROPE)),
         ("attention.value_length", number(RANK)),

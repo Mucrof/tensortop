@@ -1,4 +1,4 @@
-//! What came from the disk, and what left RAM.
+//! Computes how much was read from disk or evicted, and how much of it was used.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -12,19 +12,20 @@ use crate::ram::Listed;
 use crate::used::{row_bytes, rows_of};
 use crate::{Amount, FromDisk, Home, OfNoPiece, PassEnd, Time};
 
-/// The bytes of the rows that a pass looked up and that no byte from the disk was counted for yet.
-/// A long pass can read in several periods, but it looked up each of its rows once.
+/// For each embedding table and pass: the size of the looked-up rows for which no bytes read from
+/// disk have been counted yet. A long pass can read in several intervals, but each of its rows must
+/// only count once.
 type Rows = BTreeMap<(usize, PassOf), u64>;
 
-/// The bytes of a tensor that came from the disk in one period.
+/// The bytes of a tensor that were read from disk in one interval.
 struct Came<'a, 'b> {
     all: u64,
-    /// So many of them lie in pages that are not listed.
+    /// How many of them are in unlisted pages.
     counted: u64,
     listed: &'a mut Listed<'b>,
 }
 
-/// The bytes of some periods that no line gives to a piece of the model.
+/// Adds up the reads that can't be assigned to a piece of the model.
 fn of_no_piece<'a>(periods: impl Iterator<Item = &'a Period>) -> OfNoPiece {
     let mut sum = OfNoPiece::default();
     for period in periods {
@@ -35,8 +36,8 @@ fn of_no_piece<'a>(periods: impl Iterator<Item = &'a Period>) -> OfNoPiece {
 }
 
 impl Loaded {
-    /// What some passes read. A period that several of them share counts once. None when a period of
-    /// one of them is not known.
+    /// Returns what some passes read from disk. An interval that several of them share counts once.
+    /// `None` if any of them has no intervals or if some have been dropped.
     pub(crate) fn disk(&self, run: &[u64], asked: &Asked) -> Option<FromDisk> {
         let moved = if let [pass] = run {
             self.moved(self.periods_of(*pass)?.map(|(_, period)| period), asked)
@@ -54,7 +55,8 @@ impl Loaded {
         })
     }
 
-    /// What a pass read that belongs to no piece of the model. None when a period of it is not known.
+    /// Returns what a pass read from disk that can't be assigned to a piece of the model. `None` if
+    /// it has no intervals or if some have been dropped.
     pub(crate) fn read_of_no_piece(&self, no: u64) -> Option<OfNoPiece> {
         Some(OfNoPiece {
             so_far: self.is_told_so_far(self.passes()?.get(no)?),
@@ -62,7 +64,8 @@ impl Loaded {
         })
     }
 
-    /// The periods of a pass, with their numbers. None when it has none or some are forgotten.
+    /// Returns the intervals of a pass with their numbers. `None` if there are none or if some have
+    /// been dropped.
     fn periods_of(&self, no: u64) -> Option<impl Iterator<Item = (u64, &Period)>> {
         let pass = PassOf {
             stream: self.main,
@@ -73,13 +76,13 @@ impl Loaded {
         Some(all.filter(move |(_, period)| period.passes.contains(&pass)))
     }
 
-    /// Whether another period of a pass can come: it runs, or no period of it reaches up to its
-    /// end.
+    /// Whether more intervals of a pass may follow, because it's still running or because the last
+    /// interval ended before the pass did.
     fn is_told_so_far(&self, pass: &Record) -> bool {
         let ended = match pass.pass.end {
             PassEnd::Running => return true,
-            // The last period of such a pass can end a little before the next one begins, and
-            // nobody knows when the pass itself has ended.
+            // It's unknown when such a pass ended. The start of the next pass can't be used
+            // instead, because the last interval may end slightly before that.
             PassEnd::BrokenOff => return false,
             PassEnd::Took { ns } => pass.pass.began.0.saturating_add(ns),
         };
@@ -87,18 +90,18 @@ impl Loaded {
         last.is_none_or(|last| last.at.0 < ended)
     }
 
-    /// What was read between a pass and the next one, or before the first one.
+    /// Returns what was read between a pass and the next one, or before the first pass.
     pub(crate) fn read_afterwards(&self, pass: Option<u64>, asked: &Asked) -> Option<FromDisk> {
         self.moved(self.periods_behind(pass)?, asked)
     }
 
-    /// What was read in the same time that belongs to no piece of the model.
+    /// Returns what was read in the same time that can't be assigned to a piece of the model.
     pub(crate) fn read_of_no_piece_afterwards(&self, pass: Option<u64>) -> Option<OfNoPiece> {
         self.periods_behind(pass).map(of_no_piece)
     }
 
-    /// The periods between a pass and the next one, or before the first one. None when there are
-    /// none or some are forgotten.
+    /// Returns the intervals between a pass and the next one, or before the first pass. `None` if
+    /// there are none or if some have been dropped.
     fn periods_behind(&self, pass: Option<u64>) -> Option<impl Iterator<Item = &Period>> {
         let passes = self.passes();
         let get = |no: u64| passes.and_then(|passes| passes.get(no));
@@ -122,8 +125,8 @@ impl Loaded {
         Some(periods)
     }
 
-    /// What moved in some periods. None when only bytes of some pages are known, and the question is
-    /// about a part of them.
+    /// Adds up what was read and evicted in some intervals. `None` if the query is about a part of
+    /// a tensor for which only the total is known.
     fn moved<'a>(
         &'a self,
         periods: impl Iterator<Item = &'a Period>,
@@ -174,8 +177,8 @@ impl Loaded {
         Some(sum)
     }
 
-    /// How many of the bytes that were read any pass of the period used. Nobody knows for which of
-    /// them a page was read.
+    /// Returns how many of the bytes that were read in an interval were used by any of its passes.
+    /// If there are several, it's unknown which of them caused a read.
     fn used_of_read(
         &self,
         period: &Period,
@@ -183,7 +186,7 @@ impl Loaded {
         read: Came,
         rows: &mut Rows,
     ) -> Amount {
-        // Nearly always there is one pass.
+        // There is almost always just one pass, so don't copy its bits unless necessary.
         let mut seen: Cow<[u64]> = Cow::Borrowed(&[]);
         let mut may_be_more = false;
         for (_, list, end) in self.passes_in(period) {
@@ -213,7 +216,7 @@ impl Loaded {
         if !seen.is_empty() && seen_bytes(tensor, &seen) == tensor.bytes {
             return Amount::Exactly(read.all);
         }
-        // Bytes that are only counted can belong to any expert.
+        // It's unknown which experts the bytes in unlisted pages belong to.
         may_be_more |= read.counted > 0 && all_ones(&seen) > 0;
         let from = tensor.place.start;
         let mut used = 0;
@@ -235,7 +238,8 @@ impl Loaded {
         Amount::known(used, may_be_more && used < read.all)
     }
 
-    /// The passes of a period, each with what its end told. None when nobody saw its end.
+    /// Returns the passes of an interval, each with its graph and the data from its end event. The
+    /// latter is `None` if there was no such event.
     fn passes_in(&self, period: &Period) -> impl Iterator<Item = (PassOf, &List, Option<&End>)> {
         period.passes.iter().filter_map(|of| {
             let pass = self.streams.get(of.stream)?.passes.get(of.no)?;

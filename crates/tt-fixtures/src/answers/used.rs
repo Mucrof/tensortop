@@ -1,4 +1,4 @@
-//! What passes used, and what that takes in RAM.
+//! What passes used, and how much RAM is needed to keep it resident.
 
 use std::collections::BTreeSet;
 
@@ -9,16 +9,16 @@ use super::passes::Seen;
 use crate::story::{Home, How};
 use crate::{Used, Why};
 
-/// What some passes used of one tensor, as far as a question is about it.
+/// What some passes used of the bytes of one tensor that a query is about.
 #[derive(Default)]
 pub(super) struct Use<'a> {
-    /// The pieces that were used.
+    /// Pieces that were used.
     pub pieces: Vec<&'a Piece>,
-    /// The size of the rows that were looked up. Nobody says which rows they were.
+    /// Size of the rows that were looked up. It isn't reported which rows these were.
     pub rows_bytes: u64,
-    /// The size of further experts that were used. Nobody saw which they were.
+    /// Size of other experts that were used, but whose numbers are unknown.
     pub unseen_bytes: u64,
-    /// So many more bytes may have been used.
+    /// Maximum number of bytes that may have been used in addition to these.
     pub perhaps_bytes: u64,
     pub why: Option<Why>,
 }
@@ -30,7 +30,8 @@ impl Use<'_> {
     }
 }
 
-/// What these passes used of a tensor, taken together. With a home, only what they read there.
+/// What these passes used of a tensor in total. If `home` is set, only reads from that location
+/// count.
 pub(super) fn use_of<'a>(asked: &'a Asked, passes: &[Seen], home: Option<Home>) -> Use<'a> {
     let mut ways = Vec::new();
     let mut not_ended = false;
@@ -68,7 +69,7 @@ fn rows<'a, 'p>(asked: &'a Asked, passes: impl Iterator<Item = &'p Seen<'p>>) ->
         let of_this = end.rows.iter().filter(|(table, _)| *table == asked.number);
         rows += of_this.map(|(_, rows)| rows).sum::<u64>();
     }
-    // Nobody says whether a row came twice, so they count as if none did.
+    // It isn't reported whether a row was looked up twice, so assume that all of them are distinct.
     let bytes = (rows * asked.tensor.row_bytes()).min(asked.bytes());
     if asked.is_whole() {
         Use {
@@ -87,8 +88,8 @@ fn rows<'a, 'p>(asked: &'a Asked, passes: impl Iterator<Item = &'p Seen<'p>>) ->
 fn experts<'a, 'p>(asked: &'a Asked, passes: impl Iterator<Item = &'p Seen<'p>>) -> Use<'a> {
     let all = asked.tensor.experts.unwrap_or(0);
     let mut seen = BTreeSet::new();
-    // How many experts were used by one pass whose numbers are not complete, at least. And how many
-    // of all passes together were not seen, at most.
+    // For passes with incomplete expert numbers: the minimum number of experts that one of them
+    // used, and the maximum number that is missing in all of them together.
     let mut at_least = 0;
     let mut unseen = 0;
     let mut why = None;
@@ -104,7 +105,7 @@ fn experts<'a, 'p>(asked: &'a Asked, passes: impl Iterator<Item = &'p Seen<'p>>)
         let chosen = &end.experts[set];
         seen.extend(chosen.seen.iter().copied());
         if let Some(reason) = &chosen.missing {
-            // Every token uses the same number of experts, and different ones.
+            // Every token uses the same number of distinct experts.
             let one_token = pass.list.sets[set].used_per_token;
             at_least = at_least.max(one_token);
             unseen += match pass.begin.tokens {
@@ -145,7 +146,7 @@ fn count<'a>(experts: impl IntoIterator<Item = &'a u32>) -> u32 {
     experts.into_iter().map(|_| 1).sum()
 }
 
-/// What these passes used of everything that the question is about, taken together.
+/// What these passes used in total of everything that the query is about.
 pub(super) fn used(question: &[Asked], passes: &[Seen]) -> Used {
     let uses: Vec<Use> = question
         .iter()
@@ -163,16 +164,16 @@ pub(super) fn used(question: &[Asked], passes: &[Seen]) -> Used {
     }
 }
 
-/// The size of the units of the file that have a used byte in them. Of a tensor whose pages are only
-/// counted, and outside of the file, the bytes themselves count. A tensor that is read in two places
-/// counts at both.
+/// Size of the folios of the file that contain used bytes. For locations outside the file, and for
+/// tensors whose pages are only reported as a total, just the used bytes count. A tensor that is
+/// read from two locations counts for both.
 pub(super) fn need(
     question: &[Asked],
     passes: &[Seen],
     units: &Units,
     is_counted: impl Fn(usize) -> bool,
 ) -> Option<u64> {
-    if !units.are_told() {
+    if !units.any_known() {
         return None;
     }
     let homes = [
@@ -196,14 +197,15 @@ pub(super) fn need(
                             .map(|(page, _)| units.around(*page)),
                     );
                 }
-                // Nobody knows where these lie.
+                // It's unknown in which folios these are.
                 bytes += used.unseen_bytes + used.rows_bytes;
             } else {
                 bytes += used.bytes();
             }
         }
     }
-    // A page can have changed its unit, and then it lies in two of them.
+    // If the folio size of a page has changed, the page can be in two of these folios. It counts
+    // once.
     let pages: BTreeSet<Page> = units_used
         .into_iter()
         .flat_map(|((file, first), pages)| (first..first + pages).map(move |page| (file, page)))

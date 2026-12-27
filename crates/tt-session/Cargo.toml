@@ -1,6 +1,6 @@
 [package]
 name = "tt-session"
-description = "What is known about a running model, pass by pass, and recordings of it"
+description = "Observations of a running engine, the state derived from them, and the recording format"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

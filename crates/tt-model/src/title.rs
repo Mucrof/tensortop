@@ -1,7 +1,6 @@
-//! The name of a model, as people say it.
+//! The display name of a model.
 
-/// The numbers for the kind of quantisation of a whole file. Most of its matrices are stored so,
-/// but not all of them.
+/// Values of `general.file_type`, which names the quantization of most tensors in a file.
 // ENGINE(llama.cpp b13710): include/llama.h enum llama_ftype
 const FILE_TYPES: [(u64, &str); 38] = [
     (0, "F32"),
@@ -44,8 +43,7 @@ const FILE_TYPES: [(u64, &str); 38] = [
     (143, "PTQ1_0"),
 ];
 
-/// The name that the file states, with the kind of its quantisation behind it unless the name has
-/// it already.
+/// Appends the quantization to the name of a model, unless the name already contains it.
 pub(crate) fn title(name: &str, file_type: Option<u64>) -> String {
     let kind = FILE_TYPES
         .iter()
@@ -62,7 +60,7 @@ mod tests {
     use super::title;
 
     #[test]
-    fn the_kind_of_quantisation_stands_in_the_name_once() {
+    fn quantization_is_appended_unless_already_in_name() {
         assert_eq!(title("OLMoE-1B-7B", Some(15)), "OLMoE-1B-7B Q4_K_M");
         assert_eq!(title("Tiny q4_k_m", Some(15)), "Tiny q4_k_m");
         assert_eq!(title("Tiny", Some(1000)), "Tiny");

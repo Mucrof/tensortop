@@ -1,11 +1,11 @@
-//! One engine after the other on the same screen.
+//! The sessions of several engines that are shown one after the other on the same screen.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tt_session::{Contradiction, Observation, Session};
 
-/// The sessions that a screen shows. Each is about one engine, and only the latest takes in what is
-/// observed. The screen turns to it by itself, unless the user looks back at a pass of the one before.
+/// Holds the session of the current engine, and replaces it when another engine starts. The screen
+/// then switches to the new session, unless the user has selected a pass of the old one.
 #[derive(Debug)]
 pub struct Sessions {
     keep_bytes: usize,
@@ -13,7 +13,7 @@ pub struct Sessions {
 }
 
 impl Sessions {
-    /// `keep_bytes` bounds the memory for the past in each of them.
+    /// `keep_bytes` limits how much memory each session uses for past passes.
     pub fn new(keep_bytes: usize) -> Sessions {
         let empty = Session::new(keep_bytes);
         Sessions {
@@ -22,7 +22,7 @@ impl Sessions {
         }
     }
 
-    /// Takes in one observation. A start begins another session.
+    /// Passes an observation to the current session. A `Start` observation begins a new session.
     pub fn observe(&self, observation: Observation) -> Result<(), Contradiction> {
         if !matches!(observation, Observation::Start(_)) {
             return held(&self.latest()).observe(observation);
@@ -33,14 +33,14 @@ impl Sessions {
         Ok(())
     }
 
-    /// The one about the engine that is observed now.
+    /// Returns the session that currently receives the observations.
     pub fn latest(&self) -> Arc<Mutex<Session>> {
         Arc::clone(&held(&self.latest))
     }
 }
 
-/// Nobody but [`Sessions::observe`] changes one of these, and an observation that fails changes
-/// nothing. So a panic elsewhere leaves nothing half done.
+/// Locks a mutex even if it's poisoned. Only [`Sessions::observe`] modifies the data, so a panic in
+/// a thread that reads it can't have left it inconsistent.
 fn held<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
     what.lock().unwrap_or_else(PoisonError::into_inner)
 }

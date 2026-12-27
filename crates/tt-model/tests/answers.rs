@@ -1,6 +1,7 @@
-//! What follows from the names, the types and the shapes of a model, for tables written by hand.
+//! What is derived from tensor names, types and shapes, tested with hand-written tensor tables.
 
-// The setting that lets tests unwrap does not reach the functions beside them.
+// The clippy option that allows unwrap in tests only covers functions marked `#[test]`, not their
+// helper functions.
 #![allow(clippy::unwrap_used)]
 
 use tt_model::{FileNo, Model, ModelFile, Reading, Table, TableEntry, TensorType};
@@ -18,7 +19,7 @@ const MXFP4: u32 = 39;
 
 type Line<'a> = (&'a str, u32, &'a [u64]);
 
-/// These tensors, one after another in one file.
+/// Returns a table of these tensors, stored one after the other in a single file.
 fn made(architecture: &str, tensors: &[Line]) -> Table {
     let mut end = 0;
     let mut entries = Vec::new();
@@ -58,7 +59,7 @@ fn reading(model: &Model, name: &str) -> Reading {
 }
 
 #[test]
-fn an_engine_converts_only_the_matrices_that_it_multiplies_with() {
+fn only_matmul_weights_of_supported_types_are_repacked() {
     let output: Line = ("output.weight", F16, &[64, 64]);
     let matrix = "blk.0.attn_q.weight";
     let stack = "blk.0.ffn_up_exps.weight";
@@ -71,18 +72,18 @@ fn an_engine_converts_only_the_matrices_that_it_multiplies_with() {
         ((matrix, Q8_0, &[64, 64]), false),
         ((matrix, Q5_K, &[256, 64]), false),
         ((matrix, F16, &[64, 64]), false),
-        // Only for processors that can do more.
+        // Repacking Q2_K needs AVX-512.
         ((matrix, Q2_K, &[256, 64]), false),
-        // Eight rows are mixed with each other.
+        // The number of rows has to be a multiple of 8.
         ((matrix, Q4_0, &[64, 8]), true),
         ((matrix, Q4_0, &[64, 60]), false),
         ((matrix, Q4_0, &[64, 4]), false),
         ((matrix, Q4_0, &[64]), false),
         ((stack, Q4_0, &[64, 64, 6]), true),
         ((stack, Q4_0, &[64, 60, 8]), false),
-        // The engine looks for a stack with three dimensions.
+        // ggml counts two dimensions here, but an expert tensor needs three to be repacked.
         ((stack, Q4_0, &[64, 64, 1]), false),
-        // A stack that holds no experts.
+        // Three dimensions, but not an expert tensor.
         (("blk.0.mixer.weight", Q4_0, &[64, 64, 8]), false),
         (("blk.0.ffn_up_exps.bias", Q4_0, &[64, 8]), false),
         ((tokens, Q4_0, &[64, 96]), false),
@@ -98,7 +99,7 @@ fn an_engine_converts_only_the_matrices_that_it_multiplies_with() {
 }
 
 #[test]
-fn a_token_table_is_converted_when_it_serves_as_the_output_matrix() {
+fn embedding_table_is_repacked_if_it_is_also_the_output_matrix() {
     let tokens: Line = ("token_embd.weight", Q4_0, &[64, 96]);
     let table = [("llama", 1), ("bitnet", 0), ("bert", 0), ("clip", 0)];
     for (architecture, expected) in table {
@@ -112,7 +113,7 @@ fn a_token_table_is_converted_when_it_serves_as_the_output_matrix() {
 }
 
 #[test]
-fn a_token_table_is_read_whole_when_nothing_else_makes_the_scores() {
+fn embedding_table_is_read_whole_only_if_used_for_logits() {
     let tokens: Line = ("token_embd.weight", F32, &[64, 96]);
     let output: Line = ("output.weight", F32, &[64, 96]);
     let by_row = Reading::ByRow { rows: 96 };
@@ -121,7 +122,7 @@ fn a_token_table_is_read_whole_when_nothing_else_makes_the_scores() {
         ("llama", &[tokens, output], by_row, 256 + 96 * 256),
         ("llama", &[tokens], both, 96 * 256),
         ("unheard-of", &[tokens], both, 96 * 256),
-        // These turn a text into one list of numbers and give no token a score.
+        // Embedding models don't compute logits.
         ("bert", &[tokens], by_row, 256),
         ("nomic-bert-moe", &[tokens], by_row, 256),
     ];
@@ -132,10 +133,10 @@ fn a_token_table_is_read_whole_when_nothing_else_makes_the_scores() {
     }
 }
 
-/// These choose between answers that stand in the text. They look up the rows of those answers in the
-/// matrix that turns a result into scores elsewhere, and in the token table when they have none.
+/// A decision head looks up the tokens of the answer options in the output matrix, or in the
+/// embedding table if there is no output matrix.
 #[test]
-fn a_model_that_chooses_an_answer_reads_the_output_matrix_by_row() {
+fn decision_head_reads_the_output_matrix_by_row() {
     let tokens: Line = ("token_embd.weight", Q4_0, &[64, 96]);
     let output: Line = ("output.weight", Q4_0, &[64, 96]);
     let by_row = Reading::ByRow { rows: 96 };
@@ -145,7 +146,7 @@ fn a_model_that_chooses_an_answer_reads_the_output_matrix_by_row() {
         assert_eq!(reading(&both, "token_embd.weight"), by_row);
         let alone = model(architecture, &[tokens]);
         assert_eq!(reading(&alone, "token_embd.weight"), by_row);
-        // A row has two blocks of 18 bytes.
+        // A Q4_0 row of 64 elements has two blocks of 18 bytes.
         for (model, token_bytes) in [(both, 72), (alone, 36)] {
             assert_eq!(model.one_token().total_bytes(), token_bytes);
             assert_eq!(model.converted_at_load().count(), 0);
@@ -154,14 +155,14 @@ fn a_model_that_chooses_an_answer_reads_the_output_matrix_by_row() {
 }
 
 #[test]
-fn the_file_says_for_all_layers_or_for_each_how_many_experts_a_token_uses() {
+fn number_of_used_experts_can_be_global_or_per_layer() {
     let stack: &[u64] = &[64, 32, 8];
     let layers: [Line; 3] = [
         ("blk.0.ffn_up_exps.weight", F32, stack),
         ("blk.1.ffn_up_exps.weight", F32, stack),
         ("blk.2.ffn_up_exps.weight", F32, stack),
     ];
-    // What the file says; what holds for the layers 0, 1 and 2.
+    // Metadata value, and the expected numbers for layers 0, 1 and 2.
     let table: [(&[u32], [Option<u32>; 3]); 5] = [
         (&[2], [Some(2), Some(2), Some(2)]),
         (&[1, 0, 3], [Some(1), None, Some(3)]),
@@ -178,17 +179,17 @@ fn the_file_says_for_all_layers_or_for_each_how_many_experts_a_token_uses() {
         let used: Vec<Option<u32>> = sets.map(|set| set.used_per_token).collect();
         assert_eq!(used, expected, "{stated:?}");
         let token = model.one_token();
-        // At least one expert is used where nothing is said.
+        // An unknown number counts as one expert.
         let slices: u32 = expected.iter().map(|used| used.unwrap_or(1)).sum();
         assert_eq!(token.expert_bytes, u64::from(slices) * slice_bytes);
         assert_eq!(token.incomplete, expected.contains(&None), "{stated:?}");
     }
 }
 
-/// It is stored like a plain matrix, and its offsets like a plain row. Without a rule for the row,
-/// the offsets would belong to no expert.
+/// With a single expert, the stacked tensor has the shape of a normal matrix, and its biases have
+/// the shape of a normal bias vector. Both still belong to the expert set.
 #[test]
-fn a_stack_of_one_expert_is_a_set_too() {
+fn single_expert_forms_an_expert_set() {
     let up: Line = ("blk.0.ffn_up_exps.weight", F32, &[64, 32]);
     let offsets: Line = ("blk.0.ffn_up_exps.bias", F32, &[32]);
     let model = model("olmoe", &[up, offsets]);
@@ -197,10 +198,11 @@ fn a_stack_of_one_expert_is_a_set_too() {
     assert_eq!(sets, [(1, 2)]);
 }
 
-/// Several experts share a group, so two that were chosen can lie in the same one. Counted like
-/// experts, the groups would make a sum look complete that nobody can know.
+/// Several experts share a chunk expert, so two selected experts may need only one chunk expert.
+/// The number of bytes per token is therefore incomplete, even though the file specifies how many
+/// experts are used.
 #[test]
-fn nobody_knows_beforehand_how_many_groups_of_experts_a_token_uses() {
+fn number_of_used_chunk_experts_is_unknown() {
     let stack: &[u64] = &[64, 32, 8];
     let experts: Line = ("blk.0.ffn_up_exps.weight", F32, stack);
     let groups: Line = ("blk.0.ffn_up_chexps.weight", F32, stack);
@@ -215,9 +217,9 @@ fn nobody_knows_beforehand_how_many_groups_of_experts_a_token_uses() {
     assert!(token.incomplete);
 }
 
-/// Nobody can say of these which bytes belong to which expert.
+/// The bytes of a single expert can't be located in these tensors.
 #[test]
-fn a_stack_that_has_no_slices_is_no_set_of_experts() {
+fn stack_without_equal_slices_forms_no_expert_set() {
     let gate: Line = ("blk.0.attn_q.weight", F32, &[64, 64]);
     let mut interleaved = made("olmoe", &[gate, ("blk.0.ffn_ilv_exps.weight", I8, &[640])]);
     interleaved.experts_used = vec![2];
@@ -238,14 +240,14 @@ fn a_stack_that_has_no_slices_is_no_set_of_experts() {
 }
 
 #[test]
-fn a_layer_that_guesses_further_tokens_is_skipped_unless_it_is_all_there_is() {
+fn mtp_layers_are_skipped_unless_the_file_has_no_others() {
     let guess: Line = ("blk.2.nextn.eh_proj.weight", F32, &[64, 32]);
     let beside: Line = ("blk.2.attn_q.weight", F32, &[64, 32]);
     let first: Line = ("blk.0.attn_q.weight", F32, &[64, 32]);
     let norm: Line = ("output_norm.weight", F32, &[64]);
     let table: [(&[Line], &[&str]); 2] = [
         (&[first, beside, guess, norm], &[beside.0, guess.0]),
-        // A helper model in a file of its own.
+        // A draft model that consists only of MTP layers.
         (&[beside, guess, norm], &[]),
     ];
     for (tensors, expected) in table {
@@ -256,29 +258,29 @@ fn a_layer_that_guesses_further_tokens_is_skipped_unless_it_is_all_there_is() {
     }
 }
 
-/// A recording states the same table, and nobody can trust that either.
+/// A table can also come from a recording, which is untrusted input like a model file.
 #[test]
-fn a_table_that_contradicts_itself_is_no_model() {
+fn inconsistent_tables_are_rejected() {
     type Change = fn(&mut Table);
     let changes: [(Change, &str); 7] = [
-        (|table| table.entries[1].file = FileNo(1), "is not listed"),
-        (|table| table.entries[1].size_bytes += 1, "beyond the end"),
+        (|table| table.entries[1].file = FileNo(1), "unknown file"),
+        (|table| table.entries[1].size_bytes += 1, "past the end"),
         (
             |table| table.entries[1].offset_bytes = u64::MAX,
-            "beyond the end",
+            "past the end",
         ),
         (|table| table.entries[0].size_bytes += 1, "overlap"),
-        (|table| table.entries.swap(0, 1), "stands behind"),
+        (|table| table.entries.swap(0, 1), "comes after"),
         (
             |table| table.entries[1].name = table.entries[0].name.clone(),
-            "twice",
+            "duplicate tensor one",
         ),
         (
             |table| {
                 table.files[0].size_bytes = u64::MAX;
                 table.files.push(table.files[0].clone());
             },
-            "larger than any disk",
+            "too large",
         ),
     ];
     let good = made("llama", &[("one", F32, &[64]), ("two", F32, &[64])]);
@@ -291,9 +293,9 @@ fn a_table_that_contradicts_itself_is_no_model() {
     }
 }
 
-/// A small recording can name millions of them, and each takes memory.
+/// Otherwise a small recording could use up a lot of memory by listing millions of tensors.
 #[test]
-fn a_table_lists_no_more_tensors_than_any_engine_can_load() {
+fn table_with_too_many_tensors_is_rejected() {
     let entry = |no: u64| TableEntry {
         name: no.to_string(),
         ty: TensorType(F32),
@@ -309,6 +311,6 @@ fn a_table_lists_no_more_tensors_than_any_engine_can_load() {
     table.entries.push(entry(1 << 16));
     assert_eq!(
         Model::new(table).unwrap_err().to_string(),
-        "it lists 65537 tensors, which is more than any engine can load"
+        "it has 65537 tensors, more than any engine can load"
     );
 }

@@ -1,4 +1,4 @@
-//! The memory of the engine: what is mapped where, and reading it.
+//! Access to the engine process: its mappings, its memory, and its other files under `/proc/PID`.
 
 use std::{
     fs, io,
@@ -8,14 +8,14 @@ use std::{
 
 use crate::system;
 
-/// An address in the engine.
+/// An address in the engine process.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Address(pub u64);
 
 impl Address {
     pub const NONE: Address = Address(0);
 
-    /// Such an address may come from memory that is being written, so it can be anything.
+    /// Wraps on overflow, because an address read while the engine changes it can be garbage.
     pub fn plus(self, bytes: u64) -> Address {
         Address(self.0.wrapping_add(bytes))
     }
@@ -37,8 +37,8 @@ impl std::fmt::Display for Address {
     }
 }
 
-/// A file as the list of mappings names it: the device and the number of the file on it. `stat`
-/// can name another device for the same file.
+/// Identifies a file by device and inode, as listed in `/proc/PID/maps`. `stat` can report another
+/// device for the same file.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct FileId {
     pub device: String,
@@ -52,9 +52,9 @@ pub struct Mapping {
     pub end: Address,
     pub writable: bool,
     pub executable: bool,
-    /// Where in the file it begins.
+    /// File offset at which the mapping starts.
     pub offset_bytes: u64,
-    /// None for ordinary memory.
+    /// `None` for anonymous memory.
     pub file: Option<FileId>,
     pub path: String,
 }
@@ -64,7 +64,7 @@ impl Mapping {
         (self.start..self.end).contains(&address)
     }
 
-    /// The place in the file that lies at this address.
+    /// Converts an address in this mapping to a file offset.
     pub fn in_file(&self, address: Address) -> u64 {
         address
             .0
@@ -73,12 +73,12 @@ impl Mapping {
     }
 }
 
-/// All mappings of a process, in ascending order.
+/// All mappings of a process, sorted by address.
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub struct Mappings(Vec<Mapping>);
 
 impl Mappings {
-    /// Reads such a list. The path of a file is a row of bytes, so what is no text in it is replaced.
+    /// Reads a `maps` file. Paths can contain arbitrary bytes, so invalid UTF-8 is replaced.
     pub fn read(list: &Path) -> io::Result<Mappings> {
         fs::read(list).map(|bytes| Mappings::parse(&String::from_utf8_lossy(&bytes)))
     }
@@ -86,7 +86,7 @@ impl Mappings {
     pub fn parse(text: &str) -> Mappings {
         let hex = |text: &str| u64::from_str_radix(text, 16).ok();
         let line = |line: &str| {
-            // The path is the rest of the line and can hold spaces.
+            // The path is the rest of the line and can contain spaces.
             let mut parts = line.splitn(6, ' ');
             let (start, end) = parts.next()?.split_once('-')?;
             let (rights, offset) = (parts.next()?, parts.next()?);
@@ -117,52 +117,53 @@ impl Mappings {
         self.0[..after].last().filter(|m| m.holds(address))
     }
 
-    /// The mappings that begin at this one, up to the end.
+    /// Returns the mappings from this index on.
     pub fn from(&self, index: usize) -> &[Mapping] {
         self.0.get(index..).unwrap_or_default()
     }
 }
 
-/// A process, by its number.
+/// A process, identified by its PID.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Process(pub i32);
 
-/// A piece of its memory: where it begins, and how many bytes it has.
+/// A range of the process's memory: start address and length in bytes.
 pub type Piece = (Address, usize);
 
-/// What the kernel's list of processes says about one of them. Times are in ticks.
+/// Fields of `/proc/PID/stat`. Times are in clock ticks.
 pub struct Stat {
-    /// The name of the program, cut after 15 bytes.
+    /// Program name, truncated to 15 bytes.
     pub program: String,
     pub parent: u32,
-    /// Only its number is left, until its parent has asked how it ended.
+    /// The process has exited and is a zombie until its parent waits for it.
     pub is_over: bool,
-    /// The processor time of all its threads.
+    /// CPU time of all threads.
     pub used_ticks: u64,
-    /// Since the machine was started.
+    /// Start time, relative to system boot.
     pub started_ticks: u64,
 }
 
 impl Stat {
-    /// How long ago the process was started.
+    /// Time since the process was started.
     pub fn age(&self) -> Duration {
         let now = Duration::from_nanos(system::boot_ns());
         now.saturating_sub(system::time_of(self.started_ticks))
     }
 
-    /// Whether that was just now. Somebody wants to use it then.
+    /// Whether the process was started within the last two seconds, which suggests that it's about
+    /// to be used.
     pub fn is_new(&self) -> bool {
         self.age() < Duration::from_secs(2)
     }
 }
 
 impl Process {
-    /// None when the process is gone.
+    /// Returns `None` if the process doesn't exist.
     /// KERNEL(7.0, 7.4): fs/proc/array.c do_task_stat
     pub fn stat(self) -> Option<Stat> {
         let line = fs::read(self.file("stat")).ok()?;
         let line = String::from_utf8_lossy(&line);
-        // The name of the program stands in brackets and can hold anything, brackets too.
+        // The program name is in parentheses, and can contain parentheses itself.
         let (front, behind) = line.rsplit_once(')')?;
         let fields: Vec<&str> = behind.split_whitespace().collect();
         let number = |no: usize| fields.get(no)?.parse::<u64>().ok();
@@ -170,19 +171,19 @@ impl Process {
             program: front.split_once('(')?.1.to_owned(),
             parent: fields.get(1)?.parse().ok()?,
             is_over: matches!(*fields.first()?, "Z" | "X"),
-            // In user mode, and in the kernel.
+            // utime and stime
             used_ticks: number(11)?.checked_add(number(12)?)?,
             started_ticks: number(19)?,
         })
     }
 
-    /// This one.
+    /// The test process itself.
     #[cfg(test)]
     pub fn own() -> Process {
         Process(i32::try_from(std::process::id()).unwrap())
     }
 
-    /// What it was started with, the name of the program first.
+    /// Command line, starting with the program name.
     pub fn arguments(self) -> Vec<String> {
         let line = fs::read(self.file("cmdline")).unwrap_or_default();
         let argument = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
@@ -190,7 +191,7 @@ impl Process {
         line.split(|byte| *byte == 0).map(argument).collect()
     }
 
-    /// Something under `/proc/PID`.
+    /// Path of a file in `/proc/PID`.
     pub fn file(self, name: &str) -> PathBuf {
         PathBuf::from(format!("/proc/{}/{name}", self.0))
     }
@@ -222,7 +223,7 @@ impl Process {
         self.u64(at).map(Address)
     }
 
-    /// The bytes that lie there, up to so many. There are fewer when the memory ends before.
+    /// Reads up to `most` bytes. Returns fewer if the mapped memory ends before that.
     pub fn read_up_to(self, at: Address, most: usize) -> io::Result<Vec<u8>> {
         let mut bytes = vec![0; most];
         let count = system::read_up_to(self.0, at.0, &mut bytes)?;
@@ -230,7 +231,7 @@ impl Process {
         Ok(bytes)
     }
 
-    /// A text that ends with a zero, of at most 128 bytes.
+    /// Reads a NUL-terminated string. Fails if there is no NUL within 128 bytes.
     pub fn text(self, at: Address) -> io::Result<String> {
         let mut text = self.read_up_to(at, 128)?;
         let end = text.iter().position(|byte| *byte == 0);
@@ -244,11 +245,11 @@ mod tests {
     use super::*;
     use crate::files::tests::Shell;
 
-    /// A program can give itself any name, and even one that is no text.
+    /// A process can change its name to anything, even to bytes that aren't valid UTF-8.
     #[test]
-    fn a_strange_name_does_not_hide_what_stands_behind_it() {
+    fn stat_is_parsed_if_the_program_name_contains_parentheses() {
         let mut shell = Shell::new(&[]);
-        // It computes until the kernel has counted something.
+        // The loop runs long enough for `used_ticks` to be above zero.
         let name = "printf ') Z 1 \\377(' > /proc/$$/comm\n";
         shell.run(format!(
             "{name}i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done\n"
@@ -262,7 +263,7 @@ mod tests {
     }
 
     #[test]
-    fn a_line_keeps_a_path_with_spaces() {
+    fn maps_are_parsed_if_a_path_contains_spaces() {
         let maps = Mappings::parse(
             "7f0000000000-7f0000001000 r-xp 00002000 08:01 1234                       /a b/lib x.so\n\
              7f0000002000-7f0000003000 rw-p 00000000 00:00 0 \n\

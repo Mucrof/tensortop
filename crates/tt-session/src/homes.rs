@@ -1,4 +1,4 @@
-//! Where the bytes that the engine reads are, and how many of them are in RAM.
+//! Computes how many bytes the engine reads from each location, and how many of them are in RAM.
 
 use crate::list::{ONLY_PLACED, WHOLE, at};
 use crate::loaded::{InCopy, Loaded};
@@ -7,8 +7,9 @@ use crate::places::{Asked, OfTensor};
 use crate::{Amount, AtHome, Home, Homes};
 
 impl Loaded {
-    /// The bytes at every home, and those of the file that are in RAM beside a copy. `ways` says for
-    /// every tensor from where the engine reads it. Without a line nothing is known about RAM.
+    /// Returns the bytes per location, and how many bytes of the file are in RAM although the
+    /// engine reads a copy instead. `ways` contains the location of each tensor. If `ram` is
+    /// `None`, it's unknown what is in RAM.
     pub(crate) fn homes(&self, asked: &Asked, ram: Option<Line>, ways: &[u16]) -> (Homes, Amount) {
         let ram = ram.filter(|line| self.told_ram.is_some_and(|told| told <= *line));
         let (mut homes, mut beside_copy_bytes) = (Homes::default(), 0);
@@ -31,7 +32,7 @@ impl Loaded {
             if is_at(Home::File) {
                 add(&mut homes.file, split(in_ram, unknown));
             } else if is_at(Home::Unknown) {
-                // The engine may read them at the file after all.
+                // The engine may read them from the file after all.
                 may_be_more |= in_ram + unknown > 0;
             } else {
                 beside_copy_bytes += in_ram;
@@ -57,7 +58,7 @@ impl Loaded {
         (homes, Amount::known(beside_copy_bytes, may_be_more))
     }
 
-    /// The bytes of the file that are in RAM, and those of which nobody knows it.
+    /// Returns how many bytes of the file are in RAM, and for how many that's unknown.
     fn in_file(&self, tensor: &OfTensor, line: Option<Line>) -> (u64, u64) {
         let Some(line) = line else {
             return (0, tensor.bytes);
@@ -75,7 +76,8 @@ impl Loaded {
         if hidden == 0 {
             return (all, 0);
         }
-        // Of the pages that are not listed only the sum is known, and only for all of them.
+        // Only the total is known for unlisted pages. A query for a part of them can only be
+        // answered if all of them are in RAM.
         let own = tensor.place.own_pages;
         let asked: u64 = tensor.within(own).map(|(start, end)| end - start).sum();
         if asked == own.1 - own.0 {
@@ -89,13 +91,13 @@ impl Loaded {
         }
     }
 
-    /// How many of these bytes of a tensor lie in listed pages that are in RAM.
+    /// Returns how many of these bytes of a tensor are in RAM according to the listed pages.
     fn listed_in_ram(&self, tensor: &OfTensor, line: Line, (start, end): (u64, u64)) -> u64 {
         let from = tensor.place.start;
         self.ram.bytes_in_ram(line, from + start, from + end)
     }
 
-    /// The bytes of a copy that are in RAM, and those of which nobody knows it.
+    /// Returns how many bytes of a copy are in RAM, and for how many that's unknown.
     fn in_copy(&self, tensor: &OfTensor, line: Option<Line>) -> (u64, u64) {
         let known = self.tensors.get(tensor.no).zip(line);
         let copy = known.and_then(|(known, line)| known.copy.at(line));

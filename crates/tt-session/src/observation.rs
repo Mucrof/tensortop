@@ -1,56 +1,58 @@
-//! What sources report. A running engine, a recording and a test hand the same type to the session.
+//! The events that sources emit. A live engine, a recording and a test all feed the same type into
+//! the session.
 
 use tt_model::{FileNo, PageRange, PageSize, Table, TensorNo};
 
-/// Nanoseconds since the session began, on one clock that never goes back.
+/// Nanoseconds since the start of the session, from a monotonic clock.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Debug)]
 pub struct Time(pub u64);
 
-/// A model in this session. One that is loaded again keeps its number, as long as it is one of the
-/// last [`MOST_GONE`](crate::MOST_GONE) that went away.
+/// Identifies a model within a session. A model that is loaded again keeps its number if it is one
+/// of the last [`MOST_GONE`](crate::MOST_GONE) that were unloaded.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct ModelNo(pub u32);
 
-/// A scheduler of the engine. Every context has one, and a helper model has a context of its own.
+/// Identifies a ggml scheduler. Every llama.cpp context has its own, including the context of a
+/// draft model.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct SchedulerNo(pub u32);
 
-/// A work list in this session.
+/// Identifies a compute graph within a session.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct ListNo(pub u32);
 
-/// The number of a compute call: one count for all schedulers, so a missing number is a call that
-/// nobody saw.
+/// Sequence number of a compute call, shared by all schedulers. A gap means that a call was missed
+/// or wasn't a pass.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct CallNo(pub u64);
 
-/// One fact from a source.
+/// An event reported by a source.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Observation {
-    /// Always the first one.
+    /// Always the first observation.
     Start(Start),
-    /// The engine has this model, and nothing before has named it. It is loaded, unless
+    /// The engine has a model that wasn't reported before. It counts as loaded unless
     /// `ModelLoading` follows.
     ModelFound {
         model: ModelNo,
         at: Time,
         table: Table,
-        /// So many bytes the kernel reads at once where a page of its files is missing, as the disk
-        /// is set. The largest number counts when the files lie on different disks. None when nobody
-        /// knows it.
+        /// How many bytes the kernel reads at once if a page of the model files is missing (the
+        /// disk's read-ahead setting). If the files are on different disks, this is the largest
+        /// value. `None` if unknown.
         read_ahead_bytes: Option<u64>,
     },
-    /// The engine reads the model in, for the first time or again.
+    /// The engine started to load the model, for the first time or again.
     ModelLoading {
         model: ModelNo,
         at: Time,
     },
-    /// It has read it in. A pass that begins says so as well, and then this is no news.
+    /// Loading has finished. Redundant if a pass of the model has already begun.
     ModelLoaded {
         model: ModelNo,
         at: Time,
     },
-    /// The engine has given back the memory of the model.
+    /// The engine unloaded the model and freed its memory.
     ModelGone {
         model: ModelNo,
         at: Time,
@@ -62,7 +64,7 @@ pub enum Observation {
     PassEnded(PassEnded),
     Disk(DiskPeriod),
     Alive(Alive),
-    /// This many observations of the source are missing since the last such report.
+    /// Number of observations of a source that were lost since the last such report.
     Lost {
         source: Source,
         count: u64,
@@ -81,17 +83,17 @@ pub enum Observation {
 /// What is known before anything is observed.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Start {
-    /// The version of tensortop that observed this.
+    /// The version of tensortop that made the observations.
     pub version: String,
-    /// As the ISO 8601 form writes it. A recording that is published leaves it out.
+    /// In ISO 8601 format. Published recordings leave it out.
     pub date: Option<String>,
-    /// Nobody measured this: it was computed or invented, for a test or to try a new look.
+    /// Synthetic data, computed or invented for tests and UI work. Not a measurement.
     pub made_up: bool,
     pub page: PageSize,
     pub machine: Option<Machine>,
     pub target: Option<Target>,
     pub engine: Option<About>,
-    /// A source that is not listed is off.
+    /// Sources that aren't listed are off.
     pub sources: Vec<(Source, SourceState)>,
 }
 
@@ -99,120 +101,117 @@ pub struct Start {
 pub struct Machine {
     pub kernel: String,
     pub processor: String,
-    /// All memory that is installed.
+    /// Installed RAM.
     pub memory_bytes: u64,
-    /// The part of it that is set aside for the GPU and that Linux cannot use.
+    /// The part of it that is reserved for the GPU and unusable by Linux.
     pub gpu_bytes: u64,
 }
 
-/// The process that is observed.
+/// The traced process.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Target {
     pub program: String,
     pub pid: u32,
 }
 
-/// The engine in it, and how it was started.
+/// The engine running in that process, and its command-line options.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct About {
     pub name: String,
     pub version: String,
-    /// The value stands only beside options that cannot hold anything private.
+    /// Values are only included for options that can't contain private data.
     pub options: Vec<(String, Option<String>)>,
 }
 
-/// A way of observing something.
+/// Each kind of data comes from its own source, which can be unavailable or turned off.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Source {
-    /// Passes and the work list: which tensors are used.
+    /// Passes and their compute graphs, which show the tensors that are used.
     Tensors,
     /// Which experts are used.
     Experts,
-    /// What is in RAM.
+    /// Which pages are in RAM.
     Ram,
-    /// What is read from the disk and dropped again.
+    /// Which pages are read from disk and evicted.
     Disk,
-    /// Which memory the processor touched.
+    /// Which memory the CPU accessed.
     Touched,
-    /// The words that go into each pass. Off unless somebody asks for it, because it is somebody's
-    /// text.
+    /// The text of the tokens in each pass. Off by default because it can be private.
     Text,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum SourceState {
     Working,
-    /// It could work and was not asked for.
+    /// Not enabled.
     Off,
     Missing(Reason),
 }
 
-/// Why something is not known.
+/// Why something is unknown.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Reason {
     NeedsRoot,
-    /// The kernel has no such interface.
+    /// The kernel doesn't have this feature.
     KernelLacks(String),
-    /// The kernel has this and refused it.
+    /// The kernel has this feature but didn't let us use it.
     KernelRefused(String),
-    /// The engine has no such function.
+    /// The engine doesn't have this function.
     EngineLacks(String),
-    /// The engine's structures are not the known ones, as this check found.
+    /// The engine's structs don't have the expected layout. Names the check that failed.
     UnknownLayout(String),
-    /// The engine reads the model from this file, and the file is none of those that the model was
-    /// found in.
+    /// The engine loaded the model from this file, which isn't one of the files that we found.
     OtherFile(String),
-    /// The engine computes a model that is in none of the files that were found.
+    /// The engine runs a model that isn't in any of the files that we found.
     NoFile,
-    /// The file of the model cannot be read, for this reason.
+    /// The model file can't be read. Contains the error.
     BadFile(String),
     ComputedOnGpu,
-    /// Only the first so many tokens of a pass are followed.
+    /// Only the first `followed` tokens of a pass are traced.
     LongPass {
         followed: u32,
     },
-    /// Records found no room and were dropped.
+    /// Events were dropped because the buffer was full.
     Lost {
         records: u64,
     },
-    /// The pass still runs, or nobody saw its end. So nobody knows how far it came.
+    /// The pass is still running or its end was missed, so it's unknown how far it got.
     NotEnded,
-    /// Which rows of a table were read is the text itself, so nobody writes it down.
+    /// The row numbers of an embedding table reveal the text, so they are never recorded.
     RowsAreText,
-    /// The user has left it out.
+    /// Disabled by the user.
     NotAsked,
 }
 
-/// Where the bytes that the engine reads for a tensor live.
+/// The location from which the engine reads a tensor.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Home {
     /// The model file, through the page cache.
     File,
-    /// Ordinary memory, rearranged for faster computing.
+    /// Anonymous memory, repacked into a layout that is faster to compute with.
     Converted,
-    /// Ordinary memory, as in the file.
+    /// Anonymous memory, in the same layout as in the file.
     Copied,
     Gpu,
     Unknown,
 }
 
-/// The engine's list of operations for a pass, as far as it reads the model.
+/// The part of a pass's compute graph that reads the model.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct WorkList {
-    /// Two different lists never have the same number. One that comes again keeps its number.
+    /// Different graphs never share a number. A graph that is used again keeps its number.
     pub list: ListNo,
     pub model: ModelNo,
     pub scheduler: SchedulerNo,
-    /// One entry for each tensor and each way and place in which a pass reads it. A token table can
-    /// stand here twice. What is not listed is not read.
+    /// One entry per tensor, kind of access and location. An embedding table that is also used as
+    /// the output matrix has two entries. Tensors without an entry aren't read.
     pub reads: Vec<Read>,
-    /// The sets of experts that a pass chooses from, in the order in which the engine computes
-    /// them.
+    /// The expert sets that a pass chooses from, in the order in which the engine computes them.
     pub experts: Vec<ExpertProduct>,
-    /// How many of the different tensors in `reads` have a record of the same name, type and size
-    /// in the model file. One that is read in two ways counts once.
+    /// Number of distinct tensors in `reads` that the model file contains with the same name, type
+    /// and size. A tensor that is read in two ways counts once.
     pub matched: u32,
-    /// The size of the engine's memory of the text so far.
+    /// Size of the KV cache.
     pub cache_bytes: Option<u64>,
 }
 
@@ -230,15 +229,16 @@ pub enum How {
     Experts,
 }
 
-/// Where the engine keeps tensors of a model that is loaded. Somebody has seen that in its memory,
-/// without a pass, so nobody knows yet how it reads them, or whether it ever does. For a tensor that a
-/// work list names after the model was loaded, only the list counts, whichever came first.
+/// Tensor locations of a loaded model that were found by searching the engine's memory, without a
+/// compute graph. How the engine reads these tensors, or whether it reads them at all, is still
+/// unknown. For a tensor in a graph that was seen since the model was loaded, the graph's location
+/// takes precedence, no matter which came first.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Placed {
     pub model: ModelNo,
     pub at: Time,
-    /// One entry for each place, so a tensor can stand here twice. This replaces what was told of the
-    /// same tensors before.
+    /// One entry per location, so a tensor can be listed twice. Replaces what was reported earlier
+    /// for the same tensors.
     pub tensors: Vec<(TensorNo, Home)>,
 }
 
@@ -246,25 +246,26 @@ pub struct Placed {
 pub struct ExpertProduct {
     /// Any tensor of the set.
     pub tensor: TensorNo,
-    /// 0 when nobody knows it.
+    /// 0 if unknown.
     pub used_per_token: u32,
 }
 
-/// Pages that lie side by side, and the size of the units in which the kernel keeps them.
+/// A run of consecutive pages that are cached in folios of the same size.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PageRun {
     pub file: FileNo,
     pub pages: PageRange,
-    /// A unit has two to the power of this many pages, and starts at a multiple of its size.
+    /// Folio order: a folio has `2^unit` pages and starts at a multiple of its size.
     pub unit: u8,
 }
 
-/// The answer of a query: everything of this model that is in RAM at this moment. What is not
-/// listed is not in RAM. For a copy this holds only when a work list or [`Placed`] had named it before.
+/// Snapshot of everything of a model that is in RAM. Whatever isn't listed is not in RAM. For a
+/// copy in anonymous memory, that only holds if a graph or [`Placed`] named it before.
 ///
-/// Which rows of a table were read is the text itself. So the pages that lie wholly in a table, or in a
-/// tensor that no list has named yet and that could be one, are not listed, here and in [`DiskPeriod`].
-/// Only their bytes are counted. A page that holds bytes of a neighbour as well is listed.
+/// The pages of an embedding table would show which rows were read, and that reveals the text.
+/// Pages that are entirely inside one are therefore not listed, here and in [`DiskPeriod`], and
+/// only their total size is reported. The same goes for a tensor that could be an embedding table
+/// because no graph has named it yet. Pages shared with a neighbouring tensor are listed.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct InRam {
     pub model: ModelNo,
@@ -274,9 +275,9 @@ pub struct InRam {
     pub tables: Vec<TableBytes>,
 }
 
-/// Bytes of a copy in ordinary memory that are in RAM, counted from the start of the tensor. A copy
-/// keeps the order of its experts, and the slice of each has the same size as in the file. Of a copy
-/// of a table only the number of bytes is told, as if they lay at its start.
+/// Bytes of a copy in anonymous memory that are in RAM, relative to the start of the tensor. A copy
+/// keeps the order of the experts, and each slice has the same size as in the file. For a copy of
+/// an embedding table only the total is reported, as a range that starts at 0.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Copied {
     pub tensor: TensorNo,
@@ -284,39 +285,39 @@ pub struct Copied {
     pub end: u64,
 }
 
-/// How many bytes lie in the pages of a table that are in RAM and are not listed.
+/// Total size of an embedding table's pages that are in RAM but not listed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TableBytes {
     pub tensor: TensorNo,
     pub bytes: u64,
 }
 
-/// A compute call that is a pass through the model.
+/// The engine started a compute call that is a pass through the model.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PassBegan {
     pub call: CallNo,
     pub at: Time,
     pub list: ListNo,
     pub tokens: u32,
-    /// How many of them ask for a score. In a pass that generates an answer it is all of them.
+    /// Number of tokens that request logits. Equal to `tokens` in a pass that generates text.
     pub outputs: u32,
 }
 
-/// The same call returned. A pass that an error ended never reports this, and a report can be lost.
+/// The compute call returned. Never reported for a pass that failed, and the event can get lost.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PassEnded {
     pub call: CallNo,
     pub took_ns: u64,
-    /// One entry for each entry of the work list's `experts`.
+    /// One entry for each set in [`WorkList::experts`], in the same order.
     pub experts: Vec<ChosenExperts>,
-    /// One entry for each table that the work list reads by row.
+    /// One entry per embedding table that the graph reads by row.
     pub rows: Vec<TableRows>,
-    /// The words that went into the pass. None when they are not known, also while the source of the
-    /// text works.
+    /// The text of the tokens in the pass. `None` if unknown, which can happen even if the text
+    /// source works.
     pub text: Option<String>,
 }
 
-/// How many rows of a table were looked up.
+/// Number of rows that a pass looked up in an embedding table.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TableRows {
     pub tensor: TensorNo,
@@ -326,41 +327,43 @@ pub struct TableRows {
 /// The experts of one set that a pass used.
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub struct ChosenExperts {
-    /// In ascending order, each once. Empty when the product had nothing to do.
+    /// Ascending, without duplicates. Empty if the engine had nothing to compute for this set.
     pub seen: Vec<u32>,
-    /// Why others may have been used as well. None when `seen` is all of them.
+    /// Why other experts may have been used as well. `None` if `seen` is complete.
     pub missing: Option<Reason>,
 }
 
-/// What the page cache did with the model's files for some time. Every period of a pass is reported,
-/// also when nothing happened in it: without a report, nobody knows what the pass read.
+/// Page cache activity for the model's files during one interval. Every interval of a pass is
+/// reported, even if nothing happened, because a missing report means that the pass's disk reads
+/// are unknown.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DiskPeriod {
     pub model: ModelNo,
-    /// All passes that ran in this time. Empty between two passes.
+    /// All passes that ran during the interval. Empty between passes.
     pub calls: Vec<CallNo>,
-    /// When the period ended.
+    /// End of the interval.
     pub at: Time,
-    /// Pages that were added.
+    /// Pages that were added to the page cache.
     pub read: Vec<PageRun>,
-    /// Pages whose removal was the last thing that happened to them. A page can stand in both
-    /// lists.
+    /// Pages whose last event was an eviction. A page can be in both lists.
     pub gone: Vec<PageRun>,
     pub tables: Vec<TableTraffic>,
-    /// What was read of the model on top of `read` and `tables`. A page that came, was dropped and
-    /// came again within the period stands in them once, so nobody knows which ones these are.
+    /// Bytes of the model that were read in addition to `read` and `tables`. A page that was read,
+    /// evicted and read again within the interval is only listed once, so it's unknown which pages
+    /// these were.
     pub again_bytes: u64,
-    /// What the engine itself read meanwhile that was not from the files of a model: from swap, or
-    /// from another file.
+    /// Bytes that the engine itself read from other places during the interval, such as swap or
+    /// another file.
     pub other_bytes: u64,
-    /// Some of it may have been read for something else than these passes: for another program, or for
-    /// a pass that nobody knows, because its records were lost or its list fits no model.
+    /// Some of the data may have been read for something other than these passes: by another
+    /// process, or by a pass that is unknown because its events were lost or its graph doesn't
+    /// match any model.
     pub uncertain: bool,
 }
 
-/// The same for the pages of a table that are not listed. What was in RAM before, plus the bytes
-/// read, less the bytes gone, is in RAM afterwards. So a page that was dropped and read again counts
-/// in both numbers.
+/// Page cache activity for an embedding table, whose own pages aren't listed. The bytes in RAM
+/// before the interval, plus `read_bytes`, minus `gone_bytes`, are the bytes in RAM after it. A
+/// page that was evicted and read again counts in both.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TableTraffic {
     pub tensor: TensorNo,
@@ -368,12 +371,12 @@ pub struct TableTraffic {
     pub gone_bytes: u64,
 }
 
-/// The counters of the target, since it started. Once a second.
+/// Counters of the process since it started, sampled once a second.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Alive {
     pub at: Time,
     pub cpu_ns: u64,
-    /// What the target itself caused to be read from any disk.
+    /// Bytes that the process itself caused to be read from any disk.
     pub read_bytes: u64,
     pub swap_bytes: u64,
 }

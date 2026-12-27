@@ -1,4 +1,4 @@
-//! Amounts, times and names as text.
+//! Formats sizes, durations, counts and names.
 
 const KIB: u64 = 1 << 10;
 const MIB: u64 = 1 << 20;
@@ -6,8 +6,8 @@ const GIB: u64 = 1 << 30;
 const SECOND: u64 = 1_000_000_000;
 const MILLISECOND: u64 = 1_000_000;
 
-/// Bytes in the unit that suits them: `59.0 GiB`, `93 MiB`, `0`. What is exactly so many has no
-/// point: `64 GiB`.
+/// Formats a size with a suitable unit: `59.0 GiB`, `93 MiB`, `0`. Exact multiples of the unit have
+/// no decimals: `64 GiB`.
 pub(crate) fn bytes(bytes: u64) -> String {
     let unit = unit_of(bytes);
     if bytes > 0 && bytes.is_multiple_of(unit) {
@@ -16,8 +16,8 @@ pub(crate) fn bytes(bytes: u64) -> String {
     in_unit(bytes, unit)
 }
 
-/// Bytes in the unit of a whole, so that a reader can compare the two. A part that is too small for
-/// that unit gets its own, because `0.00 GiB` would say that there is nothing.
+/// Formats a size with the unit that suits `whole`, so that the two are easy to compare. A size
+/// that is too small for this unit gets its own, because `0.00 GiB` would look like zero.
 pub(crate) fn like(bytes: u64, whole: u64) -> String {
     let unit = unit_of(whole);
     in_unit(
@@ -30,7 +30,7 @@ pub(crate) fn like(bytes: u64, whole: u64) -> String {
     )
 }
 
-/// A part of a whole, and which share of it that is: `0.69 GiB 18 %`.
+/// Formats a size and its percentage of `whole`: `0.69 GiB 18 %`.
 pub(crate) fn part(bytes: u64, whole: u64) -> String {
     match bytes {
         0 => "0".to_owned(),
@@ -72,14 +72,14 @@ fn in_unit(bytes: u64, unit: u64) -> String {
     }
 }
 
-/// Two to this power as a number of bytes, and its unit: `64` and `MiB`.
+/// Returns 2^`power` bytes as a number and a unit, such as `64` and `MiB`.
 pub(crate) fn power_of_two(power: u32) -> (u64, &'static str) {
     const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
     let unit = usize::try_from(power / 10).unwrap_or(usize::MAX);
     (1 << (power % 10), UNITS.get(unit).copied().unwrap_or("EiB"))
 }
 
-/// A share in percent. Only nothing is `0 %`, and only everything is `100 %`.
+/// Formats a percentage. Only an exact zero is shown as `0 %`, and only the whole as `100 %`.
 pub(crate) fn percent(part: u64, whole: u64) -> String {
     if part == 0 || whole == 0 {
         return "0 %".to_owned();
@@ -95,7 +95,7 @@ pub(crate) fn percent(part: u64, whole: u64) -> String {
     }
 }
 
-/// How long something took: `12 s`, `0.40 s`, `0.018 s`, `1.8 ms`.
+/// Formats how long something took: `12 s`, `0.40 s`, `0.018 s`, `1.8 ms`.
 pub(crate) fn duration(ns: u64) -> String {
     if ns < 10 * MILLISECOND {
         format!("{} ms", decimal(ns, MILLISECOND, 2, 2))
@@ -104,7 +104,7 @@ pub(crate) fn duration(ns: u64) -> String {
     }
 }
 
-/// How long something has lasted: `12 s`, `3 min`, `5 h`, `4 days`.
+/// Formats how long something has lasted so far: `12 s`, `3 min`, `5 h`, `4 days`.
 pub(crate) fn since(ns: u64) -> String {
     let seconds = ns / SECOND;
     match seconds {
@@ -115,7 +115,7 @@ pub(crate) fn since(ns: u64) -> String {
     }
 }
 
-/// How many in one second: `1,111`, `56`, `2.5`, `0.87`. None when no time went by.
+/// Formats a rate per second: `1,111`, `56`, `2.5`, `0.87`. `None` if `ns` is 0.
 pub(crate) fn rate(number: u64, ns: u64) -> Option<String> {
     let in_a_second = number.saturating_mul(SECOND);
     match in_a_second.checked_div(ns)? {
@@ -151,8 +151,8 @@ pub(crate) fn list(items: &[String]) -> String {
     }
 }
 
-/// A name from a file or from another program. It can hold characters that a terminal obeys instead
-/// of showing them, or that turn the text around them. They are written out as codes.
+/// Escapes a name that comes from a file or from another process. It may contain control
+/// characters, which a terminal would interpret, or characters that change the text direction.
 pub(crate) fn plain(name: &str) -> String {
     let mut text = String::new();
     for character in name.chars() {
@@ -164,8 +164,8 @@ pub(crate) fn plain(name: &str) -> String {
     text
 }
 
-/// `value / unit` with so many digits that say something, but with every digit before the point and
-/// never more than `decimals` behind it.
+/// Formats `value / unit` with `digits` significant digits. Digits before the decimal point are
+/// never dropped, and there are at most `decimals` after it.
 fn decimal(value: u64, unit: u64, digits: u32, decimals: u32) -> String {
     let scaled = |places: u32| rounded(value.into(), unit.into(), 10_u128.pow(places));
     let least = 10_u128.pow(digits.saturating_sub(1));
@@ -191,7 +191,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bytes_are_written_with_the_digits_that_matter() {
+    fn sizes_have_a_suitable_unit_and_precision() {
         for (amount, text) in [
             (0, "0"),
             (1, "1 B"),
@@ -212,7 +212,7 @@ mod tests {
     }
 
     #[test]
-    fn a_part_has_the_unit_of_the_whole_unless_it_would_look_like_nothing() {
+    fn part_has_the_unit_of_the_whole_unless_it_is_too_small() {
         let whole = 4_213_511_776;
         assert_eq!(part(740_884_480, whole), "0.69 GiB 18 %");
         assert_eq!(part(123 * MIB, whole), "0.12 GiB 3 %");
@@ -223,7 +223,7 @@ mod tests {
     }
 
     #[test]
-    fn a_small_share_is_not_nothing_and_a_large_one_is_not_everything() {
+    fn percentages_are_only_0_or_100_if_exact() {
         for (share, whole, text) in [
             (0, 1000, "0 %"),
             (1, 100_000, "<0.1 %"),
@@ -239,7 +239,7 @@ mod tests {
     }
 
     #[test]
-    fn times_and_rates_have_two_digits_that_matter() {
+    fn durations_and_rates_have_two_significant_digits() {
         for (ns, text) in [
             (12_300_000_000, "12 s"),
             (1_230_000_000, "1.2 s"),
@@ -266,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn numbers_and_lists_read_like_text() {
+    fn counts_and_lists_are_formatted_as_text() {
         assert_eq!(count(943), "943");
         assert_eq!(count(1842), "1,842");
         assert_eq!(count(1_234_567), "1,234,567");
@@ -279,7 +279,7 @@ mod tests {
     }
 
     #[test]
-    fn a_name_cannot_command_the_terminal() {
+    fn control_characters_in_names_are_escaped() {
         assert_eq!(plain("It's OLMoE-1B \"7B\""), "It's OLMoE-1B \"7B\"");
         assert_eq!(plain("a\x1b[31mb\u{9b}0m"), "a\\u{1b}[31mb\\u{9b}0m");
         assert_eq!(

@@ -1,13 +1,13 @@
-//! Which passes there are.
+//! The passes in a recording.
 
 use crate::story::{Begin, End, Event, List, Model};
 
-/// A pass, as far as the recording has come.
+/// A pass, as described by the lines so far.
 #[derive(Clone, Copy)]
 pub(super) struct Seen<'a> {
     pub begin: &'a Begin,
     pub list: &'a List,
-    /// None while it runs, and for ever when nobody saw its end.
+    /// None while the pass is running, or if its end was never reported.
     pub end: Option<&'a End>,
 }
 
@@ -37,22 +37,22 @@ pub(super) fn all(lines: &[Event]) -> Vec<Seen<'_>> {
     passes
 }
 
-/// The scheduler of a model whose passes count after these lines.
-pub(super) fn counted(lines: &[Event], model: &Model) -> u32 {
+/// Returns the main scheduler of a model after these lines. Only its passes count.
+pub(super) fn main_scheduler(lines: &[Event], model: &Model) -> u32 {
     let has_begun = |(call, _): &&(u64, u32)| start(lines, *call).is_some();
     let later = model.later.iter().rev().find(has_begun);
     later.map_or(model.scheduler, |(_, scheduler)| *scheduler)
 }
 
-/// The line with which a call begins, by its place.
+/// Returns the index of the event with which a call begins.
 pub(super) fn start(lines: &[Event], call: u64) -> Option<usize> {
     let is_it = |event: &Event| matches!(event, Event::Begin(begin) if begin.call == call);
     lines.iter().position(is_it)
 }
 
-/// The passes of one model, without those of a helper that reads the same file.
+/// The passes of a model, without those of a helper that reads the same file.
 pub(super) fn of<'a>(lines: &'a [Event], model: &Model) -> Vec<Seen<'a>> {
-    of_scheduler(lines, model.number, counted(lines, model))
+    of_scheduler(lines, model.number, main_scheduler(lines, model))
 }
 
 pub(super) fn of_scheduler(lines: &[Event], model: u32, scheduler: u32) -> Vec<Seen<'_>> {

@@ -1,4 +1,4 @@
-//! Keys and changes of the size, read by a thread of their own.
+//! Reads keys and window size changes in a separate thread.
 
 use std::io;
 use std::sync::Arc;
@@ -12,9 +12,9 @@ use ratatui::crossterm::event::{self, KeyCode, KeyEvent, KeyEventKind, KeyModifi
 use super::Event;
 use crate::Key;
 
-/// Reads keys until this is dropped. Nobody waits for the thread to end, because it can hang: when
-/// the terminal goes away, crossterm tries to read from it for ever. The next picture then fails,
-/// and that ends the screen.
+/// Reads keys until this is dropped. The thread isn't joined, because it can hang: if the terminal
+/// goes away, crossterm keeps trying to read from it forever. Drawing the next picture fails in
+/// that case, which ends the screen.
 pub(super) struct Reader {
     over: Arc<AtomicBool>,
 }
@@ -53,7 +53,7 @@ fn read(events: &Sender<Event>, over: &AtomicBool) {
     }
 }
 
-/// None for everything that no screen has a use for.
+/// Converts a terminal event. Returns `None` if no screen needs it.
 fn understand(event: &event::Event) -> Option<Event> {
     let key = match event {
         event::Event::Resize(..) => return Some(Event::Resized),
@@ -64,7 +64,7 @@ fn understand(event: &event::Event) -> Option<Event> {
         code, modifiers, ..
     } = *key;
     let key = match code {
-        // The terminal does not turn Ctrl+C into a signal while it is ours.
+        // In raw mode, the terminal doesn't turn Ctrl+C into a signal.
         KeyCode::Char('c') if modifiers == KeyModifiers::CONTROL => return Some(Event::Interrupt),
         KeyCode::Char(c) if modifiers.difference(KeyModifiers::SHIFT).is_empty() => {
             Key::Character(c)
@@ -90,7 +90,7 @@ mod tests {
     }
 
     #[test]
-    fn a_letter_counts_without_control_and_alt_only() {
+    fn letters_with_ctrl_or_alt_are_ignored() {
         let plain = pressed(KeyCode::Char('q'), KeyModifiers::NONE);
         assert!(matches!(plain, Some(Event::Key(Key::Character('q')))));
         let shifted = pressed(KeyCode::Char('?'), KeyModifiers::SHIFT);
@@ -100,20 +100,20 @@ mod tests {
     }
 
     #[test]
-    fn keys_without_a_letter_have_names_of_their_own() {
+    fn only_used_special_keys_are_recognized() {
         let end = pressed(KeyCode::End, KeyModifiers::NONE);
         assert!(matches!(end, Some(Event::Key(Key::End))));
         assert!(pressed(KeyCode::Home, KeyModifiers::NONE).is_none());
     }
 
     #[test]
-    fn control_c_interrupts() {
+    fn ctrl_c_interrupts() {
         let pressed = pressed(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(matches!(pressed, Some(Event::Interrupt)));
     }
 
     #[test]
-    fn a_key_counts_once_when_the_terminal_reports_its_release_too() {
+    fn key_releases_are_ignored() {
         let mut key = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
         assert!(understand(&event::Event::Key(key)).is_some());
         key.kind = KeyEventKind::Release;

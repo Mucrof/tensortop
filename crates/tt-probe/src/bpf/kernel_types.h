@@ -1,6 +1,7 @@
-/* The kernel types that the programs need, written by hand instead of a generated vmlinux.h of 3.5 MB. */
+/* The kernel types that the eBPF programs use. They are written by hand, because a generated
+ * vmlinux.h would have 3.5 MB. */
 #pragma once
-#define __VMLINUX_H__ /* libbpf's macros then use the kernel's names of the registers */
+#define __VMLINUX_H__ /* makes libbpf's macros use the kernel's register names */
 
 typedef unsigned char __u8;
 typedef unsigned short __u16;
@@ -12,7 +13,7 @@ typedef int __s32;
 typedef long long __s64;
 typedef _Bool bool;
 enum { false = 0, true = 1 };
-/* libbpf's list of helpers names these three. */
+/* Used by libbpf's helper declarations. */
 typedef __u16 __be16;
 typedef __u32 __be32;
 typedef __u32 __wsum;
@@ -29,8 +30,9 @@ struct bpf_iter_num {
 	__u64 __opaque[1];
 } __attribute__((aligned(8)));
 
-/* The loader puts the real place of every field into the programs, so only names and kinds have to be right from here on. When a
- * field is gone, it refuses. */
+/* From here on, only the names and types of the fields have to be right: libbpf adjusts every
+ * access to the struct layout of the running kernel (CO-RE). A program that uses a missing field
+ * fails to load. */
 #pragma clang attribute push(__attribute__((preserve_access_index)), apply_to = record)
 
 /* KERNEL(7.0, 7.4): arch/x86/include/asm/ptrace.h struct pt_regs */
@@ -38,7 +40,8 @@ struct pt_regs {
 	unsigned long di, si, ax, sp, ip;
 };
 
-/* KERNEL(7.0, 7.4): include/trace/events/filemap.h mm_filemap_op_page_cache. The order of the fields differs between the two. */
+/* KERNEL(7.0, 7.4): include/trace/events/filemap.h mm_filemap_op_page_cache.
+ * The order of the fields differs between the two. */
 struct trace_event_raw_mm_filemap_op_page_cache {
 	unsigned long pfn;
 	unsigned long i_ino;
@@ -47,7 +50,7 @@ struct trace_event_raw_mm_filemap_op_page_cache {
 	unsigned char order;
 };
 
-/* KERNEL(7.0, 7.4): include/linux/xarray.h. The table of pages of a file. */
+/* KERNEL(7.0, 7.4): include/linux/xarray.h. The index of a file's cached pages. */
 struct xarray {
 	void *xa_head;
 };
@@ -57,7 +60,8 @@ struct xa_node {
 	void *slots[64];
 };
 
-/* KERNEL(7.0, 7.4): include/linux/fs.h, include/linux/mm_types.h. How to get from a mapping of ours to the file's pages. */
+/* KERNEL(7.0, 7.4): include/linux/fs.h, include/linux/mm_types.h.
+ * The path from a mapping to the cached pages of its file. */
 struct super_block {
 	__u32 s_dev;
 };
@@ -100,18 +104,20 @@ struct folio {
 	unsigned long index;
 };
 
-/* KERNEL(7.0, 7.4): include/linux/mm_types.h. Only its size counts. */
+/* KERNEL(7.0, 7.4): include/linux/mm_types.h. Only its size matters. */
 struct page {
 	unsigned long flags;
 };
 
-/* KERNEL(6.12): include/linux/mm_types.h struct folio. The same field is a plain number there. For the loader a name ends before
- * three underscores. */
+/* KERNEL(6.12): include/linux/mm_types.h struct folio.
+ * There the field is a plain integer. libbpf ignores the part of a type name that starts with three
+ * underscores. */
 struct folio___with_a_number {
 	unsigned long flags;
 };
 
 #pragma clang attribute pop
 
-/* KERNEL(7.0, 7.4): include/linux/page-flags.h enum pageflags. The loader puts in the kernel's own number. */
+/* KERNEL(7.0, 7.4): include/linux/page-flags.h enum pageflags.
+ * libbpf inserts the value of the running kernel. */
 enum pageflags { PG_uptodate = 3 };

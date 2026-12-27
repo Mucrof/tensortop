@@ -1,20 +1,20 @@
-//! How the numbers of a tensor are stored, and how much room they take.
+//! The data types of tensors, and the size of a tensor.
 
-/// How the numbers of a tensor are stored, by the number that the file states. A number without a
-/// name is valid: new kinds of storage appear a few times a year.
+/// Data type of a tensor: the number that ggml uses for it. Unknown numbers are valid, because ggml
+/// gets new types a few times a year.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct TensorType(pub u32);
 
-/// The smallest piece that can be stored on its own. The numbers of a row are stored in blocks, so
-/// a row is always a whole number of them.
+/// Block of a data type: `numbers` elements take `bytes` bytes. A row always consists of whole
+/// blocks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Block {
     pub numbers: u64,
     pub bytes: u64,
 }
 
-/// Number, name, and how many numbers are stored in how many bytes. The numbers in between belonged
-/// to types that no file uses any more.
+/// Number, name, elements per block and bytes per block. The numbers missing below 43 belong to
+/// types that ggml has removed.
 // ENGINE(llama.cpp b13710): ggml/include/ggml.h enum ggml_type
 // ENGINE(llama.cpp b13710): ggml/src/ggml.c type_traits
 const TYPES: [(u32, &str, u64, u64); 37] = [
@@ -63,19 +63,20 @@ impl TensorType {
     pub(crate) const IQ4_NL: TensorType = TensorType(20);
     pub(crate) const MXFP4: TensorType = TensorType(39);
 
-    /// The name that people write, such as `Q4_K`. None for a number that is not known here.
+    /// Name of the type, such as `Q4_K`. `None` if the type is unknown.
     pub fn name(self) -> Option<&'static str> {
         self.known().map(|(_, name, _, _)| name)
     }
 
-    /// None for a number that is not known here.
+    /// Block size of the type. `None` if the type is unknown.
     pub fn block(self) -> Option<Block> {
         self.known()
             .map(|(_, _, numbers, bytes)| Block { numbers, bytes })
     }
 
-    /// The size of a tensor of this shape, the length of a row first. None when the type is not
-    /// known, when a row is no whole number of blocks, and when nobody can count that many bytes.
+    /// Returns the size of a tensor with this shape, whose first dimension is the length of a row.
+    /// `None` if the type is unknown, if a row doesn't consist of whole blocks, or if the size
+    /// overflows.
     pub fn size_bytes(self, shape: &[u64]) -> Option<u64> {
         let block = self.block()?;
         let row = shape.first().copied().unwrap_or(1);
@@ -91,7 +92,7 @@ impl TensorType {
     }
 }
 
-/// How many rows a tensor of this shape has. None when nobody can count that many.
+/// Returns the number of rows of a tensor with this shape. `None` if the number overflows.
 pub(crate) fn rows(shape: &[u64]) -> Option<u64> {
     let others = shape.iter().skip(1);
     others.copied().try_fold(1, u64::checked_mul)
@@ -111,15 +112,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_row_is_a_whole_number_of_blocks() {
-        // One block of Q4_K holds 256 numbers in 144 bytes.
+    fn row_length_must_be_multiple_of_block_size() {
+        // A Q4_K block has 256 elements and 144 bytes.
         assert_eq!(TensorType::Q4_K.size_bytes(&[256]), Some(144));
         assert_eq!(TensorType::Q4_K.size_bytes(&[512, 3]), Some(2 * 144 * 3));
         assert_eq!(TensorType::Q4_K.size_bytes(&[100, 256]), None);
     }
 
     #[test]
-    fn missing_and_empty_dimensions_have_a_size() {
+    fn size_bytes_handles_missing_and_zero_dimensions() {
         let f32 = TensorType(0);
         assert_eq!(f32.size_bytes(&[]), Some(4));
         assert_eq!(f32.size_bytes(&[5, 0]), Some(0));
@@ -127,9 +128,9 @@ mod tests {
         assert_eq!(f32.size_bytes(&[2, 3, 4, 1]), Some(96));
     }
 
-    /// Without the fourth one, the tensors that read a picture would seem smaller than they are.
+    /// The patch embedding of a vision encoder is one of the few tensors with four dimensions.
     #[test]
-    fn every_dimension_counts() {
+    fn size_bytes_multiplies_all_four_dimensions() {
         assert_eq!(
             TensorType(1).size_bytes(&[14, 14, 3, 1152]),
             Some(1_354_752)
@@ -137,13 +138,13 @@ mod tests {
     }
 
     #[test]
-    fn a_size_that_no_number_can_hold_is_no_size() {
+    fn overflowing_size_returns_none() {
         assert_eq!(TensorType(0).size_bytes(&[1 << 62, 1]), None);
         assert_eq!(TensorType(0).size_bytes(&[1, 1 << 40, 1 << 40]), None);
     }
 
     #[test]
-    fn a_type_without_a_name_is_shown_by_its_number() {
+    fn unknown_type_is_displayed_by_number() {
         assert_eq!(TensorType(12).to_string(), "Q4_K");
         assert_eq!(TensorType(44).to_string(), "type 44");
         assert_eq!(TensorType(44).size_bytes(&[256]), None);

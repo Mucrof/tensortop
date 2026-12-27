@@ -1,24 +1,25 @@
-//! What the engine does.
+//! Derives the engine's state (idle, loading, working, ...) from its passes and process counters.
 
 use crate::loaded::{Loaded, Sign};
 use crate::passes::Record;
 use crate::{Alive, EngineState, Presence, Time};
 
-/// After so long a pause the engine is said to idle. Every rule that speaks of some seconds means
-/// this time.
+/// Timeout for all activity checks. An engine that hasn't started a pass for this long counts as
+/// idle.
 pub(crate) const SOME_SECONDS: u64 = 3_000_000_000;
 
-/// What the counters of the target tell.
+/// CPU and disk activity of the target process, derived from its counters.
 #[derive(Default, Debug)]
 pub(crate) struct Pulse {
     last: Option<Alive>,
-    /// The time of the last look at the counters.
+    /// Time of the latest sample.
     looked: u64,
-    /// Since when it computes without a break up to the last look.
+    /// Start of the current stretch of uninterrupted CPU use. `None` if the process was idle at the
+    /// latest sample.
     computing: Option<u64>,
-    /// The last time at which it was seen to compute or to read.
+    /// Latest time at which the process used the CPU or read from disk.
     last_active: u64,
-    /// The target has ended.
+    /// The process has exited.
     pub is_gone: bool,
 }
 
@@ -29,7 +30,7 @@ impl Pulse {
             return;
         };
         let (from, to) = (before.at.0, now.at.0);
-        // A tenth of the time of one processor is more than an engine needs that only waits.
+        // A process that only waits for requests uses far less than 10% of one CPU.
         let computes = now.cpu_ns.saturating_sub(before.cpu_ns) >= (to - from) / 10;
         let reads = now.read_bytes > before.read_bytes;
         self.computing = computes.then(|| self.computing.unwrap_or(from));
@@ -38,25 +39,26 @@ impl Pulse {
         }
     }
 
-    /// How much of the target is swapped out. None before anybody has looked.
+    /// How much of the process is swapped out. `None` before the first sample.
     pub(crate) fn swap_bytes(&self) -> Option<u64> {
         self.last.map(|last| last.swap_bytes)
     }
 
-    /// Whether a pass cannot be running any more, although nobody saw its end.
+    /// Whether a pass must be over even though its end was never reported.
     pub(crate) fn is_over(&self, pass: &Record, of: &Loaded) -> bool {
         let began = pass.pass.began;
         if self.is_gone || of.presence == Presence::Gone || !of.is_of_now(began) {
             return true;
         }
-        // The counters say nothing about the work of a GPU.
+        // CPU time doesn't show whether a GPU is still working.
         let list = of.lists.get(pass.list);
         let uses_gpu = list.is_some_and(|list| list.uses_gpu);
         let since = began.0.max(self.last_active);
         !uses_gpu && self.looked.saturating_sub(since) >= SOME_SECONDS
     }
 
-    /// Since when the target has computed for some seconds, when nothing since this time explains it.
+    /// Returns the start of the current stretch of CPU use if it has lasted for the timeout. Any
+    /// time before `quiet` is ignored, because the last pass or the load accounts for it.
     fn busy_since(&self, quiet: u64) -> Option<u64> {
         let from = self.computing?.max(quiet);
         (self.looked.saturating_sub(from) >= SOME_SECONDS).then_some(from)
@@ -64,7 +66,7 @@ impl Pulse {
 }
 
 impl Sign {
-    /// After one more pass that began.
+    /// Updates the activity for a pass that began at `at`.
     pub(crate) fn began(sign: Option<Sign>, at: Time) -> Sign {
         match sign {
             Some(sign) if at.0.saturating_sub(sign.last) < SOME_SECONDS => Sign {
@@ -79,7 +81,7 @@ impl Sign {
     }
 }
 
-/// The state while the target runs, and since when.
+/// Returns the state of a running engine and when that state began.
 pub(crate) fn state<'a>(
     models: impl Iterator<Item = &'a Loaded> + Clone,
     pulse: &Pulse,
@@ -107,7 +109,7 @@ pub(crate) fn state<'a>(
     if let Some(began) = running.map(|(_, pass)| pass.pass.began.0).max() {
         return (EngineState::Working, began);
     }
-    // While it loads, it computes and reads, so this comes before what the counters tell.
+    // Loading uses the CPU and the disk as well, so check for it before looking at the counters.
     if let Some(since) = that_are(Presence::Loading).map(|model| model.since.0).min() {
         return (EngineState::Loading, since);
     }

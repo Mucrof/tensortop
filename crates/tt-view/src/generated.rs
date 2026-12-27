@@ -1,4 +1,4 @@
-//! The model files of the generator, for tests that have to look inside of this crate.
+//! The generated model files, for the unit tests of this crate.
 
 use std::fs;
 use std::sync::OnceLock;
@@ -6,11 +6,11 @@ use std::sync::OnceLock;
 use tt_fixtures::Made;
 use tt_model::Model;
 
-/// Every model that the generator knows, as it was written and as it was read.
+/// Returns all generated models, each with the generator's description and the parsed file.
 pub(crate) fn models() -> &'static [(Made, Model)] {
     static MODELS: OnceLock<Vec<(Made, Model)>> = OnceLock::new();
     MODELS.get_or_init(|| {
-        // Beside the program that runs the tests, so that it goes away with it.
+        // Next to the test binary, so that the files are deleted together with it.
         let directory = std::env::current_exe().unwrap().with_extension("models");
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).unwrap();

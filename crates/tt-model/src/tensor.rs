@@ -1,4 +1,4 @@
-//! One tensor: what it is for, how it is read, and where its parts are.
+//! A tensor, and the byte ranges of its expert slices and rows.
 
 use crate::kind::{Name, kind};
 use crate::tensor_type::rows;
@@ -9,23 +9,23 @@ use crate::{ByteRange, Kind, Reading, SetNo, TableEntry, TensorType};
 pub struct Tensor {
     pub name: String,
     pub ty: TensorType,
-    /// As stored, without the ones that some writers add at the end. It never is empty.
+    /// Dimensions in ggml's order, without trailing dimensions of length 1. Never empty.
     pub shape: Vec<u64>,
     pub range: ByteRange,
     pub layer: Option<u32>,
     pub kind: Kind,
-    /// `Whole` also for a stack of experts when nobody knows where the slice of each begins.
+    /// Also `Whole` for a stacked expert tensor if its slices can't be located.
     pub reading: Reading,
-    /// The set of experts whose slices it holds.
+    /// The expert set of a stacked expert tensor.
     pub expert_set: Option<SetNo>,
-    /// An engine that is started with default options does not load it. It belongs to a layer that
-    /// guesses the tokens after the next one, or no operation reads it.
+    /// Set if llama.cpp doesn't load the tensor with default options, because it belongs to an MTP
+    /// layer or because no operation uses it.
     pub skipped: bool,
 }
 
 impl Tensor {
-    /// `scores_too` says of a table that the engine also computes the scores with it, which reads
-    /// all of its rows.
+    /// `scores_too` is set for an embedding table that is also the output matrix. Computing the
+    /// logits reads all of its rows.
     pub(crate) fn new(
         entry: &TableEntry,
         range: ByteRange,
@@ -62,7 +62,8 @@ impl Tensor {
         }
     }
 
-    /// Some of its bytes, counted from its start. None when there are none.
+    /// Returns the bytes from `start` to `end`, relative to the start of the tensor. The range is
+    /// cut off at the end of the tensor. `None` if nothing is left.
     pub(crate) fn part(&self, start: u64, end: u64) -> Option<ByteRange> {
         let part = ByteRange {
             file: self.range.file,
@@ -94,8 +95,8 @@ impl Tensor {
     }
 }
 
-/// Some writers store four dimensions for every tensor, others only those that it has. Both mean
-/// the same tensor.
+/// Removes trailing dimensions of length 1. Some tools write four dimensions for every tensor,
+/// others only as many as it needs.
 // ENGINE(llama.cpp b13710): ggml/src/ggml.c ggml_n_dims
 fn without_ones(shape: &[u64]) -> Vec<u64> {
     let ones = shape.iter().rev().take_while(|length| **length == 1);
@@ -106,18 +107,18 @@ fn without_ones(shape: &[u64]) -> Vec<u64> {
     shape
 }
 
-/// How many slices a stacked tensor has. None when it has none, or when its bytes cannot be shared
-/// out evenly, because then nobody knows where a slice begins.
+/// Returns the number of slices in a stacked expert tensor. `None` if it has an unexpected shape,
+/// or if its size isn't a multiple of the number of slices, so that they can't be located.
 // ENGINE(llama.cpp b13710): src/llama-model-loader.cpp llama_model_loader::create_tensor
 fn experts_in(suffix: &str, shape: &[u64], size_bytes: u64) -> Option<u32> {
     let count = match (suffix, shape) {
-        // One row of offsets for each expert.
+        // One row of biases per expert.
         ("bias", [_, count]) => *count,
-        // One factor for each expert, or one row of them.
+        // One scale per expert, or one row of scales.
         ("scale" | "input_scale", [count] | [_, count]) => *count,
-        // One matrix for each expert.
+        // One matrix per expert.
         (_, [_, _, count]) => *count,
-        // A stack of one is stored like a plain matrix, and its offsets like a plain row.
+        // A single expert, whose dimension of length 1 was removed.
         (_, [_, _]) | ("bias", [_]) => 1,
         _ => return None,
     };

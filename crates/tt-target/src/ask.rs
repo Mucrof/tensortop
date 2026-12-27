@@ -1,5 +1,6 @@
-//! The thread that asks the kernel what is in RAM. For a large model this takes a second, so the
-//! others go on meanwhile. Asking brings no page into RAM and marks none as used.
+//! Queries which pages of the model files and of the engine's memory are in RAM. This can take a
+//! second for a large model, so it runs on its own thread. It neither faults pages in nor marks
+//! them as accessed.
 
 use std::{
     fs::File,
@@ -19,7 +20,7 @@ use crate::{
     system,
 };
 
-/// Bytes from the first up to, but not including, the second.
+/// Half-open byte range: start and end.
 pub type Bytes = (u64, u64);
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -27,14 +28,14 @@ pub enum Question {
     /// Which pages of these blocks are in RAM?
     Pages {
         blocks: Vec<BlockAt>,
-        /// Not before so much time has passed.
+        /// Delay before the query runs.
         after: Duration,
-        /// An event may just have come by unseen, and its page may not have left the kernel's table
-        /// yet. So the question waits until everything has ended that runs there now.
+        /// Wait for an RCU grace period first. The kernel raises the event for an eviction before
+        /// it removes the page, so right after a missed event the page could still look resident.
         settle: bool,
     },
-    /// Which bytes of these pieces of the engine's memory are in RAM? A piece is where it begins, and
-    /// how many bytes it has. The number comes back with the answer.
+    /// Which bytes of these pieces of the engine's memory are in RAM? Each piece is a start address
+    /// and a length in bytes. `round` is copied into the answer, so that stale ones can be ignored.
     Copies {
         round: u32,
         pieces: Vec<(Address, u64)>,
@@ -44,13 +45,13 @@ pub enum Question {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Answer {
     Pages(Vec<Block>),
-    /// The bytes that are in RAM, for each piece and counted from its start. None when the look at
-    /// the engine's memory has failed.
+    /// The resident ranges of each piece, relative to its start. `None` if the engine's `pagemap`
+    /// couldn't be read.
     Copies {
         round: u32,
         in_ram: Option<Vec<Vec<Bytes>>>,
     },
-    /// The kernel does not say it in a way that is known here.
+    /// The kernel doesn't support the query, or its page cache has an unknown layout.
     Unknown(Reason),
 }
 
@@ -58,12 +59,12 @@ pub struct Asker<'a> {
     pub process: Process,
     pub pages: &'a Pages,
     pub page_bytes: u64,
-    /// Nobody waits for an answer any more.
+    /// Set on shutdown to cancel a running query.
     pub leaving: &'a AtomicBool,
 }
 
 impl Asker<'_> {
-    /// None when nobody waits for the answer any more.
+    /// Returns `None` if a query for pages was cancelled.
     pub fn answer(&self, question: &Question) -> Option<Answer> {
         match question {
             Question::Pages {
@@ -73,7 +74,7 @@ impl Asker<'_> {
             } => {
                 thread::sleep(*after);
                 if *settle && system::grace_period().is_err() {
-                    // A kernel that keeps some processors free of interruptions refuses it.
+                    // Not supported on kernels with nohz_full CPUs, so just wait a while.
                     // KERNEL(7.0, 7.4): kernel/sched/membarrier.c tick_nohz_full_enabled
                     thread::sleep(Duration::from_millis(100));
                 }
@@ -106,26 +107,27 @@ impl Asker<'_> {
         Some(Answer::Pages(answer))
     }
 
-    /// Asks two sources about the same pages: `mincore`, and the kernel's own table.
+    /// Queries the pages of a block in two ways: with `mincore`, and by reading the page cache's
+    /// XArray with an eBPF program.
     fn block(&self, (file, block): BlockAt) -> Result<[Seen; 64], String> {
         const IN_BLOCK: usize = 4096;
         const _: () = assert!(
             Pages::IN_BLOCK == IN_BLOCK as u64,
-            "a block has so many pages"
+            "IN_BLOCK differs from tt_probe"
         );
         let of = self.pages.mapped(file);
-        let of = of.ok_or("answer about a file that is not followed")?;
+        let of = of.ok_or("data for an untraced file")?;
         let first = block * Pages::IN_BLOCK;
         let count = usize::try_from(of.pages.saturating_sub(first)).unwrap_or(IN_BLOCK);
         let mut bytes = [0; IN_BLOCK];
         let bytes = &mut bytes[..count.min(IN_BLOCK)];
         let at = Address(of.address + first * self.page_bytes);
         system::in_ram(at, bytes, self.page_bytes)
-            .map_err(|why| format!("answer about the pages of the model: {why}"))?;
+            .map_err(|why| format!("working mincore: {why}"))?;
         let table = self
             .pages
             .table(file, block)
-            .map_err(|_| "table of pages that can be read here".to_owned())?;
+            .map_err(|_| "supported page cache layout".to_owned())?;
         let mut seen = [Seen::default(); 64];
         for (word, seen) in seen.iter_mut().enumerate() {
             seen.present = table.present[word];
@@ -140,8 +142,9 @@ impl Asker<'_> {
     }
 }
 
-/// The bytes of a piece of the engine's memory that are in RAM, after its `pagemap`. The kernel holds
-/// a lock of the engine for this, and lets go of it after every 512 pages.
+/// Returns the resident parts of a range of the engine's memory, relative to its start. `map` is
+/// the engine's `pagemap` file. The kernel holds the engine's mmap lock while it collects the
+/// entries, but releases it after every 512 pages.
 /// KERNEL(7.0, 7.4): fs/proc/task_mmu.c pagemap_read
 pub fn in_memory(
     map: &File,
@@ -185,20 +188,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_pages_that_were_touched_are_in_memory() {
+    fn only_touched_pages_are_in_memory() {
         const PAGE: usize = 4096;
         const PAGES: usize = 5000;
-        // Nobody has written there yet, so the kernel has given no memory for it.
+        // A large zeroed `Vec` isn't resident until it's written to.
         let mut memory = vec![0_u8; PAGES * PAGE];
         let start = memory.as_ptr().addr();
         let first = start.next_multiple_of(PAGE) - start;
-        // More pages than are looked up at once.
         for page in [2, 3, 4094, 4095, 4096, 4998] {
             memory[first + page * PAGE] = 1;
         }
         let map = File::open("/proc/self/pagemap").unwrap();
         let bytes = |n: usize| u64::try_from(n).unwrap();
-        // Begins and ends within a page.
+        // The range starts and ends in the middle of a page.
         let (from, to) = (first + 2 * PAGE + 100, first + 4096 * PAGE + 7);
         let piece = (Address(bytes(start + from)), bytes(to - from));
         let leaving = AtomicBool::new(false);

@@ -1,4 +1,4 @@
-//! Files that no engine loads as a model, and that a reader opens all the same.
+//! Files that llama.cpp can't load as a model, but that a reader must be able to open.
 
 use super::dense::dense;
 use super::plan::{Layer, Plan, TOKENS, Tensor, WIDTH, end, plan};
@@ -6,7 +6,8 @@ use crate::gguf::Type::{self, F32, Q8_0};
 use crate::gguf::Value;
 use crate::{Place, Read};
 
-/// The size of such a tensor follows only from where the next one begins, or the file ends.
+/// Some of the tensors have an unknown type. Their size only follows from the offset of the next
+/// tensor, or from the end of the file.
 pub(super) fn unknown_type() -> Plan {
     let mut plan = dense("unknown-type", 3, 128);
     plan.engine_loads = false;
@@ -18,14 +19,14 @@ pub(super) fn unknown_type() -> Plan {
     plan
 }
 
-/// Tensors that stand on no list of names, in a file of a kind that nobody has seen. It has a token
-/// table and no output matrix, so the table serves as both, as in nearly every kind that is known.
+/// Unknown tensor names in a file with an unknown architecture. It has an embedding table but no
+/// output matrix, so the table is expected to serve as both, as in nearly every known architecture.
 pub(super) fn unknown_names() -> Plan {
     let mut layer = Layer::new(0);
     layer.small("mixer_core.weight", &[WIDTH, WIDTH]);
     layer.small("mixer_core", &[WIDTH]);
     layer.small("mixer_stack.weight", &[WIDTH, 8, 4]);
-    // The layers between are missing.
+    // Layers 1 to 6 are missing.
     let mut far = Layer::new(7);
     far.attention(0, "attn_q.weight", Q8_0, &[WIDTH, WIDTH]);
     let table = end("token_embd.weight", Q8_0, &[WIDTH, TOKENS], Place::Table);
@@ -45,8 +46,8 @@ pub(super) fn unknown_names() -> Plan {
     }
 }
 
-/// Names with characters that a terminal obeys: they clear the screen, change its title, ring,
-/// begin a new line, or turn the direction of the text.
+/// Names with control characters that a terminal would interpret: they clear the screen, change the
+/// window title, ring the bell, start a new line or reverse the text direction.
 pub(super) fn hostile_names() -> Plan {
     const ARCHITECTURE: &str = "llama\u{1b}]0;a title\u{7}";
     let mut layer = Layer::new(0);
@@ -62,7 +63,8 @@ pub(super) fn hostile_names() -> Plan {
     }
 }
 
-/// Changes to a model instead of a model. No row of the map is meant for them.
+/// A LoRA adapter, which contains changes to a model instead of a model. The map isn't meant for
+/// such files.
 // ENGINE(llama.cpp b13710): src/llama-adapter.cpp llama_adapter_lora_init_impl
 pub(super) fn adapter() -> Plan {
     const RANK: u64 = 8;

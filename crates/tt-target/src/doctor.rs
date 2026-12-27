@@ -1,5 +1,4 @@
-//! What can be found out before anything is followed: which engines run here, and what this machine
-//! lets us see of an engine.
+//! Lists the running engines, and tests which data sources work on this machine.
 
 use std::{
     cell::{Cell, RefCell},
@@ -33,28 +32,29 @@ use crate::{
     system::{self, Mapped, now_ns},
 };
 
-/// An engine that runs.
+/// A running engine.
 pub struct Running {
     pub pid: u32,
     pub program: String,
-    /// The names of its models, and their sizes in bytes.
+    /// Names of its models and their sizes in bytes.
     pub models: Vec<(String, u64)>,
-    /// None when it can be followed.
+    /// Why it can't be traced, or `None` if it can.
     pub why_not: Option<Error>,
 }
 
-/// Whether we run as root. In a container root can lack the rights that make the difference.
+/// Whether we run as root. In a container, root may still lack the capabilities that we need.
 /// KERNEL(7.0, 7.4): fs/proc/base.c task_dump_owner
 pub fn is_root() -> bool {
     fs::metadata("/proc/self").is_ok_and(|own| own.uid() == 0)
 }
 
-/// The engines among these processes. An engine of another user is among them only when we are root.
+/// Returns the engines among these processes. Engines of other users are only included if we run as
+/// root.
 pub fn engines(found: &[Found]) -> Vec<Running> {
     found.iter().filter_map(running).collect()
 }
 
-/// None when no engine runs in this process, or when nobody can tell from here.
+/// Returns `None` if there is no engine in this process, or if we can't tell.
 fn running(found: &Found) -> Option<Running> {
     let (models, why_not) = match &found.engine {
         Ok(engine) => (names(&engine.files), None),
@@ -66,8 +66,9 @@ fn running(found: &Found) -> Option<Running> {
             let maps = process.mappings().ok()?;
             let mut files = Files::new(process, &[]).ok()?;
             files.look(&maps);
-            // Its memory has not been looked at then. Most processes are no engine, and to read all the
-            // libraries of one without a model would take long.
+            // NeedsRoot only means that we can't read the memory, so search the files for a
+            // function of the engine. That's slow, and most processes aren't engines. Unless there
+            // is a model file, only files with a typical name are searched.
             let may_be = |path: &str| !files.found.is_empty() || is_called_like_an_engine(path);
             if *why == Error::NeedsRoot && !runs_an_engine(process, &maps, may_be) {
                 return None;
@@ -88,16 +89,16 @@ fn names(files: &Files) -> Vec<(String, u64)> {
     files.found.iter().map(name).collect()
 }
 
-/// The library that schedules the work, and the programs that have it built in, are named after ggml
-/// or llama.cpp in most engines.
+/// Whether a path has a name that is typical for an engine. The library with ggml's scheduler, or a
+/// program that has it built in, is usually named after ggml or llama.cpp.
 fn is_called_like_an_engine(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     ["ggml", "llama"].iter().any(|part| name.contains(part))
 }
 
-/// Whether one of the libraries of this process, or its program, names the function that every pass
-/// goes through. Their files can be read without root, and the memory cannot. `may_be` says of which
-/// ones that is worth the time.
+/// Whether the program or a library of this process contains the name of the function that every
+/// pass calls. Unlike the memory, the files can be read without root. `may_be` selects the files
+/// that are worth reading.
 fn runs_an_engine(process: Process, maps: &Mappings, may_be: impl Fn(&str) -> bool) -> bool {
     let mut seen = HashSet::new();
     let code = maps.iter().filter(|m| m.executable && m.file.is_some());
@@ -109,11 +110,11 @@ fn runs_an_engine(process: Process, maps: &Mappings, may_be: impl Fn(&str) -> bo
         })
 }
 
-/// Whether this text stands somewhere in a file, of which so many bytes are read at once.
+/// Whether a file contains this text. The file is read in pieces of this size.
 fn holds(mut file: impl Read, text: &str, piece_bytes: u64) -> io::Result<bool> {
     let mut bytes = Vec::new();
     loop {
-        // The end of the piece before can be the beginning of the text.
+        // Keep the end of the previous piece, because the text can start there.
         let read_before = bytes.len().saturating_sub(text.len() - 1);
         bytes.drain(..read_before);
         if file.by_ref().take(piece_bytes).read_to_end(&mut bytes)? == 0 {
@@ -125,20 +126,20 @@ fn holds(mut file: impl Read, text: &str, piece_bytes: u64) -> io::Result<bool> 
     }
 }
 
-/// What came of trying one thing.
+/// Result of a single test.
 type Tried = Result<(), Error>;
 
-/// What came of trying the sources.
+/// Results of testing the data sources.
 pub struct Trials {
-    /// How the kernel names itself.
+    /// Kernel release, as printed by `uname -r`.
     pub kernel: String,
     pub sources: [(Source, Tried); 5],
-    /// Everything that was said when the kernel refused something. Can have many lines.
+    /// The kernel's messages about eBPF programs that it rejected. Can have many lines.
     pub said: String,
 }
 
-/// Tries every source on this process, which plays the engine for that. It has functions with the
-/// engine's arguments, and a file in the place of a model. So the right answers are known.
+/// Tests every data source on our own process. It stands in for an engine: it has functions with
+/// the same arguments and a file in place of a model, so the expected results are known.
 pub fn trials() -> Trials {
     let results = may_look().and_then(|()| {
         let tried = tt_probe::with(FIELDS, Text::Unread, 1 << 20, |programs| {
@@ -147,7 +148,7 @@ pub fn trials() -> Trials {
             [tensors(programs), experts(programs), ram, disk]
         });
         let [tensors, experts, ram, disk] = tried?;
-        // For the kernel, the programs that also read the words are others.
+        // With text enabled, the kernel verifies different code, so this is a separate test.
         let text = tt_probe::with(FIELDS, Text::Read, 1 << 20, text);
         let text = text.unwrap_or_else(|why| Err(why.into()));
         Ok([tensors, experts, ram, disk, text])
@@ -181,7 +182,7 @@ fn own() -> Process {
     Process(i32::try_from(process::id()).unwrap_or_default())
 }
 
-/// The memory of an engine has to be read. The process that has started us will do for a trial.
+/// Checks that we may read the memory of another process, using our parent process as an example.
 fn may_look() -> Tried {
     let parent = Process(i32::try_from(parent_id()).unwrap_or_default());
     if is_closed(parent) {
@@ -195,7 +196,7 @@ fn failed(what: &str) -> impl Fn(io::Error) -> Error {
     move |why| Error::System(format!("{what}: {why}"))
 }
 
-/// As much of a tensor record as the programs read.
+/// The part of a `ggml_tensor` struct that the eBPF programs read.
 #[repr(C)]
 #[derive(Default)]
 struct Record {
@@ -224,15 +225,16 @@ impl Record {
     }
 }
 
-/// The compiler does not know that somebody reads what lies there, and could leave it out.
+/// Returns the address of a value. `black_box` keeps the compiler from optimizing the value away,
+/// because it can't know that an eBPF program reads it.
 fn address<T>(of: &T) -> u64 {
     let of = std::ptr::from_ref(black_box(of));
     of.addr().try_into().unwrap_or(0)
 }
 
-/// The three functions of the engine that carry probes. Each does something else, because the
-/// compiler makes one function of several that are the same. Their arguments go through
-/// `black_box`, or it may call a copy of a function that is made for these values and has no probe.
+/// Stand-ins for the three engine functions that get probes. Their bodies are different because the
+/// compiler would merge identical functions. The arguments go through `black_box`, or the compiler
+/// could call a specialized copy of the function, which has no probe.
 #[inline(never)]
 extern "C" fn look_up_rows(thread: &i32, result: &Record) -> u64 {
     black_box(result.address() + u64::from(thread.unsigned_abs()))
@@ -255,7 +257,7 @@ extern "C" fn compute(scheduler: u64, list: u64, results: &[Record; 2]) -> i32 {
     -3
 }
 
-/// A pass of an engine over two words. For the last one of them it has chosen two experts of 64.
+/// Simulates a pass over two tokens. For the last one, two of 64 experts are selected.
 #[inline(never)]
 fn pass() {
     let table = |values| Record {
@@ -274,7 +276,7 @@ fn pass() {
     };
     let (words, experts) = ([3, 60], [41, 7]);
     let (of_words, of_experts) = (numbers(&words), numbers(&experts));
-    // Only the table from which experts are chosen has one value in each row.
+    // The eBPF program recognizes the expert selection by its table, which has one value per row.
     let (eight_values, one_value) = (table(8), table(1));
     let results = [
         result(&eight_values, &of_words),
@@ -285,10 +287,12 @@ fn pass() {
     black_box(compute(scheduler, list, black_box(&results)));
 }
 
-/// What the programs report of two passes when they stand on these functions. The end of a call can
-/// be seen from the second pass on, as in an engine.
+/// Attaches the eBPF programs to these functions, runs two passes and returns the events. As with a
+/// real engine, the end of a call is only reported from the second pass on.
 fn reports(programs: &Loaded<'_>, on: &[(Program, *const ())]) -> Result<Vec<String>, Error> {
-    let maps = own().mappings().map_err(failed("our own memory"))?;
+    let maps = own()
+        .mappings()
+        .map_err(failed("cannot read our own memory map"))?;
     let attach = |program, place: Result<Place, String>| {
         let place = place.map_err(Error::NoPlace)?;
         programs
@@ -338,13 +342,14 @@ fn compare(came: &[String], expected: &[&str]) -> Tried {
         return Ok(());
     }
     Err(Error::System(format!(
-        "the probes report {came:?} and not {expected:?}"
+        "the probes reported {came:?} instead of {expected:?}"
     )))
 }
 
 const LOOK_UPS: [(Program, *const ()); 1] = [(Program::RowLookUp, look_up_rows as *const ())];
 
-/// The first call goes back unseen, because its return address is only known then.
+/// The end of the first call is missing, because the probe at its return address can only be
+/// attached after that call.
 const CALLS: [&str; 5] = ["reset 5", "call 5 6", "reset 5", "call 5 6", "back -3"];
 
 fn tensors(programs: &Loaded<'_>) -> Tried {
@@ -367,25 +372,25 @@ fn text(programs: &Loaded<'_>) -> Tried {
     )
 }
 
-/// So many pages has the file of the trial, one block of a question, and this one of them is read.
+/// Number of pages in the test file, which is one block of a query, and the page that is read.
 const PAGES: u64 = Pages::IN_BLOCK;
 const PAGE: u64 = PAGES / 2 + 7;
 
-/// What is in RAM, and what is read from the disk, tried with this file. The kernel tells both in
-/// events, and it answers when it is asked. The two have to agree.
+/// Tests the RAM and disk sources with this file. The page events, `mincore` and the page cache's
+/// XArray must all report the same pages. Returns the results for RAM and for disk.
 fn pages(programs: &Loaded<'_>, file: &File, page_bytes: u64) -> Result<(Tried, Tried), Error> {
     let bytes = usize::try_from(PAGES * page_bytes).unwrap_or(usize::MAX);
-    let mapped = Mapped::new(file, bytes).map_err(failed("a file to try it with"))?;
+    let mapped = Mapped::new(file, bytes).map_err(failed("cannot map the test file"))?;
     let files = [MappedFile {
         address: mapped.address().0,
         pages: PAGES,
     }];
     let pages = programs.pages(own().0)?;
     pages.follow(&files)?;
-    // Whether events were lost has to be known as well.
+    // The counter of missed events must be readable, too.
     pages.missed()?;
     file.read_exact_at(&mut [0; 1], PAGE * page_bytes)
-        .map_err(failed("a file to try it with"))?;
+        .map_err(failed("cannot read the test file"))?;
     pages.end_period(now_ns());
     let events = programs.events()?;
     let taken = events.reader(|_| ())?.take_period(&pages)?;
@@ -416,31 +421,31 @@ fn pages(programs: &Loaded<'_>, file: &File, page_bytes: u64) -> Result<(Tried, 
                 memory(&asker, page_bytes)
             } else {
                 Err(Error::System(format!(
-                    "page {PAGE} of a file was read, and the kernel's events name {told:?}, \
-                     mincore {of_mincore:?} and its table of pages {in_table:?}"
+                    "page {PAGE} of a file was read, but the page cache events contain {told:?}, \
+                     mincore {of_mincore:?} and the page cache tree {in_table:?}"
                 )))
             }
         }
         Some(Answer::Unknown(Reason::KernelLacks(what))) => {
             Err(Error::System(format!("this kernel has no {what}")))
         }
-        _ => Err(no_answer("the pages of a file")),
+        _ => Err(no_answer("file pages")),
     };
     let disk = if told.contains(&PAGE) {
         Ok(())
     } else {
         Err(Error::System(format!(
-            "page {PAGE} of a file was read, and the kernel's events name {told:?}"
+            "page {PAGE} of a file was read, but the page cache events contain {told:?}"
         )))
     };
     Ok((ram, disk))
 }
 
 fn no_answer(about: &str) -> Error {
-    Error::System(format!("the kernel gives no right answer about {about}"))
+    Error::System(format!("wrong result from the query for {about}"))
 }
 
-/// The numbers of the pages of which a bit is set, 64 in each word.
+/// Returns the page numbers of all set bits. Each word covers 64 pages.
 fn numbers(words: impl Iterator<Item = (usize, u64)>) -> Vec<u64> {
     let pages = words.flat_map(|(at, bits)| {
         let first = 64 * u64::try_from(at).unwrap_or(0);
@@ -451,7 +456,7 @@ fn numbers(words: impl Iterator<Item = (usize, u64)>) -> Vec<u64> {
     pages.collect()
 }
 
-/// Ordinary memory, where an engine keeps its copies of the weights.
+/// Tests the query for anonymous memory, where an engine keeps its copies of the weights.
 fn memory(asker: &Asker<'_>, page_bytes: u64) -> Tried {
     let written = vec![1_u8; usize::try_from(3 * page_bytes).unwrap_or(0)];
     let start = Address(written.as_ptr().addr().try_into().unwrap_or(0));
@@ -463,16 +468,16 @@ fn memory(asker: &Asker<'_>, page_bytes: u64) -> Tried {
             in_ram: Some(in_ram),
             ..
         }) if in_ram == [[(0, 3 * page_bytes)]] => Ok(()),
-        _ => Err(no_answer("the memory of a process")),
+        _ => Err(no_answer("anonymous memory")),
     }
 }
 
-/// A file that lies on a disk and has no name, so that nothing is left of it, and the size of a page.
-/// The file is one hole: nothing was written, and no byte of it is in RAM.
+/// Creates an unlinked file on a disk and returns it with the page size. The file is sparse, and
+/// none of its pages is in the page cache yet.
 fn own_file() -> Result<(File, u64), Error> {
-    let page_bytes = system::page_bytes()
-        .ok_or_else(|| Error::System("the size of a page is not known".to_owned()))?;
-    let mut why = io::Error::other("no directory for it lies on a disk");
+    let page_bytes =
+        system::page_bytes().ok_or_else(|| Error::System("the page size is unknown".to_owned()))?;
+    let mut why = io::Error::other("no writable directory on a disk");
     for place in [
         PathBuf::from("/var/tmp"),
         env::temp_dir(),
@@ -484,7 +489,7 @@ fn own_file() -> Result<(File, u64), Error> {
         let file = file.and_then(|file| {
             fs::remove_file(&path)?;
             file.set_len(PAGES * page_bytes)?;
-            // Not every file system can map a file.
+            // Not every file system supports `mmap`.
             Mapped::new(&file, 1)?;
             Ok(file)
         });
@@ -494,7 +499,7 @@ fn own_file() -> Result<(File, u64), Error> {
             Err(other) => why = other,
         }
     }
-    Err(failed("a file to try it with")(why))
+    Err(failed("cannot create a test file")(why))
 }
 
 #[cfg(test)]
@@ -502,7 +507,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_text_is_found_wherever_it_stands_in_a_file() {
+    fn text_is_found_across_piece_boundaries() {
         for before in 0..40 {
             for behind in 0..10 {
                 let file = ["g".repeat(before), "ggml_go".to_owned(), "g".repeat(behind)].concat();
@@ -516,11 +521,11 @@ mod tests {
         assert!(!holds(io::empty(), "ggml_go", 5).unwrap());
     }
 
-    /// Two trials that have to go wrong: with a file that never comes from a disk, and with one probe
-    /// less than there should be.
+    /// Two tests that must fail: one with a file that is never read from a disk, and one with a
+    /// missing probe.
     #[test]
     #[ignore = "needs root"]
-    fn root_a_trial_that_goes_wrong_says_so() {
+    fn root_failed_source_tests_are_reported() {
         let page_bytes = system::page_bytes().unwrap();
         let path = format!("/dev/shm/tensortop-{}", process::id());
         let mut new = OpenOptions::new();
@@ -536,7 +541,7 @@ mod tests {
         .unwrap();
         for tried in [ram, disk] {
             let why = tried.unwrap_err().to_string();
-            assert!(why.contains("the kernel's events name []"), "{why}");
+            assert!(why.contains("the page cache events contain []"), "{why}");
         }
         assert_eq!(calls, ["call 5 6", "call 5 6", "back -3"]);
         assert!(compare(&calls, &CALLS).is_err());

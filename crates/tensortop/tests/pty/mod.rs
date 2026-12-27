@@ -1,5 +1,5 @@
-//! A terminal for tests. The program `script` of util-linux makes a pseudo-terminal, and a shell in
-//! it runs one command. The standard library cannot make a terminal.
+//! A pseudo-terminal for tests. The standard library can't create one, so this uses `script` from
+//! util-linux, which runs a shell with a single command.
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use rustix::termios::{Winsize, tcsetwinsize};
 
-/// How long a test waits for something that has to happen. It takes a moment only, but other
-/// programs can keep the machine busy.
+/// How long a test waits before it fails. Normally this takes a moment, but the machine may be
+/// busy.
 pub const PATIENCE: Duration = Duration::from_secs(30);
 
 pub struct Terminal {
@@ -24,15 +24,15 @@ pub struct Terminal {
 
 /// How the command has ended.
 pub struct Ended {
-    /// As the shell gives it: 128 and the number of the signal that ended the command.
+    /// Exit status as reported by the shell: 128 plus the signal number after a signal.
     pub status: String,
-    /// The settings of the terminal, before the command and after it.
+    /// The output of `stty -g` before and after the command.
     pub settings: [String; 2],
 }
 
 impl Terminal {
-    /// Runs a command in a terminal of 80 by 24. It begins in the directory `place`, which belongs to
-    /// this test alone.
+    /// Runs a command in a terminal of 80 by 24 characters. Its working directory is `place`, which
+    /// must not be shared with other tests.
     pub fn start(place: &Path, command: &[&str]) -> Terminal {
         let quoted: Vec<String> = command
             .iter()
@@ -61,7 +61,7 @@ impl Terminal {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .expect("the program script of util-linux makes the terminal");
+            .expect("this test needs `script` from util-linux");
         let keys = script.stdin.take().unwrap();
         let mut from = script.stdout.take().unwrap();
         let output = Arc::new(Mutex::new(Vec::new()));
@@ -85,9 +85,9 @@ impl Terminal {
         self.keys.flush().unwrap();
     }
 
-    /// Sets the size and nothing else. The program `stty` also sets the modes of the terminal. For that
-    /// it waits as long as a write of the command does, and when it is killed meanwhile, the kernel does
-    /// not let it end.
+    /// Sets only the size. `stty` would also set the terminal modes, and for that the kernel waits
+    /// until all output has been written. If `stty` is killed while it waits, it can't exit.
+    ///
     /// KERNEL(7.0, 7.4): drivers/tty/tty_ioctl.c set_termios
     pub fn resize(&self, columns: u16, rows: u16) {
         let size = Winsize {
@@ -100,12 +100,12 @@ impl Terminal {
         tcsetwinsize(terminal, size).unwrap();
     }
 
-    /// The number of the command's process.
+    /// The PID of the command.
     pub fn pid(&self) -> String {
         self.told("pid")
     }
 
-    /// Sends a signal to the command. When it has ended already, nothing happens.
+    /// Sends a signal to the command, unless it has exited already.
     pub fn signal(&self, signal: &str) {
         let _ = Command::new("kill")
             .args(["-s", signal, &self.pid()])
@@ -113,15 +113,15 @@ impl Terminal {
             .status();
     }
 
-    /// From now on nobody takes what the command writes. Returns when a write of the command waits
-    /// for somebody who does. The command has to draw anew when the size changes.
+    /// Stops reading the output of the command, and returns once a write of the command blocks.
+    /// This relies on the command drawing a new picture after each change of the size.
     pub fn stop_reading(&self) {
         run(&format!("kill -s STOP {}", self.script.id()));
         let start = Instant::now();
         for columns in 100.. {
             let before = self.written_bytes();
             self.resize(columns, 40);
-            // A picture takes much less than this second.
+            // Drawing a picture takes much less than a second.
             let second = Instant::now() + Duration::from_secs(1);
             while self.written_bytes() == before && Instant::now() < second {
                 thread::sleep(Duration::from_millis(1));
@@ -129,7 +129,7 @@ impl Terminal {
             if self.written_bytes() == before {
                 return;
             }
-            assert!(start.elapsed() < PATIENCE, "the terminal takes everything");
+            assert!(start.elapsed() < PATIENCE, "the command never blocks");
         }
     }
 
@@ -137,13 +137,13 @@ impl Terminal {
         run(&format!("kill -s CONT {}", self.script.id()));
     }
 
-    /// Takes the terminal away.
+    /// Closes the terminal.
     pub fn close(&mut self) {
         self.script.kill().unwrap();
     }
 
-    /// How much the command has written, to whatever file. A write that waits does not count yet.
-    /// None when the command has ended.
+    /// Number of bytes that the command has written to any file, or `None` if it has exited. A
+    /// blocked write is not included.
     pub fn written_bytes(&self) -> Option<u64> {
         let counters = fs::read_to_string(self.process().join("io")).ok()?;
         let line = counters
@@ -152,15 +152,14 @@ impl Terminal {
         line?.parse().ok()
     }
 
-    /// Whether the command holds this file open.
+    /// Whether the command has this file open.
     pub fn has_open(&self, name: &str) -> bool {
         let files = fs::read_dir(self.process().join("fd")).unwrap();
         let mut paths = files.filter_map(|file| fs::read_link(file.ok()?.path()).ok());
         paths.any(|path| path.ends_with(name))
     }
 
-    /// Whether the command still runs. One that has ended can wait for its parent to look at it, and
-    /// has no program any more.
+    /// Whether the command is still running. A zombie process has no executable.
     pub fn runs(&self) -> bool {
         fs::read_link(self.process().join("exe")).is_ok()
     }
@@ -173,7 +172,7 @@ impl Terminal {
         show(&self.output.lock().unwrap())
     }
 
-    /// Waits until this is on the terminal.
+    /// Waits until this text is on the terminal.
     pub fn wait_for(&self, text: &str) {
         let start = Instant::now();
         loop {
@@ -183,13 +182,13 @@ impl Terminal {
             }
             assert!(
                 start.elapsed() < PATIENCE,
-                "waited in vain for {text:?} on this terminal:\n{shown}"
+                "timed out waiting for {text:?} on this terminal:\n{shown}"
             );
             thread::sleep(Duration::from_millis(5));
         }
     }
 
-    /// Waits until the command has ended.
+    /// Waits until the command has exited.
     pub fn ended(&self) -> Ended {
         Ended {
             status: self.told("status"),
@@ -197,14 +196,14 @@ impl Terminal {
         }
     }
 
-    /// Waits until the command has ended, and gives what it leaves behind on the terminal.
+    /// Waits until the command has exited, and returns what is left on the terminal.
     pub fn left(self) -> Shown {
-        // The shell writes this last, so everything before it has arrived as well.
+        // The shell prints this last, so everything before it has arrived as well.
         self.wait_for("the end");
         self.shown()
     }
 
-    /// The line that the shell has written into this file.
+    /// Waits for the shell to write a line to this file, and returns it.
     fn told(&self, file: &str) -> String {
         let read = || fs::read_to_string(self.place.join(file)).unwrap_or_default();
         wait(&format!("a line in the file {file}"), || {
@@ -215,14 +214,14 @@ impl Terminal {
 }
 
 impl Drop for Terminal {
-    /// A test that fails leaves no process behind: the end of the terminal ends the command.
+    /// Closing the terminal ends the command, so a failed test leaves no process behind.
     fn drop(&mut self) {
         let _ = self.script.kill();
         let _ = self.script.wait();
     }
 }
 
-/// An empty directory for the files of one test.
+/// Creates an empty directory for one test.
 pub fn place(test: &str) -> PathBuf {
     let place = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
     let _ = fs::remove_dir_all(&place);
@@ -233,7 +232,7 @@ pub fn place(test: &str) -> PathBuf {
 pub fn wait(what: &str, mut reached: impl FnMut() -> bool) {
     let start = Instant::now();
     while !reached() {
-        assert!(start.elapsed() < PATIENCE, "waited in vain for {what}");
+        assert!(start.elapsed() < PATIENCE, "timed out waiting for {what}");
         thread::sleep(Duration::from_millis(5));
     }
 }
@@ -243,10 +242,10 @@ fn run(command: &str) {
     assert!(status.success(), "{command}: {status}");
 }
 
-/// What a terminal shows.
+/// The state of a terminal.
 #[derive(Default)]
 pub struct Shown {
-    /// The ordinary screen and the other one, which a program can switch to and back.
+    /// The normal and the alternate screen.
     screens: [Vec<Vec<char>>; 2],
     other: usize,
     pub cursor_hidden: bool,
@@ -275,8 +274,8 @@ impl Shown {
     }
 }
 
-/// What a terminal shows after these bytes. This knows the sequences that the program has a reason
-/// to write and fails on every other one, so none can hide in a name.
+/// Interprets the output of a command. Only the escape sequences that the program is supposed to
+/// write are allowed, so a file name can't smuggle in others.
 fn show(output: &[u8]) -> Shown {
     let text = String::from_utf8_lossy(output);
     let mut shown = Shown::default();
@@ -286,7 +285,7 @@ fn show(output: &[u8]) -> Shown {
         rest = &rest[c.len_utf8()..];
         match c {
             '\u{1b}' => {
-                // A sequence whose end has not arrived yet.
+                // The rest of the sequence has not arrived yet.
                 let Some(end) = rest.find(|c: char| c.is_ascii_alphabetic()) else {
                     break;
                 };
@@ -302,7 +301,8 @@ fn show(output: &[u8]) -> Shown {
                     _ => {
                         let place = sequence.strip_prefix('[').and_then(|s| s.strip_suffix('H'));
                         let place = place.and_then(|place| place.split_once(';'));
-                        let (r, c) = place.unwrap_or_else(|| panic!("a sequence {sequence:?}"));
+                        let (r, c) = place
+                            .unwrap_or_else(|| panic!("unexpected escape sequence {sequence:?}"));
                         (row, column) = (
                             r.parse::<usize>().unwrap() - 1,
                             c.parse::<usize>().unwrap() - 1,
@@ -313,7 +313,7 @@ fn show(output: &[u8]) -> Shown {
             '\r' => column = 0,
             '\n' => row += 1,
             c => {
-                assert!(!c.is_control(), "a control character {c:?}");
+                assert!(!c.is_control(), "unexpected control character {c:?}");
                 shown.put(row, column, c);
                 column += 1;
             }

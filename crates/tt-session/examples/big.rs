@@ -1,5 +1,5 @@
-//! How long a session takes with large models, and how much memory a pass costs. It makes up what an
-//! engine would do, and asks what the screen asks for one picture.
+//! Benchmark with large models. Measures the time per observation and per query, and the memory per
+//! pass. It simulates an engine and runs the queries that the display needs for one frame.
 //!
 //!     cargo run --release -p tt-session --example big [all|half|huge]
 
@@ -35,19 +35,19 @@ const OTHERS: [&str; 9] = [
     "attn_k_norm",
 ];
 
-/// A mixture of experts with three stacks in every layer.
+/// A mixture-of-experts model with three stacked expert tensors per layer.
 struct Size {
     name: &'static str,
     layers: u32,
     experts: u32,
     used_per_token: u32,
-    /// The matrix of one expert, as numbers of four bytes.
+    /// Shape of the matrix of one expert. Each element has 4 bytes.
     matrix: [u64; 2],
-    /// How many experts of every layer find room in RAM.
+    /// Number of experts per layer that fit in RAM.
     in_ram: u32,
 }
 
-/// Numbers that look like chance, the same ones in every run.
+/// Pseudorandom numbers (SplitMix64), the same ones in every run.
 struct Numbers(u64);
 
 impl Numbers {
@@ -60,15 +60,16 @@ impl Numbers {
     }
 }
 
-/// An engine that computes such a model. Some experts are used much more often than others, and
-/// those that were not used for the longest time leave RAM first.
+/// Simulates an engine that runs this model. Some experts are used much more often than others, and
+/// the least recently used ones are evicted from RAM first.
 struct Engine {
     size: Size,
     model: Model,
     numbers: Numbers,
     now: u64,
     call: u64,
-    /// For every expert of every layer the last pass that used it, while it is in RAM.
+    /// The last pass that used each expert, by layer and expert number. `None` if the expert isn't
+    /// in RAM.
     last_use: Vec<Vec<Option<u64>>>,
 }
 
@@ -130,7 +131,7 @@ impl Engine {
         })
     }
 
-    /// The pages of these experts of a layer, one run for each slice.
+    /// Returns the pages of these experts of a layer, one run per slice.
     fn pages(&self, layer: usize, experts: &[u32]) -> Vec<PageRun> {
         let set = &self.model.expert_sets()[layer];
         let mut runs = Vec::new();
@@ -153,7 +154,7 @@ impl Engine {
         runs
     }
 
-    /// What a source reports before the first pass.
+    /// Returns the observations before the first pass.
     fn before(&self) -> Vec<Observation> {
         let tensors = || self.model.tensors();
         let read = |(tensor, of): (TensorNo, &tt_model::Tensor)| Read {
@@ -224,11 +225,11 @@ impl Engine {
         ]
     }
 
-    /// The experts of a layer that a pass uses, in ascending order.
+    /// Returns the experts that a pass uses in one layer, in ascending order.
     fn choose(&mut self, tokens: u32) -> Vec<u32> {
         let mut chosen = Vec::new();
         for _ in 0..self.size.used_per_token * tokens.min(4) {
-            // The product of two numbers is small more often than not.
+            // Multiply two uniform random numbers, so that low expert numbers are more frequent.
             let one = u64::from(self.numbers.below(self.size.experts));
             let other = u64::from(self.numbers.below(self.size.experts));
             let expert = u32::try_from(one * other / u64::from(self.size.experts)).unwrap_or(0);
@@ -239,7 +240,7 @@ impl Engine {
         chosen
     }
 
-    /// What a source reports about one more pass. Now and then it reads a prompt.
+    /// Returns the observations of the next pass. Every 50th pass processes a prompt.
     fn pass(&mut self) -> Vec<Observation> {
         self.call += 1;
         let tokens = if self.call.is_multiple_of(50) { 100 } else { 1 };
@@ -322,7 +323,7 @@ impl Engine {
     }
 }
 
-/// Times in nanoseconds, by what took them.
+/// Measured times in nanoseconds, by operation.
 #[derive(Default)]
 struct Times(BTreeMap<String, Vec<u64>>);
 
@@ -364,24 +365,24 @@ fn kind(observation: &Observation) -> &'static str {
     match observation {
         Observation::PassBegan(_) => "a pass begins",
         Observation::PassEnded(_) => "a pass ends",
-        Observation::Disk(period) if period.calls.is_empty() => "a period between passes",
-        Observation::Disk(_) => "the period of a pass",
+        Observation::Disk(period) if period.calls.is_empty() => "an interval between passes",
+        Observation::Disk(_) => "the interval of a pass",
         Observation::Alive(_) => "the counters",
         Observation::ModelFound { .. } => "a model is loaded",
-        Observation::List(_) => "a list",
-        Observation::InRam(_) => "everything in RAM",
+        Observation::List(_) => "a compute graph",
+        Observation::InRam(_) => "a RAM snapshot",
         _ => "the rest",
     }
 }
 
-/// Everything that one picture of the map asks, with a question for every tensor and every expert.
+/// Runs all queries for one frame of the display, including one for each tensor and each expert.
 fn picture(session: &Session, after: After<'_>, times: &mut Times) {
     let model = after.model();
     let everything: Vec<Piece> = model.tensors().map(|(no, _)| Piece::Tensor(no)).collect();
     times.of("the engine and the models", || {
         (session.engine(), session.models())
     });
-    times.of("facts about everything", || after.facts(&everything));
+    times.of("facts about the whole model", || after.facts(&everything));
     let window = times.of("the last 64 passes", || after.window(64));
     times.of("working set of 64 passes", || {
         window.working_set(&everything)
@@ -391,9 +392,11 @@ fn picture(session: &Session, after: After<'_>, times: &mut Times) {
         let Some(after) = times.of("a pass by its number", || session.after(MODEL, no)) else {
             continue;
         };
-        times.of("used by a pass, everything", || after.used(&everything));
-        times.of("disk of a pass, everything", || after.disk(&everything));
-        times.of("read after a pass, everything", || {
+        times.of("used by a pass, whole model", || after.used(&everything));
+        times.of("disk reads of a pass, whole model", || {
+            after.disk(&everything)
+        });
+        times.of("read after a pass, whole model", || {
             after.read_afterwards(&everything)
         });
     }
@@ -412,7 +415,7 @@ fn picture(session: &Session, after: After<'_>, times: &mut Times) {
     }
 }
 
-/// The memory of this program that is in RAM.
+/// Returns the resident set size of this process.
 fn resident_bytes() -> u64 {
     let told = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
     let pages = told
@@ -450,11 +453,11 @@ fn play(size: Size, passes: u64, keep_bytes: usize) -> Result<(), Box<dyn Error>
     }
     let kept = u64::try_from(session.passes(MODEL).count())?;
     times.print(format!(
-        "{passes} passes were told, {kept} are kept, with {} runs of pages that came or went in each",
+        "{passes} passes, {kept} of them kept, with {} page runs read or evicted in each",
         pages / usize::try_from(passes)?
     ));
     println!(
-        "a pass costs {} bytes as counted, and {} as the system counts",
+        "memory per pass: {} bytes according to the session, {} according to the system",
         (session.kept_bytes() - before) / usize::try_from(kept)?,
         resident_bytes().saturating_sub(resident) / kept
     );
@@ -463,11 +466,11 @@ fn play(size: Size, passes: u64, keep_bytes: usize) -> Result<(), Box<dyn Error>
             0 => session.now(MODEL),
             back => session.after(MODEL, PassNo(passes - back)),
         };
-        let after = after.ok_or("the pass is not kept")?;
+        let after = after.ok_or("the pass was dropped")?;
         let start = Instant::now();
         picture(&session, after, &mut times);
         times.print(format!(
-            "Everything that a screen can ask, {back} passes back: {} ms",
+            "All queries of a screen, {back} passes back: {} ms",
             start.elapsed().as_millis()
         ));
     }
@@ -495,9 +498,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some("all") => play(usual("All in RAM", 64), 100_000, usize::MAX),
         Some("half") => play(usual("Half in RAM", 32), 30_000, 256 << 20),
         Some("huge") => play(huge, 300, usize::MAX),
-        Some(other) => Err(format!("there is no {other}, only all, half and huge").into()),
-        // Each in a process of its own. Otherwise one would use the memory of another again, and
-        // nobody could say how much it takes.
+        Some(other) => Err(format!("unknown argument {other}, expected all, half or huge").into()),
+        // Run each size in its own process. Otherwise it would reuse memory that an earlier one has
+        // freed, and the measured memory per pass would be too low.
         None => {
             for size in ["all", "half", "huge"] {
                 Command::new(std::env::current_exe()?).arg(size).status()?;

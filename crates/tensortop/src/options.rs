@@ -1,4 +1,4 @@
-//! What can be said on the command line.
+//! Command line options.
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
@@ -6,15 +6,15 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use tt_view::Colours;
 
-/// Shows which tensors a running inference engine uses, and where their bytes are.
+/// Shows which tensors a running llama.cpp engine uses and where they are stored.
 #[derive(Parser, Debug)]
 #[command(version, disable_help_subcommand = true)]
 pub struct Options {
     #[command(subcommand)]
     pub command: Option<Command>,
 
-    /// How many colours to use: auto, 24bit, 256, 16 or never.
-    #[arg(long, global = true, value_enum, value_name = "HOW_MANY")]
+    /// Color mode: auto, 24bit, 256, 16 or never.
+    #[arg(long, global = true, value_enum, value_name = "MODE")]
     #[arg(
         default_value = "auto",
         hide_default_value = true,
@@ -25,128 +25,122 @@ pub struct Options {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Draw the map of a model file, and say what one token would use
+    /// Show the map of a model file and what one token would use
     ///
-    /// On a terminal the map fills the screen until you press q. Into a file or a pipe
-    /// it is printed as text.
+    /// Fills the terminal until you press q. If the output is redirected, the map is
+    /// printed as text.
     #[command(verbatim_doc_comment)]
     Model {
-        /// A GGUF file, or any part of a model that is split into several.
+        /// A GGUF file. For a split model, any of its parts.
         file: PathBuf,
     },
-    /// Follow a running engine, and show what every pass uses
+    /// Trace a running engine and show a live map
     ///
-    /// Needs root. The engine goes on as it is, and nothing is left behind in it when
-    /// you press q.
+    /// Needs root. The engine keeps running unmodified, and all probes are removed
+    /// when you press q.
     ///
-    /// Some programs start an engine for every model, as Ollama and the router of
-    /// llama.cpp do. Name that program, and the map goes from one engine to the next,
-    /// always to the one that works.
+    /// Ollama and the llama.cpp router start one engine per model. Select the parent
+    /// process, and the map always shows the engine that is working.
     #[command(verbatim_doc_comment)]
     Attach {
         #[command(flatten)]
         engine: Wanted,
 
-        /// Record what is shown in this file.
+        /// Also record to this file.
         #[arg(long, value_name = "FILE")]
         record: Option<PathBuf>,
     },
-    /// Print where every tensor is and how much of it is in RAM, and end
+    /// Print the location of each tensor and how much of it is in RAM
     ///
-    /// Needs root. One line for each tensor, for scripts and for reading, and below
-    /// them their sums. All amounts are in bytes. A pass of the engine tells where it
-    /// reads its tensors, so an idle one needs a request meanwhile. Without a pass, the
-    /// bytes in RAM are those of the file. What the GPU holds counts as in RAM.
+    /// Needs root. Prints one line per tensor and a total, with all sizes in bytes.
+    /// The engine may be idle. GPU memory counts as RAM.
     #[command(verbatim_doc_comment)]
     Show {
         #[command(flatten)]
         engine: Which,
     },
-    /// Record a running engine, until it ends or you press Ctrl+C
+    /// Record an engine until it exits or you press Ctrl+C
     ///
-    /// Needs root. The file belongs to whoever has called sudo.
+    /// Needs root. The file will be owned by the user who ran sudo.
     ///
-    /// Some programs start an engine for every model, as Ollama and the router of
-    /// llama.cpp do. Name that program, and the recording holds one engine after the
-    /// other, always the one that works, until the program ends.
+    /// Ollama and the llama.cpp router start one engine per model. Select the parent
+    /// process to record whichever engine is working, until the parent exits.
     #[command(verbatim_doc_comment)]
     Record {
-        /// The file, which must not exist yet.
+        /// The output file. It must not exist yet.
         #[arg(short, long, value_name = "FILE")]
         out: PathBuf,
 
-        /// End after so many passes
+        /// Stop after this number of passes
         ///
-        /// When the engine ends before, the exit status is 1.
+        /// The exit status is 1 if the engine exits earlier.
         #[arg(long, value_name = "N", value_parser = pass_number, verbatim_doc_comment)]
         passes: Option<u64>,
 
         #[command(flatten)]
         engine: Wanted,
     },
-    /// Play a recording at the speed at which it was made.
+    /// Play a recording at its original speed.
     Replay {
-        /// A file that tensortop has recorded.
+        /// A file written by "tensortop record".
         file: PathBuf,
 
-        /// Stay at this pass. Press space to go on
+        /// Start paused at this pass
         ///
-        /// Every model counts its own passes. When a recording has several
-        /// models, this is the pass of the first one that has so many.
+        /// Passes are numbered per model. If the recording has several models,
+        /// this selects the first one with enough passes.
         #[arg(long, value_name = "N", value_parser = pass_number, verbatim_doc_comment)]
         pass: Option<u64>,
 
-        /// Print that pass, or the last one, as text, and end.
+        /// Print the pass as text and exit. The default is the last pass.
         #[arg(long)]
         print: bool,
     },
-    /// Try what this machine lets tensortop see, and say what is missing.
+    /// Check what works on this machine
     ///
-    /// Needs root for a full answer. No engine has to run.
+    /// Needs root for a complete result. No engine has to be running.
     Doctor,
 }
 
-/// The engine that is wanted, and what is wanted of it.
+/// Engine selection and tracing options.
 #[derive(Args, Clone, Debug)]
 pub struct Wanted {
     #[command(flatten)]
     pub engine: Which,
 
-    /// Leave out the experts, so that the engine waits less
+    /// Don't trace the experts, to reduce the overhead
     ///
-    /// Seeing which experts are used takes more of the engine's time than
-    /// everything else together.
+    /// Tracing the experts costs more than everything else together.
     #[arg(long, verbatim_doc_comment)]
     pub no_experts: bool,
 
-    /// Read the words that go into each pass as well
+    /// Also capture the text of each pass
     ///
-    /// They are somebody's text, so tensortop leaves them alone unless you
-    /// ask for them. When the engine answers several people at once, their
-    /// words are mixed.
+    /// This is off by default because the text is private. If the engine
+    /// processes several requests in parallel, their text is mixed.
     #[arg(long, conflicts_with = "no_experts", verbatim_doc_comment)]
     pub text: bool,
 }
 
-/// One of the engines that run.
+/// Selects one of the running engines.
 #[derive(Args, Clone, Debug)]
 pub struct Which {
-    /// The process, by number or name. Without it: the only engine
+    /// PID or name of the engine, or of the process that started it
     ///
-    /// It can also be the process that has started the engine.
+    /// Can be omitted if only one engine is running.
     #[arg(value_name = "PID or NAME", verbatim_doc_comment)]
     pub process: Option<String>,
 
-    /// The model file, when the engine does not show it
+    /// The model file, if tensortop doesn't detect it
     ///
-    /// Can be given once for every model that the engine has loaded.
+    /// Can be repeated if the engine has several models loaded.
     #[arg(long, value_name = "FILE", verbatim_doc_comment)]
     pub model: Vec<PathBuf>,
 }
 
 fn pass_number(text: &str) -> Result<u64, &'static str> {
     let number = text.parse().ok().filter(|number| *number > 0);
-    number.ok_or("the passes are counted 1, 2, 3 and so on")
+    number.ok_or("passes are numbered from 1")
 }
 
 #[derive(ValueEnum, Clone, Copy, PartialEq, Eq, Debug)]
@@ -162,8 +156,8 @@ pub enum ColorOption {
 }
 
 impl ColorOption {
-    /// `on_terminal` says whether the picture goes to a terminal. A file gets colours only when they
-    /// were asked for.
+    /// Resolves `auto`. Output to a file or a pipe only gets colors if they were requested
+    /// explicitly.
     pub fn colours(self, on_terminal: bool) -> Colours {
         match self {
             ColorOption::Auto if on_terminal => {
@@ -182,8 +176,8 @@ impl ColorOption {
     }
 }
 
-/// How many colours the terminal has, as far as the environment says it. An empty NO_COLOR does not
-/// count.
+/// Detects the color support of the terminal from environment variables. An empty `NO_COLOR` is
+/// ignored, as the convention requires.
 fn detect(no_color: Option<&OsStr>, colorterm: Option<&OsStr>, term: Option<&OsStr>) -> Colours {
     let text = |value: Option<&OsStr>| value.unwrap_or_default().to_string_lossy().into_owned();
     let term = text(term);
@@ -205,12 +199,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_options_do_not_contradict_each_other() {
+    fn clap_definition_is_valid() {
         Options::command().debug_assert();
     }
 
     #[test]
-    fn the_help_fits_the_smallest_window() {
+    fn help_fits_in_80_columns() {
         let mut help = vec![Options::command().render_help().to_string()];
         for mut command in Options::command().get_subcommands().cloned() {
             help.push(command.render_help().to_string());
@@ -223,7 +217,7 @@ mod tests {
     }
 
     #[test]
-    fn colours_follow_the_environment() {
+    fn color_detection_follows_the_environment() {
         // NO_COLOR, COLORTERM, TERM
         let table = [
             (None, None, None, Colours::None),
@@ -260,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_gets_colours_only_when_they_were_asked_for() {
+    fn files_get_no_colors_unless_requested() {
         assert_eq!(ColorOption::Auto.colours(false), Colours::None);
         assert_eq!(ColorOption::Of256.colours(false), Colours::Of256);
         assert_eq!(ColorOption::Never.colours(true), Colours::None);

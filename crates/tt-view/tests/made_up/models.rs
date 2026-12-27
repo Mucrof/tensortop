@@ -1,5 +1,4 @@
-//! Models with the tensors of real ones: the names, the types and the shapes, without any numbers in
-//! them.
+//! Models with the tensor names, types and shapes of real ones, but without any weights.
 
 use tt_model::{FileNo, Model, ModelFile, Table, TableEntry, TensorType};
 
@@ -18,7 +17,7 @@ impl Tensors {
     fn new() -> Tensors {
         Tensors {
             entries: Vec::new(),
-            // The first tensor lies behind the keys and the table.
+            // Space for the metadata and the tensor table.
             end: 2 << 20,
         }
     }
@@ -53,7 +52,7 @@ impl Tensors {
     }
 }
 
-/// In files of the kind Q4_K_M, some layers have more bits in two of their matrices.
+/// In a Q4_K_M file, some layers use more bits for two of their matrices.
 fn more_bits(layer: u64, layers: u64) -> TensorType {
     let eighth = layers / 8;
     if layer < eighth || layer >= 7 * eighth || (layer - eighth) % 3 == 2 {
@@ -119,7 +118,7 @@ pub fn dense() -> Model {
     tensors.model("Llama 3.1 8B Instruct Q4_K_M", "llama", &[])
 }
 
-/// 36 layers with 128 experts each, too large for the memory of most machines.
+/// 36 layers with 128 experts each. Too large for the RAM of most machines.
 pub fn gpt_oss() -> Model {
     let width = 2880;
     let mut tensors = Tensors::new();
@@ -144,8 +143,8 @@ pub fn gpt_oss() -> Model {
     tensors.model("gpt-oss-120b MXFP4", "gpt-oss", &[4])
 }
 
-/// 61 layers. The first three have no experts, and the others have 256 and two that every token
-/// uses.
+/// 61 layers. The first three are dense. The others have 256 experts, and a shared one that every
+/// token uses.
 pub fn deepseek() -> Model {
     let (width, layers) = (7168, 61);
     let mut tensors = Tensors::new();

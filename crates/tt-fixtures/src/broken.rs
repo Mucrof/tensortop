@@ -1,35 +1,31 @@
-//! Files that a reader has to refuse.
+//! Malformed files that a reader has to reject.
 //!
-//! Each of them differs in one thing from a small sound file. So a reader that opens the sound one
-//! refuses the others for the reason that stands beside them.
+//! Each of them differs in one detail from a small valid file. A reader that accepts the valid file
+//! must therefore reject the others because of that detail.
 
 use crate::Broken;
 use crate::gguf::{self, Type, Value};
 
-/// The file that the broken ones are made from. A reader opens it.
+/// The valid file that the malformed ones are derived from.
 pub fn sound() -> Vec<u8> {
     Parts::sound().bytes()
 }
 
-/// Files with a fault that leaves open what they hold.
+/// Files with one defect each.
 pub fn broken() -> Vec<Broken> {
     let mut files = vec![
         file(
             "another-kind",
-            "it is a text",
+            "it is a text file",
             b"A text, not a model.".into(),
         ),
-        file(
-            "big-endian",
-            "its numbers have the high byte first",
-            big_endian(),
-        ),
+        file("big-endian", "it is big-endian", big_endian()),
     ];
-    // The last byte of the sound file belongs to a tensor, so no part of the file is whole.
+    // The valid file ends with the last byte of a tensor, so every shorter prefix is truncated.
     let sound = sound();
     for length in 0..sound.len() {
         let label = format!("cut-off-{length}");
-        let wrong = format!("it ends after {length} of {} bytes", sound.len());
+        let wrong = format!("it is truncated to {length} of {} bytes", sound.len());
         files.push(file(&label, &wrong, sound[..length].to_vec()));
     }
     for (label, wrong, change) in CHANGES {
@@ -48,7 +44,7 @@ fn file(label: &str, wrong: &str, bytes: Vec<u8>) -> Broken {
     }
 }
 
-/// A whole file without keys and tensors, as a machine with another order of bytes writes it.
+/// A complete file without metadata and tensors, as written on a big-endian machine.
 fn big_endian() -> Vec<u8> {
     let nothing = 0_u64.to_be_bytes();
     [
@@ -60,8 +56,8 @@ fn big_endian() -> Vec<u8> {
     .concat()
 }
 
-/// A file in parts that can be changed one by one. The counts are what the file says, whatever it
-/// really holds.
+/// The parts of a file, so that a change can replace a single one. The counts go into the header as
+/// they are, even if they don't match the contents.
 struct Parts {
     version: u32,
     tensor_count: u64,
@@ -86,11 +82,11 @@ impl Parts {
                 gguf::key("some.list", &Value::list(&[Value::u32(1), Value::u32(2)])),
             ],
             records: vec![
-                // 136 bytes, and 24 of padding.
+                // 136 bytes, followed by 24 bytes of padding.
                 gguf::record("token_embd.weight", &[32, 4], Q8_0, 0),
                 // 32 bytes.
                 gguf::record("blk.0.attn_norm.weight", &[8], F32, 160),
-                // 20 bytes up to the end of the file.
+                // 20 bytes, up to the end of the file.
                 gguf::record("output_norm.weight", &[5], F32, 192),
             ],
             data: vec![0xff; 212],
@@ -107,225 +103,251 @@ impl Parts {
     }
 }
 
-/// Puts another record in the place of the second tensor.
-fn second(parts: &mut Parts, shape: &[u64], type_number: u32, offset_bytes: u64) {
+/// Replaces the entry of the second tensor.
+fn replace_second_tensor(parts: &mut Parts, shape: &[u64], type_number: u32, offset_bytes: u64) {
     parts.records[1] = gguf::record("blk.0.attn_norm.weight", shape, type_number, offset_bytes);
 }
 
-/// Puts another value in the place of the list.
-fn value(parts: &mut Parts, type_number: u32, bytes: Vec<u8>) {
+/// Replaces the value of `some.list`.
+fn replace_list(parts: &mut Parts, type_number: u32, bytes: Vec<u8>) {
     parts.keys[2] = gguf::key("some.list", &Value { type_number, bytes });
 }
 
-/// The start of a list: the type of its values, and how many there are.
+/// Start of an array value: the element type and the number of elements.
 fn list_of(type_number: u32, count: u64) -> Vec<u8> {
     [&type_number.to_le_bytes()[..], &count.to_le_bytes()].concat()
 }
 
-/// A label, what is wrong, and the change that makes it so.
+/// Label, description of the defect, and the change that causes it.
 type Change = (&'static str, &'static str, fn(&mut Parts));
 
 const CHANGES: &[Change] = &[
-    ("version-0", "there is no version 0", |parts| {
+    ("version-0", "version 0 does not exist", |parts| {
         parts.version = 0
     }),
-    ("version-1", "version 1 has shorter lengths", |parts| {
+    ("version-1", "version 1 has 32-bit lengths", |parts| {
         parts.version = 1
     }),
-    ("version-4", "nobody knows version 4", |parts| {
+    ("version-4", "version 4 does not exist", |parts| {
         parts.version = 4
     }),
     (
         "tensors-one-more",
-        "it says 4 tensors and holds 3",
+        "its header claims 4 tensors instead of 3",
         |parts| parts.tensor_count = 4,
     ),
-    ("tensors-2-to-the-40", "it says 2^40 tensors", |parts| {
-        parts.tensor_count = 1 << 40
-    }),
-    ("tensors-2-to-the-63", "it says 2^63 tensors", |parts| {
-        parts.tensor_count = 1 << 63
-    }),
-    ("tensors-most", "it says 2^64 - 1 tensors", |parts| {
-        parts.tensor_count = u64::MAX
-    }),
-    ("keys-one-more", "it says 4 keys and holds 3", |parts| {
-        parts.key_count = 4
-    }),
-    ("keys-2-to-the-40", "it says 2^40 keys", |parts| {
+    (
+        "tensors-2-to-the-40",
+        "its header claims 2^40 tensors",
+        |parts| parts.tensor_count = 1 << 40,
+    ),
+    (
+        "tensors-2-to-the-63",
+        "its header claims 2^63 tensors",
+        |parts| parts.tensor_count = 1 << 63,
+    ),
+    (
+        "tensors-most",
+        "its header claims 2^64 - 1 tensors",
+        |parts| parts.tensor_count = u64::MAX,
+    ),
+    (
+        "keys-one-more",
+        "its header claims 4 keys instead of 3",
+        |parts| parts.key_count = 4,
+    ),
+    ("keys-2-to-the-40", "its header claims 2^40 keys", |parts| {
         parts.key_count = 1 << 40
     }),
-    ("keys-2-to-the-63", "it says 2^63 keys", |parts| {
+    ("keys-2-to-the-63", "its header claims 2^63 keys", |parts| {
         parts.key_count = 1 << 63
     }),
-    ("keys-most", "it says 2^64 - 1 keys", |parts| {
+    ("keys-most", "its header claims 2^64 - 1 keys", |parts| {
         parts.key_count = u64::MAX
     }),
     (
         "key-name-too-long",
-        "the name of a key is longer than the file",
+        "a key name is longer than the file",
         |parts| {
             parts.keys[2] = 100_000_u64.to_le_bytes().to_vec();
         },
     ),
     (
         "key-name-longest",
-        "the name of a key has 2^64 - 1 bytes",
+        "a key name has 2^64 - 1 bytes",
         |parts| {
             parts.keys[2] = u64::MAX.to_le_bytes().to_vec();
         },
     ),
-    ("text-too-long", "a text is longer than the file", |parts| {
-        value(parts, Value::TEXT, 100_000_u64.to_le_bytes().to_vec());
-    }),
-    ("text-longest", "a text has 2^64 - 1 bytes", |parts| {
-        value(parts, Value::TEXT, u64::MAX.to_le_bytes().to_vec());
-    }),
-    ("value-of-unknown-type", "no value has type 13", |parts| {
-        value(parts, 13, vec![0; 8])
-    }),
-    ("list-of-unknown-type", "no value has type 13", |parts| {
-        value(parts, Value::LIST, [list_of(13, 1), vec![0; 8]].concat());
-    }),
     (
-        "list-too-long",
-        "a list has more values than fit into the file",
+        "text-too-long",
+        "a string is longer than the file",
         |parts| {
-            value(parts, Value::LIST, list_of(0, 100_000));
+            replace_list(parts, Value::TEXT, 100_000_u64.to_le_bytes().to_vec());
         },
     ),
-    // A computer that multiplies these with 8 bytes and forgets the carry gets 0.
+    ("text-longest", "a string has 2^64 - 1 bytes", |parts| {
+        replace_list(parts, Value::TEXT, u64::MAX.to_le_bytes().to_vec());
+    }),
+    (
+        "value-of-unknown-type",
+        "value type 13 does not exist",
+        |parts| replace_list(parts, 13, vec![0; 8]),
+    ),
+    (
+        "list-of-unknown-type",
+        "value type 13 does not exist",
+        |parts| {
+            replace_list(parts, Value::LIST, [list_of(13, 1), vec![0; 8]].concat());
+        },
+    ),
+    (
+        "list-too-long",
+        "an array has more values than fit into the file",
+        |parts| {
+            replace_list(parts, Value::LIST, list_of(0, 100_000));
+        },
+    ),
+    // 2^61 * 8 overflows to 0 in 64 bits, so without an overflow check the array looks empty.
     (
         "list-2-to-the-61",
-        "a list has 2^61 values of 8 bytes",
+        "an array has 2^61 values of 8 bytes",
         |parts| {
-            value(parts, Value::LIST, list_of(10, 1 << 61));
+            replace_list(parts, Value::LIST, list_of(10, 1 << 61));
         },
     ),
     (
         "list-of-texts-longest",
-        "a list has 2^64 - 1 texts",
+        "an array has 2^64 - 1 strings",
         |parts| {
-            value(parts, Value::LIST, list_of(Value::TEXT, u64::MAX));
+            replace_list(parts, Value::LIST, list_of(Value::TEXT, u64::MAX));
         },
     ),
-    // A reader that calls itself for each of them runs out of stack.
+    // A reader that recurses into each of them overflows its stack.
     (
         "lists-in-lists",
-        "100,000 lists lie in each other, and no value has the type of the innermost",
+        "it contains 100,000 nested arrays, and the innermost has an unknown element type",
         |parts| {
             let lists = list_of(Value::LIST, 1).repeat(100_000);
-            value(
+            replace_list(
                 parts,
                 Value::LIST,
                 [lists, list_of(13, 1), vec![0; 8]].concat(),
             );
         },
     ),
-    ("alignment-0", "no place is a multiple of 0", |parts| {
+    ("alignment-0", "an alignment of 0 is invalid", |parts| {
         parts.keys[1] = gguf::key("general.alignment", &Value::u32(0));
     }),
-    ("alignment-24", "24 is no power of two", |parts| {
+    ("alignment-24", "24 is not a power of two", |parts| {
         parts.keys[1] = gguf::key("general.alignment", &Value::u32(24));
     }),
     (
         "alignment-2-gib",
-        "the first multiple of the alignment lies behind the end",
+        "the aligned start of the data section is past the end of the file",
         |parts| {
             parts.keys[1] = gguf::key("general.alignment", &Value::u32(1 << 31));
         },
     ),
     (
         "alignment-twice",
-        "it says two different alignments",
+        "it contains two different alignments",
         |parts| {
             parts.keys[2] = gguf::key("general.alignment", &Value::u32(64));
         },
     ),
     (
         "tensor-name-too-long",
-        "the name of a tensor is longer than the file",
+        "a tensor name is longer than the file",
         |parts| {
             parts.records[1] = 100_000_u64.to_le_bytes().to_vec();
         },
     ),
     (
         "tensor-name-longest",
-        "the name of a tensor has 2^64 - 1 bytes",
+        "a tensor name has 2^64 - 1 bytes",
         |parts| {
             parts.records[1] = u64::MAX.to_le_bytes().to_vec();
         },
     ),
-    ("tensor-name-twice", "two tensors have one name", |parts| {
-        parts.records[1] = gguf::record("token_embd.weight", &[8], F32, 160);
-    }),
-    ("five-lengths", "a shape has five lengths", |parts| {
-        second(parts, &[2, 2, 2, 1, 1], F32, 160);
-    }),
-    ("most-lengths", "a shape has 2^32 - 1 lengths", |parts| {
-        let name = gguf::text(b"blk.0.attn_norm.weight");
-        parts.records[1] = [&name[..], &u32::MAX.to_le_bytes()].concat();
+    (
+        "tensor-name-twice",
+        "two tensors have the same name",
+        |parts| {
+            parts.records[1] = gguf::record("token_embd.weight", &[8], F32, 160);
+        },
+    ),
+    ("five-lengths", "a tensor has five dimensions", |parts| {
+        replace_second_tensor(parts, &[2, 2, 2, 1, 1], F32, 160);
     }),
     (
-        "shape-overflows",
-        "2^32 rows of 2^32 numbers do not fit into 64 bits",
+        "most-lengths",
+        "a tensor has 2^32 - 1 dimensions",
         |parts| {
-            second(parts, &[1 << 32, 1 << 32], F32, 160);
+            let name = gguf::text(b"blk.0.attn_norm.weight");
+            parts.records[1] = [&name[..], &u32::MAX.to_le_bytes()].concat();
+        },
+    ),
+    (
+        "shape-overflows",
+        "2^32 rows of 2^32 numbers overflow 64 bits",
+        |parts| {
+            replace_second_tensor(parts, &[1 << 32, 1 << 32], F32, 160);
         },
     ),
     (
         "size-overflows",
-        "2^62 numbers of 4 bytes do not fit into 64 bits",
+        "2^62 numbers of 4 bytes overflow 64 bits",
         |parts| {
-            second(parts, &[1 << 62], F32, 160);
+            replace_second_tensor(parts, &[1 << 62], F32, 160);
         },
     ),
     (
         "no-whole-blocks",
-        "a row has 33 numbers, in blocks of 32",
+        "a row has 33 numbers, but blocks have 32",
         |parts| {
-            second(parts, &[33], Q8_0, 160);
+            replace_second_tensor(parts, &[33], Q8_0, 160);
         },
     ),
     (
         "offset-behind-the-end",
-        "a tensor begins behind the end of the file",
+        "a tensor starts past the end of the file",
         |parts| {
-            second(parts, &[8], F32, 1 << 20);
+            replace_second_tensor(parts, &[8], F32, 1 << 20);
         },
     ),
-    // Added to the place where the data begins, this leads back into the file.
+    // Added to the start of the data section, this wraps around to an offset inside the file.
     (
         "offset-overflows",
-        "a tensor begins 32 bytes before the end of 64 bits",
+        "a tensor has the offset 2^64 - 32",
         |parts| {
-            second(parts, &[8], F32, u64::MAX - 31);
+            replace_second_tensor(parts, &[8], F32, u64::MAX - 31);
         },
     ),
     (
         "beyond-the-end",
-        "the last tensor has 24 bytes, and 20 are left",
+        "the last tensor has 24 bytes, but only 20 are left",
         |parts| {
             parts.records[2] = gguf::record("output_norm.weight", &[6], F32, 192);
         },
     ),
     (
         "overlap",
-        "the second tensor begins inside the first",
+        "the second tensor starts inside the first",
         |parts| {
-            second(parts, &[8], F32, 128);
+            replace_second_tensor(parts, &[8], F32, 128);
         },
     ),
     (
         "overlap-at-the-start",
-        "two tensors begin at the same place",
+        "two tensors start at the same offset",
         |parts| {
-            second(parts, &[8], F32, 0);
+            replace_second_tensor(parts, &[8], F32, 0);
         },
     ),
     (
         "overlap-of-the-last",
-        "the third tensor lies inside the first",
+        "the third tensor is inside the first",
         |parts| {
             parts.records[2] = gguf::record("output_norm.weight", &[5], F32, 32);
         },

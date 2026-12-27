@@ -1,14 +1,14 @@
-//! Writes GGUF files as the format describes them, byte by byte and without asking whether they make
-//! sense.
+//! Writes GGUF files byte by byte, without checking whether the contents make sense.
 
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 
-/// Writes the header of a file, followed by so many zeros, which take no room on the disk.
+/// Writes a header followed by `data_bytes` zeros. The file is sparse, so the zeros take no space
+/// on disk.
 pub fn write_sparse(path: &Path, header: &[u8], data_bytes: u64) {
-    // Some file systems wait for the disk when a file is emptied and written anew, but not when it
-    // is another file.
+    // Some file systems immediately write a file to disk if it was truncated before. Deleting the
+    // old file avoids that.
     let _ = fs::remove_file(path);
     let mut file = File::create(path).unwrap();
     file.write_all(header).unwrap();
@@ -16,10 +16,10 @@ pub fn write_sparse(path: &Path, header: &[u8], data_bytes: u64) {
     file.set_len(header_bytes + data_bytes).unwrap();
 }
 
-/// One line of the list of tensors: its name, its shape, the number of its type, and its offset.
+/// A tensor info: name, shape, type number and offset.
 pub type Listed<'a> = (&'a str, &'a [u64], u32, u64);
 
-/// The header of a GGUF file, written as the format describes it, with the padding behind it.
+/// Returns a GGUF header, including the padding before the tensor data.
 pub fn header(settings: &[Vec<u8>], tensors: &[Listed]) -> Vec<u8> {
     let mut bytes = b"GGUF".to_vec();
     bytes.extend(3u32.to_le_bytes());
@@ -37,22 +37,22 @@ pub fn header(settings: &[Vec<u8>], tensors: &[Listed]) -> Vec<u8> {
     bytes
 }
 
-/// A setting whose value is a text.
+/// Returns a key-value pair with a string.
 pub fn text_setting(key: &str, value: &str) -> Vec<u8> {
     setting(key, 8, &text(value))
 }
 
-/// A setting whose value is a number of 32 bits.
+/// Returns a key-value pair with an unsigned 32-bit integer.
 pub fn number_setting(key: &str, value: u32) -> Vec<u8> {
     setting(key, 4, &value.to_le_bytes())
 }
 
-/// A setting whose value is of the kind with this number.
+/// Returns a key-value pair. `kind` is the number of the GGUF value type.
 pub fn setting(key: &str, kind: u32, value: &[u8]) -> Vec<u8> {
     [text(key).as_slice(), &kind.to_le_bytes(), value].concat()
 }
 
-/// The value of a setting that is a list: the kind of its values, how many there are, and these.
+/// Returns an array value: element type, number of elements and the elements.
 pub fn list(kind: u32, count: u64, values: &[u8]) -> Vec<u8> {
     [kind.to_le_bytes().as_slice(), &count.to_le_bytes(), values].concat()
 }

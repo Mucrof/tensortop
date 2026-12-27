@@ -1,6 +1,6 @@
 [package]
 name = "tt-view"
-description = "Everything that a person reads: the map of a model and the words around it"
+description = "Draws the map of a model and formats all other output"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

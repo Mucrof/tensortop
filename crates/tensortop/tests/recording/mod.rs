@@ -1,10 +1,10 @@
-//! A recording for tests, written by hand in the documented form: a small model without experts, and
-//! passes that follow each other at an even pace.
+//! A minimal recording for tests, written by hand: a small dense model, and passes at regular
+//! intervals.
 
 use std::fs;
 use std::path::Path;
 
-/// A line that begins with a space belongs to the one above it.
+/// A line that starts with a space continues the previous line.
 const BEGINNING: &str = r#"
 {"tensortop":1,"version":"0.1.0","made_up":true,"page":4096,
  "sources":{"tensors":"working","experts":"working","ram":"working","disk":"working"}}
@@ -15,8 +15,7 @@ const BEGINNING: &str = r#"
  "experts":[],"matched":1,"cache":4096}
 "#;
 
-/// Every pass generates one token. The first begins one pace after the recording, and each takes
-/// half a pace.
+/// Each pass generates one token and takes half of `pace_ms`. The first one starts after `pace_ms`.
 pub fn text(passes: u64, pace_ms: u64) -> String {
     let pace = pace_ms * 1_000_000;
     let mut text = BEGINNING.trim_start().replace("\n ", "");
@@ -32,7 +31,7 @@ pub fn text(passes: u64, pace_ms: u64) -> String {
     text
 }
 
-/// Writes it to the file `recording`.
+/// Writes the text to the file `recording`.
 pub fn write(place: &Path, text: &str) {
     fs::write(place.join("recording"), text).unwrap();
 }

@@ -1,15 +1,13 @@
 #!/bin/bash
-# Is the program in order? One line for each check: "ok", "skip", or "ERROR" with the reason.
+# Runs all checks and prints one line for each: "ok", "skip", or "ERROR" with the reason.
 #
-#   ./check          the form of the code, the lints, the borders between the crates, and all tests
-#                    that need nothing else
-#   ./check --full   also the tests that need the engine, and the oldest compiler that has to do
-#   ./check --root   all of that, and the tests that put programs into the kernel and follow a
-#                    running engine. They run with sudo. When a program for the kernel has changed,
-#                    run them in a virtual machine first.
+#   ./check          formatting, lints, crate boundaries, and all tests without special requirements
+#   ./check --full   also the tests that need llama.cpp, and a build with the oldest supported Rust
+#   ./check --root   also the tests that load eBPF programs and trace a running engine. They use sudo.
+#                    After changing an eBPF program, run them in a virtual machine first.
 #
-# The tests with the engine look for its programs in the directory TENSORTOP_ENGINE_DIR.
-# Everything that the commands print is kept in target/check.
+# The engine tests expect the programs of llama.cpp in the directory TENSORTOP_ENGINE_DIR.
+# The complete output is stored in target/check.
 set -u -o pipefail
 
 case "$*" in
@@ -18,7 +16,7 @@ case "$*" in
     --root) full=yes root=yes ;;
     *) echo "ERROR  ./check takes no option but --full or --root."; exit 2 ;;
 esac
-# The tests run in other directories.
+# Tests run in other directories, so this path must be absolute.
 [ -z "${TENSORTOP_ENGINE_DIR:-}" ] || export TENSORTOP_ENGINE_DIR=$(realpath "$TENSORTOP_ENGINE_DIR")
 cd "$(dirname "$0")" || exit 1
 export CARGO_TERM_COLOR=never
@@ -26,13 +24,13 @@ target=${CARGO_TARGET_DIR:-target}
 logs=$target/check
 mkdir -p "$logs" || exit 1
 
-# A check says that it could not be tried by ending with this status.
+# Exit status of a check that can't run on this machine.
 SKIPPED=77
 
-# check NAME COMMAND...: the last line that the command prints is the result. When the command fails,
-# the lines above it, up to an empty one, are the reason.
+# check NAME COMMAND...: runs a check and prints the last line of its output as the result. If it
+# fails, the lines before that, up to an empty line, are printed as the reason.
 check() {
-    # A shell makes its background jobs deaf to Ctrl+C.
+    # Background jobs of a shell ignore Ctrl+C by default.
     trap - INT
     local name=$1 log="$logs/${1// /-}.log" word=ok reason='' status
     shift
@@ -48,31 +46,31 @@ check() {
             END { for (i = 1; i < n && i <= 12; i++) print "\n       " substr(line[i], 1, 160) }
         ' ORS='' "$log")
     fi
-    # In one piece, because others print at the same time.
+    # A single printf, because the checks run in parallel.
     printf '%-6s %-16s %s%s\n' "$word" "$name" "$(tail -n 1 "$log")" "$reason"
     [ $word != ERROR ]
 }
 
 format() {
     if cargo fmt --all --check -- -l | sed "s,^$PWD/,,"; then
-        echo "as cargo fmt writes it"
+        echo "all files are formatted"
     else
-        echo 'These files are not formatted. "cargo fmt" does it.'
+        echo 'These files are not formatted. Run "cargo fmt".'
         return 1
     fi
 }
 
 lints() {
     if cargo clippy --workspace --all-targets --locked --quiet --message-format short -- -D warnings; then
-        echo "clippy has nothing to say"
+        echo "no clippy warnings"
     else
-        echo "clippy finds something, or the code does not compile."
+        echo "clippy reports problems, or the code does not compile."
         return 1
     fi
 }
 
-# Everything that draws stands in one crate, so that the look can change without the rest, and the
-# facts can be tested without a screen.
+# Only tt-view draws, so that the look can change independently and everything else can be tested
+# without a terminal.
 drawing() {
     if cargo tree --workspace --locked --edges normal,build,dev --no-dedupe --depth 1 --prefix depth | awk '
         { print; name = substr($1, 2) }
@@ -88,15 +86,15 @@ drawing() {
             exit n > 0 || !drawn
         }'
     then
-        echo "only tt-view uses ratatui, and it uses only the crates that hold the facts"
+        echo "only tt-view uses ratatui, and it only depends on tt-model and tt-session"
     else
-        echo "Only tt-view may use ratatui, and of our crates it may use tt-model and tt-session."
+        echo "Only tt-view may use ratatui, and it may only depend on tt-model and tt-session."
         return 1
     fi
 }
 
-# The crates that hold the facts do not even have words for how something looks. Comments do not
-# count, and neither do the types of Rust that are called Cell.
+# tt-model and tt-session must not contain display terms such as cell or color. Comments and Rust's
+# own Cell types are ignored.
 words() {
     local look file found=0
     look='(^|[^[:alpha:]])([Cc]ell|CELL|[Cc]olou?r|COLOU?R|[Ll]egend|LEGEND|[Gg]lyph|GLYPH)'
@@ -106,22 +104,23 @@ words() {
             grep -HnE --label="$file" "$look" && found=1
     done < <(find crates/tt-model crates/tt-session -name '*.rs' -not -path '*/target/*')
     if [ $found = 0 ]; then
-        echo "tt-model and tt-session do not speak of cells and colours"
+        echo "no display terms in tt-model and tt-session"
     else
-        echo "tt-model and tt-session speak of the look, which belongs to tt-view."
+        echo "tt-model and tt-session contain display terms, which belong in tt-view."
         return 1
     fi
 }
 
-# tests ARGUMENTS...: adds up what all test programs count. A run without any test is a failure.
+# tests ARGUMENTS...: runs cargo test and adds up the results of all test programs. Fails if no test
+# ran.
 tests() {
     cargo test --workspace --locked --no-fail-fast --message-format short "$@" 2>&1 | awk '
         { print }
         /^test result:/ { passed += $4; failed += $6; ignored += $8 }
-        # Below such a line stands what a test that failed has printed: its place and its message.
+        # This line is followed by the output of a failed test: its location and its message.
         /^---- .* ----$/ { wanted = 4; next }
         /^failures:$|^note: run with/ { wanted = 0; next }
-        # From the compiler, from cargo itself, and about a test program that a signal ended.
+        # Errors from the compiler, from cargo, and about a test program that was killed by a signal.
         /: error(\[E[0-9]+\])?: |^error: the |process didn.t exit successfully/ { wanted = 1 }
         wanted > 0 && NF > 0 { reason[++n] = $0; wanted-- }
         END {
@@ -135,23 +134,24 @@ tests() {
 
 has_engine() {
     if [ -z "${TENSORTOP_ENGINE_DIR:-}" ]; then
-        echo "TENSORTOP_ENGINE_DIR is not set. Name the directory that holds llama-server."
+        echo "TENSORTOP_ENGINE_DIR is not set. It must be the directory that contains llama-server."
         return 1
     fi
 }
 
-# Their names begin with engine_, and a plain run ignores them.
+# These tests are ignored by default. Their names start with engine_.
 engine_tests() {
     has_engine && tests -- --ignored --skip root_ engine_
 }
 
-# The same with root_. Only the test programs themselves run as root, and the tests of one program run one
-# after the other: programs on a function of the test see the calls of every test in it.
+# The names of these tests start with root_. Only the test programs run as root, not cargo. The tests
+# of a program run one at a time, because a probe on a function of the test program sees the calls of
+# all its tests.
 root_tests() {
     export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo --preserve-env=TENSORTOP_ENGINE_DIR"
     local status=0
     has_engine && tests -- --ignored --test-threads=1 root_ || status=1
-    # What they have written belongs to root, and "cargo clean" could not remove it.
+    # The files they created belong to root, and "cargo clean" couldn't delete them.
     sudo chown -R "$(id -u):$(id -g)" "$target/tmp"
     return $status
 }
@@ -161,19 +161,19 @@ oldest_compiler() {
     version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
     toolchain=$(rustup toolchain list | grep -oE "^${version//./\\.}[-.][^ ]*" | head -n 1)
     if [ -z "$toolchain" ]; then
-        echo "Rust $version is not installed. \"rustup toolchain install $version\" does it."
+        echo "Rust $version is not installed. Run \"rustup toolchain install $version\"."
         return $SKIPPED
     fi
     if cargo "+$toolchain" check --workspace --locked --quiet --message-format short \
         --target-dir "$target/oldest"; then
-        echo "Rust $version can build it"
+        echo "builds with Rust $version"
     else
-        echo "Rust $version cannot build it."
+        echo "The build with Rust $version failed."
         return 1
     fi
 }
 
-# One after another, because they wait for each other's build.
+# Run these one after another, because they would wait for cargo's build lock anyway.
 builds() {
     local failed=0
     check lints lints || failed=1
@@ -199,5 +199,5 @@ failed=0
 for job in $jobs; do
     wait "$job" || failed=1
 done
-[ $failed = 0 ] || echo "The whole output is in $logs."
+[ $failed = 0 ] || echo "The complete output is in $logs."
 exit $failed

@@ -1,5 +1,5 @@
-//! Makes up observations of an engine. The same seed makes the same ones. Most of them could come
-//! from an engine that does strange things, and some contradict what came before.
+//! Generates random observations. The same seed always produces the same ones. Most of them are
+//! valid, even if a real engine wouldn't behave like that, and some contradict earlier ones.
 
 use tt_model::{
     FileNo, Model, ModelFile, PageRange, PageSize, Piece, SetNo, Table, TableEntry, TensorNo,
@@ -11,12 +11,12 @@ use tt_session::{
     SourceState, Start, TableBytes, TableRows, TableTraffic, Time, WorkList,
 };
 
-/// Numbers that look like chance.
+/// Pseudorandom numbers (SplitMix64).
 #[derive(Clone)]
 pub struct Numbers(pub u64);
 
 impl Numbers {
-    /// A number below this one.
+    /// Returns a number less than `most`.
     pub fn below(&mut self, most: u64) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut mixed = self.0;
@@ -29,7 +29,7 @@ impl Numbers {
         u32::try_from(self.below(u64::from(most))).unwrap()
     }
 
-    /// Whether something happens that happens once in so many times.
+    /// Returns true in one of `times` cases on average.
     pub fn once_in(&mut self, times: u64) -> bool {
         self.below(times) == 0
     }
@@ -43,9 +43,9 @@ impl Numbers {
 struct Loaded {
     no: ModelNo,
     model: Model,
-    /// The scheduler of the first list, which reads all of the model.
+    /// The scheduler of the model's first graph, which reads the whole model.
     scheduler: SchedulerNo,
-    /// The pages that the last look only counted.
+    /// The pages for which the last snapshot only reported a total.
     counted: Vec<(FileNo, PageRange)>,
 }
 
@@ -56,7 +56,7 @@ struct Pass {
     has_ended: bool,
 }
 
-/// What was made up so far, as far as the next observation depends on it.
+/// Generates observations and tracks the state that they refer to.
 pub struct Maker {
     pub numbers: Numbers,
     page: PageSize,
@@ -122,7 +122,7 @@ impl Maker {
         })
     }
 
-    /// The next observation. It counts only when [`Maker::took`] is told that it was accepted.
+    /// Returns the next observation. If the session accepts it, call [`Maker::accepted`].
     pub fn next(&mut self) -> Observation {
         self.now += match self.numbers.below(40) {
             0 => 3_500_000_000,
@@ -134,10 +134,10 @@ impl Maker {
         }
         let newest = self.models.last().unwrap().no;
         if !self.lists.iter().any(|list| list.model == newest) {
-            // The engine can wait for a while before its first pass.
+            // An engine can be idle for a while before its first pass.
             return match self.numbers.below(6) {
                 0 => self.placed(),
-                1 => self.look(),
+                1 => self.ram_snapshot(),
                 _ => self.list(),
             };
         }
@@ -145,7 +145,7 @@ impl Maker {
             0..=27 => self.begin(),
             28..=55 => self.end(),
             56..=77 => self.period(),
-            78..=83 => self.look(),
+            78..=83 => self.ram_snapshot(),
             84..=86 => self.list(),
             87 | 88 => self.placed(),
             89 | 90 => self.presence(),
@@ -164,8 +164,8 @@ impl Maker {
         }
     }
 
-    /// What was accepted is known from now on.
-    pub fn took(&mut self, observation: &Observation) {
+    /// Updates the state after an observation was accepted.
+    pub fn accepted(&mut self, observation: &Observation) {
         match observation {
             Observation::ModelFound { model, table, .. } => self.models.push(Loaded {
                 no: *model,
@@ -176,7 +176,7 @@ impl Maker {
             Observation::InRam(ram) => {
                 let place = self.models.iter().position(|of| of.no == ram.model);
                 let place = place.unwrap();
-                self.models[place].counted = self.to_count(place);
+                self.models[place].counted = self.counted_pages(place);
             }
             Observation::List(list) if !self.lists.iter().any(|known| known.list == list.list) => {
                 self.lists.push(list.clone());
@@ -190,7 +190,7 @@ impl Maker {
                     began: pass.at.0,
                     has_ended: false,
                 });
-                // Nothing comes about a pass that began long ago.
+                // Observations only refer to the latest passes.
                 if self.passes.len() > 5 {
                     self.passes.remove(0);
                 }
@@ -272,7 +272,7 @@ impl Maker {
             size_bytes: size_bytes + 100,
         };
         Table {
-            name: "made up".to_owned(),
+            name: "synthetic".to_owned(),
             architecture: "llama".to_owned(),
             files: files.iter().map(file).collect(),
             entries,
@@ -282,7 +282,7 @@ impl Maker {
     }
 
     fn list(&mut self) -> Observation {
-        // The first list of a model names everything.
+        // The first graph of a model reads all tensors.
         let newest = self.models.last().unwrap();
         let is_first = !self.lists.iter().any(|list| list.model == newest.no);
         let place = if is_first {
@@ -345,7 +345,7 @@ impl Maker {
         })
     }
 
-    /// Somebody has looked into the engine's memory. Now and then the model is not loaded.
+    /// Returns the result of a memory search. Sometimes the model isn't loaded, which is an error.
     fn placed(&mut self) -> Observation {
         let place = self.any_model();
         let numbers = &mut self.numbers;
@@ -369,14 +369,14 @@ impl Maker {
     }
 
     fn begin(&mut self) -> Observation {
-        // Nearly always one of the latest lists is used again.
+        // Usually use one of the latest graphs again.
         let first = self.lists.len().saturating_sub(4);
         let list = match self.numbers.once_in(6) {
             true => self.numbers.pick(&self.lists).list,
             false => self.numbers.pick(&self.lists[first..]).list,
         };
         let tokens = *self.numbers.pick(&[1, 1, 1, 2, 4]);
-        // Now and then it is told late.
+        // Sometimes report the pass late.
         let late = match self.numbers.once_in(8) {
             true => self.numbers.below(1_000_000_000),
             false => 0,
@@ -393,7 +393,7 @@ impl Maker {
     fn end(&mut self) -> Observation {
         let numbers = &mut self.numbers;
         let open: Vec<&Pass> = self.passes.iter().filter(|pass| !pass.has_ended).collect();
-        // Nearly always the latest pass ends.
+        // Usually end the latest pass.
         let pass = match open.last() {
             Some(last) if numbers.once_in(6) => open.first().unwrap_or(last),
             Some(last) => last,
@@ -460,9 +460,10 @@ impl Maker {
         runs
     }
 
-    /// The pages that a look only counts now. They lie wholly in the token table, in another tensor
-    /// that a list has read by row, or in one without experts that no list has named.
-    fn to_count(&self, place: usize) -> Vec<(FileNo, PageRange)> {
+    /// Returns the pages for which a snapshot would now only report a total: all pages that are
+    /// entirely inside the embedding table, inside another tensor that a graph has read by row, or
+    /// inside a tensor without experts that no graph has named.
+    fn counted_pages(&self, place: usize) -> Vec<(FileNo, PageRange)> {
         let of = &self.models[place];
         let lists = self.lists.iter().filter(|list| list.model == of.no);
         let reads: Vec<&Read> = lists.flat_map(|list| &list.reads).collect();
@@ -477,7 +478,7 @@ impl Maker {
         pages.filter(|(_, pages)| !pages.is_empty()).collect()
     }
 
-    /// These runs without the pages that are only counted.
+    /// Removes the pages in `counted` from these runs.
     fn listed(runs: Vec<PageRun>, counted: &[(FileNo, PageRange)]) -> Vec<PageRun> {
         let mut listed = Vec::new();
         for run in runs {
@@ -488,7 +489,7 @@ impl Maker {
                 }
             };
             let mut start = run.pages.start;
-            // They stand in ascending order.
+            // `counted` is sorted in ascending order.
             for (_, pages) in counted.iter().filter(|(file, _)| *file == run.file) {
                 add(start, pages.start.min(run.pages.end));
                 start = start.max(pages.end);
@@ -498,7 +499,7 @@ impl Maker {
         listed
     }
 
-    /// The tensors that have pages of their own, with the bytes of these pages.
+    /// Returns the tensors that have pages of their own, and the total size of these pages.
     fn own_pages(&self, place: usize) -> Vec<(TensorNo, u64)> {
         let tensors = self.models[place].model.tensors().map(|(no, tensor)| {
             let own = self.page.filled(&tensor.range);
@@ -513,7 +514,7 @@ impl Maker {
             true => (Vec::new(), Vec::new()),
             false => (self.runs(place, 5), self.runs(place, 5)),
         };
-        // Now and then a line lists what it must not list.
+        // Sometimes list pages that must not be listed.
         let counted = match self.numbers.once_in(20) {
             true => &[],
             false => &self.models[place].counted[..],
@@ -539,7 +540,7 @@ impl Maker {
         if numbers.once_in(4) {
             calls.clear();
         }
-        // It can be told after the next pass has begun.
+        // The report can arrive after the next pass has begun.
         let before = self.passes.last().map_or(0, |pass| pass.began);
         let at = if numbers.once_in(4) { before } else { self.now };
         Observation::Disk(DiskPeriod {
@@ -555,11 +556,11 @@ impl Maker {
         })
     }
 
-    fn look(&mut self) -> Observation {
+    fn ram_snapshot(&mut self) -> Observation {
         let place = self.any_model();
         let mut pages = self.runs(place, 9);
         if !self.numbers.once_in(5) {
-            pages = Maker::listed(pages, &self.to_count(place));
+            pages = Maker::listed(pages, &self.counted_pages(place));
         }
         let mut tables = Vec::new();
         for (tensor, own_bytes) in self.own_pages(place) {
@@ -585,7 +586,7 @@ impl Maker {
         })
     }
 
-    /// A model goes away or comes back, or is loaded once more.
+    /// Returns a change in the load state of a random model.
     fn presence(&mut self) -> Observation {
         let place = self.any_model();
         let (model, at) = (self.models[place].no, Time(self.now));
@@ -607,7 +608,7 @@ impl Maker {
         })
     }
 
-    /// The same observation with one thing in it changed. Mostly it cannot be true any more.
+    /// Changes one thing in the observation, which usually makes it invalid.
     fn damaged(&mut self, mut observation: Observation) -> Observation {
         let numbers = &mut self.numbers;
         match &mut observation {
@@ -673,8 +674,8 @@ impl Maker {
         observation
     }
 
-    /// Something that one can ask about this model.
-    pub fn question(numbers: &mut Numbers, model: &Model) -> Vec<Piece> {
+    /// Returns random pieces of this model for a query.
+    pub fn random_pieces(numbers: &mut Numbers, model: &Model) -> Vec<Piece> {
         let several = if numbers.once_in(3) { 4 } else { 1 };
         let tensors = u32::try_from(model.tensors().count()).unwrap();
         let one = |numbers: &mut Numbers| {

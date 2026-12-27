@@ -1,13 +1,13 @@
-//! What happens in a made-up recording, and the line for each thing that happens.
+//! Events of a synthetic recording, and the JSON line for each of them.
 
 use crate::{MadeState, Why};
 
 /// One line of a recording.
 #[derive(Clone, Debug)]
 pub(crate) enum Event {
-    /// The engine has this model.
+    /// The engine has a model that wasn't reported before.
     Model(Model),
-    /// It reads the model in.
+    /// The engine starts to load the model.
     ModelLoading {
         model: u32,
         at: u64,
@@ -45,7 +45,7 @@ pub(crate) enum Event {
     TargetGone {
         at: u64,
     },
-    /// A kind of line that nobody knows.
+    /// A line of a type that the reader doesn't know.
     Strange(&'static str),
 }
 
@@ -58,14 +58,15 @@ pub(crate) struct Model {
     pub experts_used: Vec<u32>,
     pub value_experts_used: Vec<u32>,
     pub read_ahead_bytes: Option<u64>,
-    /// Names and sizes.
+    /// File names and sizes.
     pub files: Vec<(&'static str, u64)>,
     pub tensors: Vec<Tensor>,
-    /// The scheduler of its passes. Another one that reads the same file belongs to a helper.
+    /// The main scheduler of the model. Another one that reads the same file belongs to a helper,
+    /// such as an MTP head.
     pub scheduler: u32,
-    /// From each of these calls on, it is another scheduler whose passes count.
+    /// Changes of the main scheduler: from this call on, the passes of this scheduler count.
     pub later: Vec<(u64, u32)>,
-    /// Whether it proposes tokens for another model.
+    /// Set for a draft model, which proposes tokens for another model.
     pub helps: bool,
 }
 
@@ -75,10 +76,10 @@ pub(crate) struct Tensor {
     pub type_number: u32,
     pub shape: Vec<u64>,
     pub file: u32,
-    /// Counted from the start of the file.
+    /// Relative to the start of the file.
     pub offset_bytes: u64,
     pub size_bytes: u64,
-    /// How many experts lie in it, when it is a stack.
+    /// Number of experts. None if this isn't a stacked expert tensor.
     pub experts: Option<u32>,
 }
 
@@ -108,7 +109,7 @@ pub(crate) struct List {
     pub cache_bytes: Option<u64>,
 }
 
-/// Somebody has seen in the engine's memory where it keeps these tensors.
+/// Tensor locations that were found by scanning the engine's memory.
 #[derive(Clone, Debug)]
 pub(crate) struct Placed {
     pub model: u32,
@@ -116,7 +117,7 @@ pub(crate) struct Placed {
     pub tensors: Vec<(usize, Home)>,
 }
 
-/// One way in which a pass reads a tensor, which is named by its place in the model.
+/// How and from where a pass reads a tensor, which is given by its index in the model.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Read {
     pub tensor: usize,
@@ -124,11 +125,11 @@ pub(crate) struct Read {
     pub home: Home,
 }
 
-/// Experts that are chosen together: the same numbers hold for all of these tensors.
+/// Experts that are selected together: the same expert numbers apply to all of these tensors.
 #[derive(Clone, Debug)]
 pub(crate) struct Set {
     pub tensors: Vec<usize>,
-    /// How many of them one token uses. 0 when nobody knows it.
+    /// Number of experts that a token uses. 0 if unknown.
     pub used_per_token: u32,
 }
 
@@ -146,9 +147,9 @@ pub(crate) struct Begin {
 pub(crate) struct End {
     pub call: u64,
     pub ns: u64,
-    /// One entry for each set of the list.
+    /// One entry per expert set of the graph.
     pub experts: Vec<Chosen>,
-    /// Tables, and how many of their rows were looked up.
+    /// Embedding tables, and the number of rows that were looked up in each.
     pub rows: Vec<(usize, u64)>,
     pub text: Option<&'static str>,
 }
@@ -157,7 +158,7 @@ pub(crate) struct End {
 #[derive(Clone, Debug)]
 pub(crate) struct Chosen {
     pub seen: Vec<u32>,
-    /// Why there may be more. None when these are all.
+    /// Why other experts may have been used as well. None if `seen` is complete.
     pub missing: Option<Why>,
 }
 
@@ -166,38 +167,38 @@ pub(crate) struct Ram {
     pub model: u32,
     pub at: u64,
     pub pages: Vec<Run>,
-    /// Tensors, and the part of their copy that is in RAM, from its first byte to the one behind
-    /// its last.
+    /// Tensors, and the byte range of their copy that is in RAM. The end is exclusive.
     pub copies: Vec<(usize, u64, u64)>,
-    /// Tensors whose pages are not listed, and how many bytes of these pages are in RAM.
+    /// Tensors whose pages aren't listed, and how many bytes of those pages are in RAM.
     pub tables: Vec<(usize, u64)>,
 }
 
-/// What came from the disk and what left RAM during one period.
+/// Pages that were read from disk or evicted during one interval.
 #[derive(Clone, Debug)]
 pub(crate) struct Disk {
     pub calls: Vec<u64>,
-    /// The end of the period.
+    /// End of the interval.
     pub at: u64,
     pub model: u32,
     pub read: Vec<Run>,
     pub gone: Vec<Run>,
-    /// Tensors whose pages are not listed, and how many bytes of these pages came and left.
+    /// Tensors whose pages aren't listed, and how many bytes of those pages were read and evicted.
     pub tables: Vec<(usize, u64, u64)>,
-    /// What came of the model on top of these, because it was dropped and came again.
+    /// Bytes of the model that were read in addition to these, because they were evicted and read
+    /// again.
     pub again_bytes: u64,
-    /// What the engine itself read that is not of the model.
+    /// What the engine itself read from elsewhere, such as another file.
     pub other_bytes: u64,
     pub uncertain: bool,
 }
 
-/// Neighbouring pages that the kernel keeps in units of one size.
+/// Consecutive pages that are cached in folios of the same size.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Run {
     pub file: u32,
     pub first: u64,
     pub pages: u64,
-    /// The size of a unit is 2 to the power of this many pages.
+    /// Folio order: a folio has `2^unit` pages.
     pub unit: u32,
 }
 
@@ -206,14 +207,14 @@ impl Tensor {
         self.size_bytes / self.shape[1..].iter().product::<u64>()
     }
 
-    /// The size of one expert in a stack.
+    /// Size of one expert in a stacked tensor.
     pub(crate) fn slice_bytes(&self) -> u64 {
         self.size_bytes / u64::from(self.experts.unwrap_or(1))
     }
 }
 
 impl Event {
-    /// The line as it stands in a recording, without a line break.
+    /// Returns the line for the recording, without a line break.
     pub(crate) fn line(&self) -> String {
         match self {
             Event::Model(model) => model.line(),
@@ -317,7 +318,8 @@ impl List {
             };
             format!(r#"[{},"{how}","{}"]"#, read.tensor, read.home.word())
         });
-        // One tensor stands for its set. Any of them can, so it is not the first.
+        // Any tensor of a set can stand for it. We write the last one, so that a reader that only
+        // accepts the first one fails the tests.
         let sets = list(&self.sets, |set| {
             let tensor = set.tensors.last().copied().unwrap_or_default();
             format!("[{tensor},{}]", set.used_per_token)
@@ -422,7 +424,7 @@ pub(crate) fn state_text(state: &MadeState) -> String {
     }
 }
 
-/// The keys that say why something is not known.
+/// JSON keys that describe why something is unknown.
 fn reason(why: &Why) -> String {
     let what = |why: &str, what: &str| format!(r#""why":"{why}","what":{}"#, quoted(what));
     match why {
@@ -447,7 +449,7 @@ fn list<T>(items: &[T], text: impl Fn(&T) -> String) -> String {
     format!("[{}]", items.iter().map(text).collect::<Vec<_>>().join(","))
 }
 
-/// A text as JSON writes it.
+/// Encodes a string as JSON.
 fn quoted(text: &str) -> String {
     let mut quoted = String::from('"');
     for character in text.chars() {

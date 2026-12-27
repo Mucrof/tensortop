@@ -1,4 +1,4 @@
-//! The text under the map: the words that the passes read, up to the pass that is shown.
+//! The text below the map: the tokens of the last passes, up to the shown one.
 
 use std::collections::BTreeMap;
 
@@ -12,29 +12,30 @@ use crate::moment::{Loaded, Moment};
 use crate::paper::{FAINT, PLAIN, STRONG, columns, cut};
 use crate::state::why;
 
-/// Stands before the first line of the text. The others begin below its words.
+/// Label in front of the first line. The other lines are indented to match.
 const NAME: &str = "text  ";
-/// More rows than this say no more about the pass that is shown.
+/// Maximum number of rows. More context wouldn't help to understand the shown pass.
 const ROWS_MOST: u16 = 6;
-/// Stands for words that are not known.
+/// Placeholder for unknown text.
 const NOT_KNOWN: &str = "[?]";
-/// Stands at the end of a line of the text itself. It can be the only word of a pass.
+/// Shown for a line break in the text, which can be the only character of a pass.
 const LINE_END: char = '¶';
-/// Of a long text only the end is put together. It begins at a prompt, or at a pass whose number
-/// can be divided by this. So the lines break at the same places while the text grows.
+/// Only the end of a long text is laid out. It starts at a prompt or at a pass whose number is a
+/// multiple of this, so that the lines keep breaking at the same positions while the text grows.
 const BEGINS_AT: u64 = 1024;
 
-/// About passes in which several answers can go on.
-const MIXED: &str = "When the engine answers several requests at once, their words are mixed.";
+/// Shown if some of the passes may have worked on several answers.
+const MIXED: &str = "If the engine processes several requests at once, their text is mixed.";
 
-/// So many passes before the one that is shown can be needed.
+/// Number of passes to request before the shown one. This is enough to fill the rows and to reach a
+/// starting point, unless the window is very wide and the tokens are very short.
 pub(crate) const PASSES_BEFORE: u64 = 2 * BEGINS_AT;
 
-/// The words of the pass that is shown.
+/// Style for the text of the shown pass.
 const OF_THIS_PASS: Style = STRONG.underlined();
 
-/// Whether the text stands under the map. Without a word from the user it does when it is known,
-/// because somebody has asked for it then.
+/// Whether to show the text below the map. By default it's shown if it's available, because then
+/// the user has asked for it with `--text`.
 pub(crate) fn is_shown(look: &Look, sources: &BTreeMap<Source, SourceState>) -> bool {
     look.text.unwrap_or_else(|| is_known(sources))
 }
@@ -43,15 +44,15 @@ pub(crate) fn is_known(sources: &BTreeMap<Source, SourceState>) -> bool {
     sources.get(&Source::Text) == Some(&SourceState::Working)
 }
 
-/// What is there to see of the text, and what has to be said about it.
+/// The lines to show below the map, and a message if they need an explanation.
 #[derive(Default)]
 pub(crate) struct Text {
     pub lines: Vec<Line<'static>>,
     pub sentence: Option<String>,
 }
 
-/// The lines for a part of the rows below the map. On a screen there are as many for every pass, so
-/// that nothing below them moves while the text grows.
+/// Lays out the text in up to a third of the rows below the map. On a screen, the number of lines
+/// is the same for every pass, so that nothing below them moves while the text grows.
 pub(crate) fn below_the_map(moment: &Moment, loaded: &Loaded, width: u16, room: u16) -> Text {
     let width = width.saturating_sub(columns(NAME) + 2);
     let said = |sentence: String| vec![Line::styled(sentence, PLAIN)];
@@ -67,12 +68,12 @@ pub(crate) fn below_the_map(moment: &Moment, loaded: &Loaded, width: u16, room: 
             }
             lines
         }
-        (Some(SourceState::Missing(reason)), _) => said(format!("not known: {}", why(reason))),
+        (Some(SourceState::Missing(reason)), _) => said(format!("unavailable: {}", why(reason))),
         (Some(SourceState::Off) | None, Origin::Live) => {
-            said("not asked for. Start tensortop with --text to see it.".to_owned())
+            said("disabled. Start tensortop with --text to see it.".to_owned())
         }
         (Some(SourceState::Off) | None, Origin::Recording) => {
-            said("not in this recording. It takes --text to record it.".to_owned())
+            said("not in this recording. Record with --text to include it.".to_owned())
         }
     };
     let names = std::iter::once(Span::styled(NAME, FAINT));
@@ -83,8 +84,9 @@ pub(crate) fn below_the_map(moment: &Moment, loaded: &Loaded, width: u16, room: 
     Text { lines, sentence }
 }
 
-/// A pass can read the next word of several answers, and nobody knows whose word is whose. An engine
-/// can also guess several words of one answer without a helper model, and that looks the same.
+/// Returns a message if one of the passes may contain tokens of several answers, because they can't
+/// be told apart. llama.cpp can also guess several tokens of a single answer without a draft model,
+/// which looks the same.
 // ENGINE(llama.cpp b13710): common/arg.cpp --spec-ngram-mod-n-max
 pub(crate) fn mixed<'a>(mut passes: impl Iterator<Item = &'a Pass>) -> Option<String> {
     let can_be = |pass: &Pass| {
@@ -94,7 +96,7 @@ pub(crate) fn mixed<'a>(mut passes: impl Iterator<Item = &'a Pass>) -> Option<St
     passes.any(can_be).then(|| MIXED.to_owned())
 }
 
-/// The words of one pass, for a place of this width.
+/// Returns the text of one pass, cut to this width.
 pub(crate) fn of_pass(pass: &Pass, width: u16) -> String {
     let mut words = Paragraph::default();
     let text = pass.text.as_deref().unwrap_or(NOT_KNOWN);
@@ -104,12 +106,12 @@ pub(crate) fn of_pass(pass: &Pass, width: u16) -> String {
     cut(&letters.collect::<String>(), width)
 }
 
-/// At most so many lines, up to the words of the last one of these passes.
+/// Returns the last `rows` lines of the text of these passes.
 fn end_of_text(passes: &[&Pass], width: u16, rows: usize) -> Vec<Line<'static>> {
     let paragraphs = paragraphs(passes);
     let paragraphs = paragraphs.iter().map(Paragraph::letters);
     if rows == 1 {
-        // A line that has just begun would be without the words before it.
+        // Show the end of the whole text, because the last line may have only just begun.
         return vec![end_of_line(
             &paragraphs.flatten().collect::<Vec<_>>(),
             width,
@@ -122,8 +124,8 @@ fn end_of_text(passes: &[&Pass], width: u16, rows: usize) -> Vec<Line<'static>> 
     lines.into_iter().skip(first).collect()
 }
 
-/// The passes whose words are put together, oldest first. They have so many letters, unless the
-/// first pass that is kept comes before.
+/// Returns the passes whose text is laid out, oldest first. They contain at least this many
+/// characters, unless there aren't enough passes.
 fn together<'a>(loaded: &Loaded<'a>, letters: usize) -> Vec<&'a Pass> {
     let mut got = 0;
     let mut passes = Vec::new();
@@ -140,11 +142,12 @@ fn together<'a>(loaded: &Loaded<'a>, letters: usize) -> Vec<&'a Pass> {
     passes
 }
 
-/// A part of the text that begins a new line, and ends one.
+/// A part of the text without line breaks, except at its end.
 #[derive(Default)]
 struct Paragraph {
     words: Span<'static>,
-    /// Where the words of the pass that is shown begin, when some of them are here.
+    /// Byte offset at which the text of the shown pass starts. `None` if none of it is in this
+    /// paragraph.
     of_this_pass: Option<usize>,
 }
 
@@ -153,8 +156,9 @@ impl Paragraph {
         self.words.content.to_mut().push(character);
     }
 
-    /// A letter and the marks on it are one, also when they come from different words. What takes no
-    /// column of its own is no letter: it would turn the direction of the others, or nothing.
+    /// Splits the text into graphemes, so that a letter and its combining marks stay together even
+    /// if they come from different passes. Graphemes without a width are dropped, because they are
+    /// either invisible or change the direction of the text.
     fn letters(&self) -> impl Iterator<Item = StyledGrapheme<'_>> {
         let mut end = 0;
         let letters = self.words.styled_graphemes(PLAIN).map(move |letter| {
@@ -167,8 +171,8 @@ impl Paragraph {
     }
 }
 
-/// The words of these passes. A new line begins where the text has one, and where a prompt follows
-/// an answer.
+/// Splits the text of these passes into paragraphs. A new one starts after a line break, and where
+/// a prompt follows an answer.
 fn paragraphs(passes: &[&Pass]) -> Vec<Paragraph> {
     let mut whole = Vec::new();
     let mut now = Paragraph::default();
@@ -180,7 +184,7 @@ fn paragraphs(passes: &[&Pass]) -> Vec<Paragraph> {
         has_ended |= answered && pass.kind == PassKind::Prompt;
         before = Some(pass.kind);
         let words = match &pass.text {
-            // One sign is enough for several passes in a row.
+            // One placeholder is enough for several passes in a row.
             None if unknown && !is_shown => continue,
             None => NOT_KNOWN,
             Some(words) => words,
@@ -203,12 +207,13 @@ fn paragraphs(passes: &[&Pass]) -> Vec<Paragraph> {
     whole
 }
 
-/// How a character of somebody's text is shown. A terminal obeys some of them instead of showing
-/// them, and terminals do not agree how wide a picture is that is joined from several.
+/// Converts a character for display. Returns `None` for control characters, which the terminal
+/// would interpret, and for characters that join or modify emoji, because terminals disagree about
+/// the width of the result.
 fn of_text(character: char) -> Option<char> {
     match character {
         '\n' => Some(LINE_END),
-        // These join two pictures, or choose another one for the letter before them.
+        // Zero-width joiners and variation selectors.
         '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}' => None,
         '\t' => Some(' '),
         _ if character.is_control() => None,
@@ -217,8 +222,7 @@ fn of_text(character: char) -> Option<char> {
     }
 }
 
-/// The lines of a paragraph. It is broken at blanks, and within a word only when that is longer than
-/// a line.
+/// Wraps a paragraph at spaces. A word is only split if it's longer than a line.
 fn broken<'a>(
     paragraph: impl Iterator<Item = StyledGrapheme<'a>>,
     width: u16,
@@ -229,7 +233,7 @@ fn broken<'a>(
     for letter in paragraph {
         let columns_of = |letter: &StyledGrapheme| columns(letter.symbol);
         if taken + columns_of(&letter) > width {
-            // A word that has begun goes to the next line, and the blank that breaks a line to none.
+            // Move the unfinished word to the next line. A space at the line break is dropped.
             let begins = line.iter().rposition(is_blank).map(|blank| blank + 1);
             let begins = begins.filter(|_| !is_blank(&letter)).unwrap_or(line.len());
             let word = line.split_off(begins);
@@ -246,7 +250,8 @@ fn broken<'a>(
     lines
 }
 
-/// As much of the end as fits into a line, with a sign when that is not all of it.
+/// Returns as much of the end as fits into one line. It starts with an ellipsis if something was
+/// cut off.
 fn end_of_line(letters: &[StyledGrapheme], width: u16) -> Line<'static> {
     let (mut first, mut taken) = (letters.len(), 1);
     for (place, letter) in letters.iter().enumerate().rev() {
@@ -299,15 +304,15 @@ mod tests {
     }
 
     #[test]
-    fn a_text_cannot_command_the_terminal() {
+    fn control_characters_are_removed() {
         let commands = "a\u{1b}[31m\u{9b}2Jb\u{7}\u{8}\u{7f}\0";
         assert_eq!(shown(commands), "a[31m2Jb");
-        // Every character there is, each behind a letter.
+        // All Unicode characters, each after a printable one.
         let all: Vec<char> = ('\0'..=char::MAX).collect();
         for some in all.chunks(4096) {
             let text: String = some.iter().flat_map(|c| ['=', *c]).collect();
             let shown = shown(&text);
-            // The last ones turn the direction of what follows them.
+            // The listed characters change the direction of the text after them.
             let command = |c: char| {
                 c.is_control()
                     || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}')
@@ -319,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn letters_of_every_script_stay_as_they_are() {
+    fn printable_text_of_all_scripts_is_unchanged() {
         for text in [
             "\"It's 5 \\ 3\", µ ½ €",
             "Zażółć gęślą jaźń",
@@ -332,16 +337,16 @@ mod tests {
         ] {
             assert_eq!(shown(text), text);
         }
-        // Blanks of every width, the sign that joins two pictures, and the one that asks for a
-        // coloured picture.
+        // Spaces of various widths, a zero-width joiner, and a variation selector that requests a
+        // color emoji.
         let blanks = "5\u{a0}km\u{3000}\t👩\u{200d}💻 ❤\u{fe0f}";
         assert_eq!(shown(blanks), "5 km  👩💻 ❤");
         assert_eq!(shown("one\r\ntwo"), "one¶two");
     }
 
-    /// Many words of a model are a part of a letter, or only a mark on the one before.
+    /// A token can consist of nothing but a combining mark for the letter before it.
     #[test]
-    fn a_mark_belongs_to_the_letter_that_another_pass_has_read() {
+    fn combining_mark_joins_the_letter_of_the_previous_pass() {
         let mut paragraph = paragraph("aनe");
         paragraph.of_this_pass = Some(paragraph.words.content.len());
         "\u{301}f".chars().for_each(|c| paragraph.push(c));
@@ -352,17 +357,17 @@ mod tests {
     }
 
     #[test]
-    fn a_line_breaks_at_a_blank_when_it_has_one() {
+    fn lines_break_at_spaces_if_possible() {
         assert_eq!(lines("one two three", 7), ["one two", "three"]);
         assert_eq!(lines("one two three", 8), ["one two ", "three"]);
         assert_eq!(lines("one twothree", 6), ["one ", "twothr", "ee"]);
         assert_eq!(lines("", 6), [""]);
-        // Each of these letters has two columns.
+        // Each of these characters is two columns wide.
         assert_eq!(lines("日本語と中文", 5), ["日本", "語と", "中文"]);
     }
 
     #[test]
-    fn the_end_of_a_line_that_is_too_long_has_a_sign_before_it() {
+    fn truncated_line_starts_with_an_ellipsis() {
         let end = |text: &str, width| {
             let paragraph = paragraph(text);
             let letters: Vec<StyledGrapheme> = paragraph.letters().collect();

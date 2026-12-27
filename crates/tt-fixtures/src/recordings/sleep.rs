@@ -1,12 +1,12 @@
-//! A server that somebody has watched from the start: it loads its model, gives it back when nobody
-//! asks for anything, and loads it again.
+//! A server that is traced from the start. It loads its model, unloads it when there are no
+//! requests, and loads it again.
 
 use super::{Head, Story, Teller, all_parts, known, pages, quiet, reads, stack, tensor};
 use crate::Doing;
 use crate::story::{Disk, Home, How, List, Model, Ram, Set};
 
-/// The attention is converted, and everything else is read at the file. The model keeps its number,
-/// its list and its passes. At the end the server sleeps.
+/// The attention matrix is repacked, everything else is read from the file. When the model is
+/// loaded again, it keeps its number, its graph and its passes. At the end the server is asleep.
 pub(super) fn sleep() -> Story {
     let sets = vec![Set {
         tensors: vec![2],
@@ -17,8 +17,8 @@ pub(super) fn sleep() -> Story {
     tell.alive(1_000_000, 0, 0);
     tell.does(Doing::NoModel, 0);
 
-    // Of the file only the start is in RAM, which says what stands in it. As long as no list says how
-    // a tensor without experts is read, only the sum of its pages is told.
+    // Only the start of the file is in RAM, because the engine has read the metadata. Until a graph
+    // shows how a tensor without experts is read, its pages are only reported as a total.
     tell.wait();
     tell.model(model());
     tell.loading(1);
@@ -61,7 +61,7 @@ pub(super) fn sleep() -> Story {
         sets,
         cache_bytes: Some(1 << 20),
     });
-    tell.ram(look(vec![pages(0, 1), pages(5, 12)], true, 16384));
+    tell.ram(snapshot(vec![pages(0, 1), pages(5, 12)], true, 16384));
     let first = tell.begin(1, 1, 1);
     let live = tell.at;
     tell.does(Doing::Live, live);
@@ -72,8 +72,8 @@ pub(super) fn sleep() -> Story {
     tell.wait();
     tell.disk(quiet(1, &[second]));
 
-    // Nobody asks for anything, so the memory of the model is given back. Its file stays in RAM until
-    // another program needs that.
+    // There are no requests, so the server unloads the model. The file stays in RAM until other
+    // programs need the memory.
     (0..3).for_each(|_| tell.wait());
     tell.gone(1);
     let slept = tell.now();
@@ -84,7 +84,7 @@ pub(super) fn sleep() -> Story {
         tables: vec![(0, 0, 8192)],
         ..quiet(1, &[])
     });
-    tell.ram(look(
+    tell.ram(snapshot(
         vec![pages(0, 1), pages(5, 2), pages(11, 6)],
         false,
         8192,
@@ -92,7 +92,8 @@ pub(super) fn sleep() -> Story {
     tell.alive(2_310_000_000, 69632, 0);
     tell.does(Doing::NoModel, slept);
 
-    // The next question wakes it. What the lists have named before is listed page by page now.
+    // The next request wakes the server up. Now the pages of every tensor in an earlier graph are
+    // listed.
     tell.wait();
     tell.loading(1);
     let woken = tell.now();
@@ -105,21 +106,21 @@ pub(super) fn sleep() -> Story {
     });
     tell.loaded(1);
     tell.does(Doing::Waiting, tell.now());
-    // Nobody has looked for the new copy yet.
+    // No snapshot has covered the new copy yet.
     let third = tell.begin(1, 1, 1);
     tell.does(Doing::Live, tell.at);
     tell.end(third, vec![known(&[0, 3])], vec![(0, 1)]);
     let fourth = tell.begin(1, 1, 1);
     tell.disk(quiet(1, &[third]));
     tell.end(fourth, vec![known(&[2, 3])], vec![(0, 1)]);
-    tell.ram(look(vec![pages(0, 1), pages(5, 12)], true, 16384));
+    tell.ram(snapshot(vec![pages(0, 1), pages(5, 12)], true, 16384));
     let fifth = tell.begin(1, 1, 1);
     tell.disk(quiet(1, &[fourth]));
     tell.end(fifth, vec![known(&[0, 1])], vec![(0, 1)]);
     tell.wait();
     tell.disk(quiet(1, &[fifth]));
 
-    // The next load is so quick that a pass begins before anybody has seen the end of it.
+    // The next load is so fast that a pass begins before the end of the load is noticed.
     (0..3).for_each(|_| tell.wait());
     tell.gone(1);
     tell.wait();
@@ -132,7 +133,7 @@ pub(super) fn sleep() -> Story {
     tell.end(sixth, vec![known(&[0, 1])], vec![(0, 1)]);
     tell.wait();
     tell.disk(quiet(1, &[sixth]));
-    tell.ram(look(vec![pages(0, 1), pages(5, 12)], true, 16384));
+    tell.ram(snapshot(vec![pages(0, 1), pages(5, 12)], true, 16384));
     (0..3).for_each(|_| tell.wait());
     tell.gone(1);
     let slept = tell.now();
@@ -154,8 +155,9 @@ pub(super) fn sleep() -> Story {
     }
 }
 
-/// What is in RAM: these pages, the copy or not, and so many bytes of the token table.
-fn look(pages: Vec<crate::story::Run>, copy: bool, table_bytes: u64) -> Ram {
+/// A RAM snapshot with these pages, the copy if `copy` is set, and this part of the embedding
+/// table.
+fn snapshot(pages: Vec<crate::story::Run>, copy: bool, table_bytes: u64) -> Ram {
     Ram {
         model: 1,
         at: 0,
@@ -179,7 +181,7 @@ fn model() -> Model {
             // Pages 1 to 4, and pages 5 to 8.
             tensor("token_embd.weight", &[64, 64], 4096),
             tensor("blk.0.attn_output.weight", &[64, 64], 20480),
-            // One page for each expert, pages 9 to 12.
+            // One page per expert, pages 9 to 12.
             stack("blk.0.ffn_up_exps.weight", [32, 32], 4, 36864),
             // Pages 13 to 16.
             tensor("output.weight", &[64, 64], 53248),

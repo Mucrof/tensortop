@@ -1,4 +1,4 @@
-# What a run leaves behind.
+# Output of cargo-fuzz
 /artifacts/
 /corpus/
 /coverage/

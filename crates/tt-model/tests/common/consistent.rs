@@ -1,4 +1,4 @@
-//! What holds for every model that opens, also when its file was made to do harm.
+//! Checks that must hold for every model that opens, even if the file is malicious.
 
 use std::path::Path;
 
@@ -6,7 +6,7 @@ use tt_model::{
     ByteRange, Error, Kind, Model, PageSize, Piece, Reading, SetNo, Tensor, TensorNo, Words,
 };
 
-/// Asks the model everything that one can ask, and compares the answers with each other.
+/// Calls all query functions of a model, and checks that the results agree with each other.
 pub fn check(model: &Model) {
     let mut all_bytes = 0;
     let mut before: Option<ByteRange> = None;
@@ -37,12 +37,11 @@ pub fn check(model: &Model) {
     for no in model.converted_at_load() {
         assert!(!model.tensor(no).unwrap().skipped);
     }
-    // A recording keeps nothing but the table.
+    // Recordings only contain the table, so it has to be enough to rebuild the model.
     assert_eq!(Model::new(model.table().clone()).as_ref(), Ok(model));
 }
 
-/// The slices of all experts, or all rows, are the tensor: they lie side by side, and nothing is
-/// left over.
+/// Checks that the expert slices or the rows of a tensor are contiguous and cover all of it.
 fn check_parts(model: &Model, no: TensorNo, tensor: &Tensor) {
     let what = &tensor.name;
     let (count, part): (u64, Box<dyn Fn(u64) -> Piece>) = match tensor.reading {
@@ -64,11 +63,11 @@ fn check_parts(model: &Model, no: TensorNo, tensor: &Tensor) {
         ),
     };
     assert_eq!(tensor.kind == Kind::Experts, tensor.expert_set.is_some());
-    // A file can have more rows than anybody can wait for.
+    // Only check the first and the last few, because a malicious file can have billions of rows.
     let some = (0..count.min(3)).chain(count.saturating_sub(3)..count);
     for number in some {
         let [range] = model.ranges(part(number))[..] else {
-            panic!("{what:?}: {number} is not one stretch of bytes");
+            panic!("{what:?}: slice or row {number} isn't a single byte range");
         };
         let each = tensor.range.len_bytes() / count;
         assert_eq!(range.file, tensor.range.file, "{what:?}");
@@ -83,7 +82,7 @@ fn check_parts(model: &Model, no: TensorNo, tensor: &Tensor) {
     }
 }
 
-/// Every tensor that has a layer stands in the list of this one, and in no other.
+/// Checks that every tensor with a layer number is listed in that layer and in no other.
 fn check_layers(model: &Model) {
     let numbers = model.layers().iter().map(|layer| layer.number);
     assert!(numbers.is_sorted_by(|one, next| one < next));
@@ -141,8 +140,8 @@ fn check_pages(range: &ByteRange) {
     }
 }
 
-/// Reads the words of a file. Each of its bytes stands for at most three: a wrong one becomes the
-/// sign for a letter that nobody can read.
+/// Reads the vocabulary of a file and checks its size. It can be up to three times larger than the
+/// file, because an invalid byte is replaced with U+FFFD, which has three bytes in UTF-8.
 pub fn check_words(path: &Path) {
     match Words::read(path) {
         Ok(words) => {
@@ -154,7 +153,8 @@ pub fn check_words(path: &Path) {
     }
 }
 
-/// The reason can be printed as it is: one line that a terminal does not obey, and not endless.
+/// Checks that an error message is safe to print: a single line of limited length without control
+/// characters.
 pub fn check_sentence(why: &Error) {
     let why = why.to_string();
     assert!(!why.is_empty());

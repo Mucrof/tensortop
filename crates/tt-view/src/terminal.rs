@@ -1,5 +1,5 @@
-//! The terminal: takes it over, hands keys to a screen, writes the pictures, and gives the terminal
-//! back.
+//! Everything that talks to the terminal: takes it over, reads keys, writes the pictures, and
+//! restores the terminal at the end.
 
 mod held;
 mod keys;
@@ -23,18 +23,19 @@ use held::Held;
 pub use held::{Before, Signal};
 pub use print::print;
 
-/// What ended a screen. The terminal is given back by then.
+/// Why a screen has ended. By then the terminal has already been restored.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum End {
     /// The user quit.
     Quit,
-    /// The program was asked to end. It can finish its work first, and then calls
+    /// A signal asked the process to exit. The caller can finish its work first, and then calls
     /// [`Signal::end_program`].
     Signal(Signal),
 }
 
-/// Shows what is observed until the user quits. A session is locked only while a picture is made,
-/// never while it is written: a terminal that takes no output must not hold up what is observed.
+/// Shows a running engine or a recording until the user quits. The session is only locked while a
+/// picture is drawn, not while it's written, because a blocked terminal must not stall the thread
+/// that feeds the session.
 pub fn follow(sessions: &Sessions, screen: Screen) -> io::Result<End> {
     run(Following {
         sessions,
@@ -48,7 +49,7 @@ pub fn browse(model: &Model, screen: FileScreen) -> io::Result<End> {
     run(Browsing { model, screen })
 }
 
-/// What wakes the thread that draws.
+/// Events that wake up the drawing thread.
 #[derive(Debug)]
 enum Event {
     Key(Key),
@@ -56,14 +57,14 @@ enum Event {
     Interrupt,
     Resized,
     Signal(Signal),
-    /// The terminal hands out no keys any more.
+    /// Keys can no longer be read from the terminal.
     NoKeys(io::Error),
 }
 
-/// Something to look at.
+/// Something that can be shown on the terminal.
 trait Sight {
-    /// How long a picture stays at least when nothing happens. The next one also finds out that the
-    /// terminal is gone, so there always is a next one.
+    /// Minimum time between two pictures if nothing happens. The picture is redrawn even if nothing
+    /// has changed, because a failed write is how we notice that the terminal is gone.
     const STAYS: Duration;
 
     fn press(&mut self, key: Key) -> io::Result<Wish>;
@@ -84,7 +85,8 @@ impl Sight for Following<'_> {
     }
 
     fn picture(&mut self, width: u16, height: u16) -> io::Result<Buffer> {
-        // A key is about what the user sees, so only a picture turns to another session.
+        // Sessions are only switched here and not in `press`, because a key refers to the picture
+        // that the user sees.
         let latest = self.sessions.latest();
         if !Arc::ptr_eq(&latest, &self.shown) && self.screen.turns_to_next() {
             self.shown = latest;
@@ -93,9 +95,10 @@ impl Sight for Following<'_> {
     }
 }
 
-/// Fails when a panic has left the session half changed. Nothing is drawn from such a one.
+/// Returns an error if the session is poisoned, because a panic may have left it in an inconsistent
+/// state.
 fn locked(session: &Mutex<Session>) -> io::Result<MutexGuard<'_, Session>> {
-    let failed = "the part of the program that takes in what is observed has failed";
+    let failed = "the tracing thread has panicked";
     session.lock().map_err(|_| io::Error::other(failed))
 }
 
@@ -117,7 +120,8 @@ impl Sight for Browsing<'_> {
 }
 
 fn run<S: Sight>(mut sight: S) -> io::Result<End> {
-    // How many colours there are is decided. Left alone, crossterm looks at NO_COLOR once more.
+    // The number of colors has already been decided. Without this, crossterm would check NO_COLOR
+    // again.
     force_color_output(true);
     let (sender, events) = mpsc::channel();
     let held = match Held::take(sender.clone())? {
@@ -133,7 +137,7 @@ fn run<S: Sight>(mut sight: S) -> io::Result<End> {
         let stays = stays(S::STAYS, begins.elapsed());
         held.write(&changes(drawn.as_ref(), &picture)?)?;
         drawn = Some(picture);
-        // One picture answers all the keys that came in while the last one was written.
+        // Handle all events that have arrived in the meantime before drawing the next picture.
         let first = events.recv_timeout(stays);
         for event in first.into_iter().chain(events.try_iter()) {
             match event {
@@ -147,16 +151,17 @@ fn run<S: Sight>(mut sight: S) -> io::Result<End> {
     }
 }
 
-/// How long a picture stays that took so long to make. One of a model with ten thousand experts is a
-/// lot of work, and the engine needs the processors more than the screen does. So drawing gets about
-/// a tenth of one processor. But a picture can also take long because the whole machine stood still.
+/// Returns how long to wait before the next picture if drawing the last one took this long. For a
+/// model with ten thousand experts, drawing is a lot of work, and the engine needs the CPU more
+/// than we do. So drawing is limited to about 10% of one CPU. The upper limit is for pictures that
+/// only took long because the whole machine was stalled.
 fn stays(least: Duration, took: Duration) -> Duration {
     const LONGEST: Duration = Duration::from_secs(1);
     took.saturating_mul(10).clamp(least, LONGEST)
 }
 
-/// The size of the window. A serial line, for example, does not know it and says 0. Then the user sees
-/// more in a picture that may not fit than in none.
+/// Returns the size of the window. A serial console, for example, doesn't know its size and reports
+/// 0. A picture that may not fit is better than none, so 80x24 is assumed.
 fn window() -> io::Result<(u16, u16)> {
     Ok(match size()? {
         (0, _) | (_, 0) => (80, 24),
@@ -164,7 +169,8 @@ fn window() -> io::Result<(u16, u16)> {
     })
 }
 
-/// The bytes that make the next picture of the one on the terminal: only the cells that differ.
+/// Returns the bytes that turn the picture on the terminal into the next one. Only cells that
+/// differ are written.
 fn changes(drawn: Option<&Buffer>, next: &Buffer) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut backend = CrosstermBackend::new(&mut bytes);
@@ -189,29 +195,29 @@ mod tests {
     }
 
     #[test]
-    fn only_the_cells_that_changed_are_written() {
+    fn only_changed_cells_are_written() {
         let drawn = Buffer::with_lines(["layer 1 used", "layer 2 used"]);
         let mut next = drawn.clone();
         next[(8, 1)].set_char('U');
-        // Rows and columns of a terminal count from 1.
+        // Terminal rows and columns start at 1.
         let bytes = written(Some(&drawn), &next);
         let rest = bytes.strip_prefix("\u{1b}[2;9HU").unwrap();
-        // What follows switches the colours off.
+        // The rest only resets the colors.
         assert!(rest.split('\u{1b}').skip(1).all(|code| code.ends_with('m')));
         assert!(!written(Some(&next), &next).contains('H'));
     }
 
     #[test]
-    fn a_picture_stays_longer_when_it_was_a_lot_of_work() {
+    fn slow_pictures_are_drawn_less_often() {
         let after = |took| stays(Following::STAYS, Duration::from_millis(took)).as_millis();
         assert_eq!([0, 5, 20, 55].map(after), [200, 200, 200, 550]);
-        // The machine stood still for two minutes.
+        // The machine was stalled for two minutes.
         assert_eq!(after(120_000), 1000);
         assert_eq!(stays(Browsing::STAYS, Duration::ZERO).as_millis(), 1000);
     }
 
     #[test]
-    fn a_window_of_another_size_is_drawn_from_the_beginning() {
+    fn resized_window_is_redrawn_completely() {
         let clear = "\u{1b}[2J";
         let next = Buffer::with_lines(["ab"]);
         for drawn in [None, Some(Buffer::empty(Rect::new(0, 0, 2, 2)))] {

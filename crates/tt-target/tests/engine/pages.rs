@@ -1,6 +1,6 @@
-//! What is said about RAM and the disk, next to what the kernel itself says.
+//! RAM and disk data, compared with what the kernel reports.
 
-#![allow(unsafe_code, reason = "the standard library has no way to drop a page")]
+#![allow(unsafe_code, reason = "std has no API for evicting pages")]
 
 use std::{
     fs::{self, File},
@@ -21,26 +21,26 @@ fn size(bytes: u64) -> usize {
     usize::try_from(bytes).unwrap()
 }
 
-/// Which pages of the file are in RAM.
+/// Returns which pages of the file are in RAM.
 pub fn in_ram(file: &File) -> Vec<bool> {
     let bytes = size(file.metadata().unwrap().len());
     let mut pages = vec![0_u8; bytes.div_ceil(size(PAGE))];
     let (none, rights) = (std::ptr::null_mut(), libc::PROT_NONE);
-    // SAFETY: the kernel chooses the place, and nobody reads or writes there.
+    // SAFETY: the kernel chooses the address, and the mapping can't be read or written.
     let place = unsafe { libc::mmap(none, bytes, rights, libc::MAP_SHARED, file.as_raw_fd(), 0) };
     assert_ne!(place, libc::MAP_FAILED);
-    // SAFETY: the kernel writes one byte for each page, and there is room for them.
+    // SAFETY: the kernel writes one byte per page, and the vector has room for them.
     let failed = unsafe { libc::mincore(place, bytes, pages.as_mut_ptr()) };
-    // SAFETY: this is the mapping from above, and nobody has a pointer into it any more.
+    // SAFETY: this is the mapping from above, and there are no pointers into it.
     let failed = failed + unsafe { libc::munmap(place, bytes) };
     assert_eq!(failed, 0);
     pages.iter().map(|page| page & 1 == 1).collect()
 }
 
-/// Throws all pages of this file out of RAM, as the kernel does when it needs the memory. The engine
-/// can have it under another name, or it was deleted.
-fn throw_out(pid: u32, file: &File) {
-    // The kernel cannot throw out what it still has to write.
+/// Evicts all pages of this file, like the kernel does when memory is low. The engine may have
+/// mapped it under another name, or it may have been deleted, so it's identified by its inode.
+fn evict(pid: u32, file: &File) {
+    // Dirty pages can't be evicted.
     file.sync_all().unwrap();
     let maps = fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
     let inode = file.metadata().unwrap().ino().to_string();
@@ -61,30 +61,30 @@ fn throw_out(pid: u32, file: &File) {
     };
     let pieces: Vec<libc::iovec> = maps.lines().filter(is_it).map(piece).collect();
     assert!(!pieces.is_empty());
-    // SAFETY: the kernel checks all numbers.
+    // SAFETY: the call only takes integers.
     let process = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
     assert!(process >= 0);
-    // A page that another processor has just added is in a list of that one, and is passed over. When
-    // any page is left, the kernel empties these lists, and the second time all of them can go.
+    // A page that another CPU has just added is still in that CPU's batch list and gets skipped. If
+    // any page is left, the kernel drains these lists, so the second round evicts everything.
     // KERNEL(7.0, 7.4): mm/madvise.c madvise_cold_or_pageout_pte_range, mm/fadvise.c generic_fadvise
     for _ in 0..2 {
         for piece in &pieces {
             let (call, advice) = (libc::SYS_process_madvise, libc::MADV_PAGEOUT);
-            // SAFETY: the piece lies in the memory of the other process, which does not write there.
-            // Its pages come back from the file when it reads them.
+            // SAFETY: the range is in the other process, which doesn't write to it. Its pages are
+            // read from the file again when needed.
             let done = unsafe { libc::syscall(call, process, &raw const *piece, 1, advice, 0) };
             assert_eq!(done, i64::try_from(piece.iov_len).unwrap());
         }
-        // Those that the engine has in RAM without having touched them.
-        // SAFETY: the file is open, and the rest are numbers.
+        // This also evicts pages that the engine has never touched.
+        // SAFETY: the file is open, and all other arguments are numbers.
         unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
     }
-    // SAFETY: the descriptor is ours, and nobody uses it any more.
+    // SAFETY: we own the descriptor, and it isn't used again.
     unsafe { libc::close(i32::try_from(process).unwrap()) };
     assert!(!in_ram(file).contains(&true));
 }
 
-/// What the engine itself caused to be read from any disk since it started.
+/// Returns how many bytes the engine has read from disk since it started, according to the kernel.
 pub fn read_bytes(pid: u32) -> u64 {
     let counters = fs::read_to_string(format!("/proc/{pid}/io")).unwrap();
     let line = counters
@@ -93,23 +93,23 @@ pub fn read_bytes(pid: u32) -> u64 {
     line.unwrap().parse().unwrap()
 }
 
-/// Every page is thrown out, and then the engine answers. Returns what it read from any disk for
-/// this answer.
+/// Evicts all pages, sends a request, and returns how many bytes the engine read from disk to
+/// answer it.
 pub fn read_for_an_answer(server: &Server, files: &[File], tokens: &[u32], written: usize) -> u64 {
-    // What it does for the first time can need parts of its own code that were never read before.
+    // The first requests may need parts of the engine's code that were never read from disk before.
     for _ in 0..2 {
         assert!(server.complete(tokens, written).unwrap());
     }
     for file in files {
-        throw_out(server.pid(), file);
+        evict(server.pid(), file);
     }
     let before = read_bytes(server.pid());
     assert!(server.complete(tokens, written).unwrap());
     read_bytes(server.pid()) - before
 }
 
-/// All that the observations of the work say about the disk, counted in bytes of pages.
-pub fn told_as_read(seen: &Seen) -> u64 {
+/// Returns the disk reads of the model during `work` in bytes, according to the observations.
+pub fn reported_read_bytes(seen: &Seen) -> u64 {
     let of_one = |o: &Observation| match o {
         Observation::Disk(period) => {
             let pages: u64 = period
@@ -125,9 +125,9 @@ pub fn told_as_read(seen: &Seen) -> u64 {
     seen.work().iter().map(of_one).sum()
 }
 
-/// What they say about pages of the model that came more than once in a period, and about everything
-/// else that the engine has read, in bytes.
-fn told_beside(seen: &Seen) -> (u64, u64) {
+/// Returns how many bytes of the model were read more than once in an interval, and how many bytes
+/// were read from other files.
+fn other_reads(seen: &Seen) -> (u64, u64) {
     let of_one = |o: &Observation| match o {
         Observation::Disk(period) => (period.again_bytes, period.other_bytes),
         _ => (0, 0),
@@ -144,7 +144,8 @@ pub fn session(seen: &Seen) -> Session {
     session
 }
 
-/// The session and the kernel agree about every tensor of the only model, which has these files.
+/// Checks that the session and the kernel agree about every tensor of the only model, which has
+/// these files.
 pub fn assert_same_as_kernel(session: &Session, files: &[File]) {
     let pages: Vec<Vec<bool>> = files.iter().map(in_ram).collect();
     assert_eq!(session.models().len(), 1);
@@ -173,14 +174,14 @@ pub fn assert_same_as_kernel(session: &Session, files: &[File]) {
     }
 }
 
-/// Every page is thrown out, and then the engine computes one token whose experts are known.
+/// All pages are evicted. Then the engine computes one token with known experts.
 #[test]
 #[ignore = "needs root and the engine"]
-fn root_what_a_pass_reads_from_the_disk_is_known() {
+fn root_disk_reads_of_a_pass_match_the_kernel() {
     const TOKEN: u32 = 5;
     let made = made("disk");
     let file = [File::open(&made.file).unwrap()];
-    // The engine leaves all tensors in the file.
+    // Without repacking, all tensors stay in the file.
     let server = Server::start(&made.file, &["--no-repack"], &[]).unwrap();
     let before = read_bytes(server.pid());
     let mut read = 0;
@@ -195,10 +196,10 @@ fn root_what_a_pass_reads_from_the_disk_is_known() {
         .find(|o| matches!(o, Observation::Lost { source, .. } if *source == Source::Disk));
     assert_eq!(lost, None);
     assert!(read > 0);
-    let (again, elsewhere) = told_beside(&seen);
-    assert_eq!((told_as_read(&seen), again), (read, 0));
-    // The engine can need a part of its own code for the first time at any moment, and some kernels
-    // count that. Most often it is nothing.
+    let (again, elsewhere) = other_reads(&seen);
+    assert_eq!((reported_read_bytes(&seen), again), (read, 0));
+    // The engine may need a new part of its own code at any time, and some kernels count that read.
+    // Usually it is zero.
     assert!(elsewhere <= beside, "{elsewhere} of {beside}");
 
     let session = session(&seen);
@@ -209,7 +210,7 @@ fn root_what_a_pass_reads_from_the_disk_is_known() {
     assert!(after.read_ahead_bytes().unwrap() >= PAGE);
     let mut used_bytes = 0;
     for of_layer in 0..made.layers {
-        // One set for each layer.
+        // There is one expert set per layer.
         let set = SetNo(of_layer);
         for expert in made.experts(TOKEN, of_layer) {
             let facts = after.facts(&[Piece::Expert { set, expert }]);
@@ -227,10 +228,10 @@ fn root_what_a_pass_reads_from_the_disk_is_known() {
     assert!(used_bytes > 0);
 }
 
-/// The engine reads another file in the middle of every pass, and nothing of the model.
+/// The engine reads another file in the middle of every pass, and nothing from the model.
 #[test]
 #[ignore = "needs root and the engine"]
-fn root_what_the_engine_reads_elsewhere_is_told_apart() {
+fn root_reads_from_other_files_are_reported_separately() {
     const BYTES: u64 = 24 * PAGE;
     let made = made("elsewhere");
     let path = made.file.with_file_name("another-file");
@@ -239,10 +240,10 @@ fn root_what_the_engine_reads_elsewhere_is_told_apart() {
     let start = read_bytes(server.pid());
     let mut read = 0;
     let seen = follow(&server, vec![engine(&server)], || {
-        // It was empty for the passes before the work.
+        // The file was empty during the passes before `work`.
         (&file).write_all(&vec![7; size(BYTES)]).unwrap();
         file.sync_all().unwrap();
-        // SAFETY: the file is open, and the rest are numbers.
+        // SAFETY: the file is open, and all other arguments are numbers.
         unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
         let before = read_bytes(server.pid());
         assert!(server.complete(&[4, 5, 6], 10).unwrap());
@@ -251,19 +252,19 @@ fn root_what_the_engine_reads_elsewhere_is_told_apart() {
     let all = read_bytes(server.pid()) - start;
     let passes = seen[0].passes().len() as u64;
     assert!(passes >= 10);
-    // What else it reads is a part of its own code that it needs for the first time. That can also
-    // happen while nobody asks it anything.
+    // Any other reads are parts of its own code that it needs for the first time. This can also
+    // happen while it is idle.
     assert!((passes * BYTES..(passes + 1) * BYTES).contains(&read));
-    let (again, elsewhere) = told_beside(&seen[0]);
-    assert_eq!((told_as_read(&seen[0]), again), (0, 0));
+    let (again, elsewhere) = other_reads(&seen[0]);
+    assert_eq!((reported_read_bytes(&seen[0]), again), (0, 0));
     assert!((read..=all).contains(&elsewhere), "{elsewhere} of {all}");
 }
 
-/// The engine has made its own copy of most tensors, and the pages of the file are not needed any
-/// more.
+/// The engine has repacked the expert tensors into its own memory and no longer needs their pages
+/// in the file.
 #[test]
 #[ignore = "needs root and the engine"]
-fn root_a_copy_is_in_ram_while_the_file_is_not() {
+fn root_repacked_tensors_are_in_ram_after_file_eviction() {
     let made = made("copy");
     let file = [File::open(&made.file).unwrap()];
     let server = Server::start(&made.file, &[], &[]).unwrap();
@@ -272,7 +273,7 @@ fn root_a_copy_is_in_ram_while_the_file_is_not() {
         read = read_for_an_answer(&server, &file, &[1, 2, 3], 20);
     });
     let seen = seen.remove(0);
-    assert_eq!(told_as_read(&seen), read);
+    assert_eq!(reported_read_bytes(&seen), read);
     let session = session(&seen);
     assert_same_as_kernel(&session, &file);
     let no = session.models()[0];
@@ -290,11 +291,10 @@ fn root_a_copy_is_in_ram_while_the_file_is_not() {
     assert_eq!(facts.homes.converted, copied);
 }
 
-/// The kernel does not say when it reads a file that lies in memory. What is in RAM is known all the
-/// same.
+/// On tmpfs there are no page cache events for reads, but the resident pages are still known.
 #[test]
 #[ignore = "needs root and the engine"]
-fn root_a_file_in_memory_is_never_read_from_a_disk() {
+fn root_model_on_tmpfs_has_no_disk_reads() {
     let on_disk = made("memory");
     let dir = Path::new("/dev/shm").join(format!("tensortop-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -312,7 +312,7 @@ fn root_a_file_in_memory_is_never_read_from_a_disk() {
     let state = |source| session.sources().get(&source).cloned();
     assert_eq!(state(Source::Ram), Some(SourceState::Working));
     assert!(matches!(state(Source::Disk), Some(SourceState::Missing(_))));
-    // There is nothing to read ahead of.
+    // Read-ahead doesn't apply here.
     let model = session.models()[0];
     assert_eq!(session.now(model).unwrap().read_ahead_bytes(), Some(0));
     let strange = |o: &&Observation| match o {

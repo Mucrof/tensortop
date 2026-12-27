@@ -18,5 +18,5 @@ test = false
 doc = false
 bench = false
 
-# It needs a nightly compiler, so it is not built together with the program.
+# Fuzzing needs a nightly compiler, so this crate is kept out of the main workspace.
 [workspace]

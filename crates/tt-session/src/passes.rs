@@ -1,6 +1,6 @@
-//! The passes of one scheduler. They stand in small groups, and each group knows what its passes used
-//! together. So a search for the last use of something that was not used for a long time looks at few
-//! of them.
+//! The passes of one scheduler. They are stored in small groups, and each group has a summary of
+//! what its passes used. A search for the last use of something skips all groups whose summary
+//! doesn't contain it, so it's fast even if the last use was long ago.
 
 use std::cmp::Ordering;
 use std::collections::VecDeque;
@@ -11,46 +11,46 @@ use crate::numbers::count;
 use crate::past::Line;
 use crate::{CallNo, Pass, PassEnd, PassNo, Reason, Time};
 
-/// So many passes stand in a group.
+/// Number of passes in a group.
 const GROUP: u64 = 16;
-/// Many groups together know it once more.
+/// Number of passes in a large group, which has a summary as well.
 const LARGE_GROUP: u64 = 64 * GROUP;
 
-/// A pass and what it takes to answer questions about it.
+/// A pass with everything that is needed to answer queries about it.
 #[derive(Debug)]
 pub(crate) struct Record {
     pub pass: Pass,
-    /// The line of its start.
+    /// Line at which it began.
     pub line: Line,
-    /// The place of its list among those of the model.
+    /// Index of its graph in the model's `lists`.
     pub list: usize,
-    /// For every tensor how the engine read it, and from where. Nearly always it is that of the pass
-    /// before.
+    /// How the engine read each tensor, and from which location. Usually shared with the previous
+    /// pass.
     pub ways: Arc<[u16]>,
-    /// The memory that `ways` takes, when no pass that was kept had it before.
+    /// Size of `ways` if this is the first pass that uses it, otherwise 0.
     pub ways_bytes: usize,
-    /// How many passes of other schedulers began since the pass before this one.
+    /// Number of passes of other schedulers that began since the previous pass.
     pub others: u32,
     pub end: Option<End>,
-    /// The first and the last period that names it.
+    /// Numbers of the first and the last interval in which it ran.
     pub periods: Option<(u64, u64)>,
-    /// The line of the last one.
+    /// Line of the last one.
     pub last_period: Option<Line>,
 }
 
-/// What the end of a pass told.
+/// Data from the end event of a pass.
 #[derive(Debug)]
 pub(crate) struct End {
     pub line: Line,
-    /// One bit for every expert of every set.
+    /// One bit per expert, for all expert sets.
     pub seen: Box<[u64]>,
-    /// The sets of which others may have been used as well.
+    /// The sets in which other experts may have been used as well.
     pub unsure: Box<[Unsure]>,
-    /// For each table of the list, how many rows were looked up.
+    /// Number of rows looked up in each of the graph's `tables`.
     pub rows: Box<[u64]>,
 }
 
-/// Neighbouring sets of which something is missing for the same reason.
+/// A range of sets that are incomplete for the same reason.
 #[derive(Debug)]
 pub(crate) struct Unsure {
     pub sets: (usize, usize),
@@ -58,7 +58,7 @@ pub(crate) struct Unsure {
 }
 
 impl End {
-    /// Why others than the seen experts of this set may have been used.
+    /// Returns why `seen` may be incomplete for this set. `None` if it's complete.
     pub(crate) fn reason(&self, set: Option<usize>) -> Option<&Reason> {
         let set = set?;
         let of_set = |unsure: &&Unsure| unsure.sets.0 <= set && set <= unsure.sets.1;
@@ -78,13 +78,13 @@ impl Record {
     }
 }
 
-/// What some passes used, all of them together.
+/// Summary of what several passes used.
 #[derive(Default, Debug)]
 pub(crate) struct Together {
-    /// The lists of those that ended.
+    /// Graphs of the passes that have ended.
     pub lists: Vec<usize>,
     pub seen: Vec<u64>,
-    /// Some experts that they used are not known.
+    /// Set if some of the experts are unknown.
     pub is_unsure: bool,
 }
 
@@ -107,7 +107,7 @@ impl Together {
     }
 }
 
-/// One pass, or several together.
+/// A single pass, or the summary of several.
 pub(crate) enum Of<'a> {
     One(&'a Record),
     Several(&'a Together),
@@ -115,11 +115,11 @@ pub(crate) enum Of<'a> {
 
 #[derive(Debug)]
 struct Group {
-    /// The number of its first pass. When everything before it was forgotten, others can be missing in
-    /// front of it.
+    /// Index of its first pass. This isn't a multiple of [`GROUP`] if all earlier passes had been
+    /// dropped when the group was created.
     first: u64,
     records: Vec<Record>,
-    /// So many of them have ended.
+    /// Number of its passes that have ended.
     ended: usize,
     together: Together,
 }
@@ -130,27 +130,29 @@ impl Group {
     }
 }
 
-/// The passes of a scheduler, counted from 0. The number of a pass is one more.
+/// The passes of a scheduler, with indices from 0. The number of a pass is its index plus one.
 #[derive(Default, Debug)]
 pub(crate) struct Passes {
     groups: VecDeque<Group>,
     large: VecDeque<Together>,
-    /// The first one whose record is still there, and the first one that can be asked for.
+    /// Index of the first pass that is still in memory, and of the first one that can be queried. A
+    /// pass can't be freed as long as an interval refers to it, even if it can't be queried
+    /// anymore.
     stored: u64,
     kept: u64,
     end: u64,
-    /// The call and the start of the last pass that is not stored any more.
+    /// Call number and start time of the last pass that was freed.
     forgotten: Option<(CallNo, Time)>,
     bytes: usize,
 }
 
 impl Passes {
-    /// The passes that can be asked for, up to, but not including, the second number.
+    /// The range of passes that can be queried.
     pub(crate) fn kept(&self) -> Range<u64> {
         self.kept..self.end
     }
 
-    /// The passes that can be asked for, oldest first.
+    /// The passes that can be queried, oldest first.
     pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = &Record> {
         self.kept().filter_map(|no| self.get(no))
     }
@@ -167,7 +169,7 @@ impl Passes {
         self.bytes
     }
 
-    /// Also finds a pass that cannot be asked for any more, as long as a period names it.
+    /// Returns any pass that is still in memory, including those that can't be queried anymore.
     pub(crate) fn get(&self, no: u64) -> Option<&Record> {
         let (_, group) = self.group_of(no)?;
         group.records.get(group.place(no))
@@ -180,10 +182,10 @@ impl Passes {
         group.records.get_mut(place)
     }
 
-    /// The pass of a compute call. The calls of one scheduler are in ascending order.
+    /// Finds the pass of a compute call. The calls of one scheduler are in ascending order.
     pub(crate) fn find(&self, call: CallNo) -> Option<u64> {
         let last = self.last()?;
-        // Nearly every observation is about the latest pass.
+        // Almost all observations are about the latest pass.
         if last.pass.call <= call {
             return (last.pass.call == call).then_some(self.end - 1);
         }
@@ -199,13 +201,13 @@ impl Passes {
         None
     }
 
-    /// The call and the start of the last pass, also when nothing else is known about it any more.
+    /// Call number and start time of the last pass, even if the pass itself has been freed.
     pub(crate) fn last_start(&self) -> Option<(CallNo, Time)> {
         let last = self.last().map(|last| &last.pass);
         last.map(|last| (last.call, last.began)).or(self.forgotten)
     }
 
-    /// Whether so old a call can have been a pass that nobody remembers.
+    /// Whether this call may be a pass that has been freed.
     pub(crate) fn may_have_forgotten(&self, call: CallNo) -> bool {
         self.forgotten.is_some_and(|(last, _)| call <= last)
     }
@@ -231,7 +233,7 @@ impl Passes {
         self.end += 1;
     }
 
-    /// Changes what is known about a pass.
+    /// Modifies a pass and updates the memory total.
     pub(crate) fn change(&mut self, no: u64, change: impl FnOnce(&mut Record)) {
         let Some(record) = self.get_mut(no) else {
             return;
@@ -268,16 +270,16 @@ impl Passes {
         });
     }
 
-    /// Says of every pass whether it helps another model. That changes when a model comes that
-    /// reads more.
+    /// Updates the helper count of every pass when it turns out that this is a draft model, or that
+    /// it isn't one after all. That can change when another model is loaded.
     pub(crate) fn say_helpers(&mut self, helps: bool) {
         for record in self.groups.iter_mut().flat_map(|group| &mut group.records) {
             record.pass.helpers = if helps { 0 } else { record.others };
         }
     }
 
-    /// The latest pass up to this one of which `is_it` is true. It is asked about groups as well,
-    /// and none of the passes of one is looked at when it says no.
+    /// Returns the latest pass up to `up_to` for which `is_it` returns true. `is_it` is called with
+    /// the summary of a group first. If it returns false, the passes of the group are skipped.
     pub(crate) fn latest(&self, up_to: u64, mut is_it: impl FnMut(Of) -> bool) -> Option<u64> {
         let mut end = up_to.saturating_add(1).min(self.end);
         while end > self.kept {
@@ -302,8 +304,9 @@ impl Passes {
         None
     }
 
-    /// Tells these passes, which stand in ascending order. Before those of a group come, `tell` is
-    /// asked whether it wants them. When some of them have not ended, it gets them in any case.
+    /// Calls `tell` for these passes, which must be in ascending order. `tell` gets the summary of
+    /// each group first and can return false to skip its passes. If some passes of a group haven't
+    /// ended, the summary would be incomplete, so `tell` gets the passes directly.
     pub(crate) fn each(&self, run: &[u64], mut tell: impl FnMut(Of) -> bool) {
         for run in run.chunk_by(|one, other| one / GROUP == other / GROUP) {
             let Some((_, group)) = run.first().and_then(|no| self.group_of(*no)) else {
@@ -320,19 +323,20 @@ impl Passes {
         }
     }
 
-    /// The group in which a pass stands, and its number.
+    /// Returns the group that contains a pass, and its number.
     fn group_of(&self, no: u64) -> Option<(u64, &Group)> {
         let group = no / GROUP;
         let stored = group.checked_sub(self.stored / GROUP)?;
         Some((group, self.groups.get(at(stored))?))
     }
 
-    /// The oldest pass cannot be asked for any more.
+    /// Excludes the oldest pass from queries. Its memory is released by `free`.
     pub(crate) fn forget_oldest(&mut self) {
         self.kept = (self.kept + 1).min(self.end);
     }
 
-    /// Frees the passes that cannot be asked for and that no period names from this line on.
+    /// Frees the passes that can't be queried anymore, unless an interval from this line on refers
+    /// to them.
     pub(crate) fn free(&mut self, line: Line) {
         if self.stored == self.end {
             return;
@@ -365,14 +369,14 @@ impl Passes {
             self.bytes = self.bytes.saturating_sub(gone);
         }
         if self.stored == self.end {
-            // Nothing is left of this scheduler but its number of passes.
+            // Only the number of passes is left.
             self.groups.clear();
             self.large.clear();
             self.bytes = 0;
         }
     }
 
-    /// The memory of all passes, counted again.
+    /// Same as `bytes`, but recomputed from scratch.
     #[cfg(test)]
     pub(crate) fn counted(&self) -> usize {
         let stored = (self.stored..self.end).filter_map(|no| self.get(no));
@@ -418,9 +422,9 @@ mod tests {
         }
     }
 
-    /// More passes than a large group has, and most of the 64 things are used rarely.
+    /// Runs more passes than fit into a large group. Most of the 64 experts are rarely used.
     #[test]
-    fn the_last_use_is_found_across_all_groups() {
+    fn latest_finds_last_use_across_groups() {
         let mut passes = Passes::default();
         let used_in = |no: u64| {
             let rare = (0..64).filter(|thing| no % (thing * thing * 7 + 1) == *thing);
@@ -441,7 +445,8 @@ mod tests {
             while passes.kept().start < first {
                 passes.forget_oldest();
             }
-            // Pass 771 used something that 773 did not. It is still there, but not found any more.
+            // Pass 771 used an expert that 773 didn't. Keep it in memory to check that `latest`
+            // doesn't return a pass that can't be queried anymore.
             if first != 773 {
                 passes.free(0);
             }
@@ -456,7 +461,7 @@ mod tests {
                     });
                     let all = first..=up_to.min(8_999);
                     let wanted = all.rev().find(|no| used[at(*no)] >> thing & 1 == 1);
-                    assert_eq!(found, wanted, "thing {thing} from {first} to {up_to}");
+                    assert_eq!(found, wanted, "expert {thing}, passes {first} to {up_to}");
                 }
             }
             for call in [3 * first, 3 * first + 1, 15_003, 26_997, 26_998] {

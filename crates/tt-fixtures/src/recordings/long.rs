@@ -1,4 +1,4 @@
-//! More generating passes than a window has.
+//! More generating passes than fit into a window.
 
 use super::{Head, Story, Teller, known, pages, quiet, reads, stack, tensor};
 use crate::Part;
@@ -6,8 +6,9 @@ use crate::story::{Chosen, Disk, Home, How, List, Model, Ram, Set};
 
 const PASSES: u64 = 80;
 
-/// Passes 1 and 40 read a prompt, all others generate. Only pass 10 uses expert 7. The 64
-/// generating passes up to pass 74 begin with pass 10, and those up to pass 75 with pass 11.
+/// Passes 1 and 40 process a prompt, all others generate. Only pass 10 uses expert 7. The window of
+/// 64 generating passes that ends with pass 74 begins with pass 10, and the one that ends with pass
+/// 75 begins with pass 11.
 pub(super) fn long() -> Story {
     let model = Model {
         number: 1,
@@ -21,7 +22,7 @@ pub(super) fn long() -> Story {
         tensors: vec![
             // Pages 1 and 2. A row has 128 bytes.
             tensor("token_embd.weight", &[32, 64], 4096),
-            // Pages 3 to 10, one for each expert.
+            // Pages 3 to 10, one per expert.
             stack("blk.0.ffn_down_exps.weight", [32, 32], 8, 12288),
             // Pages 11 and 12.
             tensor("output.weight", &[32, 64], 45056),
@@ -52,7 +53,7 @@ pub(super) fn long() -> Story {
         }],
         cache_bytes: None,
     });
-    // Everything but expert 7.
+    // Everything except expert 7 is in RAM.
     tell.ram(Ram {
         model: 1,
         at: 0,
@@ -90,8 +91,8 @@ fn experts(pass: u64) -> Chosen {
         1 => known(&[0, 1, 2, 3, 4, 5, 6]),
         10 => known(&[4, 7]),
         40 => known(&[1, 3, 5]),
-        // These take turns with the first seven experts. Expert 0 is used by every pass whose
-        // number leaves 0 or 2 when it is divided by 7.
+        // The other passes cycle through the first seven experts. Expert 0 is used if `pass % 7` is
+        // 0 or 2.
         _ => match pass % 7 {
             0 => known(&[0, 3]),
             1 => known(&[2, 5]),
@@ -104,11 +105,11 @@ fn experts(pass: u64) -> Chosen {
     }
 }
 
-/// What happens to the file while a pass runs.
+/// Disk traffic during a pass.
 fn period(pass: u64) -> Disk {
     let quiet = quiet(1, &[pass]);
     match pass {
-        // Expert 7 pushes out expert 0, which is needed again four passes later.
+        // Reading expert 7 evicts expert 0, which is needed again four passes later.
         10 => Disk {
             read: vec![pages(10, 1)],
             gone: vec![pages(3, 1)],

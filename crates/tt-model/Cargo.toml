@@ -1,6 +1,6 @@
 [package]
 name = "tt-model"
-description = "What a model file holds: tensors, layers, experts, and where their bytes are"
+description = "Reads GGUF model files and maps their bytes to tensors, layers and experts"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

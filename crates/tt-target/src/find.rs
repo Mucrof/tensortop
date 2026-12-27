@@ -1,4 +1,4 @@
-//! Finds the engines that run.
+//! Finds running engines.
 
 use std::{collections::HashSet, fs, path::PathBuf};
 
@@ -7,15 +7,15 @@ use crate::{
     memory::{Process, Stat},
 };
 
-/// A process that was asked for, or one that it has started.
+/// A process that was asked for, or a descendant of one.
 pub struct Found {
     pub pid: u32,
     pub program: String,
-    /// The engine in it, or why it has none that can be followed.
+    /// The engine in this process, or the reason why there is none that can be traced.
     pub engine: Result<Engine, Error>,
 }
 
-/// One line of the list of processes.
+/// An entry in the process list.
 pub struct Entry {
     pub pid: u32,
     pub stat: Stat,
@@ -29,7 +29,7 @@ impl Entry {
         Some(Entry { pid, stat, process })
     }
 
-    /// The name of the program. The kernel cuts it, and the program itself says the rest.
+    /// The full program name. The kernel truncates it, so the rest comes from the command line.
     fn program(&self) -> String {
         let short = &self.stat.program;
         let arguments = self.process.arguments();
@@ -39,13 +39,13 @@ impl Entry {
     }
 
     fn is_called(&self, name: &str) -> bool {
-        // Nearly all processes are told apart by the short name, and that is known already.
+        // Compare the short name first. It's already known and rules out nearly all processes.
         name.starts_with(&self.stat.program) && self.program() == name
     }
 }
 
-/// The processes with this number or name and everything that they have started, or all processes. This
-/// one is never among them.
+/// Returns the processes with this PID or name and all their descendants, or all processes if
+/// `which` is `None`. Our own process is never included.
 pub fn among(which: Option<&str>) -> Vec<Entry> {
     let own = std::process::id();
     let pids = fs::read_dir("/proc").into_iter().flatten().flatten();
@@ -56,7 +56,7 @@ pub fn among(which: Option<&str>) -> Vec<Entry> {
         let number = which.parse::<u32>().ok();
         let is_it = |e: &Entry| number.map_or_else(|| e.is_called(which), |pid| e.pid == pid);
         let mut wanted: HashSet<u32> = all.iter().filter(|e| is_it(e)).map(|e| e.pid).collect();
-        // A child can stand in front of its parent in the list.
+        // A child can come before its parent in the list, so repeat until nothing is added.
         while let Some(child) = all
             .iter()
             .find(|e| wanted.contains(&e.stat.parent) && !wanted.contains(&e.pid))
@@ -68,9 +68,9 @@ pub fn among(which: Option<&str>) -> Vec<Entry> {
     all
 }
 
-/// Looks at the processes with this number or name and at everything that they have started, or at
-/// all processes. An engine that only starts others for its models is found in this way. The ones
-/// that can be followed come first, and among them those that have a model.
+/// Looks for engines in the processes with this PID or name and in all their descendants, or in all
+/// processes if `which` is `None`. A router, for example, starts a child process for each model.
+/// Engines that can be traced come first, and among them those with a model.
 pub fn find(which: Option<&str>, models: &[PathBuf]) -> Vec<Found> {
     let look = |e: Entry| Found {
         pid: e.pid,
@@ -96,7 +96,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_program_whose_name_is_no_text_is_found() {
+    fn process_with_a_non_utf8_name_is_found() {
         let dir = format!("tensortop-find-{}", std::process::id());
         let dir = std::env::temp_dir().join(dir);
         fs::create_dir(&dir).unwrap();

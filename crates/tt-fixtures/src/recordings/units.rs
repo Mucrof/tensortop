@@ -1,4 +1,4 @@
-//! Pages that the kernel keeps in units of different sizes.
+//! Pages in folios of different sizes.
 
 use super::{Head, Story, Teller, known, pages, pages_in_units, quiet, reads, stack, tensor};
 use crate::Part;
@@ -6,8 +6,8 @@ use crate::story::{Disk, Home, How, List, Model, Ram, Set};
 
 const STACK: &str = "blk.0.ffn_down_exps.weight";
 
-/// One stack with eight experts of ten pages each. The kernel keeps pages 0 to 511 as one unit,
-/// pages 512 to 527 as another one, and the rest one by one.
+/// One expert tensor with eight experts of ten pages each. Pages 0 to 511 are in one folio, pages
+/// 512 to 527 in another, and all others in folios of one page.
 pub(super) fn units() -> Story {
     let model = Model {
         number: 1,
@@ -19,9 +19,9 @@ pub(super) fn units() -> Story {
         read_ahead_bytes: Some(128 << 10),
         files: vec![("units.gguf", 2199552)],
         tensors: vec![
-            // Pages 1 to 8. No line lists them, so the first unit seems to have a hole.
+            // Pages 1 to 8. They are never listed, so the first folio appears to have a hole.
             tensor("token_embd.weight", &[128, 64], 4096),
-            // Pages 9 to 448. They make the hole larger, because no list names this tensor.
+            // Pages 9 to 448. They make the hole larger, because no graph contains this tensor.
             tensor("blk.1.nextn.eh_proj.weight", &[1024, 440], 36864),
             // Pages 449 to 528. Expert 3 starts at page 479, expert 4 at 489, expert 5 at 499,
             // expert 6 at 509, and expert 7 at 519.
@@ -64,12 +64,12 @@ pub(super) fn units() -> Story {
         tables: vec![(0, 32768), (1, 1802240)],
     };
     tell.ram(everything.clone());
-    // Expert 6 lies in both units.
+    // Expert 6 is in both folios.
     let one = tell.begin(1, 1, 1);
     tell.end(one, vec![known(&[0, 6])], vec![(0, 1)]);
-    // The large unit is dropped as a whole. What the second pass needs of it comes in units of 16
-    // pages. So the first pass needed 512 pages for expert 6, and three pages of it lie in a
-    // smaller unit from now on.
+    // The large folio is evicted as a whole. The parts that the second pass needs are read back in
+    // folios of 16 pages. So the first pass needed 512 pages for the start of expert 6, but from
+    // now on those three pages are in a smaller folio.
     let two = tell.begin(1, 1, 1);
     tell.disk(Disk {
         gone: vec![pages_in_units(0, 1, 9), pages_in_units(449, 63, 9)],
@@ -77,7 +77,7 @@ pub(super) fn units() -> Story {
         ..quiet(1, &[one])
     });
     tell.end(two, vec![known(&[4, 5])], vec![(0, 1)]);
-    // Of expert 3 one page is missing, and it comes alone.
+    // One page of expert 3 is missing. It's read as a folio of one page.
     let three = tell.begin(1, 1, 1);
     tell.disk(Disk {
         read: vec![pages_in_units(0, 1, 4), pages_in_units(480, 32, 4)],
@@ -90,7 +90,7 @@ pub(super) fn units() -> Story {
         read: vec![pages(479, 1)],
         ..quiet(1, &[three])
     });
-    // The kernel has joined the pages to one large unit again, without telling anybody.
+    // The kernel has merged the pages into one large folio again, which causes no event.
     tell.ram(everything);
     let four = tell.begin(1, 1, 1);
     tell.end(four, vec![known(&[5, 7])], vec![(0, 1)]);

@@ -1,11 +1,11 @@
-//! What an engine does while no pass ends.
+//! Every state that an engine can be in.
 
 use super::{Head, Story, Teller, all_parts, pages, quiet, reads, tensor};
 use crate::Doing;
 use crate::story::{Home, How, List, Model, Ram};
 
-/// Everything that can be said about an engine, one after the other. Somebody looks at its counters
-/// from time to time, and what they say is about the time since the look before.
+/// Goes through all engine states, one after the other. The process counters are only sampled from
+/// time to time, and a sample describes the time since the previous one.
 pub(super) fn states() -> Story {
     let parts = all_parts(&model(), &[]);
     let mut tell = Teller::new();
@@ -16,7 +16,7 @@ pub(super) fn states() -> Story {
     load(&mut tell);
     tell.does(Doing::Waiting, loaded);
 
-    // It computes something that is no pass, and stops again.
+    // The engine uses the CPU for something that isn't a pass, and stops again.
     tell.wait();
     tell.wait();
     tell.alive(2_000_000_000, 0, 0);
@@ -28,7 +28,7 @@ pub(super) fn states() -> Story {
     tell.alive(3_000_000_000, 0, 0);
     tell.does(Doing::Waiting, loaded);
 
-    // One second lies between these passes, so they follow each other.
+    // There is only one second between these passes, so the engine stays live.
     let first = tell.begin(1, 1, 1);
     let live = tell.at;
     tell.does(Doing::Live, live);
@@ -38,7 +38,7 @@ pub(super) fn states() -> Story {
     let long = tell.begin(1, 2, 2);
     let began = tell.at;
     tell.does(Doing::Live, live);
-    // This one takes a little more than three seconds.
+    // This pass takes slightly more than three seconds, so it counts as long.
     (0..3).for_each(|_| tell.wait());
     tell.disk(quiet(1, &[long]));
     tell.alive(6_000_000_000, 0, 0);
@@ -47,7 +47,7 @@ pub(super) fn states() -> Story {
     let answered = tell.now();
     tell.does(Doing::Live, live);
 
-    // Nobody asks for anything. That takes three seconds to see.
+    // No more requests arrive. The engine only counts as idle after three seconds.
     (0..3).for_each(|_| tell.wait());
     tell.disk(quiet(1, &[long]));
     tell.alive(6_001_000_000, 0, 0);
@@ -60,8 +60,8 @@ pub(super) fn states() -> Story {
     tell.alive(9_000_000_000, 0, 0);
     tell.does(Doing::NoPasses, busy);
 
-    // An error ends this pass at once, and nobody sees an end. Before the next one begins, only the
-    // counters tell that it does not run any more.
+    // This pass fails right away, so its end is never reported. Until the next pass begins, only
+    // the process counters show that it's no longer running.
     let broken_off = tell.begin(1, 1, 1);
     let began = tell.at;
     tell.does(Doing::Live, began);
@@ -75,7 +75,7 @@ pub(super) fn states() -> Story {
     tell.disk(quiet(1, &[next]));
     tell.alive(9_001_000_000, 0, 0);
 
-    // The engine gives the memory back. Then it computes something else.
+    // The engine unloads the model. Later it uses the CPU for something else.
     tell.wait();
     tell.gone(1);
     let gone = tell.now();
@@ -88,7 +88,7 @@ pub(super) fn states() -> Story {
     tell.alive(12_000_000_000, 0, 0);
     tell.does(Doing::NoPasses, busy);
 
-    // For the next question it reads the model again.
+    // The next request makes the engine load the model again.
     tell.loading(1);
     let asked = tell.now();
     tell.does(Doing::Loading, asked);
@@ -99,7 +99,7 @@ pub(super) fn states() -> Story {
     let loaded = tell.now();
     tell.does(Doing::Waiting, loaded);
     tell.wait();
-    // The same list comes again.
+    // The engine uses the same graph as before, so it isn't reported again.
     let woken = tell.begin(1, 1, 1);
     tell.does(Doing::Live, tell.at);
     tell.end(woken, Vec::new(), vec![(0, 1)]);
@@ -116,7 +116,7 @@ pub(super) fn states() -> Story {
     }
 }
 
-/// All of the file is in RAM.
+/// Adds the model and its graph. The whole file is in RAM.
 fn load(tell: &mut Teller) {
     tell.model(model());
     tell.list(List {

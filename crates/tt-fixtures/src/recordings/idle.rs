@@ -1,22 +1,24 @@
-//! An engine that nobody has asked anything since somebody watches it. Where it keeps its tensors was
-//! seen in its memory.
+//! An engine that hasn't received a request since tensortop was attached. A memory scan has found
+//! the locations of its tensors.
 
 use super::{Head, Story, Teller, all_parts, known, pages, quiet, reads, stack, tensor};
 use crate::story::{Disk, Home, How, List, Model, Ram, Set};
 
-/// The token table is the output matrix as well, and the engine has converted it for that. Nobody has
-/// found the first norm. Of the last one the engine has made a copy, and the kernel has swapped it out.
+/// The embedding table is also the output matrix, and the engine has repacked it for that purpose.
+/// The scan didn't find the first norm. The engine has a copy of the last norm, which the kernel
+/// has swapped out.
 pub(super) fn idle() -> Story {
     let mut tell = Teller::new();
-    first_look(&mut tell);
+    first_snapshot(&mut tell);
     story("idle", tell)
 }
 
-/// Then somebody asks for a word. The first pass asks for no output, so its list says nothing about
-/// the last norm. When the server has slept, it has put everything elsewhere.
+/// Then a request arrives. The first pass requests no logits, so its graph doesn't contain the last
+/// norm. Later the server unloads the model and loads it again, and the tensors end up in other
+/// locations.
 pub(super) fn asked() -> Story {
     let mut tell = Teller::new();
-    first_look(&mut tell);
+    first_snapshot(&mut tell);
     let list = |number, with_output: bool| {
         let mut read = vec![
             (0, How::Rows, Home::File),
@@ -59,7 +61,7 @@ pub(super) fn asked() -> Story {
     story("asked", tell)
 }
 
-fn first_look(tell: &mut Teller) {
+fn first_snapshot(tell: &mut Teller) {
     tell.model(model());
     tell.placed(
         1,
@@ -74,7 +76,7 @@ fn first_look(tell: &mut Teller) {
     tell.ram(Ram {
         model: 1,
         at: 0,
-        // The experts are at the file. Which of their pages are in RAM is known from the start.
+        // The experts are read from the file. Their pages are listed from the first snapshot on.
         pages: vec![pages(0, 1), pages(10, 4)],
         copies: vec![(0, 0, 16384), (2, 0, 12288)],
         tables: vec![(0, 16384)],

@@ -1,11 +1,11 @@
-//! Experts of which nobody knows whether they were used, with every reason for it.
+//! Passes whose experts aren't all known, with every possible reason.
 
 use super::{Head, Story, Teller, known, pages, quiet, reads, stack, tensor};
 use crate::story::{Chosen, Disk, Home, How, List, Model, Ram, Set};
 use crate::{MadeState, Part, Why};
 
-/// The first layer has four experts and uses two of them for a token, the second one uses three of
-/// eight. An expert has one page in each of its tensors.
+/// The first layer has four experts and uses two per token, the second one has eight and uses
+/// three. An expert has one page in each of its tensors.
 pub(super) fn reasons() -> Story {
     let model = Model {
         number: 1,
@@ -66,50 +66,54 @@ pub(super) fn reasons() -> Story {
         copies: Vec::new(),
         tables: vec![(0, 8192)],
     });
-    // A prompt with more tokens than anybody follows. Those that are followed use all experts of
-    // the first layer, so there is no other one that the rest could have used. The table has fewer
-    // rows than the prompt has tokens.
+    // A prompt with more tokens than are traced. The traced ones already use all experts of the
+    // first layer, so the others can't add any. The prompt also has more tokens than the embedding
+    // table has rows.
     let long = Why::LongPass { followed: 4096 };
     pass(
         &mut tell,
         5000,
         [
-            partly(&[0, 1, 2, 3], &long),
-            partly(&[0, 1, 2, 3, 4, 5, 6], &long),
+            incomplete(&[0, 1, 2, 3], &long),
+            incomplete(&[0, 1, 2, 3, 4, 5, 6], &long),
         ],
     );
-    // With one token the bytes are known, without the numbers of the experts.
-    pass(&mut tell, 1, [partly(&[], &Why::OnGpu), known(&[1, 4, 7])]);
+    // For a single token, the number of bytes is known even if the expert numbers aren't.
+    pass(
+        &mut tell,
+        1,
+        [incomplete(&[], &Why::OnGpu), known(&[1, 4, 7])],
+    );
     let call = tell.begin(1, 2, 2);
-    let on_gpu = partly(&[], &Why::OnGpu);
+    let on_gpu = incomplete(&[], &Why::OnGpu);
     tell.end(call, vec![known(&[0, 1, 3]), on_gpu], vec![(0, 2)]);
     tell.disk(Disk {
         gone: vec![pages(4, 1), pages(6, 1)],
         ..quiet(1, &[call])
     });
-    // One of two experts was seen. Expert 1 is read from the disk, and so is expert 3, which can be
-    // the other one or not.
+    // Only one of the two experts is known. Expert 1 is read from disk, and so is expert 3, which
+    // may or may not be the other one.
     let call = tell.begin(1, 1, 1);
-    let one_lost = partly(&[1], &Why::Lost { records: 1 });
+    let one_lost = incomplete(&[1], &Why::Lost { records: 1 });
     tell.end(call, vec![one_lost, known(&[0, 1, 2])], vec![(0, 1)]);
     tell.disk(Disk {
         read: vec![pages(4, 1), pages(6, 1)],
         ..quiet(1, &[call])
     });
-    let some_lost = partly(&[0, 5, 6, 7], &Why::Lost { records: 2 });
+    let some_lost = incomplete(&[0, 5, 6, 7], &Why::Lost { records: 2 });
     pass(&mut tell, 2, [known(&[2, 3]), some_lost]);
-    // An error breaks this one off.
+    // This pass fails.
     let broken_off = tell.begin(1, 1, 1);
     let next = tell.begin(1, 1, 1);
     tell.disk(quiet(1, &[broken_off]));
     tell.end(next, vec![known(&[0, 1]), known(&[2, 3, 4])], vec![(0, 1)]);
     tell.disk(quiet(1, &[next]));
 
-    // No real session goes through all of these.
+    // A real session would never go through all of these.
     let missing = [
         (1, Why::NeedsRoot),
         (2, Why::KernelLacks("uprobes".to_owned())),
-        (1, Why::KernelRefused("the program on_begin".to_owned())),
+        (1, Why::KernelRefused("the probe on_begin".to_owned())),
         (
             1,
             Why::EngineLacks("ggml_compute_forward_get_rows".to_owned()),
@@ -125,7 +129,11 @@ pub(super) fn reasons() -> Story {
     ];
     for (tokens, why) in missing {
         tell.source("experts", MadeState::Missing(why.clone()));
-        pass(&mut tell, tokens, [partly(&[], &why), partly(&[], &why)]);
+        pass(
+            &mut tell,
+            tokens,
+            [incomplete(&[], &why), incomplete(&[], &why)],
+        );
     }
     Story {
         label: "reasons",
@@ -138,8 +146,8 @@ pub(super) fn reasons() -> Story {
     }
 }
 
-/// A pass that asks for one output if it has more than two tokens, and otherwise for all of them.
-/// Nothing comes from the disk.
+/// Adds a pass that reads nothing from disk. If it has more than two tokens, it requests logits for
+/// one of them, otherwise for all.
 fn pass(tell: &mut Teller, tokens: u32, experts: [Chosen; 2]) -> u64 {
     let outputs = if tokens > 2 { 1 } else { tokens };
     let call = tell.begin(1, tokens, outputs);
@@ -148,8 +156,8 @@ fn pass(tell: &mut Teller, tokens: u32, experts: [Chosen; 2]) -> u64 {
     call
 }
 
-/// These were seen, and nobody knows whether there were others.
-fn partly(seen: &[u32], why: &Why) -> Chosen {
+/// These experts were used, and possibly others.
+fn incomplete(seen: &[u32], why: &Why) -> Chosen {
     Chosen {
         seen: seen.to_vec(),
         missing: Some(why.clone()),

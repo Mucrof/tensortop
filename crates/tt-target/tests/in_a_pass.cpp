@@ -1,4 +1,5 @@
-// Does something in the middle of a compute call that an engine does by itself only now and then.
+// Preloaded into the engine. Throws an exception or reads a file in the middle of a compute call, which
+// real engines rarely do.
 #include <atomic>
 #include <cstdlib>
 #include <dlfcn.h>
@@ -6,7 +7,7 @@
 #include <stdexcept>
 #include <unistd.h>
 
-// Reads all of this file from the disk, and lets it leave RAM again.
+// Reads the whole file from disk and evicts it from RAM again.
 static void read_file(const char *path) {
     static char into[1 << 16];
     int file = open(path, O_RDONLY);
@@ -18,15 +19,15 @@ static void read_file(const char *path) {
     close(file);
 }
 
-// ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_sched_compute_splits calls it for every split of a list
+// ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_sched_compute_splits calls this for every split of a graph
 extern "C" int ggml_backend_graph_compute_async(void *backend, void *graph) {
     static auto next = (int (*)(void *, void *)) dlsym(RTLD_NEXT, "ggml_backend_graph_compute_async");
     static std::atomic<int> calls{0};
     static const char *at = getenv("THROW_AT"), *file = getenv("READ_FILE");
     ++calls;
-    // As the driver of a graphics card would.
+    // Like a GPU driver would.
     if (at && calls == atoi(at))
-        throw std::runtime_error("thrown for a test");
+        throw std::runtime_error("exception for a test");
     if (file)
         read_file(file);
     return next(backend, graph);

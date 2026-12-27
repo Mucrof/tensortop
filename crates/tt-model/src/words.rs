@@ -1,4 +1,4 @@
-//! The words of a model: which text stands behind the number of a token.
+//! The vocabulary of a model, which maps token IDs to text.
 
 use std::fs::File;
 use std::io::{Read, Seek};
@@ -9,39 +9,40 @@ use crate::header;
 use crate::input::{Input, unreadable};
 use crate::settings::each;
 
-/// How a file writes the blank at the start of a word, when it writes words as they are.
+/// Stands for a space in vocabularies that store tokens as plain text.
 const BLANK: &str = "\u{2581}";
-/// Far more than any model has.
+/// Maximum number of tokens, far more than any real vocabulary has.
 const MOST_WORDS: u64 = 1 << 22;
 // ENGINE(llama.cpp b13710): include/llama.h LLAMA_TOKEN_TYPE_NORMAL, LLAMA_TOKEN_TYPE_BYTE
 const ORDINARY: u32 = 1;
-/// A word for a single byte, such as `<0x0A>`.
+/// Type of a token that stands for a single byte, such as `<0x0A>`.
 const ONE_BYTE: u32 = 6;
 
-/// All words of a model. A word can be a part of a letter, so each is a row of bytes.
+/// The vocabulary of a model. Tokens are stored as bytes, because a token can be an incomplete
+/// UTF-8 sequence.
 pub struct Words {
-    /// One behind the other.
+    /// All tokens, concatenated.
     bytes: Vec<u8>,
-    /// Where each of them ends.
+    /// End of each token in `bytes`.
     ends: Vec<usize>,
 }
 
 impl Words {
-    /// Reads the words from a model file. Of a split model only the first part has them.
+    /// Reads the vocabulary from a model file. In a split model, only the first part has it.
     pub fn read(path: &Path) -> Result<Words, Error> {
         let file = File::open(path).map_err(|why| unreadable(&why))?;
         Words::of_file(&file)
     }
 
-    /// The same for a file that is open, whatever became of its path.
+    /// Like [`Words::read`], but for a file that is already open. Its path may no longer exist.
     pub fn of_file(mut file: &File) -> Result<Words, Error> {
-        // Its header may have been read before.
+        // The caller may have read the header already.
         file.rewind().map_err(|why| unreadable(&why))?;
         let about = file.metadata().map_err(|why| unreadable(&why))?;
         Written::read(file, about.len())?.words()
     }
 
-    /// None when the model has no such token.
+    /// Returns the bytes of a token, or `None` if there is no such token.
     pub fn get(&self, token: u32) -> Option<&[u8]> {
         let no = usize::try_from(token).ok()?;
         let start = match no.checked_sub(1) {
@@ -52,13 +53,13 @@ impl Words {
     }
 }
 
-/// The words as they stand in the file.
+/// The vocabulary as stored in the file.
 #[derive(Default)]
 struct Written {
-    /// The name of the kind of vocabulary.
+    /// Type of the tokenizer, such as `gpt2`.
     kind: String,
     words: Vec<String>,
-    /// What each of them is. Empty when the file does not say it.
+    /// Type of each token. Empty if the file doesn't have the types.
     types: Vec<u32>,
 }
 
@@ -84,12 +85,10 @@ impl Written {
     // ENGINE(llama.cpp b13710): src/llama-vocab.cpp llama_vocab::impl::token_to_piece
     fn words(self) -> Result<Words, Error> {
         if self.kind == "rwkv" {
-            return Err(Error::new(
-                "its words are written in a way that is not known here",
-            ));
+            return Err(Error::new("unsupported vocabulary format"));
         }
         if self.words.is_empty() {
-            return Err(Error::new("it has no words"));
+            return Err(Error::new("it has no vocabulary"));
         }
         let of = |no: usize| self.types.get(no).copied().unwrap_or(ORDINARY);
         let mut ordinary = self
@@ -97,8 +96,9 @@ impl Written {
             .iter()
             .enumerate()
             .filter(|(no, _)| of(*no) == ORDINARY);
-        // There are two ways to write a word: as it is, with a sign for a blank, or byte by byte, with
-        // a letter for each. That sign is none of these letters.
+        // Tokens are stored either as plain text, with `BLANK` for spaces, or with one character
+        // per byte (gpt2). `BLANK` isn't one of those characters, so it reveals a vocabulary that
+        // is marked as gpt2 but stored as plain text.
         let as_they_are = self.kind != "gpt2" || ordinary.any(|(_, word)| word.contains(BLANK));
         let bytes = |(no, word): (usize, &String)| {
             let bytes = match of(no) {
@@ -113,7 +113,7 @@ impl Written {
     }
 }
 
-/// The words in the order of their numbers.
+/// Builds a vocabulary from tokens in the order of their IDs.
 impl FromIterator<Vec<u8>> for Words {
     fn from_iter<I: IntoIterator<Item = Vec<u8>>>(words: I) -> Words {
         let (mut bytes, mut ends) = (Vec::new(), Vec::new());
@@ -125,19 +125,19 @@ impl FromIterator<Vec<u8>> for Words {
     }
 }
 
-/// `<0x0A>`
+/// Parses a token such as `<0x0A>`.
 fn one_byte(word: &str) -> Option<u8> {
     let digits = word.strip_prefix("<0x")?.strip_suffix('>')?;
     u8::from_str_radix(digits, 16).ok()
 }
 
-/// The bytes behind the letters of a word. None when a letter stands for no byte.
+/// Decodes a gpt2 token. Returns `None` if one of its characters doesn't stand for a byte.
 fn letters(word: &str) -> Option<Vec<u8>> {
     word.chars().map(letter).collect()
 }
 
-/// A byte that is a visible sign in Latin-1 is written as this sign. The others have the letters
-/// from U+0100 on, in their order.
+/// Returns the byte that a character stands for in a gpt2 vocabulary. A byte that is a printable
+/// character in Latin-1 is stored as that character. The others are numbered from U+0100.
 // ENGINE(llama.cpp b13710): src/unicode.cpp unicode_byte_to_utf8_map
 fn letter(letter: char) -> Option<u8> {
     let number = u32::from(letter);
@@ -167,7 +167,7 @@ mod tests {
     }
 
     #[test]
-    fn every_byte_has_a_letter_of_its_own() {
+    fn gpt2_byte_encoding_covers_every_byte_once() {
         let mut bytes: Vec<u8> = ('\0'..='\u{200}').filter_map(letter).collect();
         assert_eq!(letters("\u{120}\u{10a}"), Some(vec![b' ', b'\n']));
         bytes.sort_unstable();
@@ -175,8 +175,9 @@ mod tests {
     }
 
     #[test]
-    fn words_are_written_in_two_ways() {
-        // "\u{c4}\u{ae}" are the two bytes of U+012E. The words that are not ordinary stay as they are.
+    fn tokens_are_decoded_for_byte_level_and_plain_vocabularies() {
+        // "\u{c4}\u{ae}" stands for the two UTF-8 bytes of U+012E. Tokens of type 3 (control) and 4
+        // (user-defined) are not decoded.
         let by_byte = [
             ("\u{120}the", 1),
             ("\u{c4}\u{ae}", 1),
@@ -198,7 +199,7 @@ mod tests {
     }
 
     #[test]
-    fn a_number_beyond_the_last_word_has_none() {
+    fn token_id_out_of_range_returns_none() {
         let written = Written {
             words: vec!["a".to_owned(), String::new()],
             ..Written::default()

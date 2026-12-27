@@ -1,10 +1,10 @@
- pass 71     21 s     512 tokens of a prompt  used 2.68 GiB 68 %    in RAM 69 %
+ pass 71     21 s     512 prompt tokens  used 2.68 GiB 68 %         in RAM 69 %
  from disk   259 MiB, all of it used            ▂▃▂▂▂▂▂▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁█▄
- this prompt, 2 passes  used 2.73 GiB 70 %  need 2.83 GiB 72 %      K/V 123 MiB
+ this prompt, 2 passes  used 2.73 GiB 70 %  need 2.83 GiB 72 %       KV 123 MiB
 --------------------------------------------------------------------------------
- aaaa ..     .. .     ... ...... .. . ......  aaaa .... ... .. .    bb bbb .. .
+ aaaa ..     .. .     ... ...... ......  aaaa .... ... .. .         bb bbb .. .
  cccc cccc   ... .... ... .. .. ....            ccccccccccccccccccccccccccccccc
- aaaa aaaaaaa a aaaaaa  aaaa .... ... .. .  aaaa .... ... .. .      aaa ... ...
+ aaaa aaaaaaa a aaaaaa  aaaa .... ... .. .  aaaa .... ... .. .       aa ... ...
 --------------------------------------------------------------------------------
 a: faint
 b: LightBlue

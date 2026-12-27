@@ -1,38 +1,40 @@
-//! A picture that is being drawn: characters with a style, at a column and a row.
+//! The canvas that all pages draw on: styled text and symbols at a column and row.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-/// What stands out, such as the state of the engine and the names of keys.
+/// For text that stands out, such as the state of the engine and the names of keys.
 pub(crate) const STRONG: Style = Style::new().add_modifier(Modifier::BOLD);
-/// What stands back, such as the words beside a number.
+/// For secondary text, such as the label of a number.
 pub(crate) const FAINT: Style = Style::new().add_modifier(Modifier::DIM);
 pub(crate) const PLAIN: Style = Style::new();
 
-/// So many blank columns stand between two parts of a line when there is room, and at least.
+/// Blank columns before a part that follows another one: the preferred number, and a smaller one if
+/// space is short.
 const GAPS: [u16; 2] = [3, 2];
+/// Minimum number of blank columns before a part with a fixed column or at the right edge.
 const LEAST_GAP: u16 = 2;
 
-/// Stands where something would cover something else. A number that is covered in part reads like
-/// another number, so neither of the two is shown. The tests look for this sign in every picture.
+/// Shown where two texts overlap. A partly covered number would look like a different number, so
+/// neither of the two is shown. The tests check that no page contains this character.
 const COVERED: char = '#';
 
-/// One of several texts that stand side by side in a row.
+/// One of several texts next to each other in a row.
 pub(crate) struct Part {
     stop: Stop,
-    /// From the longest to the shortest. One without any characters leaves no gap either.
+    /// From longest to shortest. An empty form doesn't leave a gap.
     forms: Vec<Line<'static>>,
 }
 
-/// Where a part stands when there is room.
+/// Position of a part.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Stop {
-    /// Begins at this column, or further right when the part before it is too long. So a number
-    /// keeps its place when the one before it gets a digit more.
+    /// Starts at this column, or further right if the previous part is too long. Because of the
+    /// fixed column, a number doesn't move when the one before it gets another digit.
     At(u16),
-    /// Follows the part before it.
+    /// Follows the previous part.
     Next,
     /// Ends one column before the right edge.
     End,
@@ -61,7 +63,7 @@ impl Part {
     }
 }
 
-/// What does not fit is cut off, so nobody who draws has to look at the edges.
+/// Text outside the canvas is clipped, so callers don't have to check the bounds.
 pub(crate) struct Paper(Buffer);
 
 impl Paper {
@@ -77,17 +79,17 @@ impl Paper {
         self.0.area.height
     }
 
-    /// Returns the column behind the text.
+    /// Returns the column after the text.
     pub(crate) fn text(&mut self, column: u16, row: u16, text: &str, style: Style) -> u16 {
         self.line(column, row, &Line::styled(text, style), u16::MAX)
     }
 
-    /// Writes a text so that it ends before this column.
+    /// Writes right-aligned text. `end` is the column after its last character.
     pub(crate) fn text_before(&mut self, end: u16, row: u16, text: &str, style: Style) {
         self.text(end.saturating_sub(columns(text)), row, text, style);
     }
 
-    /// Writes no more than `width` columns. Returns the column behind the last one.
+    /// Writes at most `width` columns and returns the column after the last one.
     pub(crate) fn line(&mut self, column: u16, row: u16, line: &Line, width: u16) -> u16 {
         if column >= self.width() || row >= self.height() {
             return column;
@@ -122,7 +124,7 @@ impl Paper {
         cell.is_some_and(|cell| cell.symbol() != " ")
     }
 
-    /// Colours the lower half of a cell whose upper half can belong to something else.
+    /// Colors the lower half of a cell and keeps the color of the upper half.
     pub(crate) fn lower_half(&mut self, column: u16, row: u16, colour: Color) {
         if let Some(cell) = self.0.cell_mut((column, row)) {
             if cell.symbol() == "▀" {
@@ -133,9 +135,9 @@ impl Paper {
         }
     }
 
-    /// Writes several parts into the first `width` columns of a row. While they do not fit, the
-    /// parts whose places stand in `shorten` take their next shorter form, one after the other. A
-    /// part can stand there more than once.
+    /// Writes several parts into the first `width` columns of a row. As long as they don't fit, the
+    /// parts listed in `shorten` switch to their next shorter form, one after the other. `shorten`
+    /// contains indices into `parts`, and an index can be listed more than once.
     pub(crate) fn parts(&mut self, row: u16, width: u16, parts: &[Part], shorten: &[usize]) {
         let width = width.min(self.width());
         let mut forms = vec![0; parts.len()];
@@ -154,7 +156,7 @@ impl Paper {
             }
         };
         for ((part, form), column) in parts.iter().zip(forms).zip(&places.columns) {
-            // What still does not fit ends before the part at the right edge.
+            // Text that still doesn't fit is cut off before the part at the right edge.
             let end = match part.stop {
                 Stop::At(_) | Stop::Next => places.end,
                 Stop::End => width,
@@ -184,14 +186,14 @@ impl Part {
 
 #[derive(Clone, Debug)]
 struct Places {
-    /// The column of every part.
+    /// The first column of each part.
     columns: Vec<u16>,
-    /// Behind the last column that is free for the parts on the left.
+    /// The other parts have to end before this column, because of the part at the right edge.
     end: u16,
     fit: bool,
 }
 
-/// `gap` is that before a part that follows another one.
+/// `gap` is the number of blank columns before a [`Stop::Next`] part.
 fn places(parts: &[Part], forms: &[usize], width: u16, gap: u16) -> Places {
     let mut columns = Vec::new();
     let (mut last, mut end) = (None, width);
@@ -217,24 +219,24 @@ fn places(parts: &[Part], forms: &[usize], width: u16, gap: u16) -> Places {
     }
 }
 
-/// How many columns a text takes.
+/// Returns the display width of a text in columns.
 pub(crate) fn columns(text: &str) -> u16 {
     in_window(Span::raw(text).width())
 }
 
-/// A number of columns. What does not fit into any window becomes the widest one.
+/// Converts a number of columns to `u16`. Numbers too large for any window become `u16::MAX`.
 pub(crate) fn in_window(columns: usize) -> u16 {
     u16::try_from(columns).unwrap_or(u16::MAX)
 }
 
-/// The first row of a list that is longer than the room for it. The chosen row stays in the middle,
-/// except near the ends of the list.
+/// Returns the first visible row of a list with `rows` rows if only `room` of them fit. The
+/// selected row stays in the middle, except near the ends of the list.
 pub(crate) fn first_row(chosen: usize, rows: usize, room: usize) -> usize {
     let above = chosen.saturating_sub(room / 2);
     above.min(rows.saturating_sub(room))
 }
 
-/// The beginning of a text that is too long for its place, with a sign that something is missing.
+/// Truncates text that is wider than `width` and adds an ellipsis.
 pub(crate) fn cut(text: &str, width: u16) -> String {
     if columns(text) <= width {
         return text.to_owned();
@@ -252,8 +254,8 @@ pub(crate) fn cut(text: &str, width: u16) -> String {
     short
 }
 
-/// The lines of a text, none longer than this. A word that is longer has several, because the name of
-/// a file can be one word.
+/// Breaks text into lines of at most `width` columns. Longer words are split, because a file name
+/// can be a single word.
 pub(crate) fn wrap(text: &str, width: u16) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for word in text.split(' ') {
@@ -268,15 +270,15 @@ pub(crate) fn wrap(text: &str, width: u16) -> Vec<String> {
     lines
 }
 
-/// A word in pieces of this width. A recording can hold a word without an end, so it gets only so
-/// many lines.
+/// Splits a word into lines of at most `width` columns. The number of lines is limited, because a
+/// recording can contain a word of any length.
 fn broken(word: &str, width: u16) -> Vec<String> {
     const MOST_LINES: u16 = 8;
     let mut lines = vec![String::new()];
     for character in cut(word, width.saturating_mul(MOST_LINES)).chars() {
         if let Some(line) = lines.last_mut() {
             line.push(character);
-            // Even in the narrowest place a line has one character, or it would never end.
+            // A single character stays on its line even if it's wider than `width`.
             let is_too_long = columns(line) > width && line.chars().nth(1).is_some();
             if is_too_long && let Some(character) = line.pop() {
                 lines.push(character.to_string());
@@ -302,7 +304,7 @@ mod tests {
     }
 
     #[test]
-    fn a_number_that_would_cover_another_one_does_not_look_like_a_number() {
+    fn overlapping_text_is_masked() {
         let mut paper = Paper::new(12, 1);
         paper.text(0, 0, "passes 1234", PLAIN);
         paper.text(9, 0, "567", PLAIN);
@@ -311,7 +313,7 @@ mod tests {
     }
 
     #[test]
-    fn parts_that_follow_each_other_move_together_when_there_is_no_room() {
+    fn gaps_shrink_if_space_is_short() {
         let parts = ["one", "two", "three"].map(|text| Part::next([Line::from(text)]));
         assert_eq!(drawn(18, &parts, &[]), " one   two   three");
         assert_eq!(drawn(17, &parts, &[]), " one  two  three ");
@@ -322,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn a_part_that_is_too_long_takes_its_next_form_in_the_given_order() {
+    fn parts_are_shortened_in_the_given_order() {
         let parts = [
             part(1, &["pass 122"]),
             part(12, &["0.40 s", ""]),
@@ -341,13 +343,13 @@ mod tests {
     }
 
     #[test]
-    fn a_long_part_moves_the_next_one_and_keeps_a_gap() {
+    fn long_part_pushes_the_next_one_to_the_right() {
         let parts = [part(1, &["pass 1234567"]), part(12, &["0.40 s"])];
         assert_eq!(drawn(24, &parts, &[]), " pass 1234567  0.40 s   ");
     }
 
     #[test]
-    fn what_fits_in_no_form_is_cut_before_the_part_at_the_end() {
+    fn text_without_a_shorter_form_is_cut_before_the_last_part() {
         let parts = [
             part(1, &["a very long name"]),
             Part::at_end([Line::from("LIVE")]),
@@ -356,7 +358,7 @@ mod tests {
     }
 
     #[test]
-    fn a_text_is_cut_and_wrapped_at_its_width() {
+    fn text_is_cut_and_wrapped_at_the_given_width() {
         assert_eq!(cut("OLMoE", 5), "OLMoE");
         assert_eq!(cut("OLMoE-1B", 5), "OLMo…");
         assert_eq!(cut("模型模型", 5), "模型…");
@@ -366,7 +368,7 @@ mod tests {
             ["an", "extr", "aord", "inar", "y", "cat"]
         );
         assert_eq!(wrap("模型模型", 5), ["模型", "模型"]);
-        // The narrowest places have no room for a letter, and a word can be without an end.
+        // Not enough room for a single letter, and an extremely long word.
         assert_eq!(wrap("ab", 0), ["…"]);
         assert_eq!(wrap("模型", 1), ["模", "型"]);
         let lines = wrap(&"a".repeat(1 << 20), 60);

@@ -1,4 +1,5 @@
-//! What tensortop can tell about this engine, and why not more.
+//! The page about the data sources: what tensortop can observe of this engine, and why the rest is
+//! unavailable.
 
 use std::borrow::Cow;
 
@@ -13,7 +14,7 @@ use crate::paper::{FAINT, PLAIN, Paper, STRONG, wrap};
 use crate::state::{notes, read_ahead, why};
 use crate::words::{bytes, count, like, list, plain};
 
-/// The columns of what is said about each source.
+/// Columns of a source's state and of its description.
 const STATE: u16 = 16;
 const MORE: u16 = 21;
 
@@ -22,7 +23,7 @@ pub(crate) const SOURCES: [(Source, &str); 6] = [
     (Source::Experts, "used experts"),
     (Source::Ram, "in RAM"),
     (Source::Disk, "from disk"),
-    (Source::Touched, "touched"),
+    (Source::Touched, "accessed"),
     (Source::Text, "text"),
 ];
 
@@ -36,7 +37,7 @@ pub(crate) fn page(paper: &mut Paper, moment: &Moment) {
     };
     let hints: Vec<Hint> = [hint].into_iter().chain(always()).collect();
     let end = end_of_page(paper, &notes(moment), width, &hints);
-    paper.text(1, 2, "What tensortop can see of this engine", STRONG);
+    paper.text(1, 2, "Data sources", STRONG);
     let mut page = Page {
         paper,
         row: 3,
@@ -44,7 +45,7 @@ pub(crate) fn page(paper: &mut Paper, moment: &Moment) {
         width,
     };
     if moment.start.is_some_and(|start| start.made_up) {
-        page.line("made up", "", "Nobody measured any of this.");
+        page.line("synthetic", "", "Demo data, not a measurement.");
         page.row += 1;
     }
     let whole = moment
@@ -57,7 +58,7 @@ pub(crate) fn page(paper: &mut Paper, moment: &Moment) {
         };
         let (state, more) = match state {
             SourceState::Working => ("yes", works(source, moment, whole.as_ref())),
-            SourceState::Off => ("off", "It was not asked for.".to_owned()),
+            SourceState::Off => ("off", "Not enabled.".to_owned()),
             SourceState::Missing(reason) => ("no", format!("{}.", capital(&why(reason)))),
         };
         page.line(name, state, &more);
@@ -81,17 +82,17 @@ pub(crate) fn page(paper: &mut Paper, moment: &Moment) {
     }
 }
 
-/// The place where the next line goes.
+/// Writes lines from top to bottom.
 struct Page<'a> {
     paper: &'a mut Paper,
     row: u16,
-    /// The first row that is not free.
+    /// The first row that isn't available.
     end: u16,
     width: u16,
 }
 
 impl Page<'_> {
-    /// Without a state, the words begin where it would stand.
+    /// If `state` is empty, the text starts in its column.
     fn line(&mut self, name: &str, state: &str, more: &str) {
         let column = if state.is_empty() { STATE } else { MORE };
         if self.row < self.end {
@@ -107,7 +108,7 @@ impl Page<'_> {
     }
 }
 
-/// Where the answers of a source come from that works.
+/// Describes where a working source gets its data.
 fn works(source: Source, moment: &Moment, whole: Option<&Facts>) -> String {
     match source {
         Source::Tensors => {
@@ -128,15 +129,15 @@ fn works(source: Source, moment: &Moment, whole: Option<&Facts>) -> String {
         }
         Source::Experts => match moment.model.as_ref().and_then(unseen_experts) {
             Some(why) => why,
-            None => "Read from the engine while each layer runs.".to_owned(),
+            None => "Read from the engine while it computes each layer.".to_owned(),
         },
         Source::Ram => match whole.and_then(locations) {
             Some(locations) => locations,
-            None => "The kernel says which pages it holds.".to_owned(),
+            None => "From the page cache of the kernel.".to_owned(),
         },
         Source::Disk => match whole.map(|whole| read_at_the_file(&whole.homes)) {
             Some(0) if whole.is_some_and(|whole| whole.homes.unnamed_bytes == 0) => {
-                "The engine reads nothing from the file any more.".to_owned()
+                "The engine no longer reads from the file.".to_owned()
             }
             Some(file @ 1..) => {
                 let ahead = moment
@@ -144,19 +145,19 @@ fn works(source: Source, moment: &Moment, whole: Option<&Facts>) -> String {
                     .as_ref()
                     .and_then(|loaded| loaded.read_ahead_bytes);
                 format!(
-                    "For the {} that the engine reads in the file.{}",
+                    "For the {} mapped from the file.{}",
                     like(file, whole.map_or(file, |whole| whole.size_bytes)),
                     ahead.map_or(String::new(), |ahead| format!(" {}", read_ahead(ahead)))
                 )
             }
-            _ => "The kernel says which pages it reads and drops.".to_owned(),
+            _ => "From the page cache events of the kernel.".to_owned(),
         },
-        Source::Touched => "The processor marks the memory that it touches.".to_owned(),
-        Source::Text => "The words that go into each pass.".to_owned(),
+        Source::Touched => "From the accessed bits of the CPU.".to_owned(),
+        Source::Text => "The input tokens of each pass.".to_owned(),
     }
 }
 
-/// Why the numbers of the experts are not known although the source works.
+/// Returns a message if the model has no experts.
 fn unseen_experts(loaded: &Loaded) -> Option<String> {
     let sets = loaded.model.expert_sets().iter();
     let tensors: Vec<_> = sets.flat_map(|set| &set.tensors).copied().collect();
@@ -195,7 +196,7 @@ fn locations(whole: &Facts) -> Option<String> {
     (!parts.is_empty()).then(|| format!("{}.{more}", parts.join(", ")))
 }
 
-/// The engine, the machine, and who wrote a recording.
+/// Shows the engine and the machine. For a recording, also when and by which version it was made.
 fn about(page: &mut Page, start: &Start, origin: Origin) {
     if let Some(engine) = &start.engine {
         let version = plain(&engine.version);
@@ -209,13 +210,13 @@ fn about(page: &mut Page, start: &Start, origin: Origin) {
             [] => "none".to_owned(),
             options => options.join(", "),
         };
-        page.line("its options", "", &options);
+        page.line("options", "", &options);
     }
     if let Some(machine) = &start.machine {
         let kernel = plain(&machine.kernel);
         let processor = plain(&machine.processor);
         page.line("machine", "", &format!("{processor}, Linux {kernel}"));
-        page.line("its memory", "", &memory(machine));
+        page.line("memory", "", &memory(machine));
     }
     if origin == Origin::Recording {
         let date = start
@@ -233,11 +234,11 @@ pub(crate) fn memory(machine: &Machine) -> String {
     let installed = format!("{} installed", bytes(machine.memory_bytes));
     match machine.gpu_bytes {
         0 => installed,
-        gpu => format!("{installed}, {} of it only for the GPU", bytes(gpu)),
+        gpu => format!("{installed}, {} of it reserved for the GPU", bytes(gpu)),
     }
 }
 
-/// The same words at the beginning of a sentence.
+/// Capitalizes the first letter.
 fn capital(words: &str) -> String {
     let mut characters = words.chars();
     let first = characters.next().map(char::to_uppercase);

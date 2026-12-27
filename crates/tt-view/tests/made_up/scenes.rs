@@ -1,4 +1,4 @@
-//! Models at work, each in a state that shows something else.
+//! Simulated engines in different states.
 
 use tt_session::{
     EngineState, Home, PassEnd, PassKind, Presence, Reason, Source, SourceState, Target,
@@ -10,7 +10,7 @@ use super::{Like, ONE_TOKEN, Scene, models};
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
 
-/// Every scene of this file. The example that draws them names one after the other.
+/// All scenes in this file. Unused in the example, which refers to each of them by name.
 #[allow(dead_code)]
 pub const ALL: [fn() -> Scene; 29] = [
     low_memory,
@@ -44,20 +44,20 @@ pub const ALL: [fn() -> Scene; 29] = [
     losses,
 ];
 
-/// A model that is larger than the memory. The engine reads all of it from the file.
+/// A model that is larger than the available RAM. The engine reads all of it from the file.
 pub fn low_memory() -> Scene {
     olmoe().run(83, ONE_TOKEN)
 }
 
-/// The same, and somebody has asked for the text.
+/// The same with the text source enabled.
 pub fn text() -> Scene {
     low_memory().with_text()
 }
 
-/// The records of the last passes are lost, and with them their words.
+/// The events of the last passes were lost, and their text with them.
 pub fn words_lost() -> Scene {
     let mut scene = text();
-    scene.forget_the_words(3);
+    scene.lose_text(3);
     scene
 }
 
@@ -67,13 +67,13 @@ fn olmoe() -> Scene {
         .counted_from(40)
 }
 
-/// The engine has made copies of most tensors when it loaded the model.
+/// The engine repacked most tensors when it loaded the model.
 pub fn copies() -> Scene {
     let model = models::olmoe();
     let converted: Vec<_> = model.converted_at_load().collect();
     let mut scene = Scene::new(model, 8 * GIB)
         .warm()
-        .at_home(Home::Converted, &converted);
+        .with_location(Home::Converted, &converted);
     scene.start.engine.as_mut().unwrap().options.clear();
     scene.run(
         70,
@@ -84,11 +84,11 @@ pub fn copies() -> Scene {
     )
 }
 
-/// No layer has experts.
+/// A model without experts.
 pub fn dense() -> Scene {
     let model = models::dense();
     let converted: Vec<_> = model.converted_at_load().collect();
-    let mut scene = Scene::new(model, 8 * GIB).at_home(Home::Converted, &converted);
+    let mut scene = Scene::new(model, 8 * GIB).with_location(Home::Converted, &converted);
     scene.start.engine.as_mut().unwrap().options.clear();
     scene.run(
         12,
@@ -99,14 +99,14 @@ pub fn dense() -> Scene {
     )
 }
 
-/// The GPU computes everything.
+/// The whole model runs on the GPU.
 pub fn on_the_gpu() -> Scene {
     let model = models::gpt_oss();
     let table = model.find("token_embd.weight").unwrap();
     let all: Vec<_> = model.tensors().map(|(no, _)| no).collect();
     let mut scene = Scene::new(model, 0)
-        .at_home(Home::Gpu, &all)
-        .at_home(Home::Copied, &[table]);
+        .with_location(Home::Gpu, &all)
+        .with_location(Home::Copied, &[table]);
     strix_halo(&mut scene);
     scene.experts_hidden = Some(Reason::ComputedOnGpu);
     let missing = SourceState::Missing(Reason::ComputedOnGpu);
@@ -120,7 +120,7 @@ pub fn on_the_gpu() -> Scene {
     )
 }
 
-/// The GPU computes everything but the experts, which the engine reads from the file.
+/// Everything runs on the GPU except the experts, which the engine reads from the file.
 pub fn experts_on_the_cpu() -> Scene {
     let model = models::gpt_oss();
     let table = model.find("token_embd.weight").unwrap();
@@ -131,8 +131,8 @@ pub fn experts_on_the_cpu() -> Scene {
         .collect();
     let mut scene = Scene::new(model, 34 * GIB)
         .warm()
-        .at_home(Home::Gpu, &rest)
-        .at_home(Home::Copied, &[table]);
+        .with_location(Home::Gpu, &rest)
+        .with_location(Home::Copied, &[table]);
     strix_halo(&mut scene);
     scene.run(
         150,
@@ -149,7 +149,7 @@ fn strix_halo(scene: &mut Scene) {
     machine.gpu_bytes = 64 * GIB;
 }
 
-/// Four experts share a cell, some are used by every token, and the first layers have none.
+/// Four experts share a cell, every token uses the shared expert, and the first layers are dense.
 pub fn deepseek() -> Scene {
     Scene::new(models::deepseek(), 150 * GIB).warm().run(
         66,
@@ -160,7 +160,7 @@ pub fn deepseek() -> Scene {
     )
 }
 
-/// The second of three passes that read one prompt.
+/// The second pass of a prompt. More will follow, because this one doesn't request logits.
 pub fn prompt() -> Scene {
     let mut scene = olmoe().run(30, ONE_TOKEN).run(2, PROMPT);
     scene.latest().outputs = 0;
@@ -174,7 +174,7 @@ const PROMPT: Like = Like {
     took_ns: 21_000_000_000,
 };
 
-/// A smaller model proposes tokens, and this one checks several of them in each pass.
+/// A draft model proposes tokens, and this model checks several of them in each pass.
 pub fn helper() -> Scene {
     olmoe().run(
         80,
@@ -186,14 +186,14 @@ pub fn helper() -> Scene {
     )
 }
 
-/// Two passes were over before the kernel had told what each had read.
+/// Two passes ended within the same interval, so their disk reads can't be told apart.
 pub fn shared_disk() -> Scene {
     let mut scene = low_memory();
-    scene.share_the_disk(2);
+    scene.share_disk_reads(2);
     scene
 }
 
-/// The same, and nobody saw the end of the second one.
+/// The same, but the end of the second pass was missed.
 pub fn shared_without_an_end() -> Scene {
     let mut scene = shared_disk();
     scene.latest().end = PassEnd::BrokenOff;
@@ -206,7 +206,7 @@ pub fn waiting() -> Scene {
     scene
 }
 
-/// A long prompt, and nothing to see but the time and the disk.
+/// A long prompt is being processed. So far, only the time and the disk reads are known.
 pub fn working() -> Scene {
     let mut scene = olmoe().run(1, PROMPT);
     scene.latest().end = PassEnd::Running;
@@ -220,7 +220,7 @@ pub fn idle() -> Scene {
     scene
 }
 
-/// The next pass began, and nobody had seen the end of this one.
+/// The end of this pass was missed. It must be over, because the next one has begun.
 pub fn end_not_seen() -> Scene {
     let mut scene = low_memory();
     scene.latest().end = PassEnd::BrokenOff;
@@ -244,7 +244,7 @@ pub fn no_model() -> Scene {
     scene
 }
 
-/// Nobody asked for anything, so the engine gave the model back.
+/// The engine unloaded the model after it had been idle for a while.
 pub fn asleep() -> Scene {
     let mut scene = low_memory();
     scene.presence = Some(Presence::Gone);
@@ -266,7 +266,7 @@ pub fn loading_again() -> Scene {
     scene
 }
 
-/// The map shows the model that the engine has already.
+/// A second model is being loaded. The map shows the one that is already loaded.
 pub fn loading_another() -> Scene {
     let mut scene = low_memory();
     scene.place = (1, 2);
@@ -274,7 +274,7 @@ pub fn loading_another() -> Scene {
     scene
 }
 
-/// No pass has begun since.
+/// The model was loaded again, and no pass has begun since.
 pub fn loaded_again() -> Scene {
     let mut scene = low_memory();
     scene.state(EngineState::Waiting, 1);
@@ -288,7 +288,7 @@ pub fn ended() -> Scene {
     scene
 }
 
-/// The user looks at a pass that is over, and the engine works on.
+/// The user looks at an earlier pass while the engine keeps running.
 pub fn paused() -> Scene {
     let mut scene = low_memory();
     scene.kept = Some((40, 134));
@@ -296,25 +296,25 @@ pub fn paused() -> Scene {
     scene
 }
 
-/// A recording that breaks off.
+/// A truncated recording.
 pub fn cut_recording() -> Scene {
     let mut scene = low_memory();
     scene.origin = Origin::Recording;
-    scene.notes = vec!["The recording breaks off here. Its end is missing.".into()];
+    scene.notes = vec!["The recording is truncated here.".into()];
     scene.over = true;
     scene
 }
 
-/// tensortop stopped looking, and the engine still runs.
+/// tensortop has stopped tracing, but the engine is still running.
 pub fn not_followed() -> Scene {
     let mut scene = low_memory();
-    scene.notes =
-        vec!["tensortop no longer follows the engine: a program in the kernel ended.".into()];
+    scene.notes = vec!["Tracing has stopped: the kernel rejected a ring buffer read: EIO.".into()];
     scene.over = true;
     scene
 }
 
-/// The engine is a newer one, and the kernel does not say what is in RAM.
+/// The experts can't be traced because the engine is too new, and the page cache can't be read
+/// without root.
 pub fn sources_missing() -> Scene {
     let mut scene = olmoe();
     let why = Reason::UnknownLayout("ggml_compute_params".into());
@@ -329,7 +329,7 @@ pub fn sources_missing() -> Scene {
     scene.run(20, ONE_TOKEN)
 }
 
-/// Not everything was observed, and there is a second model.
+/// Some observations were lost, and a second model is loaded.
 pub fn losses() -> Scene {
     let mut scene = low_memory();
     scene.losses = [(Source::Disk, 12), (Source::Experts, 1)].into();

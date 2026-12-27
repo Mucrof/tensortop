@@ -1,14 +1,14 @@
-//! Models with experts.
+//! MoE models.
 
 use super::plan::{HEADS, Layer, Plan, WIDTH, ends, keys, number, plan};
 use crate::gguf::Type::{F32, Mxfp4, Q4_0, Q4K, Q6K, Q8_0};
 use crate::gguf::Value;
 
-/// Two layers with eight experts, of which a token uses three. An expert has another size in the
-/// tensor `ffn_down_exps` than in the other two.
+/// Two layers with eight experts, of which every token uses three. An expert takes up more space in
+/// `ffn_down_exps` than in the other two tensors, because that one has a different type.
 // ENGINE(llama.cpp b13710): src/models/olmoe.cpp load_arch_tensors
 pub(super) fn experts() -> Plan {
-    // A block of these types has 256 numbers.
+    // Blocks of Q4_K and Q6_K have 256 numbers.
     const WIDTH: u64 = 256;
     const ALL: u64 = 8;
     const USED: u32 = 3;
@@ -37,7 +37,8 @@ pub(super) fn experts() -> Plan {
     plan("experts", "olmoe", keys("olmoe", WIDTH, 2, &more), tensors)
 }
 
-/// More experts than a narrow window has columns, and a number that no usual width divides.
+/// More experts than a narrow terminal has columns. Their number isn't a multiple of any common
+/// terminal width.
 // ENGINE(llama.cpp b13710): src/models/qwen3moe.cpp load_arch_tensors
 pub(super) fn many_experts() -> Plan {
     const HIDDEN: u64 = 32;
@@ -71,7 +72,7 @@ pub(super) fn many_experts() -> Plan {
     plan("many-experts", "qwen3moe", keys, tensors)
 }
 
-/// Every expert has a bias beside its matrices, in stacks with two lengths instead of three.
+/// The experts also have biases. These are stacked tensors with two dimensions instead of three.
 // ENGINE(llama.cpp b13710): src/models/openai-moe.cpp load_arch_tensors
 pub(super) fn expert_biases(label: &'static str) -> Plan {
     const HIDDEN: u64 = 96;
@@ -111,7 +112,8 @@ pub(super) fn expert_biases(label: &'static str) -> Plan {
     plan(label, "gpt-oss", keys("gpt-oss", WIDTH, 2, &more), tensors)
 }
 
-/// The second layer chooses among six experts in the attention and among five behind it.
+/// The second layer selects experts twice: three of six in the attention, and two of five in the
+/// feed-forward part.
 // ENGINE(llama.cpp b13710): src/models/k2-horizon.cpp load_arch_tensors
 pub(super) fn two_expert_sets() -> Plan {
     const DENSE_HIDDEN: u64 = 128;
@@ -170,10 +172,10 @@ pub(super) fn two_expert_sets() -> Plan {
     )
 }
 
-/// A layer does only one thing here. The first keeps a state and has neither an attention nor
-/// experts. The second is an attention. The other two have experts and differ in their number, in
-/// the number that a token uses, and in the size of an expert. The file says so in lists with one
-/// number for each layer.
+/// Every layer has only one role. The first one is a state-space layer (Mamba-2) and the second one
+/// is attention only. The other two are MoE layers, which differ in the number of experts, the
+/// number used per token and the size of an expert. For the last two of these, the metadata has
+/// arrays with one value per layer, while `expert_count` is only the maximum.
 // ENGINE(llama.cpp b13710): src/models/nemotron-h.cpp load_arch_tensors
 pub(super) fn experts_per_layer() -> Plan {
     const SHARED_HIDDEN: u64 = 64;

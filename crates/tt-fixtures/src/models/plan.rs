@@ -1,7 +1,8 @@
-//! What one model file holds, before it is written.
+//! Description of a model file before it is written.
 //!
-//! Every tensor is written down with its place on the map and the way it is read. Neither is worked
-//! out from its name, so the tables can be held against a reader that does so.
+//! Every tensor is listed with its position on the map and how it is read. These are written out
+//! instead of derived from the tensor's name, so they are an independent check of a reader that
+//! does derive them.
 
 use crate::gguf::Type::{self, F32};
 use crate::gguf::{self, Value};
@@ -11,7 +12,7 @@ pub(super) const WIDTH: u64 = 64;
 pub(super) const HEADS: u64 = 4;
 pub(super) const TOKENS: u64 = 96;
 
-/// A model that is to be written.
+/// A model to write.
 pub(super) struct Plan {
     pub(super) label: &'static str,
     pub(super) architecture: &'static str,
@@ -19,19 +20,19 @@ pub(super) struct Plan {
     pub(super) version: u32,
     pub(super) alignment: u32,
     pub(super) keys: Vec<(String, Value)>,
-    /// In the order of their place in the files.
+    /// In the order in which the files contain them.
     pub(super) tensors: Vec<Tensor>,
-    /// How many tensors each file but the last one takes.
+    /// Number of tensors in each file except the last one.
     pub(super) split: Vec<usize>,
-    /// Every shape has four lengths, and those that say nothing are 1.
+    /// Write all shapes with four dimensions, filled up with 1.
     pub(super) four_lengths: bool,
-    /// There is unused room before every tensor, and the last tensor is listed first.
+    /// Leave a gap before every tensor, and list the tensors in reverse order.
     pub(super) scattered: bool,
-    /// Bytes at the end of the file that belong to no tensor.
+    /// Number of unused bytes at the end of the file.
     pub(super) trailing_bytes: usize,
 }
 
-/// A tensor that is to be written.
+/// A tensor to write.
 pub(super) struct Tensor {
     pub(super) name: String,
     pub(super) kind: Type,
@@ -42,7 +43,7 @@ pub(super) struct Tensor {
     pub(super) loaded: bool,
 }
 
-/// An ordinary model with these keys and tensors.
+/// A model with these keys and tensors, and with default values for everything else.
 pub(super) fn plan(
     label: &'static str,
     architecture: &'static str,
@@ -64,8 +65,8 @@ pub(super) fn plan(
     }
 }
 
-/// The keys that the engine asks of every model, and `more` keys of this architecture. With the
-/// tokenizer "test" the engine needs nothing but a list of tokens.
+/// Metadata that llama.cpp requires for every model, plus `more` keys of this architecture. The
+/// tokenizer "test" only needs a list of tokens.
 // ENGINE(llama.cpp b13710): src/llama-model.cpp load_hparams
 // ENGINE(llama.cpp b13710): src/llama-vocab.cpp llama_vocab::impl::load
 pub(super) fn keys(
@@ -100,7 +101,7 @@ pub(super) fn number(value: u64) -> Value {
     Value::u32(u32::try_from(value).unwrap_or(u32::MAX))
 }
 
-/// The three tensors that belong to no layer.
+/// The three tensors outside the layers.
 pub(super) fn ends(kind: Type, width: u64) -> Vec<Tensor> {
     vec![
         end("token_embd.weight", kind, &[width, TOKENS], Place::Table),
@@ -141,7 +142,7 @@ impl Layer {
         }
     }
 
-    /// A layer that the engine does not load unless somebody asks for it.
+    /// A layer that llama.cpp doesn't load by default.
     pub(super) fn skipped(number: u32) -> Layer {
         Layer {
             loaded: false,
@@ -179,8 +180,8 @@ impl Layer {
         self.add(name, kind, shape, Place::Shared, Read::Whole);
     }
 
-    /// A stack of experts, of which a token uses `used`. The last length of the shape is their
-    /// number.
+    /// Adds a stacked expert tensor. The last dimension of its shape is the number of experts, and
+    /// every token uses `used` of them.
     pub(super) fn experts(&mut self, used: u32, name: &str, kind: Type, shape: &[u64]) {
         let experts = shape
             .last()

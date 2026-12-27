@@ -37,9 +37,10 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [profile.dev]
-# A backtrace still names functions and lines, and the build directory stays small.
+# Enough for backtraces with function names and line numbers. Full debug info would make the build
+# directory much larger.
 debug = "line-tables-only"
 
 [profile.release]
-# A crash is noticed, a wrong number is not.
+# An overflow should crash the program instead of producing wrong numbers.
 overflow-checks = true

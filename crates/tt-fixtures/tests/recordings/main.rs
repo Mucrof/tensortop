@@ -1,4 +1,4 @@
-//! The answers beside the recordings, against numbers that were worked out by hand.
+//! Compares the expected answers of the recordings with numbers that were calculated by hand.
 
 use std::fs;
 use std::sync::LazyLock;
@@ -25,26 +25,29 @@ fn recording(label: &str) -> &'static MadeRecording {
         .iter()
         .filter(|recording| recording.label == label);
     let recording = found.next();
-    assert!(found.next().is_none(), "two recordings are called {label}");
-    recording.unwrap_or_else(|| panic!("no recording is called {label}"))
+    assert!(
+        found.next().is_none(),
+        "two recordings have the label {label}"
+    );
+    recording.unwrap_or_else(|| panic!("no recording has the label {label}"))
 }
 
-fn only(answers: &[Answer], model: u32, pass: u64, part: &Part) -> Answer {
+fn find_answer(answers: &[Answer], model: u32, pass: u64, part: &Part) -> Answer {
     let mut found = answers
         .iter()
         .filter(|answer| (answer.model, answer.pass, &answer.part) == (model, pass, part));
     let answer = found.next().cloned();
     let which = format!("{part:?} of model {model} after pass {pass}");
-    assert!(found.next().is_none(), "two answers about {which}");
-    answer.unwrap_or_else(|| panic!("no answer about {which}"))
+    assert!(found.next().is_none(), "two answers for {which}");
+    answer.unwrap_or_else(|| panic!("no answer for {which}"))
 }
 
 fn after(label: &str, model: u32, pass: u64, part: &Part) -> Answer {
-    only(&recording(label).answers, model, pass, part)
+    find_answer(&recording(label).answers, model, pass, part)
 }
 
 fn at_the_end(label: &str, model: u32, pass: u64, part: &Part) -> Answer {
-    only(&recording(label).now, model, pass, part)
+    find_answer(&recording(label).now, model, pass, part)
 }
 
 fn pass(label: &str, model: u32, pass: u64) -> &'static MadePass {
@@ -53,7 +56,10 @@ fn pass(label: &str, model: u32, pass: u64) -> &'static MadePass {
         .iter()
         .filter(|made| (made.model, made.pass) == (model, pass));
     let made = found.next();
-    assert!(found.next().is_none(), "pass {pass} of model {model} twice");
+    assert!(
+        found.next().is_none(),
+        "pass {pass} of model {model} is listed twice"
+    );
     made.unwrap_or_else(|| panic!("no pass {pass} of model {model}"))
 }
 
@@ -97,7 +103,7 @@ const NOWHERE: InMemory = InMemory {
     unknown_bytes: 0,
 };
 
-/// Bytes read from the disk, how many of them were used, and bytes dropped.
+/// Traffic of a pass: bytes read from disk, how many of these it used, and bytes evicted.
 fn moved(read_bytes: u64, used_bytes: u64, dropped_bytes: u64) -> Option<Traffic> {
     Some(Traffic {
         read_bytes,
@@ -109,7 +115,7 @@ fn moved(read_bytes: u64, used_bytes: u64, dropped_bytes: u64) -> Option<Traffic
     })
 }
 
-/// The same when more than that may have been used.
+/// Like `moved`, but the pass may have used more than `used_bytes`.
 fn moved_at_least(read_bytes: u64, used_bytes: u64, dropped_bytes: u64) -> Option<Traffic> {
     let exactly = moved(read_bytes, used_bytes, dropped_bytes);
     exactly.map(|traffic| Traffic {
@@ -150,7 +156,7 @@ const NO_PASSES: PassRun = PassRun {
 };
 
 #[test]
-fn the_example_in_the_repository_is_what_the_generator_writes() {
+fn example_recording_in_repository_is_up_to_date() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../tt-session/tests/example.ttrec"
@@ -158,6 +164,6 @@ fn the_example_in_the_repository_is_what_the_generator_writes() {
     let file = fs::read_to_string(path).unwrap_or_else(|why| panic!("{path}: {why}"));
     assert!(
         file == recording("example").text,
-        "write it again: cargo run -p tt-fixtures --example write_example"
+        "example.ttrec is outdated, regenerate it: cargo run -p tt-fixtures --example write_example"
     );
 }

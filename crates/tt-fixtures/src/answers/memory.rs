@@ -1,4 +1,4 @@
-//! What is in RAM, and in units of which size.
+//! What is in RAM, and the folio size of every page.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -6,18 +6,20 @@ use super::asked::{Asked, Page};
 use crate::InMemory;
 use crate::story::{Disk, Event, Home, How, List, Model, Placed, Ram, Run, Tensor};
 
-/// What is in RAM of one model.
+/// The parts of a model that are in RAM.
 pub(super) struct Memory {
     pages: BTreeSet<Page>,
-    /// For a tensor whose pages are not listed, how many bytes of these pages are in RAM.
+    /// Tensors whose pages aren't listed, and how many bytes of those pages are in RAM.
     unlisted: BTreeMap<usize, u64>,
-    /// Tensors, and bytes of their copies.
+    /// Tensors, and the byte ranges of their copies that are in RAM.
     copies: Vec<(usize, u64, u64)>,
-    /// The tensors of which a copy was known when somebody last looked.
+    /// Tensors that were known to have a copy when the last snapshot was taken.
     looked_for: BTreeSet<usize>,
-    /// Those of whose pages only the sum is told: the ones with rows, and the ones that could have some,
-    /// because they hold no experts and no list had named them when somebody last looked. Of a copy of
-    /// one the bytes are told as if they lay at its start.
+    /// Tensors whose pages are only reported as a total, because the individual pages would reveal
+    /// which rows of an embedding table were read. These are the embedding tables and everything
+    /// that could be one: all tensors without experts that no graph contained when the last
+    /// snapshot was taken. For a copy of such a tensor, the resident bytes are reported as if they
+    /// were at its start.
     counted: BTreeSet<usize>,
 }
 
@@ -27,7 +29,7 @@ impl Memory {
         for (number, event) in lines.iter().enumerate() {
             match event {
                 Event::Ram(ram) if ram.model == model.number => {
-                    memory = Some(Memory::told_by(ram, &lines[..number], model));
+                    memory = Some(Memory::from_snapshot(ram, &lines[..number], model));
                 }
                 Event::Disk(disk) if disk.model == model.number => {
                     if let Some(memory) = &mut memory {
@@ -38,7 +40,7 @@ impl Memory {
                     if *of == model.number =>
                 {
                     if let Some(memory) = &mut memory {
-                        memory.give_copies_back();
+                        memory.forget_copies();
                     }
                 }
                 _ => {}
@@ -47,20 +49,20 @@ impl Memory {
         memory
     }
 
-    /// Until the next look nobody knows anything about copies.
-    fn give_copies_back(&mut self) {
+    /// The copies are gone. Whether new ones are in RAM is unknown until the next snapshot.
+    fn forget_copies(&mut self) {
         self.copies.clear();
         self.looked_for.clear();
     }
 
-    fn told_by(ram: &Ram, before: &[Event], model: &Model) -> Memory {
+    fn from_snapshot(ram: &Ram, before: &[Event], model: &Model) -> Memory {
         let reads = lists(before, ram.model).flat_map(|list| &list.reads);
         let by_row = reads.clone().filter(|read| read.how == How::Rows);
         let mut tables: BTreeSet<usize> = by_row.map(|read| read.tensor).collect();
         let is_token_table = |tensor: &Tensor| tensor.name == "token_embd.weight";
         tables.extend(model.tensors.iter().position(is_token_table));
         let mut known: BTreeSet<usize> = reads.clone().map(|read| read.tensor).collect();
-        // Whatever holds experts is no table.
+        // A tensor with experts can't be an embedding table.
         let tensors = model.tensors.iter().enumerate();
         known.extend(
             tensors
@@ -74,7 +76,7 @@ impl Memory {
             unlisted: ram.tables.iter().copied().collect(),
             copies: ram.copies.clone(),
             looked_for: {
-                let (lists, placed) = since_it_came(before, ram.model);
+                let (lists, placed) = since_last_load(before, ram.model);
                 let read = lists.iter().flat_map(|list| &list.reads);
                 let read = read.map(|read| (read.tensor, read.home));
                 let seen = placed.iter().flat_map(|placed| &placed.tensors);
@@ -97,7 +99,7 @@ impl Memory {
         }
     }
 
-    /// Whether only the sum is told of the pages that lie wholly in this tensor.
+    /// Whether the pages that are entirely inside this tensor are only reported as a total.
     pub(super) fn counts(&self, tensor: usize) -> bool {
         self.counted.contains(&tensor)
     }
@@ -120,7 +122,8 @@ impl Memory {
                 found.not_in_ram_bytes += bytes;
             }
         }
-        // Of the hidden pages only the sum is known, and only for all of them.
+        // For the pages that aren't listed, only the total is known. It answers a query about some
+        // of them only if all or none of them are in RAM.
         let pages =
             (start / super::PAGE..end.div_ceil(super::PAGE)).filter(|page| is_hidden(*page));
         let all_bytes: u64 = pages.map(|_| super::PAGE).sum();
@@ -182,21 +185,23 @@ pub(super) fn all_in_ram(asked: &Asked) -> InMemory {
     }
 }
 
-/// Who says where the engine has a tensor.
+/// How the location of a tensor was determined.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum From {
+    /// From the compute graphs.
     Lists,
-    /// Somebody has looked into the memory of the engine.
+    /// By a scan of the engine's memory.
     Memory,
-    Nobody,
+    Unknown,
 }
 
-/// Where the engine has a tensor, each place once. For each way of reading it, the latest list that
-/// names it says where. A pass without an output does not read the output matrix, so its list says
-/// nothing about it. As long as no list names the tensor, it is where somebody has seen it last. When
-/// nobody has, it counts at the file.
+/// Returns the distinct locations of a tensor, and how they were determined. For each way of
+/// reading the tensor, the latest graph that contains it counts. That isn't always the latest
+/// graph: a pass that requests no logits doesn't read the output matrix, for example. If no graph
+/// contains the tensor, the latest memory scan that found it counts. Without either, the tensor is
+/// assumed to be read from the file.
 pub(super) fn homes_of(lines: &[Event], model: u32, tensor: usize) -> (From, Vec<Home>) {
-    let (since, placed) = since_it_came(lines, model);
+    let (since, placed) = since_last_load(lines, model);
     let mut homes = Vec::new();
     for how in [How::Whole, How::Rows, How::Experts] {
         let named = |list: &List| -> Vec<Home> {
@@ -223,13 +228,14 @@ pub(super) fn homes_of(lines: &[Event], model: u32, tensor: usize) -> (From, Vec
     });
     match seen.into_iter().find(|homes| !homes.is_empty()) {
         Some(homes) => (From::Memory, homes),
-        None => (From::Nobody, vec![Home::File]),
+        None => (From::Unknown, vec![Home::File]),
     }
 }
 
-/// The lists of a model that were told or used since it was loaded last, and where its tensors were
-/// seen since then, in this order. What was said before says nothing about its places now.
-fn since_it_came(lines: &[Event], model: u32) -> (Vec<&List>, Vec<&Placed>) {
+/// Returns the graphs of a model that were reported or used since it was last loaded, and the
+/// memory scans since then, both in chronological order. Anything older is outdated, because the
+/// locations can change when a model is loaded again.
+fn since_last_load(lines: &[Event], model: u32) -> (Vec<&List>, Vec<&Placed>) {
     let mut told = BTreeMap::new();
     let mut since: Vec<&List> = Vec::new();
     let mut placed = Vec::new();
@@ -271,7 +277,7 @@ pub(super) fn pages_in(run: &Run) -> impl Iterator<Item = Page> + use<> {
     (run.first..run.first + run.pages).map(move |page| (file, page))
 }
 
-/// The unit in which every page was last seen, as the power of two of its number of pages.
+/// The folio order that was last reported for each page.
 pub(super) struct Units(BTreeMap<Page, u32>);
 
 impl Units {
@@ -295,11 +301,11 @@ impl Units {
         Units(units)
     }
 
-    pub(super) fn are_told(&self) -> bool {
+    pub(super) fn any_known(&self) -> bool {
         !self.0.is_empty()
     }
 
-    /// The unit that holds this page, as its first page and its number of pages.
+    /// Returns the folio that contains this page, as its first page and its number of pages.
     pub(super) fn around(&self, page: Page) -> (Page, u64) {
         let unit = self.0.get(&page).copied().unwrap_or(0);
         let pages = 1 << unit;

@@ -1,5 +1,8 @@
-//! Tells the session what the engine does, in the words of the model file: which tensors a pass
-//! reads, where each of them is, and which experts it uses.
+//! Turns the messages of the other threads into observations for the session.
+//!
+//! The messages describe tensors as the engine knows them, by name, type, size and address. This
+//! module matches them to the tensors in the model files, and keeps track of which models are
+//! loaded.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -29,62 +32,66 @@ use crate::{
     search::{SearchRequest, TensorKey},
 };
 
-/// A period names so many passes at most. No engine computes more while a period is taken.
+/// Maximum number of passes to report per interval. Every pass starts a new interval if the reader
+/// has collected the previous one, so real engines stay far below this.
 const MOST_PASSES: usize = 1000;
-/// So often somebody looks which files the engine has open, while it has no model or loads one.
+/// Polling interval for the engine's open files while no model is loaded or one is loading.
 const SOON: Duration = Duration::from_millis(50);
-/// So often somebody looks at everything that shows which models it has.
+/// Interval between two full checks of which models are loaded.
 const SECOND: Duration = Duration::from_secs(1);
 /// llama.cpp runs a warm-up pass right after loading a model, and its compute graph contains the
 /// location of every tensor. Wait this long for it before falling back to a memory search.
 /// ENGINE(llama.cpp b13710): common/common.cpp common_init_from_params
 const WARM_UP: Duration = Duration::from_millis(500);
-/// Number of searches without a result before giving up. The delay between them starts at one second
-/// and doubles each time.
+/// Number of searches without a result before giving up. The delay between them starts at one
+/// second and doubles each time.
 const MAX_FAILED_SEARCHES: u32 = 6;
 
-/// Notes from now on which pages of further models come and leave, and gives the time since when.
+/// Starts tracing page cache events for newly found models, and returns the time when tracing
+/// started. Earlier events may be missing.
 pub type Follow<'a> = dyn Fn(&mut [OnDisk]) -> Result<u64, Reason> + 'a;
 
-/// A list in the words of the model file.
+/// A compute graph whose tensors have been matched to a model file.
 #[derive(Clone)]
 struct Told {
     list: ListNo,
-    /// The place of the model among the files.
+    /// Index of the model in `Files::found`.
     on_disk: usize,
-    /// The weights that are read by row, with their names in the file.
+    /// The tensors that the graph reads by row, with their numbers in the model file.
     tables: Vec<(WeightNo, TensorNo)>,
-    /// For each product of the engine's list, its place in the list that was told.
+    /// For each product of the graph, its index in `WorkList::experts`. `None` if the tensor isn't
+    /// part of a known expert set.
     products: Vec<Option<usize>>,
     n_products: usize,
 }
 
-/// What is known about one scheduler.
+/// A ggml scheduler. Every llama.cpp context has its own.
 struct Scheduler {
     no: SchedulerNo,
-    /// The place of the model among the files.
+    /// Index of the model in `Files::found`.
     on_disk: usize,
-    /// The beginning of a letter with which its words ended. The next word goes on with it.
+    /// Incomplete UTF-8 sequence at the end of the last pass. The next token continues it.
     unfinished: Vec<u8>,
 }
 
-/// A model of which the session knows.
+/// A model that has been reported to the session.
 struct Of {
     no: ModelNo,
-    /// What the engine has of it now.
+    /// Whether it is loading, loaded or unloaded.
     stay: Stay,
-    /// When the engine last began to load it or gave it back.
+    /// When the engine last started to load this model, or unloaded it.
     left_ns: u64,
-    /// How often it had done so with any model by then.
+    /// Value of `Story::left` at that time. Orders the models by when they were unloaded.
     left: u64,
-    /// All that holds only until it does so again.
+    /// What compute graphs have shown since the model was loaded.
     named: Named,
-    /// `None` once a memory search has found tensors of this model, or after too many failed searches.
+    /// `None` once a memory search has found tensors of this model, or after too many failed
+    /// searches.
     search: Option<PendingSearch>,
 }
 
-/// Schedule of the memory searches for a loaded model. They stop as soon as a compute graph shows where
-/// its tensors are.
+/// Schedule of the memory searches for a loaded model. They stop as soon as a compute graph shows
+/// where its tensors are.
 #[derive(Clone, Copy, Default)]
 struct PendingSearch {
     /// Earliest time of the next search.
@@ -93,17 +100,18 @@ struct PendingSearch {
     failed: u32,
 }
 
-/// What the work lists have said about a model since it was loaded.
+/// What compute graphs have shown about a model since it was loaded.
 #[derive(Default)]
 struct Named {
     lists: HashSet<ListNo>,
     weights: HashSet<WeightNo>,
-    /// One weight in each piece of memory where some lie, by where the piece begins.
+    /// One sample tensor per memory mapping that contains tensors, keyed by the start of the
+    /// mapping.
     places: BTreeMap<Address, (Address, Home)>,
 }
 
 impl Named {
-    /// Whether the weights still lie where they did. None when no place is known.
+    /// Returns whether the sample tensors are still mapped as before, or `None` if there are none.
     fn are_in_place(&self, on_disk: &OnDisk, maps: &Mappings) -> Option<bool> {
         let is_there = |(at, home): &(Address, Home)| {
             maps.at(*at).is_some_and(|mapping| match home {
@@ -115,7 +123,7 @@ impl Named {
     }
 }
 
-/// A call that was told and has not ended.
+/// A pass that was reported to the session and hasn't ended.
 struct Running {
     list: Arc<List>,
     told: Told,
@@ -126,63 +134,67 @@ pub struct Story<'a, T> {
     process: Process,
     files: Files,
     tell: T,
-    /// When the session began, on the clock of the events.
+    /// Start of the session (`CLOCK_MONOTONIC`).
     began_ns: u64,
-    /// Every weight that a list has named, and where it is.
+    /// The tensors seen in compute graphs and their locations, indexed by `WeightNo`.
     weights: Vec<(Weight, Home)>,
     maps: Mappings,
     cache_bytes: Option<u64>,
     schedulers: HashMap<Address, Scheduler>,
-    /// The models that the session knows, by their place among the files. It forgets those that went
-    /// away long ago.
+    /// The models that the session knows, keyed by their index in `Files::found`. The session only
+    /// remembers the last `MOST_GONE` unloaded models, so older ones are removed here as well.
     models: BTreeMap<usize, Of>,
-    /// How often the engine has begun to load a model or given one back.
+    /// Counts how often any model started loading or was unloaded.
     left: u64,
-    /// So many of the models in the files were there at the last look.
+    /// Length of `Files::found` at the last check.
     looked_at: usize,
-    /// When everything is looked at again.
+    /// Time of the next full check.
     look_ns: u64,
     next_scheduler: u32,
     next_model: u32,
     lists: Vec<WorkList>,
-    /// The last list of each scheduler, so that it is translated only once.
+    /// The last compute graph of each scheduler. llama.cpp reuses graphs, so most passes don't have
+    /// to be matched again.
     last: HashMap<Address, (Arc<List>, Option<Told>)>,
     running: HashMap<u64, Running>,
-    /// A check has failed, and nothing about the tensors is believed any more.
+    /// Set once a tensor was found at the wrong file offset. The engine's structs probably have a
+    /// different layout than we expect, so all further passes are ignored.
     failed: bool,
-    /// It was told that the engine computes a model whose file is not known.
+    /// The tensor source is reported as unavailable, because the engine uses a model whose file is
+    /// unknown.
     lacks_file: bool,
-    /// None when nobody can see what is in RAM.
+    /// `None` if page cache tracing is unavailable or was stopped.
     ram: Option<Ram>,
     follow: Option<&'a Follow<'a>>,
     /// Sends requests to the search thread.
     search: Option<Sender<SearchRequest>>,
     /// Set while a search is running: the value of `left` when it was requested.
     searching: Option<u64>,
-    /// The kernel says what it reads. For files in memory it does not.
+    /// Whether the disk source is available. It isn't if all models are on a RAM-backed file
+    /// system.
     sees_disk: bool,
-    /// The passes that a period can still belong to, each with its model. There is none when nobody
-    /// knows what the pass computes, and it was not told. Nor is there one when the pass began before
-    /// the model was followed, because some of what it read was not seen.
+    /// The passes that later intervals can still refer to, and their models. The model is `None` if
+    /// it is unknown, or if the pass began before the model's page events were traced, because some
+    /// of its reads were missed then.
     passes: BTreeMap<u64, Option<ModelNo>>,
-    /// When the last period ended.
+    /// End of the last interval.
     watched: Time,
-    /// When the last pass began or ended, as far as that was seen.
+    /// Time of the last start or end of a pass. Initially the start of the session.
     worked_ns: u64,
 }
 
-/// Whether the kernel says what it reads of these models. Of one that lies in memory nothing is ever
-/// read, and there are no events for its pages.
+/// Returns the state of the disk source. It is unavailable if all models are on tmpfs or a similar
+/// file system, because these never read from disk and have no page cache events.
 pub fn state_of_disk(models: &[OnDisk]) -> SourceState {
     if models.is_empty() || !models.iter().all(OnDisk::lies_in_memory) {
         return SourceState::Working;
     }
-    let what = "events for the pages of a file that lies in memory";
+    let what = "page cache events for files on tmpfs";
     SourceState::Missing(Reason::KernelLacks(what.to_owned()))
 }
 
 impl<'a, T: FnMut(Observation)> Story<'a, T> {
-    /// Tells nothing about RAM and the disk.
+    /// Creates a story that doesn't report RAM or disk, see [`Story::watching`].
     pub fn new(process: Process, files: Files, began_ns: u64, tell: T) -> Story<'a, T> {
         Story {
             process,
@@ -215,7 +227,8 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         }
     }
 
-    /// Tells of RAM and the disk as well. The models that were found so far are followed already.
+    /// Enables the RAM and disk sources. The page events of all models in `files` must already be
+    /// traced. `follow` is called for models that are found later.
     pub fn watching(mut self, mut ram: Ram, follow: &'a Follow<'a>) -> Story<'a, T> {
         for model in &mut self.files.found {
             model.followed_ns = Some(self.began_ns);
@@ -231,7 +244,8 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         self
     }
 
-    /// Tells the start and the models that were found, so that they are known before the first pass.
+    /// Reports the start of the session and the models found so far, and queries which of their
+    /// pages are in RAM.
     pub fn begin(&mut self, start: Start, now_ns: u64) {
         let disk = (Source::Disk, SourceState::Working);
         self.sees_disk = start.sources.contains(&disk);
@@ -244,12 +258,12 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         }
     }
 
-    /// Looks which models the engine loads, which ones it has, and which ones it has given back. The
-    /// answer says after which time to look again. `clock` is that of the events.
+    /// Checks which models are loading, loaded or unloaded. Returns the delay until the next check.
+    /// `clock` returns `CLOCK_MONOTONIC` time.
     pub fn look(&mut self, clock: impl Fn() -> u64) -> Duration {
         let now_ns = clock();
         let known = self.files.found.len();
-        // Which files are open is seen in no time.
+        // Listing the open files is cheap, so do that on every call.
         let is_due = now_ns >= self.look_ns
             || self.models.values().any(|of| of.stay.is_closed())
             || self.files.have_changed();
@@ -264,7 +278,9 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
             true => SOON,
             false => SECOND,
         };
-        // A new model takes long only once. But an engine can have so many files that every look does.
+        // If every check is slow, for example because the engine has thousands of files, wait
+        // longer to keep the overhead below 5%. A check that finds a new model is slow only once,
+        // so it doesn't count.
         let took = Duration::from_nanos(clock().saturating_sub(now_ns));
         match self.files.found.len() > known {
             true => pause,
@@ -293,7 +309,8 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         loaded.map(|(on_disk, of)| (*on_disk, of))
     }
 
-    /// Requests a memory search if it is due for a loaded model that no compute graph has named yet.
+    /// Requests a memory search if it is due for a loaded model that no compute graph has named
+    /// yet.
     fn search_if_due(&mut self, now_ns: u64) {
         let is_due = |of: &Of| {
             let search = of.search.filter(|_| of.named.lists.is_empty());
@@ -306,8 +323,8 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         if !is_wanted || self.searching.is_some() || self.failed {
             return;
         }
-        // Search for the tensors of all loaded models. Models can share tensor names, and the complete
-        // set shows which model a buffer belongs to.
+        // Search for the tensors of all loaded models. Models can share tensor names, and the
+        // complete set shows which model a buffer belongs to.
         let models = self.loaded().map(|(on_disk, _)| &self.files.found[on_disk]);
         let mut request = SearchRequest::default();
         for (_, tensor) in models.flat_map(|of| of.model.tensors()) {
@@ -329,8 +346,8 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
     /// Handles the result of a memory search.
     fn found(&mut self, buffers: Vec<Vec<Weight>>, now_ns: u64) {
         let left = self.searching.take();
-        // If a model was loaded or unloaded during the search, some addresses may be stale. Discard the
-        // result and let the next check request a new search.
+        // If a model was loaded or unloaded during the search, some addresses may be stale. Discard
+        // the result and let the next check request a new search.
         if self.look_now(now_ns) && left == Some(self.left) && !self.failed {
             self.place(buffers, now_ns);
         }
@@ -385,8 +402,8 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         }
     }
 
-    /// Returns the loaded model that the tensors of a buffer belong to, or `None` if two models match
-    /// equally well.
+    /// Returns the loaded model that the tensors of a buffer belong to, or `None` if two models
+    /// match equally well.
     fn model_of(&self, weights: &[Weight]) -> Option<usize> {
         let fit = |on_disk| self.fit(weights.iter(), &self.files.found[on_disk]);
         let mut fits: Vec<_> = self.loaded().map(|(no, _)| (fit(no), no)).collect();
@@ -396,8 +413,8 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         (is_clear && best != (0, 0)).then_some(on_disk)
     }
 
-    /// Returns the matching tensor of this model and its location. Returns `None` if the model has no
-    /// such tensor, or if the data is in the model's file but at the wrong offset.
+    /// Returns the matching tensor of this model and its location. Returns `None` if the model has
+    /// no such tensor, or if the data is in the model's file but at the wrong offset.
     fn place_of(&self, weight: &Weight, on_disk: usize) -> Option<(TensorNo, Home)> {
         let found = &self.files.found[on_disk];
         let tensor = found.model.find(&weight.name)?;
@@ -406,7 +423,7 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         is_it.then(|| (tensor, self.home_of(weight, home, found)))
     }
 
-    /// What was in the memory of the engine at the last look.
+    /// The engine's memory mappings at the last check.
     pub fn maps(&self) -> &Mappings {
         &self.maps
     }
@@ -416,12 +433,12 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         models.any(|of| of.stay.presence() == presence)
     }
 
-    /// Why the engine does nothing now. None while it works or loads a model.
+    /// Returns why the engine is idle, or `None` if it is computing or loading a model.
     pub fn rest(&self, now_ns: u64) -> Option<Rest> {
         if self.has_one(Presence::Loading) {
             return None;
         }
-        // One that computes a model whose file nobody has found has a model.
+        // If `lacks_file` is set, the engine has a model, but its file is unknown.
         if !self.lacks_file && !self.has_one(Presence::Loaded) {
             return Some(Rest::NoModel);
         }
@@ -429,7 +446,7 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         (idle_ns > nanoseconds(SECOND)).then_some(Rest::Idle)
     }
 
-    /// Tells what has become of each model by the last look.
+    /// Updates the state of every model after a check and reports the changes.
     fn tell_presence(&mut self, at_ns: u64) {
         let own_bytes = own_bytes(self.process, &self.maps);
         for on_disk in 0..self.files.found.len() {
@@ -441,7 +458,8 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
                 room: own_bytes >= found.least_copied_bytes(),
                 in_place: known.and_then(|of| of.named.are_in_place(found, &self.maps)),
             };
-            // The session has forgotten it, and it is still gone.
+            // The session has forgotten this model, and it is still unloaded, so don't report it
+            // again.
             if known.is_none() && on_disk < self.looked_at && !(sight.open || sight.mapped) {
                 continue;
             }
@@ -474,7 +492,7 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
             Presence::Loaded => Observation::ModelLoaded { model, at },
             Presence::Gone => Observation::ModelGone { model, at },
         });
-        // The session forgets the same one.
+        // The session forgets the model that was unloaded first, so do the same here.
         let models = self.models.iter();
         let gone = models.filter(|(_, of)| of.stay.presence() == Presence::Gone);
         let gone: BTreeMap<u64, usize> = gone.map(|(on_disk, of)| (of.left, *on_disk)).collect();
@@ -488,7 +506,7 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         }
     }
 
-    /// A model has other memory from now on, so nothing holds that was known about its places.
+    /// Drops the known tensor locations of a model that was unloaded or is being loaded again.
     fn forget(&mut self, on_disk: usize) {
         if let Some(of) = self.models.get_mut(&on_disk) {
             of.named = Named::default();
@@ -502,15 +520,16 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         }
     }
 
-    /// Comes once a second. `missed` is the number of page events that nobody has noted, and
-    /// `swap_bytes` how much of the engine is swapped out.
+    /// Called once a second. `missed` is the total number of lost page events, and `swap_bytes` is
+    /// how much of the engine is swapped out.
     pub fn second(&mut self, missed: u64, swap_bytes: u64, now_ns: u64) {
         let ram = self.ram.as_mut();
         let lost = ram.map_or(0, |ram| ram.second(missed, swap_bytes, now_ns));
         self.lost_pages(lost, now_ns);
     }
 
-    /// The same number, when everything ends. Nobody asks again what is in RAM.
+    /// Reports the page events that were lost before shutdown, without querying the page cache
+    /// again.
     pub fn missed(&mut self, missed: u64, now_ns: u64) {
         let lost = self.ram.as_mut().map_or(0, |ram| ram.lost(missed));
         self.lost_pages(lost, now_ns);
@@ -539,13 +558,13 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         Time(at_ns.saturating_sub(self.began_ns))
     }
 
-    /// Takes what the other thread says. `now_ns` is the time of it.
+    /// Handles a message from one of the other threads. `now_ns` is the current time.
     pub fn take(&mut self, message: Message, now_ns: u64) {
         if matches!(message, Message::Began { .. } | Message::Ended { .. }) {
             self.worked_ns = now_ns;
         }
         match message {
-            // Whoever sets the probes sees to this one.
+            // Handled in `Engine::watch`, which attaches the probe.
             Message::ReturnsTo(_) => {}
             Message::News { news, at_ns } => self.news(news, at_ns, now_ns),
             Message::Began {
@@ -595,7 +614,7 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         self.tell_ram(now_ns);
     }
 
-    /// Tells what is in RAM of the models of which something new is known.
+    /// Reports what is in RAM for every model with unreported changes.
     fn tell_ram(&mut self, now_ns: u64) {
         let Some(ram) = &mut self.ram else {
             return;
@@ -623,11 +642,11 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
             ram.tell_all(&moved);
             moved.clear();
         }
-        // A call says when it has ended a period, and it may have looked at the clock before the last
-        // one was over.
+        // If a compute call ended the interval, its timestamp can be older than the end of the
+        // previous interval. Keep the times in order.
         let at = Time(taken.ended_ns.saturating_sub(self.began_ns)).max(self.watched);
         self.watched = at;
-        // A call that is no pass was not told, and it reads nothing.
+        // Compute calls that aren't passes were never reported, so leave them out.
         let passes = || {
             calls
                 .iter()
@@ -637,8 +656,8 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         let ran: Vec<(u64, ModelNo)> = known().take(MOST_PASSES).collect();
         let unknown = others || passes().count() > ran.len();
         for (on_disk, moved) in moved.into_iter().enumerate() {
-            // Nobody looked at the files of this model while the period ran, so it does not say that
-            // nothing was read.
+            // The interval ended before this model's files were traced, so having no events doesn't
+            // mean that nothing was read.
             let followed_ns = self.files.found[on_disk].followed_ns;
             if followed_ns.is_none_or(|since_ns| taken.ended_ns < since_ns) {
                 continue;
@@ -662,18 +681,19 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
                 uncertain: has_read && (unknown || moved.by_others),
             }));
         }
-        // No later period belongs to a call before these.
+        // Later intervals can't refer to passes older than these.
         if let Some(first) = calls.iter().min() {
             self.passes = self.passes.split_off(first);
         }
     }
 
-    /// Takes what a call has brought that began at `at_ns`.
+    /// Handles what the reader has learned from a compute graph. `at_ns` is the start of the
+    /// compute call.
     fn news(&mut self, news: News, at_ns: u64, now_ns: u64) {
         if !news.gone.is_empty() {
             let models = self.models.iter_mut();
             let gone = models.filter(|(_, of)| {
-                // While it is loaded again, everybody knows already that it was away.
+                // If the model is already loading again, the unload was reported before.
                 let is_gone = news.gone.iter().any(|no| of.named.weights.contains(no));
                 is_gone && of.stay.presence() == Presence::Loaded
             });
@@ -684,7 +704,8 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
             for on_disk in gone.collect::<Vec<usize>>() {
                 self.tell_new_presence(on_disk, Presence::Gone, at_ns);
             }
-            // The numbers of the weights begin again, also for the models that are still there.
+            // The tensors are numbered from 0 again, including those of models that are still
+            // loaded.
             self.weights.clear();
             self.last.clear();
             for of in self.models.values_mut() {
@@ -704,7 +725,7 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         }
     }
 
-    /// The models that were found since the last time are followed as well.
+    /// Starts page cache tracing for models that were found since the last call.
     fn follow_new(&mut self, now_ns: u64) {
         let (Some(ram), Some(follow)) = (&mut self.ram, self.follow) else {
             return;
@@ -732,8 +753,8 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
     }
 
     fn began(&mut self, call: u64, at_ns: u64, scheduler: Address, list: Arc<List>, now_ns: u64) {
-        // Not every call is a pass. One that moves the engine's memory of the text reads no weight,
-        // and one without tokens is no step in a text.
+        // Not every compute call is a pass. Shifting the KV cache reads no weights, and a graph
+        // without input tokens doesn't process any text.
         let (false, Some(tokens)) = (list.reads.is_empty(), list.tokens) else {
             return;
         };
@@ -776,7 +797,8 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
             scheduler,
         };
         self.running.insert(call, running);
-        // This one is told late, and what it has shown does not hold any more.
+        // The model was unloaded or reloaded after this pass began, so the locations from its graph
+        // are stale.
         if self
             .models
             .get(&on_disk)
@@ -786,8 +808,8 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         }
     }
 
-    /// Remembers which model a pass computes, for the periods that name it. When nobody takes periods,
-    /// nothing would ever be forgotten.
+    /// Remembers the model of a pass for the intervals that will refer to it. Without page cache
+    /// tracing there are no intervals, and the map would grow forever.
     fn keep(&mut self, call: u64, at_ns: u64, on_disk: Option<usize>) {
         if self.ram.is_none() {
             return;
@@ -802,10 +824,12 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         self.passes.insert(call, of.map(|of| of.no));
     }
 
-    /// The text of the words that went into a pass, by their numbers.
+    /// Returns the text of a pass's input tokens, or `None` if the tokens or the vocabulary are
+    /// unknown.
     fn text(&mut self, run: &Running, words: Option<&[u32]>) -> Option<String> {
         let mut scheduler = self.schedulers.get_mut(&run.scheduler);
-        // Without the words of this pass, nobody knows how the letter goes on.
+        // Drop the incomplete sequence even if the tokens of this pass are unknown, because later
+        // tokens don't continue it.
         let unfinished = scheduler.as_mut().map(|of| mem::take(&mut of.unfinished));
         let mut bytes = unfinished.unwrap_or_default();
         let of = self.files.found.get(run.told.on_disk)?.words.as_ref()?;
@@ -823,8 +847,8 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         let Some(run) = self.running.remove(&call) else {
             return;
         };
-        // Whatever still seems to run began before this call on the same thread, or runs beside it.
-        // It is kept as long as few do.
+        // Passes whose end was missed stay in the map. Clear it once it has more entries than
+        // passes could really run in parallel.
         if self.running.len() > 64 {
             self.running.clear();
         }
@@ -864,8 +888,9 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         }));
     }
 
-    /// Says a list in the words of the model file, and tells the session when it is a new one. None
-    /// when no file fits, or when the file contradicts the list.
+    /// Matches the tensors of a compute graph to a model file, and reports the graph if it is new.
+    /// Returns `None` if no model matches, or if a tensor isn't at the file offset where it should
+    /// be.
     fn translate(
         &mut self,
         scheduler: Address,
@@ -884,13 +909,13 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         }
         let model_no = self.model(on_disk, at);
         let of = self.models.get_mut(&on_disk)?;
-        // One that is told late says nothing about the time since the model went away.
+        // A pass that began before the last unload doesn't show that the model is loaded.
         if at_ns >= of.left_ns {
             of.stay.becomes(Presence::Loaded);
         }
         if let Some(name) = self.misplaced(list, &self.files.found[on_disk]) {
             self.failed = true;
-            let why = Reason::UnknownLayout(format!("the place of {name}"));
+            let why = Reason::UnknownLayout(format!("wrong file offset of {name}"));
             let (source, state) = (Source::Tensors, SourceState::Missing(why));
             self.tell(Observation::SourceChanged { source, state, at });
             return None;
@@ -924,7 +949,7 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         let (mut reads, mut tables, mut matched) = (Vec::new(), Vec::new(), Vec::new());
         for (no, how) in &list.reads {
             let (weight, home) = self.weights.get(no.0)?;
-            // The engine makes a few tensors itself, and nothing in the file belongs to them.
+            // llama.cpp creates a few tensors itself, which aren't in the file.
             let Some(tensor) = model.find(&weight.name) else {
                 continue;
             };
@@ -934,7 +959,7 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
                     .is_some_and(|t| t.expert_set == Some(*set))
             };
             let how = match how {
-                // Nobody knows where the slice of each expert begins.
+                // Which slice belongs to which expert is unknown, so report the whole tensor.
                 How::Experts if !experts.iter().any(of_known_set) => How::Whole,
                 how => *how,
             };
@@ -961,7 +986,7 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
             matched: u32::try_from(matched.len()).unwrap_or(u32::MAX),
             cache_bytes: self.cache_bytes,
         };
-        // A list that comes again keeps its number.
+        // If the same graph was reported before, reuse its number.
         let is_known = self.lists.iter().any(|old| {
             new.list = old.list;
             new == *old
@@ -981,8 +1006,8 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         })
     }
 
-    /// Remembers where the weights of this list lie, when it is the first time since the model was
-    /// loaded.
+    /// Remembers where the tensors of a graph are. Does nothing if the graph has already been seen
+    /// since the model was loaded.
     fn name(&mut self, on_disk: usize, no: ListNo, list: &List, now_ns: u64) {
         let found = &self.files.found[on_disk];
         let Some(of) = self.models.get_mut(&on_disk) else {
@@ -1014,7 +1039,7 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         }
     }
 
-    /// The number of a model. It is told when it is new.
+    /// Returns the number of a model, and reports the model if it is new.
     fn model(&mut self, on_disk: usize, at: Time) -> ModelNo {
         if let Some(known) = self.models.get(&on_disk) {
             return known.no;
@@ -1041,7 +1066,8 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         model
     }
 
-    /// The number of the scheduler that lies here, computes this model, and reads this of it.
+    /// Returns the number of the scheduler at this address. `reads` are the tensors that its graph
+    /// reads.
     fn scheduler(
         &mut self,
         at: Address,
@@ -1049,13 +1075,13 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         model: ModelNo,
         reads: &[Read],
     ) -> SchedulerNo {
-        // Where one was thrown away, another can come to lie that computes another model.
+        // A new scheduler for another model can reuse the address of a freed one.
         let known = self.schedulers.get(&at);
         if let Some(known) = known.filter(|known| known.on_disk == on_disk) {
             return known.no;
         }
-        // An engine that loads a model again makes a new scheduler for it. That one goes on with the
-        // passes of the one before, which has read the same.
+        // Reloading a model creates a new scheduler. It takes over the number of an earlier one
+        // that read the same tensors and no longer exists, so that its passes continue.
         let used: HashSet<SchedulerNo> = self.schedulers.values().map(|of| of.no).collect();
         let is_it = |old: &&WorkList| {
             old.model == model && old.reads == reads && !used.contains(&old.scheduler)
@@ -1074,9 +1100,12 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         no
     }
 
-    /// The model in whose files most of these weights lie, and among equals the one that names most
-    /// of them with the same type and size. A helper model has the same names as the main one. A file
-    /// that was replaced can be the same in all of that, but the engine has given it back.
+    /// Returns the model that a compute graph belongs to: the one with the most tensors mapped from
+    /// its files, then the one with the most matches by name, type and size. A draft model can have
+    /// the same tensor names as the main model.
+    ///
+    /// If a model file was replaced and loaded again, the old and the new version can match equally
+    /// well. Models that haven't been unloaded are preferred for that reason.
     fn best_model(&self, list: &List) -> Option<usize> {
         let weights = || {
             list.reads
@@ -1092,12 +1121,12 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         let scores: Vec<((usize, usize), bool)> = found.map(score).collect();
         let best = scores.iter().max();
         let best = best.filter(|(fit, _)| *fit != (0, 0))?;
-        // The first of the best: the files stand in the order in which they were found.
+        // On a tie, take the model that was found first.
         scores.iter().position(|score| score == best)
     }
 
-    /// Returns how many of the tensors are mapped from the model's files, and how many match a tensor of
-    /// the model by name, type and size.
+    /// Returns how many of the tensors are mapped from the model's files, and how many match a
+    /// tensor of the model by name, type and size.
     fn fit<'w>(
         &self,
         weights: impl Iterator<Item = &'w Weight>,
@@ -1113,7 +1142,8 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         })
     }
 
-    /// Like [`home`], but the location is unknown if the tensor is mapped from another model's file.
+    /// Like [`home`], but the location is unknown if the tensor is mapped from another model's
+    /// file.
     fn home_of(&self, weight: &Weight, home: Home, found: &OnDisk) -> Home {
         match self.maps.at(weight.data) {
             Some(m) if home == Home::File && found.file_at(m).is_none() => Home::Unknown,
@@ -1121,8 +1151,8 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         }
     }
 
-    /// Says that the engine computes a model whose file is not known. While another one is loaded
-    /// whose passes can be seen, the count of what is lost says enough.
+    /// Reports that the file of the model in use is unknown. Does nothing if another model is
+    /// loaded, because the passes are counted as lost in any case.
     fn miss_file(&mut self, at: Time) {
         let mut models = self.models.values();
         let sees_one = models.any(|of| of.stay.presence() == Presence::Loaded);
@@ -1136,7 +1166,8 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         self.tell(Observation::SourceChanged { source, state, at });
     }
 
-    /// The name of a file that has weights of this model and is none of its files.
+    /// Returns the name of a mapped file that contains tensors of this model but isn't one of the
+    /// model's files.
     fn other_file(&self, list: &List, on_disk: &OnDisk) -> Option<String> {
         self.ram.as_ref()?;
         let mut looked_at: Vec<Address> = Vec::new();
@@ -1153,8 +1184,8 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         })
     }
 
-    /// The pages that are watched are not all of those that the engine reads. So nothing more is said
-    /// about RAM and the disk.
+    /// Turns off the RAM and disk sources. They would be wrong, because the engine reads pages that
+    /// aren't traced.
     fn stop_watching(&mut self, why: Reason, at: Time) {
         let had_ram = self.ram.take().is_some();
         let saw_disk = mem::take(&mut self.sees_disk);
@@ -1168,7 +1199,7 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         }
     }
 
-    /// The first weight that lies in a file of the model, and not where the file has it.
+    /// Returns the name of the first tensor that is mapped from a model file at the wrong offset.
     fn misplaced(&self, list: &List, on_disk: &OnDisk) -> Option<String> {
         let mut weights = list
             .reads
@@ -1201,7 +1232,8 @@ fn nanoseconds(time: Duration) -> u64 {
     u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Makes text of bytes. The beginning of a letter at the end is left over.
+/// Decodes UTF-8 and replaces invalid bytes. An incomplete sequence at the end is returned
+/// separately.
 fn letters(bytes: &[u8]) -> (String, &[u8]) {
     let (mut text, mut rest) = (String::new(), bytes);
     while let Err(why) = str::from_utf8(rest) {
@@ -1217,7 +1249,7 @@ fn letters(bytes: &[u8]) -> (String, &[u8]) {
     (text, &[])
 }
 
-/// Whether the file has a tensor of the same type and size under this number.
+/// Whether the tensor in the file has the same type and size.
 fn is_same(weight: &Weight, model: &Model, tensor: TensorNo) -> bool {
     model
         .tensor(tensor)
@@ -1229,7 +1261,8 @@ fn is_copy(home: Home) -> bool {
     matches!(home, Home::Converted | Home::Copied)
 }
 
-/// Decided by the address alone. The names of the engine's buffers are no guide.
+/// Determines a tensor's location from the mapping at its address. The names of llama.cpp's buffers
+/// can't be relied on for this.
 fn home(weight: &Weight, maps: &Mappings, files: &Files) -> Home {
     match maps.at(weight.data) {
         Some(m) if files.model_at(m).is_some() => Home::File,
@@ -1262,13 +1295,12 @@ mod tests {
         system::Mapped,
     };
 
-    /// So nobody can say what it uses, and the user can do something about it. While another model is
-    /// loaded, only the passes are counted that are lost.
+    /// While another model is loaded, passes with an unknown model are only counted as lost.
     #[test]
-    fn a_model_whose_file_is_not_found_is_told_until_one_is() {
+    fn missing_model_file_is_reported_until_it_is_found() {
         let dir = Directory::new("no-file");
         let path = dir.0.join("model.gguf");
-        hollow(&path, 4096);
+        sparse_model(&path, 4096);
         let mut shell = Shell::new(&[]);
         let weight = |name: &str| Weight {
             name: name.to_owned(),
@@ -1282,7 +1314,7 @@ mod tests {
         let files = Files::new(shell.process(), &[]).unwrap();
         let mut told = Vec::new();
         let mut story = Story::new(shell.process(), files, 1000, |o| told.push(o));
-        let (known, unknown) = (whole(&[0]), whole(&[1]));
+        let (known, unknown) = (graph_reading(&[0]), graph_reading(&[1]));
         story.take(news(weights()), 1000);
         story.take(began(1, 1, &known), 1000);
         story.take(began(2, 1, &known), 1000);
@@ -1310,7 +1342,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_cannot_be_read_is_named_with_the_reason() {
+    fn unreadable_model_file_is_reported_with_its_error() {
         let dir = Directory::new("bad-file");
         let path = dir.0.join("cut-off.gguf");
         fs::write(&path, b"GGUF").unwrap();
@@ -1323,10 +1355,10 @@ mod tests {
         let mut told = Vec::new();
         let mut story = Story::new(shell.process(), files, 1000, |o| told.push(o));
         assert_eq!(story.rest(1000), Some(Rest::NoModel));
-        for message in [news(vec![weight]), began(1, 1, &whole(&[0]))] {
+        for message in [news(vec![weight]), began(1, 1, &graph_reading(&[0]))] {
             story.take(message, 1_500_000_000);
         }
-        // It computes one, and then nobody asks it any more.
+        // The engine counts as idle once it hasn't computed anything for a second.
         assert_eq!(story.rest(2_000_000_000), None);
         assert_eq!(story.rest(3_000_000_000), Some(Rest::Idle));
         drop(story);
@@ -1337,18 +1369,17 @@ mod tests {
         assert!(why.starts_with(path.to_str().unwrap()), "{why}");
     }
 
-    /// The memory of a scheduler that was thrown away is used again, for one of another model.
     #[test]
-    fn a_scheduler_at_a_used_address_can_compute_another_model() {
+    fn scheduler_address_can_be_reused_by_another_model() {
         let (small, large) = (
             Loaded::new("dense", "reuse"),
             Loaded::new("many-layers", "reuse"),
         );
         let name = "blk.1.attn_q.weight";
-        let told = told(vec![
+        let told = observe(vec![
             news(vec![large.weight(name), small.weight(name)]),
-            began(1, 1, &whole(&[0])),
-            began(2, 1, &whole(&[1])),
+            began(1, 1, &graph_reading(&[0])),
+            began(2, 1, &graph_reading(&[1])),
         ]);
         let lists = lists(&told);
         let of: Vec<_> = lists
@@ -1364,7 +1395,7 @@ mod tests {
         );
     }
 
-    /// A model that this process has mapped. It stands in the place of an engine.
+    /// A model file that is mapped into the test process, which plays the role of the engine.
     struct Loaded {
         made: Made,
         mapped: Mapped,
@@ -1372,8 +1403,8 @@ mod tests {
     }
 
     impl Loaded {
-        /// Its file lies beside this program and so on a disk. A directory for temporary files can lie in
-        /// memory. No other test may have the same names.
+        /// The file is created next to the test binary, because a temporary directory can be on
+        /// tmpfs. Every combination of `label` and `test` may only be used once.
         fn new(label: &str, test: &str) -> Loaded {
             let name = format!("tensortop-{}-{test}-{label}", std::process::id());
             let dir = std::env::current_exe().unwrap().with_file_name(name);
@@ -1388,8 +1419,8 @@ mod tests {
             }
         }
 
-        /// What happens to each file when the first page of this tensor is read. Other tests can have models
-        /// of their own in this process.
+        /// Page events for reading the first page of this tensor. The result has an entry for every
+        /// file in `files`, which can include models of other tests in this process.
         fn reads(&self, name: &str, files: &Files) -> Vec<InFile> {
             let own = |model: &OnDisk| model.path.starts_with(&self.dir);
             let place = files.found.iter().position(own).unwrap();
@@ -1409,7 +1440,7 @@ mod tests {
             all
         }
 
-        /// The same, when the engine has copied it to this place.
+        /// Like `weight`, but the engine has copied the tensor to this address.
         fn copy(&self, name: &str, place: &u8) -> Weight {
             Weight {
                 data: Address(u64::try_from((&raw const *place).addr()).unwrap()),
@@ -1417,7 +1448,7 @@ mod tests {
             }
         }
 
-        /// This tensor as the engine describes it when it computes with the bytes in the file.
+        /// The tensor as the engine describes it if it uses the mapped file directly.
         fn weight(&self, name: &str) -> Weight {
             let tensor = self.made.tensors.iter().find(|t| t.name == name).unwrap();
             Weight {
@@ -1437,12 +1468,12 @@ mod tests {
         }
     }
 
-    /// What is told after these messages. The session begins at 1000 on the clock of the events.
-    fn told(messages: Vec<Message>) -> Vec<Observation> {
-        told_of(Files::new(Process::own(), &[]).unwrap(), messages)
+    /// Returns the observations for these messages. The session starts at 1000 ns.
+    fn observe(messages: Vec<Message>) -> Vec<Observation> {
+        observe_with(Files::new(Process::own(), &[]).unwrap(), messages)
     }
 
-    fn told_of(files: Files, messages: Vec<Message>) -> Vec<Observation> {
+    fn observe_with(files: Files, messages: Vec<Message>) -> Vec<Observation> {
         let mut told = Vec::new();
         let tell = |observation| told.push(observation);
         let mut story = Story::new(Process::own(), files, 1000, tell);
@@ -1461,8 +1492,8 @@ mod tests {
         Message::News { news, at_ns: 1000 }
     }
 
-    /// A list that reads these weights whole, for one token.
-    fn whole(weights: &[usize]) -> List {
+    /// A graph for one token that reads these tensors completely.
+    fn graph_reading(weights: &[usize]) -> List {
         let reads = weights
             .iter()
             .map(|no| (WeightNo(*no), How::Whole))
@@ -1493,7 +1524,7 @@ mod tests {
         told.iter().filter_map(list).collect()
     }
 
-    /// The names of the models that were told, by the number of their tensors.
+    /// The reported models and their number of tensors.
     fn models(told: &[Observation]) -> Vec<(ModelNo, usize)> {
         let model = |o: &Observation| match o {
             Observation::ModelFound { model, table, .. } => Some((*model, table.entries.len())),
@@ -1503,11 +1534,11 @@ mod tests {
     }
 
     #[test]
-    fn a_pass_is_told_in_the_words_of_the_file() {
+    fn pass_is_reported_with_tensors_from_the_model_file() {
         let loaded = Loaded::new("experts", "words");
         let (table, gate) = ("token_embd.weight", "blk.0.ffn_gate_exps.weight");
         let (up, query) = ("blk.0.ffn_up_exps.weight", "blk.0.attn_q.weight");
-        // Memory that belongs to no file.
+        // Anonymous memory.
         let memory = Box::new(0_u8);
         let data = Address(u64::try_from((&raw const *memory).addr()).unwrap());
         let own = Weight {
@@ -1545,7 +1576,7 @@ mod tests {
         ];
         let list = List {
             reads: (0..).map(WeightNo).zip(ways).collect(),
-            // The two stacks belong together, so they are one product for whoever looks at it.
+            // Both tensors belong to the same expert set, so they are reported as one product.
             products: vec![all(1, 0x10), all(3, 0x20)],
             rows: vec![(WeightNo(0), 2)],
             tokens: Some(2),
@@ -1557,7 +1588,7 @@ mod tests {
             missing: None,
         };
         let experts = vec![chosen(&[1, 4]), chosen(&[2, 4])];
-        let told = told(vec![
+        let told = observe(vec![
             news(weights),
             began(7, 1, &list),
             Message::Ended {
@@ -1626,20 +1657,20 @@ mod tests {
         assert_eq!(told, expected);
     }
 
-    /// A word can end in the middle of a letter, and then the next pass of the same scheduler goes on
-    /// with it.
+    /// A token can end in the middle of a UTF-8 sequence, which the next pass of the same scheduler
+    /// continues.
     #[test]
-    fn a_letter_can_take_two_passes() {
+    fn utf8_character_can_span_two_passes() {
         let loaded = Loaded::new("dense", "text");
         let words = [&b"caf\xc3"[..], b"\xa9", b" \xff!", b"\xe2\x82"];
         let mut files = Files::new(Process::own(), &loaded.made.files).unwrap();
         files.found[0].words = Some(words.iter().map(|word| word.to_vec()).collect());
-        let list = whole(&[0]);
+        let list = graph_reading(&[0]);
         let mut messages = vec![news(vec![loaded.weight("blk.0.attn_q.weight")])];
         let passes: [(u64, Option<&[u32]>, _); 7] = [
             (1, Some(&[0]), Some("caf")),
             (2, Some(&[2]), Some(" \u{fffd}!")),
-            // No word has the number 9.
+            // There is no token 9.
             (1, Some(&[1, 9, 3]), Some("\u{e9}\u{fffd}")),
             (1, None, None),
             (1, Some(&[2, 3]), Some(" \u{fffd}!")),
@@ -1656,7 +1687,7 @@ mod tests {
             });
         }
         let expected = passes.map(|(_, _, text)| text.map(str::to_owned));
-        assert_eq!(texts(&told_of(files, messages)), expected);
+        assert_eq!(texts(&observe_with(files, messages)), expected);
     }
 
     /// The text of every pass that has ended.
@@ -1669,12 +1700,12 @@ mod tests {
     }
 
     #[test]
-    fn the_words_of_a_model_that_is_found_later_are_read_then() {
+    fn vocabulary_is_loaded_for_models_found_later() {
         let name = "blk.1.attn_q.weight";
         let both = ["dense", "many-layers"].map(|label| Loaded::new(label, "later"));
         let mut messages = vec![news(both.iter().map(|one| one.weight(name)).collect())];
         for (weight, call) in [(0, 1), (1, 2)] {
-            messages.push(began(call, call, &whole(&[weight])));
+            messages.push(began(call, call, &graph_reading(&[weight])));
             messages.push(Message::Ended {
                 call,
                 took_ns: 1,
@@ -1685,21 +1716,21 @@ mod tests {
         let mut files = Files::new(Process::own(), &[]).unwrap();
         files.read_words().unwrap();
         let text = Some("token 20".to_owned());
-        assert_eq!(texts(&told_of(files, messages)), [text.clone(), text]);
+        assert_eq!(texts(&observe_with(files, messages)), [text.clone(), text]);
     }
 
-    /// A helper model has the same names as the model that it helps.
+    /// A draft model can have the same tensor names as the main model.
     #[test]
-    fn the_file_that_holds_the_weights_decides_the_model() {
+    fn model_is_chosen_by_the_file_that_contains_the_data() {
         let (small, large) = (
             Loaded::new("dense", "two"),
             Loaded::new("many-layers", "two"),
         );
         let name = "blk.1.attn_q.weight";
-        let told = told(vec![
+        let told = observe(vec![
             news(vec![large.weight(name), small.weight(name)]),
-            began(1, 1, &whole(&[0])),
-            began(2, 2, &whole(&[1])),
+            began(1, 1, &graph_reading(&[0])),
+            began(2, 2, &graph_reading(&[1])),
         ]);
         let tensors = |loaded: &Loaded| loaded.made.tensors.len();
         let expected = [(ModelNo(1), tensors(&large)), (ModelNo(2), tensors(&small))];
@@ -1709,19 +1740,19 @@ mod tests {
     }
 
     #[test]
-    fn a_weight_at_a_wrong_place_ends_the_source() {
+    fn wrong_file_offset_disables_the_tensor_source() {
         let loaded = Loaded::new("dense", "place");
         let good = loaded.weight("blk.0.attn_q.weight");
         let bad = Weight {
             data: good.data.plus(32),
             ..good.clone()
         };
-        let told = told(vec![
+        let told = observe(vec![
             news(vec![good, bad]),
-            began(1, 1, &whole(&[1])),
-            began(2, 1, &whole(&[0])),
+            began(1, 1, &graph_reading(&[1])),
+            began(2, 1, &graph_reading(&[0])),
         ]);
-        let why = Reason::UnknownLayout("the place of blk.0.attn_q.weight".to_owned());
+        let why = Reason::UnknownLayout("wrong file offset of blk.0.attn_q.weight".to_owned());
         let state = SourceState::Missing(why);
         let changed = Observation::SourceChanged {
             source: Source::Tensors,
@@ -1732,8 +1763,8 @@ mod tests {
         assert_eq!(lists(&told).len(), 0);
     }
 
-    /// The list of a call has shown that the engine has given back the first of these weights. These are
-    /// the ones that it names.
+    /// The graph of this call shows that the engine has freed the tensors `gone`. `weights` are the
+    /// tensors that it uses now.
     fn gone(gone: &[usize], weights: Vec<Weight>, call: u64) -> Message {
         let news = News {
             gone: gone.iter().copied().map(WeightNo).collect(),
@@ -1744,7 +1775,7 @@ mod tests {
         Message::News { news, at_ns }
     }
 
-    /// What was told about the presence of the models, and when.
+    /// The reported state changes of all models: model number, event and time.
     fn presence(told: &[Observation]) -> Vec<(u32, &'static str, u64)> {
         let news = |o: &Observation| match o {
             Observation::ModelFound { model, at, .. } => Some((model.0, "found", at.0)),
@@ -1756,7 +1787,7 @@ mod tests {
         told.iter().filter_map(news).collect()
     }
 
-    /// The session believes all of it.
+    /// Feeds the observations into a session, which must accept all of them.
     fn session(told: &[Observation]) -> Session {
         let mut session = Session::new(1 << 20);
         let working = start(&[Source::Tensors]);
@@ -1766,19 +1797,19 @@ mod tests {
         session
     }
 
-    /// The engine makes a new scheduler then, and usually somewhere else.
+    /// After a reload the engine has a new scheduler, usually at another address.
     #[test]
-    fn a_model_that_is_loaded_again_goes_on_with_its_passes() {
+    fn reloaded_model_continues_its_pass_history() {
         let loaded = Loaded::new("dense", "loaded_again");
         let [query, key] =
             ["attn_q", "attn_k"].map(|name| loaded.weight(&format!("blk.0.{name}.weight")));
-        let told = told(vec![
+        let told = observe(vec![
             news(vec![query.clone(), key.clone()]),
-            began(1, 1, &whole(&[0, 1])),
+            began(1, 1, &graph_reading(&[0, 1])),
             gone(&[1], vec![key, query], 5),
-            // This one reads something else, so it is another one.
-            began(5, 2, &whole(&[0])),
-            began(6, 3, &whole(&[1, 0])),
+            // This scheduler reads different tensors, so it doesn't continue the old one.
+            began(5, 2, &graph_reading(&[0])),
+            began(6, 3, &graph_reading(&[1, 0])),
         ]);
         assert_eq!(presence(&told), [(1, "found", 1), (1, "gone", 5)]);
         let lists: Vec<_> = lists(&told).iter().map(|l| (l.list, l.scheduler)).collect();
@@ -1791,19 +1822,19 @@ mod tests {
     }
 
     #[test]
-    fn a_model_beside_the_one_that_is_gone_is_still_there() {
+    fn unloading_one_model_keeps_the_other() {
         let (small, large) = (
             Loaded::new("dense", "beside"),
             Loaded::new("many-layers", "beside"),
         );
         let name = "blk.1.attn_q.weight";
-        let told = told(vec![
+        let told = observe(vec![
             news(vec![small.weight(name), large.weight(name)]),
-            began(1, 1, &whole(&[1])),
-            began(2, 2, &whole(&[0])),
+            began(1, 1, &graph_reading(&[1])),
+            began(2, 2, &graph_reading(&[0])),
             gone(&[0], vec![large.weight(name)], 3),
-            // Its weights have other numbers now.
-            began(3, 1, &whole(&[0])),
+            // Its tensors have been renumbered.
+            began(3, 1, &graph_reading(&[0])),
             gone(&[0], Vec::new(), 4),
         ]);
         let expected = [
@@ -1816,31 +1847,31 @@ mod tests {
         assert_eq!(lists(&told).len(), 2);
     }
 
-    /// Two contexts over the same model compute the same lists.
+    /// Two contexts of the same model compute identical graphs.
     #[test]
-    fn two_schedulers_that_read_the_same_are_two() {
+    fn identical_schedulers_of_one_model_stay_separate() {
         let loaded = Loaded::new("dense", "contexts");
         let weights = || vec![loaded.weight("blk.0.attn_q.weight")];
         let both = |first| {
             [
-                began(first, first, &whole(&[0])),
-                began(first + 1, first + 1, &whole(&[0])),
+                began(first, first, &graph_reading(&[0])),
+                began(first + 1, first + 1, &graph_reading(&[0])),
             ]
         };
         let mut messages = vec![news(weights())];
         messages.extend(both(1));
         messages.push(gone(&[0], weights(), 3));
         messages.extend(both(3));
-        let told = told(messages);
+        let told = observe(messages);
         let lists: Vec<_> = lists(&told).iter().map(|l| (l.list, l.scheduler)).collect();
         let expected = [(ListNo(1), SchedulerNo(1)), (ListNo(2), SchedulerNo(2))];
         assert_eq!(lists, expected);
     }
 
-    /// They lie elsewhere afterwards, and until the next pass nobody knows where.
+    /// After a reload the copies are at new addresses, which are unknown until the next pass.
     #[test]
-    fn the_copies_of_a_model_come_and_go_with_it() {
-        // The models of other tests have no tensor of this name and size.
+    fn copies_are_dropped_when_the_model_is_unloaded() {
+        // No other test uses a tensor with this name and size.
         let (loaded, name) = (Loaded::new("padded", "copies"), "blk.0.ffn_down.weight");
         let files = Files::new(Process::own(), &loaded.made.files).unwrap();
         let (ask, questions) = channel();
@@ -1850,7 +1881,7 @@ mod tests {
         let mut story = story.watching(ram, &|_| Ok(1000));
         story.begin(start(&[Source::Tensors, Source::Ram]), 1000);
         let Ok(Question::Pages { blocks, .. }) = questions.try_recv() else {
-            panic!("everything has to be asked at the start");
+            panic!("expected a query for all pages at the start");
         };
         let nothing = blocks.into_iter().map(|at| (at, [Seen::default(); 64]));
         story.take(Message::Answer(Answer::Pages(nothing.collect())), 1000);
@@ -1863,13 +1894,14 @@ mod tests {
             match call {
                 1 => story.take(news(vec![copy]), 1000),
                 2 => story.take(gone(&[0], vec![copy], call), 1000),
-                // Somebody has seen it load again, and everything lies where it was.
+                // A check detects that the model is loading again. The copy ends up at the same
+                // address.
                 _ => story.tell_new_presence(0, Presence::Loading, 1000),
             }
-            story.take(began(call, call, &whole(&[0])), 1000);
+            story.take(began(call, call, &graph_reading(&[0])), 1000);
             let of_copies = |question| match question {
                 Question::Copies { round, pieces } => Some((round, pieces)),
-                // Another test can have a model in this process as well.
+                // Models of other tests in this process cause page queries too.
                 Question::Pages { .. } => None,
             };
             let (round, pieces) = questions.try_iter().find_map(of_copies).unwrap();
@@ -1885,10 +1917,10 @@ mod tests {
         assert_eq!(copies.collect::<Vec<_>>(), [0, 1, 0, 1, 1]);
     }
 
-    /// Both files say the same, and the engine has copied the weights, so nothing but this tells them
+    /// Both files have the same content and the weights are copied, so only the unload tells them
     /// apart.
     #[test]
-    fn a_file_that_was_replaced_is_not_what_the_engine_reads() {
+    fn replaced_model_file_is_not_matched_again() {
         let (old, new) = (Loaded::new("dense", "old"), Loaded::new("dense", "new"));
         let name = "blk.0.attn_q.weight";
         let memory = Box::new(0_u8);
@@ -1898,9 +1930,9 @@ mod tests {
         let mut story = Story::new(Process::own(), files, 1000, |o| told.push(o));
         for message in [
             news(vec![old.weight(name)]),
-            began(1, 1, &whole(&[0])),
+            began(1, 1, &graph_reading(&[0])),
             gone(&[0], vec![old.copy(name, &memory)], 2),
-            began(2, 2, &whole(&[0])),
+            began(2, 2, &graph_reading(&[0])),
         ] {
             story.take(message, 1000);
         }
@@ -1909,8 +1941,8 @@ mod tests {
         assert_eq!(presence(&told), expected);
     }
 
-    /// The same, when somebody also asks what is in RAM. The answer is always that nothing is.
-    fn told_with_ram(messages: Vec<Message>) -> Vec<Observation> {
+    /// Like `observe`, but with page cache tracing. No page is ever in RAM.
+    fn observe_with_ram(messages: Vec<Message>) -> Vec<Observation> {
         let (ask, questions) = channel();
         let ram = Ram::new(PageSize::new(4096).unwrap(), ask);
         let files = Files::new(Process::own(), &[]).unwrap();
@@ -1921,7 +1953,7 @@ mod tests {
             story.take(message, 1000);
             while let Ok(question) = questions.try_recv() {
                 let Question::Pages { blocks, .. } = question else {
-                    panic!("there are no copies");
+                    panic!("unexpected query about copies");
                 };
                 let nothing = blocks.into_iter().map(|at| (at, [Seen::default(); 64]));
                 story.take(Message::Answer(Answer::Pages(nothing.collect())), 1000);
@@ -1932,9 +1964,9 @@ mod tests {
         told
     }
 
-    /// The session forgets the one that went away first, and refuses its old number from then on.
+    /// The session forgets the model that was unloaded first and rejects its old number.
     #[test]
-    fn a_model_that_went_away_long_ago_gets_a_new_number() {
+    fn model_unloaded_long_ago_gets_a_new_number() {
         let name = "blk.0.attn_q.weight";
         let most = MOST_GONE + 1;
         let loaded: Vec<Loaded> = (0..most)
@@ -1943,33 +1975,33 @@ mod tests {
         let mut messages = vec![news(vec![loaded[0].weight(name)])];
         for no in 0..most {
             let call = u64::try_from(no).unwrap() + 1;
-            messages.push(began(call, call, &whole(&[0])));
+            messages.push(began(call, call, &graph_reading(&[0])));
             let next = loaded[(no + 1) % most].weight(name);
             messages.push(gone(&[0], vec![next], call + 1));
         }
         let last = u64::try_from(most).unwrap() + 1;
-        messages.push(began(last, last, &whole(&[0])));
-        let told = told_with_ram(messages);
+        messages.push(began(last, last, &graph_reading(&[0])));
+        let told = observe_with_ram(messages);
         let found = models(&told).iter().map(|model| model.0.0).max();
         assert_eq!(found, u32::try_from(most + 1).ok());
         let session = session(&told);
         let last = ModelNo(u32::try_from(most + 1).unwrap());
         assert_eq!(session.models(), [last]);
-        // Everything about it is told once more.
+        // Everything about the model is reported again.
         let model = session.model(last).unwrap();
         let query = Piece::Tensor(model.find(name).unwrap());
         let file = session.now(last).unwrap().facts(&[query]).homes.file;
         assert!(file.unknown_bytes == 0 && file.not_in_ram_bytes > 0);
     }
 
-    /// Writes a model with one tensor of so many bytes, which take no room on the disk.
-    fn hollow(path: &Path, tensor_bytes: u64) {
-        hollow_with(path, &[("a.weight", tensor_bytes)]);
+    /// Writes a sparse model file with a single tensor of this size.
+    fn sparse_model(path: &Path, tensor_bytes: u64) {
+        sparse_model_with(path, &[("a.weight", tensor_bytes)]);
     }
 
-    /// Like `hollow`, with these tensors one after the other. Sizes must be multiples of 32. Returns the
-    /// file offset of the first tensor.
-    fn hollow_with(path: &Path, tensors: &[(&str, u64)]) -> u64 {
+    /// Like `sparse_model`, with these tensors one after the other. Sizes must be multiples of 32.
+    /// Returns the file offset of the first tensor.
+    fn sparse_model_with(path: &Path, tensors: &[(&str, u64)]) -> u64 {
         let bytes = |number: usize| u64::try_from(number).unwrap().to_le_bytes();
         let mut header = [&b"GGUF"[..], &3_u32.to_le_bytes()].concat();
         // No metadata entries.
@@ -1993,7 +2025,7 @@ mod tests {
         first
     }
 
-    /// The tensor of a 64-byte hollow model, located in the heap of the shell process.
+    /// The tensor of a 64-byte sparse model, located in the heap of the shell process.
     fn in_the_heap(shell: &Shell) -> Weight {
         let maps = shell.process().mappings().unwrap();
         let heap = maps.iter().find(|m| m.path == "[heap]").unwrap();
@@ -2019,7 +2051,7 @@ mod tests {
     fn failed_searches_are_retried_with_backoff_then_given_up() {
         let dir = Directory::new("idle");
         let path = dir.0.join("model.gguf");
-        hollow(&path, 64);
+        sparse_model(&path, 64);
         let shell = Shell::new(&["-m", path.to_str().unwrap()]);
         let files = Files::new(shell.process(), &[]).unwrap();
         let (search, searches) = channel();
@@ -2081,7 +2113,7 @@ mod tests {
     fn search_result_is_discarded_if_a_model_was_reloaded_meanwhile() {
         let dir = Directory::new("found");
         let path = dir.0.join("model.gguf");
-        hollow(&path, 64);
+        sparse_model(&path, 64);
         let mut shell = Shell::new(&["-m", path.to_str().unwrap()]);
         let files = Files::new(shell.process(), &[]).unwrap();
         let (search, searches) = channel();
@@ -2090,35 +2122,39 @@ mod tests {
         let mut told = Vec::new();
         let story = Story::new(shell.process(), files, 0, |o| told.push(o));
         let mut story = story.searching(search);
-        let looks_at = |story: &mut Story<'_, _>, at_ms: u64| {
+        let searches_at = |story: &mut Story<'_, _>, at_ms: u64| {
             story.look(|| at_ms * 1_000_000);
             searches.try_iter().count()
         };
-        assert_eq!(looks_at(&mut story, 0), 1);
+        assert_eq!(searches_at(&mut story, 0), 1);
         // The engine starts to reload the model before the result arrives.
         shell.open(&[&path]);
         story.take(found(), 50_000_000);
-        assert_eq!(looks_at(&mut story, 1050), 0, "still loading");
+        assert_eq!(searches_at(&mut story, 1050), 0, "still loading");
         shell.open(&[]);
-        assert_eq!(looks_at(&mut story, 1100), 0);
-        assert_eq!(looks_at(&mut story, 1150), 0, "waits for the warm-up pass");
-        assert_eq!(looks_at(&mut story, 2150), 1);
+        assert_eq!(searches_at(&mut story, 1100), 0);
+        assert_eq!(
+            searches_at(&mut story, 1150),
+            0,
+            "waits for the warm-up pass"
+        );
+        assert_eq!(searches_at(&mut story, 2150), 1);
         story.take(found(), 2_200_000_000);
-        assert_eq!(looks_at(&mut story, 9000), 0, "already found");
+        assert_eq!(searches_at(&mut story, 9000), 0, "already found");
 
         // After the next reload a compute graph arrives in time, so no search is needed.
         shell.open(&[&path]);
-        assert_eq!(looks_at(&mut story, 10_000), 0);
+        assert_eq!(searches_at(&mut story, 10_000), 0);
         shell.open(&[]);
         story.take(news(vec![weight.clone()]), 10_050_000_000);
         let began = Message::Began {
             call: 1,
             at_ns: 10_050_000_000,
             scheduler: Address(1),
-            list: Arc::new(whole(&[0])),
+            list: Arc::new(graph_reading(&[0])),
         };
         story.take(began, 10_050_000_000);
-        assert_eq!(looks_at(&mut story, 12_000), 0);
+        assert_eq!(searches_at(&mut story, 12_000), 0);
         drop(story);
         let expected = Placed {
             model: ModelNo(1),
@@ -2129,15 +2165,15 @@ mod tests {
         assert_eq!(lists(&told).len(), 1);
     }
 
-    /// A draft model has the same tensor names as the main model, and some tensors can even have the same
-    /// size.
+    /// A draft model has the same tensor names as the main model, and some tensors can even have
+    /// the same size.
     #[test]
     fn buffer_is_assigned_to_the_best_matching_model() {
         let dir = Directory::new("helper");
         let paths = ["main.gguf", "helper.gguf"].map(|name| dir.0.join(name));
         let names = [["same", "own"], ["same", "other"]];
         let of_model = |i: usize| {
-            let first = hollow_with(&paths[i], &names[i].map(|name| (name, 8288)));
+            let first = sparse_model_with(&paths[i], &names[i].map(|name| (name, 8288)));
             let size = usize::try_from(fs::metadata(&paths[i]).unwrap().len()).unwrap();
             let mapped = Mapped::new(&File::open(&paths[i]).unwrap(), size).unwrap();
             (mapped, first)
@@ -2157,7 +2193,7 @@ mod tests {
             ..copy("same")
         };
         // The locations reported for these buffers, by model number.
-        let told = |is_gone: bool, buffers: Vec<Vec<Weight>>| {
+        let locations = |is_gone: bool, buffers: Vec<Vec<Weight>>| {
             let mut told = Vec::new();
             let files = Files::new(Process::own(), &paths).unwrap();
             let mut story = Story::new(Process::own(), files, 0, |o| told.push(o));
@@ -2179,29 +2215,32 @@ mod tests {
             homes.collect::<Vec<_>>()
         };
         let one = || vec![copy("same")];
-        assert_eq!(told(false, vec![one()]), [], "matches both models");
-        assert_eq!(told(true, vec![one()]), [(2, of(&[(0, Home::Copied)]))]);
+        assert_eq!(locations(false, vec![one()]), [], "matches both models");
+        assert_eq!(
+            locations(true, vec![one()]),
+            [(2, of(&[(0, Home::Copied)]))]
+        );
         let both = vec![vec![copy("same"), copy("own")], vec![in_file(1)]];
         let expected = [
             (1, of(&[(0, Home::Copied), (1, Home::Copied)])),
             (2, of(&[(0, Home::File)])),
         ];
-        assert_eq!(told(false, both), expected);
+        assert_eq!(locations(false, both), expected);
         // Data in the other model's file has an unknown location.
         let strange = vec![vec![in_file(0), in_file(1), copy("own")]];
         let expected = [(0, Home::File), (0, Home::Unknown), (1, Home::Copied)];
-        assert_eq!(told(false, strange), [(1, of(&expected))]);
+        assert_eq!(locations(false, strange), [(1, of(&expected))]);
     }
 
-    /// The compute graph takes precedence over search results, and a tensor at the wrong file offset is
-    /// ignored.
+    /// The compute graph takes precedence over search results, and a tensor at the wrong file
+    /// offset is ignored.
     #[test]
     fn search_reports_only_tensors_missing_from_compute_graphs() {
         // Other tests map model files in this process too, so use unique tensor names and sizes.
         let names = ["here", "wrong", "named", "converted", "copied", "far"];
         let dir = Directory::new("placed");
         let path = dir.0.join("model.gguf");
-        let first = hollow_with(&path, &names.map(|name| (name, 8224)));
+        let first = sparse_model_with(&path, &names.map(|name| (name, 8224)));
         let size = usize::try_from(fs::metadata(&path).unwrap().len()).unwrap();
         let mapped = Mapped::new(&File::open(&path).unwrap(), size).unwrap();
         let memory = [Box::new(0_u8), Box::new(0_u8)];
@@ -2224,7 +2263,7 @@ mod tests {
         let mut story = story.watching(ram, &|_| Ok(1000));
         story.begin(start(&[Source::Tensors, Source::Ram]), 1000);
         story.take(news(vec![weight(2, in_file(2))]), 1000);
-        story.take(began(1, 1, &whole(&[0])), 1000);
+        story.take(began(1, 1, &graph_reading(&[0])), 1000);
         let copies = [weight(3, own(&memory[0])), weight(4, own(&memory[1]))];
         let pieces: Vec<_> = copies.iter().map(|of| (of.data, of.size_bytes)).collect();
         let [converted, copied] = copies;
@@ -2272,28 +2311,29 @@ mod tests {
         assert_eq!(placed(&told), [expected]);
     }
 
-    /// What an engine does until somebody looks at it, 50 ms after the last time.
+    /// What the engine does between two checks, which are 50 ms apart.
     enum Step {
         Opens,
         Closes,
-        /// Computes a pass, which began so many milliseconds after the first look.
+        /// Runs a pass that began this many milliseconds after the first check.
         Computes(u64),
         Ends,
     }
 
-    /// What is told of a model of this size, with the times in milliseconds, while a shell in the place
-    /// of an engine does this. The answer also has the time until the next look.
-    fn looks(
+    /// Runs the steps in a shell that plays the role of the engine, with a check after each step.
+    /// Returns the reported state changes with times in milliseconds, and the delay until the next
+    /// check.
+    fn run_steps(
         name: &str,
         tensor_bytes: u64,
         steps: &[Step],
     ) -> (Vec<(u32, &'static str, u64)>, Duration) {
         let dir = Directory::new(name);
         let path = dir.0.join("model.gguf");
-        hollow(&path, tensor_bytes);
+        sparse_model(&path, tensor_bytes);
         let mut shell = Shell::new(&["-m", path.to_str().unwrap()]);
         let files = Files::new(shell.process(), &[]).unwrap();
-        // Nobody knows where the engine has it.
+        // The location of the tensor is unknown.
         let weight = Weight {
             name: "a.weight".to_owned(),
             ty: 0,
@@ -2302,7 +2342,7 @@ mod tests {
             converted: false,
             experts: 1,
         };
-        let list = Arc::new(whole(&[0]));
+        let list = Arc::new(graph_reading(&[0]));
         let (mut told, now_ns, mut pause) = (Vec::new(), Cell::new(0), Duration::ZERO);
         let mut story = Story::new(shell.process(), files, 0, |o| told.push(o));
         story.take(news(vec![weight]), 0);
@@ -2331,9 +2371,9 @@ mod tests {
     }
 
     #[test]
-    fn a_look_tells_that_a_model_is_loaded() {
+    fn model_is_loaded_once_its_file_stays_closed() {
         use Step::{Closes, Opens};
-        let (told, pause) = looks(
+        let (told, pause) = run_steps(
             "load",
             64,
             &[Closes, Opens, Closes, Opens, Opens, Closes, Closes],
@@ -2342,12 +2382,12 @@ mod tests {
         assert_eq!((told, pause), (expected.to_vec(), SECOND));
     }
 
-    /// The shell has far less memory than this model needs, so it cannot have a copy of it.
+    /// The shell uses far less memory than the model needs, so it can't have a copy.
     #[test]
-    fn a_look_tells_that_an_engine_has_no_model() {
+    fn model_larger_than_the_engine_is_reported_as_unloaded() {
         let mut steps = vec![Step::Closes, Step::Opens];
         steps.extend((0..21).map(|_| Step::Closes));
-        let (told, pause) = looks("no-load", 1 << 30, &steps);
+        let (told, pause) = run_steps("no-load", 1 << 30, &steps);
         let expected = [
             (1, "found", 0),
             (1, "gone", 0),
@@ -2357,22 +2397,22 @@ mod tests {
         assert_eq!((told, pause), (expected.to_vec(), SOON));
     }
 
-    /// The kernel takes its memory back first, and then nobody can ask any more what was in it.
+    /// The kernel frees the memory of an exiting process first, which looks like an unload.
     #[test]
-    fn an_engine_that_ends_gives_nothing_back() {
+    fn exiting_engine_does_not_report_unloaded_models() {
         let mut steps = vec![Step::Closes, Step::Computes(40)];
         steps.extend((0..21).map(|_| Step::Ends));
-        let (told, _) = looks("ends", 64, &steps);
+        let (told, _) = run_steps("ends", 64, &steps);
         assert_eq!(told, [(1, "found", 0)]);
     }
 
-    /// An engine can offer many models and load none of them.
+    /// An engine can have many model files on its command line and load none of them.
     #[test]
-    fn a_model_that_is_forgotten_is_no_news_until_it_comes_back() {
+    fn forgotten_model_is_reported_again_only_when_it_loads() {
         let dir = Directory::new("offered");
         let path = |no: usize| dir.0.join(no.to_string());
         let paths: Vec<PathBuf> = (0..MOST_GONE + 2).map(path).collect();
-        paths.iter().for_each(|path| hollow(path, 1 << 30));
+        paths.iter().for_each(|path| sparse_model(path, 1 << 30));
         let arguments = paths.iter().map(|path| path.to_str().unwrap());
         let mut shell = Shell::new(&arguments.collect::<Vec<_>>());
         let files = Files::new(shell.process(), &[]).unwrap();
@@ -2393,24 +2433,24 @@ mod tests {
         assert_eq!(news[2 * paths.len()..], expected);
     }
 
-    /// The engine began it before it loaded the model again. The next one says that the load is over,
-    /// also when it computes the same list.
+    /// The pass began before the model was loaded again. Only a later pass shows that loading has
+    /// finished, even if it computes the same graph.
     #[test]
-    fn a_pass_that_is_told_late_ends_no_load() {
+    fn late_message_about_a_pass_does_not_end_a_load() {
         use Step::{Closes, Computes, Opens};
         let late = [Closes, Opens, Computes(40), Closes, Closes];
         let expected = [(1, "found", 0), (1, "loading", 50)];
-        let (told, pause) = looks("late", 64, &late[..3]);
+        let (told, pause) = run_steps("late", 64, &late[..3]);
         assert_eq!((told, pause), (expected.to_vec(), SOON));
-        let (told, _) = looks("late", 64, &late);
+        let (told, _) = run_steps("late", 64, &late);
         assert_eq!(told.last(), Some(&(1, "loaded", 200)));
 
         let after_it = [Closes, Opens, Computes(40), Computes(120), Closes, Closes];
-        let (told, pause) = looks("late", 64, &after_it);
+        let (told, pause) = run_steps("late", 64, &after_it);
         assert_eq!((told, pause), (expected.to_vec(), SECOND));
     }
 
-    /// These sources work.
+    /// The start of a session in which these sources are available.
     fn start(sources: &[Source]) -> Start {
         let working = |source: &Source| (*source, SourceState::Working);
         Start {
@@ -2425,10 +2465,10 @@ mod tests {
         }
     }
 
-    /// The user has named a model, and the engine reads the same tensors from a file that does not look
-    /// like one.
+    /// The user passed a model file, but the engine reads the same tensors from a file that isn't
+    /// recognized as a model.
     #[test]
-    fn nothing_is_said_about_pages_that_the_engine_does_not_read() {
+    fn page_sources_stop_if_the_engine_uses_another_file() {
         let mut loaded = Loaded::new("dense", "other");
         let files = Files::new(Process::own(), &loaded.made.files).unwrap();
         let mut bytes = fs::read(&loaded.made.files[0]).unwrap();
@@ -2447,8 +2487,8 @@ mod tests {
         story.begin(start(&[Source::Tensors, Source::Ram, Source::Disk]), 1000);
         for message in [
             news(vec![loaded.weight("blk.0.attn_q.weight")]),
-            began(1, 1, &whole(&[0])),
-            began(2, 1, &whole(&[0])),
+            began(1, 1, &graph_reading(&[0])),
+            began(2, 1, &graph_reading(&[0])),
         ] {
             story.take(message, 2000);
         }
@@ -2458,7 +2498,7 @@ mod tests {
         let state = SourceState::Missing(Reason::OtherFile("other.bin".to_owned()));
         let expected = [Source::Ram, Source::Disk].map(|source| (source, state.clone()));
         assert_eq!(changes(&told), expected);
-        // The tensors and the passes are known all the same.
+        // Tensors and passes are still reported.
         let homes = lists(&told).iter().map(|list| list.reads[0].home).collect();
         let passes = told
             .iter()
@@ -2466,7 +2506,7 @@ mod tests {
         assert_eq!((homes, passes.count()), (vec![Home::Unknown], 2));
     }
 
-    /// Which sources have changed, and how.
+    /// The reported state changes of the sources.
     fn changes(told: &[Observation]) -> Vec<(Source, SourceState)> {
         let change = |o: &Observation| match o {
             Observation::SourceChanged { source, state, .. } => Some((*source, state.clone())),
@@ -2475,7 +2515,7 @@ mod tests {
         told.iter().filter_map(change).collect()
     }
 
-    /// What the page cache did in the time of these calls.
+    /// The page cache activity of an interval in which these calls ran.
     fn period(ended_ns: u64, calls: &[u64], files: Vec<InFile>) -> Message {
         Message::Period {
             taken: Taken {
@@ -2489,8 +2529,7 @@ mod tests {
         }
     }
 
-    /// The periods that were told: when each ended, its passes, and whether what was read may belong to
-    /// something else.
+    /// The reported intervals: end, passes, and whether some of the reads may have another cause.
     fn periods(told: &[Observation]) -> Vec<(u64, Vec<CallNo>, bool)> {
         let period = |o: &Observation| match o {
             Observation::Disk(of) => Some((of.at.0, of.calls.clone(), of.uncertain)),
@@ -2499,9 +2538,9 @@ mod tests {
         told.iter().filter_map(period).collect()
     }
 
-    /// An engine that has no model at first.
+    /// The engine has no model at first.
     #[test]
-    fn a_model_that_is_found_later_is_followed_from_then_on() {
+    fn page_tracing_starts_when_a_model_is_found_later() {
         let loaded = Loaded::new("aligned-4096", "found-later");
         let (ask, questions) = channel();
         let ram = Ram::new(PageSize::new(4096).unwrap(), ask);
@@ -2516,16 +2555,17 @@ mod tests {
         };
         let mut story = Story::new(Process::own(), files, 1000, tell).watching(ram, &follow);
         story.begin(start(&[Source::Tensors, Source::Ram, Source::Disk]), 1000);
-        let list = whole(&[0]);
+        let list = graph_reading(&[0]);
         let query = "blk.0.attn_q.weight";
         story.take(news(vec![loaded.weight(query)]), 2900);
-        // This pass begins at 1001, before the files are followed.
+        // This pass begins at 1001, before the files are traced.
         story.take(began(1, 1, &list), 3000);
 
-        // The question from before is about no page. The next one is about all.
+        // The first query was sent before the model was found, so it covers no pages. The next one
+        // covers all of them.
         let answer = |story: &mut Story<'_, _>| {
             let Ok(Question::Pages { blocks, .. }) = questions.try_recv() else {
-                panic!("nobody has asked");
+                panic!("expected a query about pages");
             };
             let count = blocks.len();
             let nothing = blocks.into_iter().map(|at| (at, [Seen::default(); 64]));
@@ -2540,7 +2580,7 @@ mod tests {
         assert_eq!((answer(&mut story), is_known()), (0, false));
         assert!(answer(&mut story) > 0 && is_known());
 
-        // The first period was over before anybody looked at the file.
+        // The first interval ended before the model's files were traced.
         story.take(period(2999, &[1], Vec::new()), 4000);
         let read = loaded.reads(query, &story.files);
         story.take(period(4000, &[1], read.clone()), 4000);
@@ -2556,7 +2596,7 @@ mod tests {
             _ => None,
         });
         assert_eq!(read_ahead, Some(Some(8192)));
-        // Nobody saw all that the first pass read, so no period names it.
+        // Some reads of the first pass were missed, so no interval lists it.
         let expected = [(3000, vec![], true), (4000, vec![CallNo(3500)], false)];
         assert_eq!(periods(&told), expected);
         assert_eq!(changes(&told), []);
@@ -2567,7 +2607,7 @@ mod tests {
     }
 
     #[test]
-    fn a_model_that_cannot_be_followed_ends_both_sources() {
+    fn failed_page_tracing_disables_ram_and_disk_sources() {
         let loaded = Loaded::new("dense", "refused");
         let ram = Ram::new(PageSize::new(4096).unwrap(), channel().0);
         let mut told = Vec::new();
@@ -2578,7 +2618,7 @@ mod tests {
         let mut story = story.watching(ram, &follow);
         story.begin(start(&[Source::Tensors, Source::Ram, Source::Disk]), 1000);
         story.take(news(vec![loaded.weight("blk.0.attn_q.weight")]), 1000);
-        story.take(began(1, 1, &whole(&[0])), 1000);
+        story.take(began(1, 1, &graph_reading(&[0])), 1000);
         assert!(story.passes.is_empty());
         drop(story);
         let missing = |source| (source, SourceState::Missing(why.clone()));
@@ -2586,9 +2626,9 @@ mod tests {
         assert_eq!(models(&told).len(), 1);
     }
 
-    /// Nothing is ever read of a model in memory, so the kernel had nothing to say before.
+    /// The disk source is unavailable while all models are on a RAM-backed file system.
     #[test]
-    fn the_disk_is_a_source_as_soon_as_a_model_lies_on_it() {
+    fn disk_source_starts_with_the_first_model_on_disk() {
         let (loaded, query) = (Loaded::new("dense", "on-disk"), "blk.0.attn_q.weight");
         let ram = Ram::new(PageSize::new(4096).unwrap(), channel().0);
         let mut told = Vec::new();
@@ -2596,11 +2636,11 @@ mod tests {
         let story = Story::new(Process::own(), files, 1000, |o| told.push(o));
         let mut story = story.watching(ram, &|_| Ok(1000));
         story.begin(start(&[Source::Tensors, Source::Ram]), 1000);
-        // The weights of this pass are in no model that is known.
-        story.take(began(1, 1, &whole(&[0])), 1000);
+        // The tensors of this pass don't belong to any known model.
+        story.take(began(1, 1, &graph_reading(&[0])), 1000);
         story.take(period(2000, &[1], Vec::new()), 2000);
         story.take(news(vec![loaded.weight(query)]), 2000);
-        story.take(began(2, 2, &whole(&[0])), 2000);
+        story.take(began(2, 2, &graph_reading(&[0])), 2000);
         let read = loaded.reads(query, &story.files);
         story.take(period(3000, &[1, 2], read), 3000);
         drop(story);
@@ -2610,13 +2650,13 @@ mod tests {
             (Source::Tensors, SourceState::Working),
         ];
         assert_eq!(changes(&told), expected);
-        // The first pass still ran, and may have read some of it.
+        // The first pass was still running and may have caused some of the reads.
         assert_eq!(periods(&told), [(2000, vec![CallNo(2)], true)]);
     }
 
-    /// The session accepts all of this, and the numbers are those of the observations before.
+    /// The session must accept all observations and arrive at the same numbers.
     #[test]
-    fn a_period_names_its_passes_and_what_they_read() {
+    fn interval_is_reported_with_its_passes_and_reads() {
         let loaded = Loaded::new("aligned-4096", "period");
         let files = Files::new(Process::own(), &loaded.made.files).unwrap();
         let (ask, questions) = channel();
@@ -2628,9 +2668,9 @@ mod tests {
         let mut story = story.watching(ram, &|_| Ok(2000));
         story.begin(start(&[Source::Tensors, Source::Ram, Source::Disk]), 1000);
 
-        // Nothing is in RAM.
+        // No page is in RAM at the start.
         let Ok(Question::Pages { blocks, .. }) = questions.try_recv() else {
-            panic!("everything has to be asked at the start");
+            panic!("expected a query for all pages at the start");
         };
         let nothing = blocks.into_iter().map(|at| (at, [Seen::default(); 64]));
         let known = [
@@ -2654,7 +2694,7 @@ mod tests {
                     ended_ns,
                     files: vec![InFile {
                         words: read.iter().map(word).collect(),
-                        // Every page came twice.
+                        // Every page was read twice.
                         added: 2 * read.len() as u64,
                         added_by_others,
                     }],
@@ -2666,8 +2706,8 @@ mod tests {
             }
         };
         let (of_table, of_query) = (first_page(table), first_page(query));
-        // The engine reads one page of the table by row and one of the other tensor whole.
-        let mut list = whole(&[1]);
+        // The graph reads the embedding table by row and the other tensor completely.
+        let mut list = graph_reading(&[1]);
         list.reads.insert(0, (WeightNo(0), How::Rows));
         let no_pass = List {
             tokens: None,
@@ -2685,10 +2725,11 @@ mod tests {
             began(1, 1, &list),
             began(2, 1, &no_pass),
             period(5000, 0, &[of_query], &[1, 2]),
-            // The clock of the kernel was read before the last period had ended.
+            // The timestamp is older than the end of the previous interval.
             period(4000, 1, &[of_table], &[1]),
-            // The weights of this pass are in no file that was found, so what is read may be its own.
-            began(3, 2, &whole(&[2])),
+            // The tensors of this pass aren't in any known file, so it may have caused some of the
+            // reads.
+            began(3, 2, &graph_reading(&[2])),
             period(5500, 0, &[of_query], &[1, 3]),
             period(6000, 1, &[], &[]),
         ]);
@@ -2723,7 +2764,7 @@ mod tests {
         };
         let expected = [
             (1000, vec![], vec![], vec![], false),
-            // The call that is no pass was not told, so nobody knows its number.
+            // Call 2 isn't a pass, so it isn't listed.
             (4000, vec![CallNo(1)], vec![of_query], vec![], false),
             (4000, vec![CallNo(1)], vec![], vec![row], true),
             (4500, vec![CallNo(1)], vec![of_query], vec![], true),
@@ -2731,7 +2772,7 @@ mod tests {
         ];
         assert_eq!(periods, expected);
 
-        // Before the list came, nobody knew that the query is not read by row.
+        // Reported a second time once the graph shows that the query tensor isn't read by row.
         let in_ram = told.iter().filter(|o| matches!(o, Observation::InRam(_)));
         assert_eq!(in_ram.count(), 2);
         let mut session = Session::new(1 << 20);
@@ -2752,34 +2793,34 @@ mod tests {
     }
 
     #[test]
-    fn a_pass_that_no_period_will_name_is_not_remembered() {
+    fn passes_are_not_remembered_without_page_tracing() {
         let loaded = Loaded::new("dense", "forget");
         let files = Files::new(Process::own(), &loaded.made.files).unwrap();
         let mut story = Story::new(Process::own(), files, 1000, |_| {});
         story.take(news(vec![loaded.weight("blk.0.attn_q.weight")]), 1000);
         for call in 1..10 {
-            story.take(began(call, 1, &whole(&[0])), 1000);
+            story.take(began(call, 1, &graph_reading(&[0])), 1000);
         }
         assert!(story.passes.is_empty());
     }
 
     #[test]
-    fn a_list_that_comes_again_keeps_its_number() {
+    fn repeated_graph_keeps_its_number() {
         let loaded = Loaded::new("dense", "again");
         let weights =
             ["blk.0.attn_q.weight", "blk.1.attn_q.weight"].map(|name| loaded.weight(name));
-        let (one, both) = (whole(&[0]), whole(&[0, 1]));
-        // A call without tokens and one without weights are no passes.
+        let (one, both) = (graph_reading(&[0]), graph_reading(&[0, 1]));
+        // Calls without input tokens or without weights aren't passes.
         let (no_text, no_weights) = (
             List {
                 tokens: None,
                 ..one.clone()
             },
-            whole(&[]),
+            graph_reading(&[]),
         );
         let calls = [&one, &both, &no_text, &no_weights, &one];
         let calls = (1..).zip(calls).map(|(call, list)| began(call, 1, list));
-        let told = told([news(weights.to_vec())].into_iter().chain(calls).collect());
+        let told = observe([news(weights.to_vec())].into_iter().chain(calls).collect());
         assert_eq!(lists(&told).len(), 2);
         let used = |o: &Observation| {
             if let Observation::PassBegan(p) = o {

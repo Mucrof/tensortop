@@ -1,12 +1,12 @@
-//! Models that work together, that go away and that come back, and all lines about anything else.
+//! Several models in one recording, and all kinds of lines that the other recordings don't have.
 
 use super::{Head, Story, Teller, pages, quiet, reads, tensor};
 use crate::story::{Disk, Event, Home, How, List, Model, Ram, Run, Tensor};
 use crate::{MadeState, Part, Why};
 
-/// First a model from two files, with a small one that proposes tokens for it. Both go away. Then
-/// the engine loads a copy of the first one, which is a model of its own. Now a head proposes the
-/// tokens: a second scheduler that reads the same files.
+/// The first model is split into two files and has a draft model. Both get unloaded. Then the
+/// engine loads a copy of the first one, which counts as another model. This time an MTP head
+/// proposes the tokens: a second scheduler that reads the same files.
 pub(super) fn models() -> Story {
     let mut tell = Teller::new();
     tell.alive(1_000_000, 0, 0);
@@ -37,7 +37,7 @@ pub(super) fn models() -> Story {
         at: 0,
         pages: vec![pages(0, 1), pages(5, 4), second(0, 5)],
         copies: Vec::new(),
-        // Nobody reads the last tensor. One of its pages is in RAM.
+        // No pass reads the last tensor. One of its pages is in RAM.
         tables: vec![(0, 16384), (4, 4096)],
     });
     tell.ram(Ram {
@@ -47,8 +47,8 @@ pub(super) fn models() -> Story {
         copies: Vec::new(),
         tables: vec![(0, 4096)],
     });
-    // Both read the prompt. Then the helper proposes two tokens, and the first model checks them
-    // together with the one that it had chosen itself.
+    // Both models process the prompt. Then the draft model proposes two tokens, and the main model
+    // checks them together with the token that it has sampled itself.
     let prompt = tell.begin(1, 3, 1);
     tell.end(prompt, Vec::new(), vec![(0, 3)]);
     let helper = tell.begin(2, 3, 1);
@@ -64,14 +64,14 @@ pub(super) fn models() -> Story {
     });
     tell.end(proposal, Vec::new(), vec![(0, 1)]);
     let next_proposal = tell.begin(2, 1, 1);
-    // Page 5 of the first model makes room for the helper.
+    // Page 5 of the main model is evicted to make room for the draft model.
     tell.disk(Disk {
         gone: vec![pages(5, 1)],
         ..quiet(1, &[proposal])
     });
     tell.disk(quiet(2, &[proposal]));
     tell.end(next_proposal, Vec::new(), vec![(0, 1)]);
-    // This pass shares a period with that of the helper.
+    // This pass shares an interval with the last draft pass.
     let check = tell.begin(1, 3, 3);
     tell.end(check, Vec::new(), vec![(0, 3)]);
     tell.wait();
@@ -82,7 +82,7 @@ pub(super) fn models() -> Story {
     tell.disk(quiet(2, &[next_proposal, check]));
     tell.alive(9_000_000, 24576, 0);
 
-    // Nobody asks for a while, so the engine gives the memory back.
+    // There are no requests for a while, so the engine unloads both models.
     tell.wait();
     tell.gone(2);
     tell.gone(1);
@@ -90,8 +90,8 @@ pub(super) fn models() -> Story {
     tell.wait();
     tell.model(main_model(3, 3));
     tell.list(list(3, 3, 3, &[1, 2, 3]));
-    // The list of the head stands before the look as well. So its pages are listed, and not only
-    // counted.
+    // The graph of the MTP head is also known before the snapshot, so the pages of its tensor are
+    // listed instead of being reported as a total.
     tell.list(list(4, 3, 4, &[3, 4]));
     tell.ram(Ram {
         model: 3,
@@ -103,7 +103,7 @@ pub(super) fn models() -> Story {
     let again = tell.begin(3, 2, 1);
     tell.end(again, Vec::new(), vec![(0, 2)]);
     tell.text("\"\\ \u{1}\r\n\t\u{7f}/ µ \u{2028}\u{1f600}");
-    // What the head reads cannot be told apart from what the pass before it reads.
+    // The head shares an interval with the pass before it, so their disk reads can't be told apart.
     let head = tell.begin(4, 1, 1);
     tell.end(head, Vec::new(), vec![(0, 1)]);
     let both = tell.begin(3, 2, 2);
@@ -113,7 +113,7 @@ pub(super) fn models() -> Story {
         ..quiet(3, &[again, head])
     });
     tell.end(both, Vec::new(), vec![(0, 2)]);
-    // This time the head has a period of its own. It lies between two passes of the model.
+    // This time the head has an interval of its own, between two passes of the model.
     let head = tell.begin(4, 1, 1);
     tell.disk(Disk {
         gone: vec![second(9, 1)],
@@ -126,7 +126,7 @@ pub(super) fn models() -> Story {
         ..quiet(3, &[head])
     });
 
-    // For one pass nobody sees the disk.
+    // Disk events are unavailable during one pass.
     tell.lose("disk", 2);
     tell.lose("tensors", 1);
     tell.source(
@@ -150,9 +150,9 @@ pub(super) fn models() -> Story {
     });
     let last = tell.begin(3, 1, 1);
     tell.end(last, Vec::new(), vec![(0, 1)]);
-    // The next pass begins before anybody has collected that period, and it takes long. So the line
-    // of the period that both share stands before its end, and only this end tells how many rows it
-    // looked up.
+    // The next pass begins before that interval has been reported, and it takes long. The line of
+    // the interval that they share therefore comes before the end of the second pass, and only that
+    // end shows how many rows it has looked up.
     let slow = tell.begin(3, 2, 1);
     tell.wait();
     tell.disk(Disk {
@@ -190,12 +190,12 @@ pub(super) fn models() -> Story {
     }
 }
 
-/// Everything that a recording can say about the machine and the engine. One source is not listed,
-/// so it is off.
+/// A header with everything that a recording can contain about the machine and the engine. One
+/// source isn't listed, so it's off.
 fn head_with_everything() -> Head {
     let mut head = Head::with_text();
     head.sources.retain(|(source, _)| *source != "touched");
-    // One that only a later version knows.
+    // An unknown source, as a later version might add one.
     head.sources.push(("weather", MadeState::Working));
     Head {
         about: concat!(
@@ -227,7 +227,7 @@ fn main_model(number: u32, scheduler: u32) -> Model {
             // Pages 1 to 4, and pages 5 to 8.
             tensor("token_embd.weight", &[64, 64], 4096),
             tensor("blk.0.attn_output.weight", &[64, 64], 20480),
-            // The same pages of the second file, and pages 9 and 10 for the head.
+            // The same pages of the second file, and pages 9 and 10 for the MTP head.
             in_second(tensor("blk.0.ffn_down.weight", &[64, 64], 4096)),
             in_second(tensor("output.weight", &[64, 64], 20480)),
             in_second(tensor("blk.1.nextn.eh_proj.weight", &[64, 32], 36864)),
@@ -246,7 +246,7 @@ fn second(first: u64, count: u64) -> Run {
     }
 }
 
-/// A list that reads the token table by row and these tensors whole.
+/// A graph that reads the embedding table by row, and all of these tensors.
 fn list(number: u32, model: u32, scheduler: u32, whole: &[usize]) -> List {
     let whole = whole.iter().map(|tensor| (*tensor, How::Whole, Home::File));
     let table = std::iter::once((0, How::Rows, Home::File));

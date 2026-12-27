@@ -1,17 +1,17 @@
-//! An engine that nobody has asked anything yet, and its first passes.
+//! An engine that hasn't received a request yet, and its first passes.
 
 use super::{Head, Story, Teller, known, pages, quiet, reads, stack, tensor};
 use crate::Part;
 use crate::story::{Disk, Home, How, List, Model, Ram, Set};
 
-/// A loaded model without a work list. So nobody knows how a tensor is read, and the lines list only
-/// the pages of the experts, and those that no tensor has for itself: 0, 9 and 15.
+/// A loaded model without a compute graph. It's unknown how its tensors are read, so the only pages
+/// listed are those of the experts and those that aren't entirely inside one tensor: 0, 9 and 15.
 pub(super) fn waiting() -> Story {
     let mut tell = Teller::new();
-    first_look(&mut tell);
+    first_snapshot(&mut tell);
     tell.wait();
     tell.alive(2_000_000, 53248, 0);
-    // Another program needs memory.
+    // Other programs need memory, so pages are evicted.
     tell.disk(Disk {
         gone: vec![pages(13, 3)],
         tables: vec![(0, 0, 4096)],
@@ -30,12 +30,13 @@ pub(super) fn waiting() -> Story {
     }
 }
 
-/// Then somebody asks for a word. The list of the first pass says how the tensors are read, but until
-/// the next look their pages are only counted. That look lists those of the attention, and so do the
-/// lines after it, although the next list reads some of its rows.
+/// The first request arrives. The graph of the first pass shows how the tensors are read, but until
+/// the next snapshot their pages are still only reported as a total. That snapshot lists the pages
+/// of the attention matrix. The lines after it do the same, although the next graph reads the
+/// matrix by row.
 pub(super) fn attached() -> Story {
     let mut tell = Teller::new();
-    first_look(&mut tell);
+    first_snapshot(&mut tell);
     let list = |number, how| List {
         number,
         model: 1,
@@ -55,7 +56,7 @@ pub(super) fn attached() -> Story {
     tell.list(list(1, How::Whole));
     let word = tell.begin(1, 1, 1);
     tell.end(word, vec![known(&[0, 3])], vec![(0, 1)]);
-    // It reads all of the attention. Some of that leaves again.
+    // The pass uses the whole attention matrix. Some of its pages are evicted again.
     tell.disk(Disk {
         gone: vec![pages(12, 2)],
         tables: vec![(0, 4096, 0), (1, 8192, 8192)],
@@ -86,8 +87,8 @@ pub(super) fn attached() -> Story {
     }
 }
 
-/// The model, and what is in RAM of it before the first pass.
-fn first_look(tell: &mut Teller) {
+/// Adds the model and a RAM snapshot from before the first pass.
+fn first_snapshot(tell: &mut Teller) {
     tell.model(Model {
         number: 1,
         at: 0,
@@ -129,7 +130,7 @@ fn parts() -> Vec<Part> {
         Part::Everything,
         tensor("token_embd.weight"),
         tensor("blk.0.attn_output.weight"),
-        // The first eight of its rows.
+        // The first eight rows of the attention matrix.
         Part::Bytes {
             tensor: "blk.0.attn_output.weight".to_owned(),
             start: 0,

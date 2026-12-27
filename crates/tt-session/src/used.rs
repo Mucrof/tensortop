@@ -1,4 +1,4 @@
-//! What passes used, one of them or several together.
+//! Computes what one or more passes used.
 
 use crate::list::{EXPERTS, List, ROWS, WHOLE, at};
 use crate::loaded::Loaded;
@@ -14,7 +14,7 @@ static ROWS_ARE_TEXT: Reason = Reason::RowsAreText;
 const ALL_HOMES: u16 = WHOLE | ROWS | EXPERTS;
 
 impl Loaded {
-    /// The bytes that a pass surely used of a tensor, and why it may have been more.
+    /// Returns the bytes of a tensor that a pass definitely used, and why it may have used more.
     fn used_of<'a>(&self, pass: &'a Record, asked: &OfTensor) -> (u64, Option<&'a Reason>) {
         let Some(list) = self.lists.get(pass.list) else {
             return (0, None);
@@ -43,7 +43,7 @@ impl Loaded {
         };
         let per_token = u64::from(list.per_token(asked.place.set));
         if asked.is_whole() && per_token > 0 {
-            // Every token uses this many experts, and all have the same size.
+            // Every token uses this many experts, and they all have the same size.
             sure = sure.max(per_token * asked.place.slice_bytes);
             if pass.pass.tokens == 1 {
                 return (sure, None);
@@ -66,7 +66,8 @@ impl Loaded {
         }
     }
 
-    /// Whether some passes together may have used any of the tensors that one of their lists reads.
+    /// Whether any of these passes may have used one of the tensors, according to their summary.
+    /// This can be true even if none of them did.
     fn may_have_used<'a>(&'a self, passes: &Together, tensors: &mut OneOfEach<'a>) -> bool {
         passes.lists.iter().any(|no| {
             tensors.of_list(self, *no).iter().any(|tensor| {
@@ -101,7 +102,7 @@ impl Loaded {
         uses
     }
 
-    /// The latest kept pass, up to this one, that surely used something of what is asked for.
+    /// Returns the latest pass up to `up_to` that definitely used any of the queried pieces.
     pub(crate) fn last_use(&self, up_to: u64, asked: &Asked) -> Option<PassNo> {
         let mut tensors = OneOfEach::new(asked);
         let last = self.passes()?.latest(up_to, |of| match of {
@@ -119,7 +120,7 @@ impl Loaded {
         run.iter().filter_map(move |no| passes?.get(*no))
     }
 
-    // Several passes together.
+    // Queries about several passes.
 
     pub(crate) fn working_set(&self, run: &[u64], asked: &Asked, line: Option<Line>) -> WorkingSet {
         let shares = self.shares(run);
@@ -157,7 +158,8 @@ impl Loaded {
                         .for_each(|part| add(part.start, part.end));
                 } else {
                     seen_parts(&tensor, &read.seen, add);
-                    // Nobody knows where the other experts lie, and the rows.
+                    // It's unknown where the rows and the other experts are, so only count their
+                    // size.
                     need_bytes += read.bytes(&tensor) - seen_bytes(&tensor, &read.seen);
                 }
             }
@@ -168,7 +170,7 @@ impl Loaded {
         }
     }
 
-    /// The passes of a run, those with the same list taken together.
+    /// Groups the passes of a run by compute graph.
     fn shares(&self, run: &[u64]) -> Vec<Share<'_>> {
         let mut shares: Vec<Share> = Vec::new();
         for pass in self.records(run) {
@@ -215,7 +217,7 @@ impl Loaded {
         shares
     }
 
-    /// What some passes used of a tensor, as far as they read it at one of these homes.
+    /// Returns what several passes read of a tensor at the given locations.
     fn read_by(&self, shares: &[Share], tensor: &OfTensor, homes: u16) -> ReadBy {
         let mut read = ReadBy::default();
         for share in shares {
@@ -246,7 +248,7 @@ impl Loaded {
         read
     }
 
-    /// Adds the pages of the units in which these bytes of a tensor lie.
+    /// Adds the pages of all folios that contain these bytes of a tensor.
     fn units(
         &self,
         line: Line,
@@ -258,7 +260,8 @@ impl Loaded {
         let (first, last) = tensor.place.file;
         let (from, to) = self.places.touched(tensor.place, start, end);
         self.ram.each(line, from, to, |run, _| {
-            // Units are counted from the start of the file, and the file ends the last one.
+            // Folios are aligned relative to the start of the file. The last one can extend past
+            // the end of the file.
             let size = 1u64 << run.unit;
             let start = u64::from(run.first - first) / size * size;
             let end = u64::from(run.end - first).next_multiple_of(size);
@@ -268,9 +271,10 @@ impl Loaded {
     }
 }
 
-/// The tensors of a question that a list reads. An expert has slices in several tensors, and where
-/// all of them are read alike, the first one answers for all. Passes that follow each other nearly
-/// always have the same list.
+/// The queried tensors that a graph reads, without duplicates. An expert has slices in several
+/// tensors. If they are all read in the same way, the first one is enough to tell whether the
+/// expert was used. The tensors are cached, because consecutive passes almost always have the same
+/// graph.
 struct OneOfEach<'a> {
     asked: &'a Asked,
     list: Option<usize>,
@@ -300,23 +304,23 @@ impl<'a> OneOfEach<'a> {
     }
 }
 
-/// The passes of a run that have one list.
+/// The passes of a run that have the same compute graph.
 struct Share<'a> {
     list: &'a List,
     has_open: bool,
     has_ended: bool,
     seen: Vec<u64>,
     rows: Vec<u64>,
-    /// For every set, or empty when all experts are known.
+    /// One entry per expert set. Empty if all experts are known.
     unseen: Vec<Unseen>,
 }
 
-/// Experts that passes used and that nobody saw.
+/// Experts that must or may have been used although they weren't observed.
 #[derive(Clone, Copy, Default)]
 struct Unseen {
-    /// One pass used at least so many experts, the seen ones included.
+    /// Minimum number of experts used by a single pass, including the observed ones.
     least: u64,
-    /// All of them together used at most so many more.
+    /// Maximum number of additional experts used by all passes together.
     more: u64,
 }
 
@@ -333,7 +337,7 @@ impl Share<'_> {
     }
 }
 
-/// How some passes read a tensor, all of them together.
+/// What several passes read of a tensor.
 #[derive(Default)]
 struct ReadBy {
     ways: u16,
@@ -345,7 +349,7 @@ struct ReadBy {
 }
 
 impl ReadBy {
-    /// What they surely used. Rows count as if none came twice.
+    /// Returns the bytes that were definitely used. Rows count as if none was looked up twice.
     fn bytes(&self, tensor: &OfTensor) -> u64 {
         if self.is_whole {
             return tensor.bytes;
@@ -359,7 +363,7 @@ impl ReadBy {
         experts.max(rows)
     }
 
-    /// The size of further experts that were used.
+    /// Size of the experts that must have been used in addition to the observed ones.
     fn unseen_bytes(&self, tensor: &OfTensor) -> u64 {
         if self.is_whole || !tensor.is_whole() {
             return 0;
@@ -367,7 +371,7 @@ impl ReadBy {
         self.unseen.least.saturating_sub(all_ones(&self.seen)) * tensor.place.slice_bytes
     }
 
-    /// Whether they may have used more than that.
+    /// Whether the passes may have used more than `bytes`.
     fn is_more(&self, tensor: &OfTensor) -> bool {
         if self.bytes(tensor) >= tensor.bytes {
             return false;
@@ -383,7 +387,7 @@ impl ReadBy {
     }
 }
 
-/// How many rows of a table a pass looked up.
+/// Returns how many rows of an embedding table a pass looked up.
 pub(crate) fn rows_of(list: &List, end: &End, tensor: usize) -> u64 {
     let table = list.tables.binary_search(&tensor).ok();
     table
@@ -392,7 +396,7 @@ pub(crate) fn rows_of(list: &List, end: &End, tensor: usize) -> u64 {
         .unwrap_or(0)
 }
 
-/// The size of so many rows. A table has no more than all of its bytes.
+/// Returns the size of this many rows, but no more than the size of the table.
 pub(crate) fn row_bytes(table: &OfTensor, rows: u64) -> u64 {
     rows.saturating_mul(table.place.row_bytes)
         .min(table.place.size_bytes)

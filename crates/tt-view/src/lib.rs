@@ -1,11 +1,11 @@
-//! Everything that a person reads: the map of a model, the words around it, and the printed
-//! reports.
+//! The terminal UI and the printed reports: the map of a model, the text around it, and the pages
+//! about passes and data sources.
 //!
-//! A picture is made in three steps. A layout lists the cells, each with its place, its pieces of
-//! the model and its pass. The session gives the facts about them. One function for each view makes
-//! a sign and a colour of the facts, with one table that holds the rank, the character and the
-//! words of every sign. The same input always gives the same picture. Only [`terminal`] knows that
-//! there is a terminal.
+//! A picture is drawn in three steps. First, a layout lists the cells, each with its position and
+//! the pieces of the model that it covers. Then the session is queried for facts about these
+//! pieces. Finally, the view turns the facts into a symbol and a color. A table in `signs` defines
+//! the priority, the character and the description of every symbol. The same input always produces
+//! the same picture. Only [`terminal`] deals with a real terminal.
 
 #![forbid(unsafe_code)]
 

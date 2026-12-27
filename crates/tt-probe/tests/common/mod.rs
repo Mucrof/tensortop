@@ -1,10 +1,10 @@
-//! Puts the programs on functions of this process.
+//! Attaches the eBPF programs to functions of this process.
 
 use std::{fs, path::PathBuf, process};
 
 use tt_probe::{Attached, Loaded, Program};
 
-/// Where an address of this process lies in its file.
+/// Returns the file that contains the code at this address, and the offset in it.
 fn place(address: u64) -> (PathBuf, usize) {
     let maps = fs::read_to_string("/proc/self/maps").unwrap();
     let hex = |text: &str| u64::from_str_radix(text, 16).unwrap();

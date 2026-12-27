@@ -1,18 +1,19 @@
-//! Reads the JSON text of one line from left to right.
+//! Parses the JSON text of one line from left to right.
 //!
-//! The first key of a line has a meaning, and one line can hold millions of numbers. So the text
-//! goes straight into an observation. A tree of values would lose the order of the keys, and would
-//! take ten times as much memory as the line.
+//! Values are parsed directly into an observation, without building a tree first. A tree would lose
+//! the order of the keys, which matters because the first one determines the kind of the line. It
+//! would also need about ten times as much memory as the line, which can contain millions of
+//! numbers.
 
 use std::borrow::Cow;
 
 use super::LineError;
 
-/// How deep lists and objects may stand in each other. No line needs more than a few levels, and a
-/// deeper one, which somebody else may have written, could exhaust the stack.
+/// Maximum nesting depth of lists and objects. Recordings only need a few levels. Without a limit,
+/// a malicious file could overflow the stack.
 const MOST_LEVELS: u32 = 32;
 
-/// A place in the text of a line. Reading a value moves it behind that value.
+/// Position in the text of a line. Reading a value moves it past that value.
 #[derive(Clone, Copy)]
 pub(super) struct Json<'a> {
     text: &'a str,
@@ -24,14 +25,14 @@ impl<'a> Json<'a> {
         Json { text, at: 0 }
     }
 
-    /// The first key of the object that begins here. The place stays where it is.
+    /// Returns the first key of the object that starts here, without moving the position.
     pub(super) fn first_key(&self) -> Result<Cow<'a, str>, LineError> {
         let mut ahead = *self;
         ahead.expect(b'{')?;
         ahead.string()
     }
 
-    /// Calls `entry` with every key. It has to read the value, or to skip it.
+    /// Calls `entry` for every key. It has to read the value or skip it.
     pub(super) fn object(
         &mut self,
         mut entry: impl FnMut(&mut Json<'a>, &str) -> Result<(), LineError>,
@@ -68,8 +69,8 @@ impl<'a> Json<'a> {
         }
     }
 
-    /// The beginning of a list whose entries are of different kinds. The caller reads them one by
-    /// one, with [`Json::comma`] in between and [`Json::close`] behind the last.
+    /// Starts a list whose entries have different types. The caller reads them one by one, with
+    /// [`Json::comma`] in between and [`Json::close`] after the last one.
     pub(super) fn open(&mut self) -> Result<(), LineError> {
         self.expect(b'[')
     }
@@ -82,7 +83,7 @@ impl<'a> Json<'a> {
         self.expect(b']')
     }
 
-    /// A list of exactly so many numbers.
+    /// Reads a list of exactly `N` numbers.
     pub(super) fn numbers<const N: usize>(&mut self) -> Result<[u64; N], LineError> {
         let mut numbers = [0; N];
         self.expect(b'[')?;
@@ -102,37 +103,37 @@ impl<'a> Json<'a> {
         let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
         let number = rest[..digits].parse().map_err(|_| {
             self.wrong(if digits == 0 {
-                "a number has to stand"
+                "expected a number"
             } else {
-                "a smaller number has to stand"
+                "number too large"
             })
         })?;
         if digits > 1 && rest.starts_with('0') {
-            return Err(self.wrong("a number without zeros in front has to stand"));
+            return Err(self.wrong("number with leading zeros"));
         }
         self.at += digits;
-        // A point or an exponent here would make another number of these digits.
+        // A fraction or an exponent would change the value of the digits before it.
         if self.rest().starts_with(['.', 'e', 'E']) {
-            return Err(self.wrong("the end of a whole number has to stand"));
+            return Err(self.wrong("expected an integer"));
         }
         Ok(number)
     }
 
-    /// A number that fits a smaller type.
+    /// Reads a number that has to fit into a smaller type.
     pub(super) fn small<T: TryFrom<u64>>(&mut self) -> Result<T, LineError> {
         let before = *self;
         let number = self.number()?;
-        T::try_from(number).map_err(|_| before.wrong("a smaller number has to stand"))
+        T::try_from(number).map_err(|_| before.wrong("number too large"))
     }
 
-    /// One of a few words. `known` gives the meaning of those.
+    /// Reads a string that has to be one of a few known words. `known` returns the value of a word.
     pub(super) fn word<T>(
         &mut self,
         known: impl FnOnce(&str) -> Option<T>,
     ) -> Result<T, LineError> {
         let before = *self;
         let word = self.string()?;
-        known(&word).ok_or_else(|| before.wrong("a known word has to stand"))
+        known(&word).ok_or_else(|| before.wrong("unknown value"))
     }
 
     pub(super) fn boolean(&mut self) -> Result<bool, LineError> {
@@ -143,7 +144,7 @@ impl<'a> Json<'a> {
                 return Ok(value);
             }
         }
-        Err(self.wrong("true or false has to stand"))
+        Err(self.wrong("expected true or false"))
     }
 
     pub(super) fn string(&mut self) -> Result<Cow<'a, str>, LineError> {
@@ -153,7 +154,7 @@ impl<'a> Json<'a> {
             let rest = self.rest();
             let end = rest
                 .find(|c: char| c == '"' || c == '\\' || c < ' ')
-                .ok_or_else(|| self.wrong("the end of a string is missing"))?;
+                .ok_or_else(|| self.wrong("unterminated string"))?;
             let plain = &rest[..end];
             self.at += end;
             match self.text.as_bytes()[self.at] {
@@ -170,15 +171,15 @@ impl<'a> Json<'a> {
                     self.at += 1;
                     decoded.push(self.escaped()?);
                 }
-                _ => return Err(self.wrong("a control character has to be written as a code")),
+                _ => return Err(self.wrong("unescaped control character")),
             }
         }
     }
 
-    /// The character that the letters behind a backslash stand for.
+    /// Reads the part of an escape sequence that follows the backslash.
     fn escaped(&mut self) -> Result<char, LineError> {
         let letter = self.rest().chars().next();
-        let wrong = self.wrong("a known letter has to follow the backslash");
+        let wrong = self.wrong("invalid escape sequence");
         self.at += letter.map_or(0, char::len_utf8);
         match letter {
             Some(same @ ('"' | '\\' | '/')) => Ok(same),
@@ -188,10 +189,10 @@ impl<'a> Json<'a> {
             Some('r') => Ok('\r'),
             Some('t') => Ok('\t'),
             Some('u') => {
-                let wrong = self.wrong("the code of a character has to stand");
+                let wrong = self.wrong("invalid unicode escape");
                 let first = self.code()?;
                 let code = if (0xd800..0xdc00).contains(&first) && self.rest().starts_with("\\u") {
-                    // A character beyond the first 65,536 is written as two codes.
+                    // Characters above U+FFFF are written as a surrogate pair.
                     self.at += 2;
                     let second = self.code()?;
                     if !(0xdc00..0xe000).contains(&second) {
@@ -212,19 +213,19 @@ impl<'a> Json<'a> {
         let code = digits
             .filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit()))
             .and_then(|d| u32::from_str_radix(d, 16).ok())
-            .ok_or_else(|| self.wrong("four digits have to stand"))?;
+            .ok_or_else(|| self.wrong("expected four hex digits"))?;
         self.at += 4;
         Ok(code)
     }
 
-    /// Passes over a value of any kind.
+    /// Skips a value of any type.
     pub(super) fn skip(&mut self) -> Result<(), LineError> {
         self.skip_within(MOST_LEVELS)
     }
 
     fn skip_within(&mut self, levels: u32) -> Result<(), LineError> {
         let Some(inner) = levels.checked_sub(1) else {
-            return Err(self.wrong("lists stand too deep in each other"));
+            return Err(self.wrong("too many nested values"));
         };
         match self.next() {
             Some(b'{') => self.object(|json, _| json.skip_within(inner)),
@@ -250,9 +251,10 @@ impl<'a> Json<'a> {
         }
     }
 
-    /// A key that a later version adds may hold any number that JSON allows.
+    /// Skips any number that is valid in JSON. The format only uses non-negative integers, but
+    /// later versions could add keys with other numbers.
     fn skip_number(&mut self) -> Result<(), LineError> {
-        let wrong = self.wrong("a value has to stand");
+        let wrong = self.wrong("expected a value");
         self.take(b'-');
         let zero = self.rest().starts_with('0');
         let digits = self.skip_digits();
@@ -283,11 +285,11 @@ impl<'a> Json<'a> {
         digits
     }
 
-    /// Fails when anything but spaces follows.
+    /// Fails if anything but whitespace follows.
     pub(super) fn end(&mut self) -> Result<(), LineError> {
         match self.next() {
             None => Ok(()),
-            Some(_) => Err(self.wrong("the end of the line has to stand")),
+            Some(_) => Err(self.wrong("expected the end of the line")),
         }
     }
 
@@ -304,7 +306,7 @@ impl<'a> Json<'a> {
         self.at += self.rest().bytes().take_while(spaces).count();
     }
 
-    /// The first byte of what comes next.
+    /// Skips whitespace and returns the next byte without consuming it.
     fn next(&mut self) -> Option<u8> {
         self.pass_spaces();
         self.text.as_bytes().get(self.at).copied()
@@ -320,11 +322,11 @@ impl<'a> Json<'a> {
         if self.take(byte) {
             Ok(())
         } else {
-            Err(self.wrong(&format!("{} has to stand", char::from(byte))))
+            Err(self.wrong(&format!("expected {}", char::from(byte))))
         }
     }
 
-    /// An error at this place.
+    /// Creates an error that contains the current position.
     pub(super) fn wrong(&self, what: &str) -> LineError {
         LineError(format!("{what} at byte {}", self.at + 1))
     }

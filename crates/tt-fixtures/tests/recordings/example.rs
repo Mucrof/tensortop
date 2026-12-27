@@ -1,12 +1,12 @@
-//! The recording that stands in the repository.
+//! The example recording that is part of the repository.
 
 use tt_fixtures::{Answer, Ended, MadeState, Used};
 
 use crate::recording;
 
-/// Whoever tries a view with it sees everything that a view has to show.
+/// The example is used to try out views, so it should contain everything that a view can show.
 #[test]
-fn the_example_has_everything() {
+fn example_covers_every_line_kind_and_state() {
     let example = recording("example");
     let kinds = [
         "tensortop",
@@ -24,23 +24,31 @@ fn the_example_has_everything() {
     for kind in kinds {
         let start = format!("\n{{\"{kind}\":");
         let is_there = format!("\n{}", example.text).contains(&start);
-        assert!(is_there, "no line says {kind}");
+        assert!(is_there, "no line of kind {kind}");
     }
     let some = |what: &str, is_it: fn(&Answer) -> bool| {
-        assert!(example.answers.iter().any(is_it), "no answer has {what}");
+        assert!(example.answers.iter().any(is_it), "no answer with {what}");
     };
-    some("bytes at the file", |a| a.homes[0].in_ram_bytes > 0);
-    some("bytes not in RAM", |a| a.homes[0].not_in_ram_bytes > 0);
-    some("bytes that were converted", |a| a.homes[1].in_ram_bytes > 0);
-    some("bytes that were copied", |a| a.homes[2].in_ram_bytes > 0);
+    some("bytes of the file in RAM", |a| a.homes[0].in_ram_bytes > 0);
+    some("bytes of the file that aren't in RAM", |a| {
+        a.homes[0].not_in_ram_bytes > 0
+    });
+    some("repacked bytes", |a| a.homes[1].in_ram_bytes > 0);
+    some("bytes copied to anonymous memory", |a| {
+        a.homes[2].in_ram_bytes > 0
+    });
     some("bytes on the GPU", |a| a.homes[3].in_ram_bytes > 0);
-    some("bytes at an unknown place", |a| {
+    some("bytes at an unknown location", |a| {
         a.homes[4].unknown_bytes > 0
     });
-    some("bytes beside a copy", |a| a.beside_copy_bytes > 0);
-    some("nothing used", |a| a.used == Used::No);
-    some("an unknown use", |a| matches!(a.used, Used::Unknown(_)));
-    some("a known use", |a| {
+    some("bytes of the file in RAM that aren't needed", |a| {
+        a.beside_copy_bytes > 0
+    });
+    some("an unused part", |a| a.used == Used::No);
+    some("a part whose use is unknown", |a| {
+        matches!(a.used, Used::Unknown(_))
+    });
+    some("an exact number of used bytes", |a| {
         matches!(
             a.used,
             Used::Yes {
@@ -49,10 +57,10 @@ fn the_example_has_everything() {
             }
         )
     });
-    some("a lower bound", |a| {
+    some("a minimum number of used bytes", |a| {
         matches!(a.used, Used::Yes { at_least: true, .. })
     });
-    some("bytes from the disk that nobody used", |a| {
+    some("bytes that were read from disk but not used", |a| {
         a.traffic
             .is_some_and(|traffic| traffic.used_bytes < traffic.read_bytes)
     });
@@ -72,13 +80,13 @@ fn the_example_has_everything() {
     );
 }
 
-/// It is played at the speed at which it was made.
+/// The example is replayed at its original speed, so its length matters.
 #[test]
-fn somebody_can_watch_the_example() {
+fn example_lasts_10_to_30_seconds_and_names_no_machine() {
     let example = recording("example");
     let last = example.passes.last().unwrap().began_ns;
     assert!((10_000_000_000..30_000_000_000).contains(&last));
-    // Nobody made it on a machine.
+    // It's synthetic, so the header has none of these.
     for key in ["date", "machine", "target", "engine"] {
         assert!(!example.text.contains(&format!("\"{key}\":")), "{key}");
     }

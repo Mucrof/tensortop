@@ -1,4 +1,4 @@
-//! The model files.
+//! The generated model files.
 
 use std::io;
 use std::path::Path;
@@ -18,12 +18,12 @@ use latent::{shared_experts, skipped_layer};
 use plan::Plan;
 use strange::{adapter, hostile_names, unknown_names, unknown_type};
 
-/// Writes every model into `dir`, which has to exist.
+/// Writes all models to `dir`, which must exist.
 pub fn models(dir: &Path) -> io::Result<Vec<Made>> {
     plans().iter().map(|plan| plan.write(dir)).collect()
 }
 
-/// Writes the model with this label into `dir`, which has to exist.
+/// Writes the model with this label to `dir`, which must exist.
 pub fn model(dir: &Path, label: &str) -> io::Result<Made> {
     let plans = plans();
     let plan = plans.iter().find(|plan| plan.label == label);
@@ -39,7 +39,7 @@ pub fn model(dir: &Path, label: &str) -> io::Result<Made> {
 fn plans() -> Vec<Plan> {
     vec![
         dense("dense", 3, 128),
-        // More layers than a small window has lines.
+        // More layers than a small terminal has lines.
         dense("many-layers", 40, 32),
         tied(),
         experts(),
@@ -49,13 +49,13 @@ fn plans() -> Vec<Plan> {
         expert_biases("expert-biases"),
         two_expert_sets(),
         experts_per_layer(),
-        // The first file ends between the token table and the output matrix, the second one inside
-        // a layer.
+        // The first file ends between the embedding table and the output matrix, the second one
+        // inside a layer.
         Plan {
             split: vec![2, 12],
             ..dense("split", 3, 128)
         },
-        // The first file holds only the keys.
+        // The first file contains only metadata.
         Plan {
             split: vec![0, 20],
             ..expert_biases("split-keys-first")
@@ -64,13 +64,15 @@ fn plans() -> Vec<Plan> {
             alignment: 64,
             ..dense("aligned-64", 3, 128)
         },
-        // No page belongs to two tensors, but most pages at the border of an expert to two experts.
+        // Tensors never share a page, but neighbouring experts of a tensor usually do.
         Plan {
             alignment: 4096,
             ..expert_biases("aligned-4096")
         },
-        // A row of 64 numbers has 36 bytes, so 65 rows are no multiple of the alignment.
+        // A Q4_0 row of 64 numbers has 36 bytes, so 65 rows need padding to reach a multiple of the
+        // alignment.
         dense("padded", 3, 65),
+        // llama.cpp's own writer always stores four dimensions.
         // ENGINE(llama.cpp b13710): ggml/src/gguf.cpp write_tensor_meta
         Plan {
             four_lengths: true,

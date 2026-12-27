@@ -1,19 +1,19 @@
-//! Numbers with a meaning. Each has a type of its own, because the number of a file, a tensor and a
-//! set of experts are easily taken for each other.
+//! Byte ranges, and the numbers of files, tensors and expert sets. Each kind of number has its own
+//! type, so that they can't be mixed up.
 
-/// One file of a model. A model in a single file has only number 0.
+/// Number of a file in a model. Always 0 if the model isn't split.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct FileNo(pub u32);
 
-/// One tensor of a model: its place in `Model::tensors`.
+/// Number of a tensor: its index in `Model::tensors`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct TensorNo(pub u32);
 
-/// One set of experts of a model: its place in `Model::expert_sets`.
+/// Number of an expert set: its index in `Model::expert_sets`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct SetNo(pub u32);
 
-/// Bytes of one file, from `start` up to, but not including, `end`.
+/// Range of bytes in a file. `end` is exclusive.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ByteRange {
     pub file: FileNo,

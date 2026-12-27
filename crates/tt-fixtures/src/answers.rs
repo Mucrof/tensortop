@@ -1,7 +1,7 @@
-//! Works out what has to be known after a pass.
+//! Computes the expected answers.
 //!
-//! It is slow on purpose. Every answer goes through the recording from its first line, and through
-//! every page that it is about, so that the code says what the words say.
+//! This is slow on purpose. Every answer replays the recording from its first line and looks at
+//! every page, so that the code stays close to the definition of each value.
 
 use crate::story::{Disk, Event, Home, Model};
 use crate::{Answer, Ended, InMemory, MadePass, OfNoPiece, Part, PassRun, Used};
@@ -19,23 +19,22 @@ use passes::Seen;
 pub(crate) const PAGE: u64 = 4096;
 const WINDOW: usize = 64;
 
-/// A model as it was after one of its passes.
+/// State of a model as of one of its passes.
 struct Past<'a> {
     model: &'a Model,
-    /// The recording with the start of the pass as its last line. A list that stands behind it belongs
-    /// to a later one.
+    /// The recording up to the start of the pass. Graphs after that belong to later passes.
     lists: &'a [Event],
-    /// The recording as far as it says something about these passes.
+    /// The recording up to the last line that affects an answer about `passes`.
     told: &'a [Event],
-    /// The passes up to this one.
+    /// The passes up to and including this one.
     passes: Vec<Seen<'a>>,
-    /// None until a line has told it.
+    /// None if there hasn't been a RAM snapshot yet.
     memory: Option<Memory>,
     units: Units,
 }
 
-/// What has to be known about these parts after some passes of a model, or after every one when none
-/// is named.
+/// Expected answers about these parts as of the passes in `after`, or as of every pass if that is
+/// empty.
 pub(crate) fn after_each_pass(
     story: &[Event],
     model: &Model,
@@ -51,7 +50,8 @@ pub(crate) fn after_each_pass(
     answers
 }
 
-/// The same after the last line, about the latest pass. Its number is 0 when there was none yet.
+/// Expected answers after the last line, as of the latest pass. If there hasn't been a pass yet,
+/// the pass number is 0.
 pub(crate) fn at_the_end(story: &[Event], model: &Model, parts: &[Part]) -> Vec<Answer> {
     let past = Past {
         model,
@@ -64,7 +64,7 @@ pub(crate) fn at_the_end(story: &[Event], model: &Model, parts: &[Part]) -> Vec<
     parts.iter().map(|part| past.answer(part)).collect()
 }
 
-/// The lines up to the last one about these passes of a model themselves.
+/// The lines up to the last one that is about one of these passes.
 fn up_to<'a>(story: &'a [Event], model: &Model, passes: &[Seen]) -> &'a [Event] {
     let is_one = |call: &u64| passes.iter().any(|pass| pass.begin.call == *call);
     let last = story.iter().rposition(|event| match event {
@@ -76,8 +76,9 @@ fn up_to<'a>(story: &'a [Event], model: &Model, passes: &[Seen]) -> &'a [Event] 
     &story[..last.map_or(0, |last| last + 1)]
 }
 
-/// The lines up to the last one that changes an answer about these passes. What was read in a
-/// period that they share with another pass can have been used by that one, and its end says so.
+/// The lines up to the last one that affects an answer about these passes. If they share an
+/// interval with another pass, this includes the end of that pass, because it shows how much of the
+/// data read in the interval was used.
 fn all_about<'a>(story: &'a [Event], model: &Model, passes: &[Seen]) -> &'a [Event] {
     let own = up_to(story, model, passes);
     let is_one = |call: &u64| passes.iter().any(|pass| pass.begin.call == *call);
@@ -93,7 +94,7 @@ fn all_about<'a>(story: &'a [Event], model: &Model, passes: &[Seen]) -> &'a [Eve
 }
 
 impl<'a> Past<'a> {
-    /// After the pass at this place among the passes of the model.
+    /// State as of the pass with this index among the passes of the model.
     fn after(story: &'a [Event], model: &'a Model, place: usize) -> Past<'a> {
         let mut passes = passes::of(story, model);
         passes.truncate(place + 1);
@@ -113,7 +114,7 @@ impl<'a> Past<'a> {
     fn answer(&self, part: &Part) -> Answer {
         let question = asked(self.model, part);
         let homes = self.homes(&question);
-        // The bytes of those tensors whose places are known in this way.
+        // Size of the tensors whose location was determined in this way.
         let known = |wanted| {
             let of = question
                 .iter()
@@ -121,7 +122,7 @@ impl<'a> Past<'a> {
             of.map(Asked::bytes).sum()
         };
         let (beside_copy_bytes, beside_at_least) = self.beside_copies(&question);
-        // None of them when there was no pass yet.
+        // Empty if there hasn't been a pass yet.
         let this = &self.passes[self.passes.len().saturating_sub(1)..];
         Answer {
             model: self.model.number,
@@ -129,7 +130,7 @@ impl<'a> Past<'a> {
             part: part.clone(),
             size_bytes: question.iter().map(Asked::bytes).sum(),
             homes,
-            unnamed_bytes: known(From::Nobody),
+            unnamed_bytes: known(From::Unknown),
             only_placed_bytes: known(From::Memory),
             beside_copy_bytes,
             beside_at_least,
@@ -141,12 +142,13 @@ impl<'a> Past<'a> {
         }
     }
 
-    /// Where the engine has a tensor.
+    /// The locations of a tensor, and how they were determined.
     fn places(&self, asked: &Asked) -> (From, Vec<Home>) {
         homes_of(self.lists, self.model.number, asked.number)
     }
 
-    /// The bytes at every home. A tensor of which nobody knows it counts at the file.
+    /// Bytes per location. A tensor that hasn't been located yet is assumed to be read from the
+    /// file.
     fn homes(&self, question: &[Asked]) -> [InMemory; 5] {
         let mut homes = [InMemory::default(); 5];
         for asked in question {
@@ -157,7 +159,7 @@ impl<'a> Past<'a> {
                     (Home::File, Some(memory)) => memory.in_file(asked),
                     (Home::Converted | Home::Copied, Some(memory)) => memory.in_copy(asked),
                 };
-                let sum = &mut homes[place(home)];
+                let sum = &mut homes[home_index(home)];
                 sum.in_ram_bytes += found.in_ram_bytes;
                 sum.not_in_ram_bytes += found.not_in_ram_bytes;
                 sum.unknown_bytes += found.unknown_bytes;
@@ -166,8 +168,8 @@ impl<'a> Past<'a> {
         homes
     }
 
-    /// The bytes in RAM at the file, of the tensors that the engine reads elsewhere, and whether there
-    /// can be more of them.
+    /// Bytes of the file that are in RAM although the engine reads these tensors from elsewhere,
+    /// and whether there may be more of them.
     fn beside_copies(&self, question: &[Asked]) -> (u64, bool) {
         let (mut bytes, mut at_least) = (0, false);
         for asked in question {
@@ -179,7 +181,7 @@ impl<'a> Past<'a> {
                 Some(memory) => memory.in_file(asked),
                 None => memory::unknown(asked),
             };
-            // When nobody has found the place where the engine reads it, that can be the file.
+            // If the location is unknown, the engine may be reading the file after all.
             let is_elsewhere = !homes.contains(&Home::Unknown);
             if is_elsewhere {
                 bytes += at_the_file.in_ram_bytes;
@@ -205,7 +207,7 @@ impl<'a> Past<'a> {
         generating[generating.len().saturating_sub(WINDOW)..].to_vec()
     }
 
-    /// The passes since the last one that generated.
+    /// The passes since the last generating one.
     fn prompt(&self) -> Vec<Seen<'a>> {
         let generated = self.passes.iter().rposition(Seen::generates);
         self.passes[generated.map_or(0, |last| last + 1)..].to_vec()
@@ -239,7 +241,7 @@ impl<'a> Past<'a> {
         run
     }
 
-    /// None when one of the passes has no period.
+    /// None if one of the passes has no interval.
     fn traffic(&self, question: &[Asked], passes: &[Seen]) -> Option<crate::Traffic> {
         let calls: Vec<u64> = passes.iter().map(|pass| pass.begin.call).collect();
         let periods = disk::periods(self.told, self.model.number);
@@ -249,7 +251,7 @@ impl<'a> Past<'a> {
         }
         let so_far = passes
             .iter()
-            .any(|pass| is_told_so_far(self.told, self.model, pass, &periods));
+            .any(|pass| may_grow(self.told, self.model, pass, &periods));
         let theirs: Vec<&Disk> = periods
             .into_iter()
             .filter(|period| calls.iter().any(|call| period.calls.contains(call)))
@@ -259,10 +261,10 @@ impl<'a> Past<'a> {
     }
 }
 
-/// Whether a pass can have read more than its periods say, after these lines.
-fn is_told_so_far(told: &[Event], model: &Model, pass: &Seen, periods: &[&Disk]) -> bool {
+/// Whether the pass may have read more than its intervals show up to this point.
+fn may_grow(told: &[Event], model: &Model, pass: &Seen, periods: &[&Disk]) -> bool {
     let Some(end) = pass.end else {
-        // When another one has begun behind it, it does not run any more.
+        // A pass is no longer running once the next one has begun.
         let passes = passes::of_scheduler(told, model.number, pass.list.scheduler);
         return passes
             .last()
@@ -274,12 +276,12 @@ fn is_told_so_far(told: &[Event], model: &Model, pass: &Seen, periods: &[&Disk])
     of_this.map(|period| period.at).max() < Some(pass.begin.at + end.ns)
 }
 
-/// The number of a pass, by its place among the passes of its model.
+/// Converts an index into a number that is counted from 1.
 fn number(place: usize) -> u64 {
     u64::try_from(place + 1).unwrap_or(u64::MAX)
 }
 
-/// What has to be known about the passes themselves, in the order in which they began.
+/// Expected facts about all passes, in the order in which they began.
 pub(crate) fn made_passes(story: &[Event]) -> Vec<MadePass> {
     let all = passes::all(story);
     let mut made = Vec::new();
@@ -292,14 +294,14 @@ pub(crate) fn made_passes(story: &[Event]) -> Vec<MadePass> {
             continue;
         };
         let start = passes::start(story, pass.begin.call).unwrap_or(0);
-        let counted = passes::counted(&story[..start], model);
+        let counted = passes::main_scheduler(&story[..start], model);
         let helpers = all[..place]
             .iter()
             .rev()
             .take_while(|other| is_helper(story, other, pass, counted))
             .count();
         let next = own.get(this + 1);
-        // Nobody can ask about it before its scheduler counts.
+        // The pass can't be queried before its scheduler has become the main one.
         let since = model.later.last();
         let since = since.and_then(|(call, _)| passes::start(story, *call));
         let own_lines = all_about(story, model, &own[..=this]).len();
@@ -307,7 +309,7 @@ pub(crate) fn made_passes(story: &[Event]) -> Vec<MadePass> {
             model: model.number,
             pass: number(this),
             call: pass.begin.call,
-            // The recording has one line before the story begins.
+            // `number` adds 1 for the header line, which comes before the first event.
             last_line: number(own_lines.max(since.map_or(0, |since| since + 1))),
             began_ns: pass.begin.at,
             ended: match (pass.end, next) {
@@ -322,10 +324,10 @@ pub(crate) fn made_passes(story: &[Event]) -> Vec<MadePass> {
                 true => 0,
                 false => u32::try_from(helpers).unwrap_or(u32::MAX),
             },
-            disk_shared_with: sharing(story, model, &own, this),
+            disk_shared_with: sharing_interval(story, model, &own, this),
             read_of_no_piece: read_of_no_piece(story, model, pass),
             read_afterwards: read_afterwards(story, model, pass, next),
-            of_no_piece_afterwards: of_no_piece(&periods_behind(story, model, pass, next)),
+            of_no_piece_afterwards: of_no_piece(&periods_after(story, model, pass, next)),
             cache_bytes: pass.list.cache_bytes,
             read_ahead_bytes: model.read_ahead_bytes,
             text: pass.end.and_then(|end| end.text).map(str::to_owned),
@@ -334,8 +336,9 @@ pub(crate) fn made_passes(story: &[Event]) -> Vec<MadePass> {
     made
 }
 
-/// Whether a pass proposed tokens for this one instead of generating them. Of the same model, those
-/// of the scheduler that had `counted` until then did not.
+/// Whether `pass` was a helper of `this`: either a pass of a draft model, or a pass of the same
+/// model on another scheduler. `counted` was the main scheduler until then, so its passes don't
+/// count as helpers.
 fn is_helper(story: &[Event], pass: &Seen, this: &Seen, counted: u32) -> bool {
     match pass.list.model == this.list.model {
         true => ![counted, this.list.scheduler].contains(&pass.list.scheduler),
@@ -343,8 +346,8 @@ fn is_helper(story: &[Event], pass: &Seen, this: &Seen, counted: u32) -> bool {
     }
 }
 
-/// The other passes that stand in a period with this one.
-fn sharing(story: &[Event], model: &Model, passes: &[Seen], this: usize) -> Vec<u64> {
+/// The other passes that share an interval with this one.
+fn sharing_interval(story: &[Event], model: &Model, passes: &[Seen], this: usize) -> Vec<u64> {
     let call = passes[this].begin.call;
     let periods = disk::periods(story, model.number);
     let with_it = |other: u64| {
@@ -362,7 +365,7 @@ fn read_of_no_piece(story: &[Event], model: &Model, pass: &Seen) -> Option<OfNoP
     let mut periods = disk::periods(story, model.number);
     periods.retain(|period| period.calls.contains(&pass.begin.call));
     Some(OfNoPiece {
-        so_far: is_told_so_far(story, model, pass, &periods),
+        so_far: may_grow(story, model, pass, &periods),
         ..of_no_piece(&periods)?
     })
 }
@@ -384,15 +387,15 @@ fn read_afterwards(
     pass: &Seen,
     next: Option<&Seen>,
 ) -> Option<crate::Traffic> {
-    let periods = periods_behind(story, model, pass, next);
+    let periods = periods_after(story, model, pass, next);
     if periods.is_empty() {
         return None;
     }
     disk::traffic(story, &asked(model, &Part::Everything), &periods)
 }
 
-/// The periods between a pass and the next one. Only a helper can have run in one of them.
-fn periods_behind<'a>(
+/// The intervals between a pass and the next one. Only helper passes can have run in them.
+fn periods_after<'a>(
     story: &'a [Event],
     model: &Model,
     pass: &Seen,
@@ -416,8 +419,8 @@ fn model(story: &[Event], number: u32) -> Option<&Model> {
     })
 }
 
-/// The places of the homes in an answer.
-fn place(home: Home) -> usize {
+/// Index of a location in [`Answer::homes`].
+fn home_index(home: Home) -> usize {
     match home {
         Home::File => 0,
         Home::Converted => 1,

@@ -1,60 +1,55 @@
-//! Why an engine cannot be followed. Each is a sentence that goes on after "tensortop cannot
-//! follow process 4711: ".
+//! Reasons why an engine can't be traced. Each message completes the sentence "Cannot attach to
+//! process 4711: ...".
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Error {
-    /// There is no such process, or it has ended.
+    /// The process doesn't exist or has exited.
     Gone,
-    /// It has ended while the probes were set.
+    /// The process exited while the probes were being attached.
     Ended,
-    /// Another user's process, or a kernel that lets nobody but root do this.
+    /// The process belongs to another user, or the kernel only lets root read its memory or attach
+    /// probes.
     NeedsRoot,
-    /// Its first thread has ended while others go on. Probes would stay silent.
+    /// The main thread has exited, but other threads are still running. Probes don't fire then.
     FirstThreadEnded,
-    /// It has loaded nothing that computes like the engines that are known.
+    /// Neither the program nor its libraries contain the ggml functions we need.
     NoEngine,
-    /// Several libraries in it have the engine's functions.
+    /// More than one loaded library contains the ggml functions.
     SeveralEngines(usize),
-    /// The engine's structures are not the ones that are known.
+    /// The ggml structs don't have the expected layout. Contains the first mismatch.
     UnknownLayout(String),
-    /// A model file that the user named, or the only one that it has, cannot be read.
+    /// A model file named by the user can't be read, or none of the engine's own model files can.
     BadModel(String),
-    /// The text was asked for, and none of the models has words that can be read.
+    /// The text was requested, but no model has a readable vocabulary.
     NoWords(String),
-    /// A probe has no safe place.
+    /// A probe can't be set safely, for example because the code in memory differs from the file.
     NoPlace(String),
     Kernel(tt_probe::Error),
-    /// Something that every Linux has did not work.
+    /// Any other failure, for example of a system call that should always work.
     System(String),
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::Gone => f.write_str("there is no such process"),
-            Error::Ended => f.write_str("it has ended just now"),
-            Error::NeedsRoot => {
-                f.write_str("only root may look into it, so start tensortop with sudo")
+            Error::Gone => f.write_str("no such process"),
+            Error::Ended => f.write_str("it has exited"),
+            Error::NeedsRoot => f.write_str("root is required, run tensortop with sudo"),
+            Error::FirstThreadEnded => {
+                f.write_str("its main thread has exited, so the kernel can't report its events")
             }
-            Error::FirstThreadEnded => f.write_str(
-                "its first thread has ended, and the kernel would report nothing from it",
-            ),
-            Error::NoEngine => f.write_str(
-                "it has not loaded ggml, on which llama.cpp and its relatives are built",
-            ),
-            Error::SeveralEngines(n) => write!(f, "it has loaded ggml {n} times"),
+            Error::NoEngine => f.write_str("it doesn't use ggml, the library of llama.cpp"),
+            Error::SeveralEngines(n) => {
+                write!(f, "it has loaded ggml {n} times, which is not supported")
+            }
             Error::UnknownLayout(what) => {
-                write!(
-                    f,
-                    "its version of ggml is not one that tensortop knows, because {what}"
-                )
+                write!(f, "its ggml version is not supported: {what}")
             }
-            Error::BadModel(why) => write!(f, "the model file cannot be read: {why}"),
-            Error::NoWords(why) => write!(
-                f,
-                "the words of its model cannot be read: {why}. Leave out --text to follow it"
-            ),
-            Error::NoPlace(why) => write!(f, "there is no safe place for a probe: {why}"),
+            Error::BadModel(why) => write!(f, "cannot read the model file: {why}"),
+            Error::NoWords(why) => {
+                write!(f, "its vocabulary can't be read: {why}. Try without --text")
+            }
+            Error::NoPlace(why) => write!(f, "no safe address for a probe: {why}"),
             Error::Kernel(why) => write!(f, "{why}"),
             Error::System(why) => f.write_str(why),
         }

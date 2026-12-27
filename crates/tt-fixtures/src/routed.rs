@@ -1,10 +1,12 @@
-//! A model whose router is written so that the experts of every token are known beforehand.
+//! A small MoE model with hand-made weights, so the experts that each token uses are known in
+//! advance.
 //!
-//! The embedding of a token puts 8 on one of the first 16 numbers, by its remainder. Attention adds
-//! nothing. The router of each layer sends every such number to two experts, one of them a little
-//! more strongly. Each layer writes only behind these 16 numbers, so what one layer does changes
-//! nothing for the router of the next. The output matrix reads what the first layer has written: the
-//! next token is the stronger expert of the first layer.
+//! The embedding of token `t` is 8 in dimension `t % 16` and 0 in all others. The attention
+//! matrices are zero, so attention adds nothing. In every layer, the router maps each of the first
+//! 16 dimensions to two experts and slightly prefers one of them. The experts write only to
+//! dimensions after the first 16, so a layer has no influence on the routing in the layers after
+//! it. The output matrix gives the most weight to what layer 0 has written: the next token is the
+//! preferred expert of layer 0.
 
 use std::fs;
 use std::io;
@@ -17,20 +19,23 @@ const EXPERT_WIDTH: u64 = 64;
 const HEADS: u32 = 4;
 const EXPERTS: u32 = 16;
 const TOKENS: u32 = 128;
-/// So many numbers at the front of the embedding say which token it is.
+/// The first `KINDS` dimensions of the embedding encode the token modulo `KINDS`.
 const KINDS: u32 = 16;
 const ALIGNMENT: u32 = 4096;
 
-/// A model with known experts, on the disk.
+/// A model file written by [`routed`].
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Routed {
     pub file: PathBuf,
-    /// At most six, because each writes to a place of its own.
+    /// Limited by `WIDTH`, because the experts of every layer write to dimensions of their own.
     pub layers: u32,
 }
 
-/// Two layers are not enough for a test of a program that reads the numbers of the experts while
-/// the engine computes: one that comes too late still finds them there. With six it does not.
+/// Writes a model with this number of layers to `dir`.
+///
+/// Use six layers to test a probe that reads the expert numbers during a pass. With two layers, a
+/// probe that fires too late still finds the numbers in the compute buffer. With six, they have
+/// been overwritten by then.
 pub fn routed(dir: &Path, layers: u32) -> io::Result<Routed> {
     let file = dir.join(format!("routed-{layers}.gguf"));
     fs::write(&file, bytes(layers)?)?;
@@ -38,14 +43,14 @@ pub fn routed(dir: &Path, layers: u32) -> io::Result<Routed> {
 }
 
 impl Routed {
-    /// The experts that this token uses in this layer, in ascending order.
+    /// Experts that this token uses in this layer, in ascending order.
     pub fn experts(&self, token: u32, layer: u32) -> [u32; 2] {
         let mut both = [stronger(token, layer), weaker(token, layer)];
         both.sort_unstable();
         both
     }
 
-    /// The token that the model writes after this one.
+    /// The token that the model predicts after this one.
     pub fn next(&self, token: u32) -> u32 {
         stronger(token, 0)
     }
@@ -63,7 +68,7 @@ fn weaker(token: u32, layer: u32) -> u32 {
     (stronger(token, layer) + 7) % EXPERTS
 }
 
-/// A matrix, from the number that stands in each row and column.
+/// Builds a matrix in row-major order from a function of row and column.
 fn matrix(columns: u64, rows: u64, number: impl Fn(u64, u64) -> f32) -> Vec<f32> {
     let row = |row| (0..columns).map(move |column| (row, column));
     (0..rows)
@@ -72,17 +77,18 @@ fn matrix(columns: u64, rows: u64, number: impl Fn(u64, u64) -> f32) -> Vec<f32>
         .collect()
 }
 
-fn plain(numbers: &[f32]) -> Vec<u8> {
+fn f32_bytes(numbers: &[f32]) -> Vec<u8> {
     numbers
         .iter()
         .flat_map(|number| number.to_le_bytes())
         .collect()
 }
 
-/// Four bits for a number that is 0 or 1, which this form holds exactly: a block of 32 numbers is
-/// a factor, here -1/8 as a half, and 32 steps from -8 on, here 0 for a one and 8 for a zero.
+/// Encodes numbers that are 0 or 1 as Q4_0, which can represent them exactly. A block of 32 numbers
+/// has a 16-bit float as its scale, and a 4-bit value `q` stands for `(q - 8) * scale`. With a
+/// scale of -1/8, 0 stands for 1.0 and 8 for 0.0.
 /// ENGINE(llama.cpp b13710): ggml/src/ggml-common.h block_q4_0
-fn four_bits(numbers: &[f32]) -> Vec<u8> {
+fn q4_0_bytes(numbers: &[f32]) -> Vec<u8> {
     const MINUS_AN_EIGHTH: [u8; 2] = [0x00, 0xb0];
     let step = |number: f32| if number > 0.5 { 0 } else { 8 };
     let block = |block: &[f32; 32]| {
@@ -99,7 +105,7 @@ fn four_bits(numbers: &[f32]) -> Vec<u8> {
     numbers.as_chunks().0.iter().flat_map(block).collect()
 }
 
-/// Where a layer writes the output of its first expert.
+/// First of the 16 dimensions that the experts of this layer write to, one per expert.
 fn written_at(layer: u32) -> u64 {
     u64::from(KINDS + EXPERTS * layer)
 }
@@ -111,8 +117,8 @@ fn one_if(is_it: bool) -> f32 {
 fn bytes(layers: u32) -> io::Result<Vec<u8>> {
     let is = |expert: u64, wanted: u32| expert == u64::from(wanted);
     let token = |number: u64| u32::try_from(number).unwrap_or(u32::MAX);
-    let ones = |count: u64| plain(&matrix(count, 1, |_, _| 1.0));
-    let nothing = plain(&matrix(WIDTH, WIDTH, |_, _| 0.0));
+    let ones = |count: u64| f32_bytes(&matrix(count, 1, |_, _| 1.0));
+    let nothing = f32_bytes(&matrix(WIDTH, WIDTH, |_, _| 0.0));
     let head_width = WIDTH / u64::from(HEADS);
     let end = written_at(layers);
 
@@ -127,7 +133,7 @@ fn bytes(layers: u32) -> io::Result<Vec<u8>> {
             "token_embd.weight".to_owned(),
             vec![WIDTH, TOKENS.into()],
             Type::F32,
-            plain(&matrix(WIDTH, TOKENS.into(), embedding)),
+            f32_bytes(&matrix(WIDTH, TOKENS.into(), embedding)),
         ),
         (
             "output_norm.weight".to_owned(),
@@ -139,7 +145,7 @@ fn bytes(layers: u32) -> io::Result<Vec<u8>> {
             "output.weight".to_owned(),
             vec![WIDTH, TOKENS.into()],
             Type::F32,
-            plain(&matrix(WIDTH, TOKENS.into(), output)),
+            f32_bytes(&matrix(WIDTH, TOKENS.into(), output)),
         ),
     ];
     for layer in 0..layers {
@@ -174,25 +180,25 @@ fn bytes(layers: u32) -> io::Result<Vec<u8>> {
                 "ffn_gate_inp",
                 vec![WIDTH, EXPERTS.into()],
                 Type::F32,
-                plain(&router),
+                f32_bytes(&router),
             ),
             (
                 "ffn_gate_exps",
                 vec![WIDTH, EXPERT_WIDTH, EXPERTS.into()],
                 Type::Q4_0,
-                four_bits(&up),
+                q4_0_bytes(&up),
             ),
             (
                 "ffn_down_exps",
                 vec![EXPERT_WIDTH, WIDTH, EXPERTS.into()],
                 Type::Q4_0,
-                four_bits(&down),
+                q4_0_bytes(&down),
             ),
             (
                 "ffn_up_exps",
                 vec![WIDTH, EXPERT_WIDTH, EXPERTS.into()],
                 Type::Q4_0,
-                four_bits(&up),
+                q4_0_bytes(&up),
             ),
         ];
         let named =
@@ -223,7 +229,7 @@ fn bytes(layers: u32) -> io::Result<Vec<u8>> {
             "qwen3moe.expert_feed_forward_length",
             Value::u32(u32::try_from(EXPERT_WIDTH).unwrap_or(0)),
         ),
-        // A vocabulary that turns no text into tokens. Whoever asks the engine sends numbers.
+        // This tokenizer can't tokenize text, so requests have to contain token IDs.
         ("tokenizer.ggml.model", Value::text("test")),
         ("tokenizer.ggml.tokens", Value::list(&words)),
     ];

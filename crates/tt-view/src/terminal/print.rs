@@ -1,4 +1,4 @@
-//! A picture as text, for a file or another program.
+//! Prints a picture as text, for a file or a pipe.
 
 use std::io::{self, Write};
 
@@ -12,7 +12,7 @@ use ratatui::style::{Color, Modifier};
 
 use crate::Colours;
 
-/// The modifiers that a printed picture keeps.
+/// The text attributes that are kept in printed output.
 const MODIFIERS: [(Modifier, Attribute); 4] = [
     (Modifier::BOLD, Attribute::Bold),
     (Modifier::DIM, Attribute::Dim),
@@ -23,10 +23,10 @@ const MODIFIERS: [(Modifier, Attribute); 4] = [
 type Look = (Color, Color, Modifier);
 const PLAIN: Look = (Color::Reset, Color::Reset, Modifier::empty());
 
-/// Prints a picture line by line. Blanks at the end of a line are left out, and so are empty lines at
-/// the end.
+/// Prints a picture line by line, without trailing spaces and without empty lines at the end.
 pub fn print(picture: &Buffer, colours: Colours, out: &mut impl Write) -> io::Result<()> {
-    // Whoever chose the colours has looked at NO_COLOR. Left alone, crossterm looks once more.
+    // The caller has already taken NO_COLOR into account. Without this, crossterm would check it
+    // again.
     force_color_output(true);
     let width = usize::from(picture.area.width).max(1);
     let rows: Vec<&[Cell]> = picture.content().chunks(width).map(written).collect();
@@ -38,7 +38,7 @@ pub fn print(picture: &Buffer, colours: Colours, out: &mut impl Write) -> io::Re
     Ok(())
 }
 
-/// The row without the blanks at its end.
+/// Returns the row without its trailing spaces. Styled ones are kept.
 fn written(row: &[Cell]) -> &[Cell] {
     let blank = |cell: &Cell| cell.symbol() == " " && look(cell) == PLAIN;
     let end = row.iter().rposition(|cell| !blank(cell));
@@ -53,7 +53,7 @@ fn print_row(row: &[Cell], colours: Colours, out: &mut impl Write) -> io::Result
     let mut before = PLAIN;
     let mut covered = 0;
     for cell in row {
-        // A wide character covers the cell behind it.
+        // Skip the cells that a wide character covers.
         if covered > 0 {
             covered -= 1;
             continue;
@@ -62,7 +62,7 @@ fn print_row(row: &[Cell], colours: Colours, out: &mut impl Write) -> io::Result
         let now = look(cell);
         if colours != Colours::None && now != before {
             let (front, back, modifier) = now;
-            // Modifiers can only be taken back all at once, and the colours go with them.
+            // Attributes can only be reset all at once, and that also resets the colors.
             queue!(out, SetAttribute(Attribute::Reset))?;
             for (flag, attribute) in MODIFIERS {
                 if modifier.contains(flag) {
@@ -104,12 +104,12 @@ mod tests {
     }
 
     #[test]
-    fn without_colours_a_picture_is_plain_text() {
+    fn picture_without_colors_is_plain_text() {
         assert_eq!(printed(&picture(), Colours::None), " one token\n\n模型 x\n");
     }
 
     #[test]
-    fn a_colour_ends_where_the_next_one_begins() {
+    fn style_is_reset_before_the_next_one() {
         let reset = "\u{1b}[0m";
         let bright = "\u{1b}[1m\u{1b}[38;2;1;2;3;49m";
         let plain = "\u{1b}[39;49m";
@@ -120,7 +120,7 @@ mod tests {
     }
 
     #[test]
-    fn no_colour_runs_on_into_the_next_line() {
+    fn colors_are_reset_at_the_end_of_a_line() {
         let mut picture = Buffer::empty(Rect::new(0, 0, 2, 2));
         picture.set_string(0, 0, "ab", Style::new().fg(Color::Indexed(33)));
         picture.set_string(0, 1, "cd", Style::new());
@@ -130,7 +130,7 @@ mod tests {
     }
 
     #[test]
-    fn a_blank_with_a_background_is_no_blank() {
+    fn trailing_spaces_with_a_background_are_kept() {
         let mut picture = Buffer::empty(Rect::new(0, 0, 3, 1));
         picture.set_string(1, 0, " ", Style::new().bg(Color::Indexed(33)));
         assert_eq!(printed(&picture, Colours::None), "  \n");

@@ -1,15 +1,15 @@
-//! Values that change now and then, and what they were after earlier lines.
+//! Values that change occasionally, with their history.
 
 use std::collections::VecDeque;
 
-/// The number of an observation, counted from 1. The past is asked for by line and not by time,
-/// because two observations can bring the same time.
+/// Number of an observation, counted from 1. History is indexed by line instead of time, because
+/// two observations can have the same timestamp.
 pub(crate) type Line = u64;
 
-/// A value and what it was before.
+/// A value and its previous versions.
 #[derive(Debug)]
 pub(crate) struct Past<T> {
-    /// Each with the line that brought it, oldest first.
+    /// Each version with the line at which it was set, oldest first.
     versions: VecDeque<(Line, T)>,
 }
 
@@ -26,9 +26,9 @@ impl<T: PartialEq> Past<T> {
         self.versions.back().map(|(_, value)| value)
     }
 
-    /// The value after this line. None when it had none yet.
+    /// Returns the value as of this line. `None` if it hadn't been set yet.
     pub(crate) fn at(&self, line: Line) -> Option<&T> {
-        // Most questions are about the present.
+        // Most queries are about the latest state.
         let (newest, value) = self.versions.back()?;
         if *newest <= line {
             return Some(value);
@@ -38,7 +38,7 @@ impl<T: PartialEq> Past<T> {
         Some(value)
     }
 
-    /// Gives the value from this line on. Whether an older one stays behind it.
+    /// Sets the value from this line on. Returns whether it replaced a different one.
     pub(crate) fn set(&mut self, line: Line, value: T) -> bool {
         if self.now() == Some(&value) {
             return false;
@@ -62,7 +62,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_value_holds_until_the_next_one_comes() {
+    fn value_is_valid_until_replaced() {
         let mut past = Past::default();
         assert!(!past.set(3, 'a'));
         assert!(!past.set(5, 'a'));

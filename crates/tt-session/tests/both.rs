@@ -1,5 +1,5 @@
-//! The session against a slow one that has no shortcuts: both answer the same after every
-//! observation, also when the memory is full and passes are forgotten.
+//! Compares the session with a slow reference implementation that has no optimizations. Both must
+//! give the same answers after every observation, even when old passes are dropped to save memory.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -15,7 +15,7 @@ use tt_session::{
     Time, WorkList,
 };
 
-/// Both sessions, and what the questions depend on.
+/// Both implementations, and the random numbers that select the queries.
 struct Both {
     fast: Session,
     slow: Slow,
@@ -33,7 +33,7 @@ impl Both {
         }
     }
 
-    /// Whether both accept it.
+    /// Passes an observation to both. Returns whether they accepted it.
     fn observe(&mut self, observation: &Observation) -> bool {
         let slow = self.slow.observe(observation.clone());
         let fast = self.fast.observe(observation.clone());
@@ -50,7 +50,7 @@ impl Both {
         fast.is_ok()
     }
 
-    /// Compares everything that is not about a pass.
+    /// Compares everything that isn't about specific pieces of a model.
     fn compare_all(&self) {
         let label = &self.label;
         assert_eq!(self.fast.start(), self.slow.start(), "{label}");
@@ -72,7 +72,7 @@ impl Both {
         }
     }
 
-    /// Compares the answers about some pieces after a pass, or after everything.
+    /// Compares all answers about some pieces, as of a pass or for the current state.
     fn compare(&self, model: ModelNo, pass: Option<PassNo>, pieces: &[Piece]) {
         let label = format!("{}, {model:?}, {pass:?}, {pieces:?}", self.label);
         let (fast, slow) = match pass {
@@ -131,7 +131,7 @@ impl Both {
         }
     }
 
-    /// Asks a question about some pieces of a model, after some pass of it.
+    /// Compares the answers about random pieces of a random model, as of a random pass.
     fn ask(&mut self) {
         let models: Vec<ModelNo> = self.slow.model_numbers().collect();
         if models.is_empty() {
@@ -141,7 +141,7 @@ impl Both {
         let of = self.fast.model(model).unwrap().clone();
         let pieces = match self.numbers.once_in(4) {
             true => of.tensors().map(|(no, _)| Piece::Tensor(no)).collect(),
-            false => Maker::question(&mut self.numbers, &of),
+            false => Maker::random_pieces(&mut self.numbers, &of),
         };
         let passes: Vec<PassNo> = self.fast.passes(model).map(|pass| pass.no).collect();
         let pass = match self.numbers.below(3) {
@@ -155,10 +155,10 @@ impl Both {
 }
 
 #[test]
-fn both_answer_alike_after_every_line_of_every_recording() {
+fn fast_and_slow_agree_on_all_recordings() {
     for recording in tt_fixtures::recordings() {
         for keep_bytes in [usize::MAX, 30_000] {
-            let label = format!("{} in {keep_bytes} bytes", recording.label);
+            let label = format!("{} with keep_bytes {keep_bytes}", recording.label);
             let mut both = Both::new(keep_bytes, 1, label);
             for line in Reader::new(recording.text.as_bytes()).unwrap() {
                 assert!(both.observe(&line.unwrap()));
@@ -170,8 +170,8 @@ fn both_answer_alike_after_every_line_of_every_recording() {
     }
 }
 
-/// Plays made-up observations into both, and asks after each. Gives the most passes of a model that
-/// were forgotten.
+/// Passes random observations to both and compares them after each one. Returns the largest number
+/// of passes that were dropped for a single model.
 fn play(seed: u64, lines: usize, keep_bytes: usize) -> u64 {
     let mut maker = Maker::new(seed);
     let mut both = Both::new(keep_bytes, seed, String::new());
@@ -180,7 +180,7 @@ fn play(seed: u64, lines: usize, keep_bytes: usize) -> u64 {
         both.label = format!("seed {seed}, line {line}");
         let observation = maker.next();
         if both.observe(&observation) {
-            maker.took(&observation);
+            maker.accepted(&observation);
         }
         if line % 3 == 0 {
             both.compare_all();
@@ -196,16 +196,16 @@ fn play(seed: u64, lines: usize, keep_bytes: usize) -> u64 {
 }
 
 #[test]
-fn both_answer_alike_whatever_happens() {
+fn fast_and_slow_agree_on_random_observations() {
     for seed in 0..40 {
         play(seed, 80, usize::MAX);
     }
 }
 
-/// Four contexts over one model take turns, and each time one of them has several passes in a row, up
-/// to more than a helper ever has.
+/// Four contexts of the same model take turns. Each one runs several passes in a row, sometimes
+/// more than a helper ever does.
 #[test]
-fn both_say_whose_passes_count() {
+fn fast_and_slow_agree_on_main_scheduler() {
     let mut changes = 0;
     for seed in 300..305 {
         let mut numbers = Numbers(seed);
@@ -214,7 +214,7 @@ fn both_say_whose_passes_count() {
         assert!(both.observe(&maker.start()));
         let loaded = maker.next();
         assert!(both.observe(&loaded));
-        maker.took(&loaded);
+        maker.accepted(&loaded);
         let first = loop {
             if let Observation::List(first) = maker.next() {
                 break first;
@@ -256,21 +256,23 @@ fn both_say_whose_passes_count() {
             counted = first_call;
         }
     }
-    assert!(changes > 20, "only {changes} times another one counted");
+    assert!(changes > 20, "only {changes} changes of the main scheduler");
 }
 
-/// There is room for the last passes, which always stay, and for few others. With less, answers about
-/// these would become "not known" as well, and the slow session does not know when.
+/// The memory limit leaves room for some passes in addition to the latest ones, which are always
+/// kept. With a lower limit, some answers about the latest passes would become unknown as well, and
+/// the slow implementation can't tell when that happens.
 #[test]
-fn both_answer_alike_when_passes_are_forgotten() {
+fn fast_and_slow_agree_when_passes_are_dropped() {
     let forgotten: u64 = (101..114).map(|seed| play(seed, 300, 40_000)).sum();
-    assert!(forgotten > 100, "only {forgotten} passes were forgotten");
+    assert!(forgotten > 100, "only {forgotten} passes were dropped");
 }
 
-/// Without room for the past nobody knows what came from the disk, and everything else about the
-/// present is known. No observation is refused because what it is about was forgotten.
+/// Without any memory for history, disk reads are unknown, but everything else about the current
+/// state must still be correct. No observation may be rejected because it refers to something that
+/// has been dropped.
 #[test]
-fn the_present_is_known_without_any_room_for_the_past() {
+fn current_state_is_correct_without_history() {
     for seed in 200..210 {
         let mut maker = Maker::new(seed);
         let (mut fast, mut slow) = (Session::new(0), Slow::default());
@@ -282,7 +284,7 @@ fn the_present_is_known_without_any_room_for_the_past() {
             if slow.observe(observation.clone()).is_err() {
                 continue;
             }
-            maker.took(&observation);
+            maker.accepted(&observation);
             assert_eq!(
                 fast.observe(observation),
                 Ok(()),
@@ -291,11 +293,11 @@ fn the_present_is_known_without_any_room_for_the_past() {
             for model in fast.models() {
                 assert!(
                     fast.passes(model).count() <= 16,
-                    "there is no room for more"
+                    "too many passes were kept"
                 );
                 let oldest = fast.passes(model).next().map(|pass| pass.no);
                 slow.keep_from(model, oldest.unwrap_or(PassNo(1)));
-                let pieces = Maker::question(&mut numbers, fast.model(model).unwrap());
+                let pieces = Maker::random_pieces(&mut numbers, fast.model(model).unwrap());
                 let facts = fast.now(model).unwrap().facts(&pieces);
                 let mut wanted = slow.facts(slow.now(model).unwrap(), &pieces);
                 wanted.disk = facts.disk.and(wanted.disk);

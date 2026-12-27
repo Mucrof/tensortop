@@ -1,7 +1,7 @@
-//! The program without a terminal.
+//! Tests of the program without a terminal.
 
-// The setting that lets a test unwrap knows only functions that are marked as tests. The helpers
-// here run in tests alone.
+// The clippy option that allows unwrap in tests only covers functions marked `#[test]`, not the
+// helpers in this file.
 #![allow(clippy::unwrap_used)]
 
 mod recording;
@@ -14,7 +14,7 @@ use std::process::{Command, Output, Stdio};
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_tensortop");
 
-/// An empty directory for the files of one test.
+/// Creates an empty directory for one test.
 fn place(test: &str) -> PathBuf {
     let place = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
     let _ = fs::remove_dir_all(&place);
@@ -43,7 +43,7 @@ fn succeeds(output: &Output) -> &str {
 }
 
 #[test]
-fn the_help_names_only_commands_that_exist() {
+fn help_lists_all_commands() {
     let place = place("help");
     let output = tensortop(&place, &[]).output().unwrap();
     let help = succeeds(&output);
@@ -61,119 +61,113 @@ fn the_help_names_only_commands_that_exist() {
 }
 
 #[test]
-fn the_doctor_says_what_it_could_not_try() {
+fn doctor_reports_untested_sources() {
     let place = place("doctor");
     let output = tensortop(&place, &["doctor"]).output().unwrap();
     let said = succeeds(&output);
-    // Whoever has made the directory runs the program.
+    // The user who runs the tests has just created this directory.
     let is_root = fs::metadata(&place).unwrap().uid() == 0;
-    let not_tried = said.matches("  not tried\n").count();
-    assert_eq!(not_tried, if is_root { 0 } else { 5 }, "{said}");
-    let how = "run \"sudo tensortop doctor\"";
+    let untested = said.matches("  not tested\n").count();
+    assert_eq!(untested, if is_root { 0 } else { 5 }, "{said}");
+    let how = "Run \"sudo tensortop doctor\"";
     assert_eq!(said.contains(how), !is_root, "{said}");
 }
 
-/// Everything that can go wrong before a picture stands: status, and the one line on the error output.
+/// All errors that can occur before anything is drawn, with the exit status and the message on
+/// stderr.
 #[test]
-fn a_mistake_is_answered_in_one_line() {
+fn errors_are_printed_on_one_line() {
     let place = place("mistakes");
     fs::write(place.join("text"), "once upon a time").unwrap();
     let table: [(&[&str], i32, &str); 16] = [
         (
             &["model", "none.gguf"],
             1,
-            "tensortop cannot read none.gguf: there is no such file.",
+            "Cannot read none.gguf: no such file.",
         ),
-        (
-            &["model", "."],
-            1,
-            "tensortop cannot read .: it is no ordinary file.",
-        ),
+        (&["model", "."], 1, "Cannot read .: not a regular file."),
         (
             &["model", "a\u{1b}[31m\nb"],
             1,
-            "tensortop cannot read a\\u{1b}[31m\\nb: there is no such file.",
+            "Cannot read a\\u{1b}[31m\\nb: no such file.",
         ),
         (
             &["replay", "none", "--print"],
             1,
-            "tensortop cannot play none: there is no such file.",
+            "Cannot play none: no such file.",
         ),
         (
             &["replay", "none"],
             1,
-            "A recording is played on a terminal, and the output does not go to one. \
-             Add --print to print one picture as text.",
+            "\"tensortop replay\" needs a terminal, but the output is redirected. \
+             Use --print to print a single pass as text.",
         ),
         (
             &["attach"],
             1,
-            "The map of a running engine is drawn on a terminal, and the output does not go to one.",
+            "\"tensortop attach\" needs a terminal, but the output is redirected.",
         ),
         (
             &["show", "no such program"],
             1,
-            "No process has the number or name no such program.",
+            "No process has the PID or name \"no such program\".",
         ),
         (
             &["record", "--out", "none", "no such program"],
             1,
-            "No process has the number or name no such program.",
+            "No process has the PID or name \"no such program\".",
         ),
         (
             &["record"],
             2,
-            "tensortop does not understand this command: \
+            "Invalid command: \
              the following required arguments were not provided: --out <FILE>. \
-             Run \"tensortop --help\" to see what it can do.",
+             Run \"tensortop --help\" for usage.",
         ),
         (
             &["model"],
             2,
-            "tensortop does not understand this command: \
+            "Invalid command: \
              the following required arguments were not provided: <FILE>. \
-             Run \"tensortop --help\" to see what it can do.",
+             Run \"tensortop --help\" for usage.",
         ),
         (
             &["replay", "none", "--pass", "0"],
             2,
-            "tensortop does not understand this command: \
-             invalid value '0' for '--pass <N>': the passes are counted 1, 2, 3 and so on. \
-             Run \"tensortop --help\" to see what it can do.",
+            "Invalid command: \
+             invalid value '0' for '--pass <N>': passes are numbered from 1. \
+             Run \"tensortop --help\" for usage.",
         ),
         (
             &["replay", ".", "--print"],
             1,
-            "tensortop cannot play .: it is a directory.",
+            "Cannot play .: it is a directory.",
         ),
-        // What clap advises for another option is of use, and that a word could look like one is not.
+        // Keep clap's suggestion of a similar option, but not the tip about values that look like
+        // options.
         (
             &["replay", "none", "--pas", "3"],
             2,
-            "tensortop does not understand this command: \
+            "Invalid command: \
              unexpected argument '--pas' found; tip: a similar argument exists: '--pass'. \
-             Run \"tensortop --help\" to see what it can do.",
+             Run \"tensortop --help\" for usage.",
         ),
         (
             &["show", "--passes", "3"],
             2,
-            "tensortop does not understand this command: \
+            "Invalid command: \
              unexpected argument '--passes' found. \
-             Run \"tensortop --help\" to see what it can do.",
+             Run \"tensortop --help\" for usage.",
         ),
-        // clap leaves out an escape sequence, and only that.
+        // clap removes escape sequences itself, but not other control characters.
         (
             &["a\u{1b}[31m\u{202e}b"],
             2,
-            "tensortop does not understand this command: \
+            "Invalid command: \
              unrecognized subcommand 'a\\u{202e}b'. \
-             Run \"tensortop --help\" to see what it can do.",
+             Run \"tensortop --help\" for usage.",
         ),
-        (
-            &["model", "text"],
-            1,
-            "tensortop cannot read text: it is no GGUF file.",
-        ),
+        (&["model", "text"], 1, "Cannot read text: not a GGUF file."),
     ];
     for (arguments, status, line) in table {
         let output = tensortop(&place, arguments).output().unwrap();
@@ -185,7 +179,7 @@ fn a_mistake_is_answered_in_one_line() {
 
 /// As in `tensortop model FILE | head`.
 #[test]
-fn a_reader_that_has_seen_enough_is_no_mistake() {
+fn closed_pipe_is_not_an_error() {
     let place = place("closed_pipe");
     let file = tt_fixtures::model(&place, "dense").unwrap().files.remove(0);
     let file = file.to_str().unwrap();
@@ -194,7 +188,7 @@ fn a_reader_that_has_seen_enough_is_no_mistake() {
         drop(reader);
         let mut command = tensortop(&place, arguments);
         let child = command.stdout(writer).stderr(Stdio::piped()).spawn();
-        // The command holds the other end of the pipe as long as it exists.
+        // The command keeps the write end of the pipe open until it is dropped.
         drop(command);
         let output = child.unwrap().wait_with_output().unwrap();
         assert_eq!(succeeds(&output), "");
@@ -202,7 +196,7 @@ fn a_reader_that_has_seen_enough_is_no_mistake() {
 }
 
 #[test]
-fn colours_are_written_into_a_file_only_when_they_are_asked_for() {
+fn files_get_no_colors_unless_requested() {
     let place = place("colours");
     let file = tt_fixtures::model(&place, "dense").unwrap().files.remove(0);
     let printed = |colours: &[&str]| {
@@ -218,7 +212,7 @@ fn colours_are_written_into_a_file_only_when_they_are_asked_for() {
 }
 
 #[test]
-fn one_pass_of_a_recording_is_printed() {
+fn print_shows_the_requested_pass() {
     let place = place("print");
     recording::write(&place, &recording::text(9, 1000));
     let printed = |arguments: &[&str]| {
@@ -230,15 +224,15 @@ fn one_pass_of_a_recording_is_printed() {
         let picture = printed(arguments);
         assert!(picture.contains("Small"), "{picture}");
         assert!(picture.contains(&format!("{pass} ")), "{picture}");
-        // Nobody can press a key.
+        // Printed output must not mention keys.
         let has_keys = ["PAUSED", "Press", "quit"].map(|word| picture.contains(word));
         assert_eq!(has_keys, [false; 3], "{picture}");
     }
 }
 
-/// Every model counts its own passes, and keeps them when the engine gives it back and loads it again.
+/// Each model numbers its own passes, and the numbering continues after the engine has reloaded it.
 #[test]
-fn a_pass_is_that_of_the_first_model_that_has_so_many() {
+fn pass_option_selects_the_first_model_with_enough_passes() {
     let place = place("several_models");
     let print = |label: &str, pass: u64| {
         let mut made = tt_fixtures::recordings().into_iter();
@@ -249,11 +243,11 @@ fn a_pass_is_that_of_the_first_model_that_has_so_many() {
         command.args(["--pass", &pass]).output().unwrap()
     };
     for (label, pass, worked_on) in [
-        // The first model has two passes. The one that comes after it has five.
-        ("models", 1, " 3 tokens of a prompt "),
-        ("models", 2, " 3 tokens, some only proposed "),
+        // The first model has two passes, the second one five.
+        ("models", 1, " 3 prompt tokens "),
+        ("models", 2, " 3 tokens, incl. drafts "),
         ("models", 3, " 1,111 passes/s, 1 token "),
-        // Four passes, and a fifth one when the model has come back.
+        // Four passes before the model is unloaded, and one after it is loaded again.
         ("states", 2, " 0.33 passes/s, 2 tokens "),
         ("states", 5, " 1,111 tokens/s "),
     ] {
@@ -266,13 +260,13 @@ fn a_pass_is_that_of_the_first_model_that_has_so_many() {
     let said = print("states", 6);
     assert_eq!(
         text(&said.stderr),
-        "tensortop cannot play recording: it has no pass 6, the last one is 5.\n"
+        "Cannot play recording: there is no pass 6, the last one is 5.\n"
     );
 }
 
-/// Some programs start an engine for every model. A recording of them goes on with the next one.
+/// A recording of a router contains several engines, one after the other.
 #[test]
-fn a_recording_can_hold_several_engines() {
+fn recording_with_several_engines_is_printed() {
     let place = place("several_engines");
     let other = recording::text(5, 1000).replace("Small", "Other");
     recording::write(&place, &(recording::text(3, 1000) + &other));
@@ -293,18 +287,22 @@ fn a_recording_can_hold_several_engines() {
     let said = print(&["--pass", "6"]);
     assert_eq!(
         text(&said.stderr),
-        "tensortop cannot play recording: it has no pass 6, the last one is 5.\n"
+        "Cannot play recording: there is no pass 6, the last one is 5.\n"
     );
 }
 
-/// What can be wrong with a recording that somebody has sent, and what is said about it.
+/// Recordings may come from other people, so every kind of damage needs an understandable message.
 #[test]
-fn a_damaged_recording_is_refused_with_a_reason() {
+fn damaged_recordings_are_rejected_with_a_reason() {
     let place = place("damaged");
     let whole = recording::text(9, 1000);
     let passes_ended_twice = whole.replace(r#"{"pass":4,"#, r#"{"pass":3,"#);
     let table = [
-        (whole.clone(), "99", "it has no pass 99, the last one is 9"),
+        (
+            whole.clone(),
+            "99",
+            "there is no pass 99, the last one is 9",
+        ),
         (
             whole.replace(r#"{"begin":4,"at""#, r#"{"begin":4,"it""#),
             "9",
@@ -313,18 +311,18 @@ fn a_damaged_recording_is_refused_with_a_reason() {
         (
             whole.lines().take(1).collect(),
             "1",
-            "it has no passes at all",
+            "it contains no passes",
         ),
         (
             passes_ended_twice,
             "9",
-            "line 15: it contradicts what stands before it: ",
+            "line 15 contradicts earlier lines: ",
         ),
-        (String::new(), "1", "there is nothing in it"),
+        (String::new(), "1", "the recording is empty"),
         (
             "once upon a time\n".to_owned(),
             "1",
-            "line 1: no recording begins like this",
+            "line 1: this is not a tensortop recording",
         ),
     ];
     for (text, pass, reason) in table {
@@ -332,7 +330,7 @@ fn a_damaged_recording_is_refused_with_a_reason() {
         let mut command = tensortop(&place, &["replay", "recording", "--print", "--pass", pass]);
         let output = command.output().unwrap();
         let said = self::text(&output.stderr);
-        let begins = format!("tensortop cannot play recording: {reason}");
+        let begins = format!("Cannot play recording: {reason}");
         assert!(said.starts_with(&begins), "{said}");
         assert!(said.ends_with(".\n") && said.lines().count() == 1, "{said}");
         assert_eq!(output.status.code(), Some(1), "{said}");
@@ -340,9 +338,9 @@ fn a_damaged_recording_is_refused_with_a_reason() {
     }
 }
 
-/// As after a crash of the machine that recorded it.
+/// A recording ends like this if the machine crashed.
 #[test]
-fn a_recording_that_breaks_off_is_played_as_far_as_it_goes() {
+fn truncated_recording_is_played_up_to_the_cut() {
     let place = place("cut_off");
     let whole = recording::text(9, 1000);
     let end = whole.find(r#""pass":5,"#).unwrap();
@@ -351,8 +349,8 @@ fn a_recording_that_breaks_off_is_played_as_far_as_it_goes() {
     let output = command.output().unwrap();
     assert_eq!(
         text(&output.stderr),
-        "The recording breaks off in the middle, as after a crash. \
-         Everything before that was played.\n"
+        "The recording is truncated, for example because of a crash. \
+         Everything before the cut was played.\n"
     );
     assert_eq!(output.status.code(), Some(0));
     assert!(text(&output.stdout).contains("pass 4 "));

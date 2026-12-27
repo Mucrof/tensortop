@@ -1,6 +1,7 @@
-//! Where a probe may go. The kernel takes the instruction under a probe from the library's file, and
-//! a wrong place would change what the engine computes. So every place is checked: the file and the
-//! memory hold the same code there, and an instruction begins there.
+//! Finds safe locations for probes. The kernel reads the instruction under a probe from the
+//! library's file, and a breakpoint at a wrong address would corrupt what the engine computes. So
+//! every location is checked: the file and the memory must contain the same code, and an
+//! instruction must start there.
 
 use std::{fs::File, os::unix::fs::FileExt, path::PathBuf};
 
@@ -9,20 +10,20 @@ use crate::{
     system::open_file,
 };
 
-/// A checked place for a probe.
+/// A verified probe location.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Place {
-    /// The name under which the kernel is given the file.
+    /// Path under which the kernel opens the file.
     pub file: PathBuf,
     pub offset: usize,
 }
 
-/// Several tools can have a probe on one instruction, and then this stands in the memory in the
-/// place of its first byte.
+/// `int3`. It replaces the first byte of an instruction in memory if another tool has already set a
+/// probe there.
 const BREAKPOINT: u8 = 0xcc;
 
-/// The file behind an address of the engine. The link in `map_files` leads to it also when it is
-/// deleted or lies in a container.
+/// Opens the file that is mapped at this address. The link in `map_files` works even if the file
+/// was deleted or is inside a container.
 fn library(
     process: Process,
     maps: &Mappings,
@@ -31,8 +32,7 @@ fn library(
     let mapping = maps
         .at(address)
         .filter(|m| m.file.is_some() && m.executable);
-    let mapping =
-        mapping.ok_or_else(|| format!("{address} does not lie in the code of a library"))?;
+    let mapping = mapping.ok_or_else(|| format!("{address} is not in the code of a library"))?;
     let link = process.file(&format!(
         "map_files/{:x}-{:x}",
         mapping.start.0, mapping.end.0
@@ -41,9 +41,10 @@ fn library(
     Ok((mapping, link, file))
 }
 
-/// The start of a function, or the push of a register right behind its first instruction. The
-/// kernel carries out a push by itself, and any other instruction costs a second exception.
-/// Neither has moved the stack pointer or touched the arguments when the probe is hit.
+/// Returns the probe location for a function. That's its first instruction, or the second one if
+/// the function starts with `endbr64` and a `push`. The kernel can emulate a `push`, while it has
+/// to single-step other instructions, which costs a second exception. In both cases the stack
+/// pointer and the arguments are unchanged when the probe fires.
 /// KERNEL(7.0, 7.4): arch/x86/kernel/uprobes.c push_setup_xol_ops
 pub fn of_function(process: Process, maps: &Mappings, address: Address) -> Result<Place, String> {
     const ENDBR64: [u8; 4] = [0xf3, 0x0f, 0x1e, 0xfa];
@@ -54,13 +55,13 @@ pub fn of_function(process: Process, maps: &Mappings, address: Address) -> Resul
         .map_err(|why| format!("{}: {why}", mapping.path))?;
     let memory: [u8; 16] = process
         .read(address)
-        .map_err(|why| format!("the code at {address}: {why}"))?;
+        .map_err(|why| format!("cannot read the code at {address}: {why}"))?;
     let second = ENDBR64.len();
     let same =
         |i: usize| code[i] == memory[i] || (memory[i] == BREAKPOINT && (i == 0 || i == second));
     if !(0..code.len()).all(same) {
         return Err(format!(
-            "the code at {address} is not the one in {}",
+            "the code at {address} differs from {}",
             mapping.path
         ));
     }
@@ -69,27 +70,27 @@ pub fn of_function(process: Process, maps: &Mappings, address: Address) -> Resul
     } else {
         0
     };
-    let offset = usize::try_from(offset).map_err(|_| "the file is too long".to_string())?;
+    let offset = usize::try_from(offset).map_err(|_| "the file is too large".to_string())?;
     Ok(Place {
         file: link,
         offset: offset + skip,
     })
 }
 
-/// Whether the code begins with the push of one register.
+/// Whether the code starts with the `push` of a register.
 fn is_push(code: &[u8]) -> bool {
     matches!(code, [0x50..=0x57, ..] | [0x41, 0x50..=0x57, ..])
 }
 
-/// The instruction that a call returns to. A call has to end right in front of it. What follows it
-/// differs from build to build.
+/// Returns the probe location for the return address of a call. A call instruction must end right
+/// before it. The instruction at the address can be anything, because it differs between builds.
 pub fn of_return(process: Process, maps: &Mappings, address: Address) -> Result<Place, String> {
     const FRONT: usize = 8;
     let (mapping, link, file) = library(process, maps, address)?;
     let offset = usize::try_from(mapping.in_file(address))
         .ok()
         .filter(|at| *at >= FRONT);
-    let offset = offset.ok_or("the address lies at the start of the file")?;
+    let offset = offset.ok_or("the address is at the start of the file")?;
     let mut code = [0; FRONT + 8];
     let from = u64::try_from(offset - FRONT).map_err(|why| why.to_string())?;
     file.read_exact_at(&mut code, from)
@@ -97,28 +98,28 @@ pub fn of_return(process: Process, maps: &Mappings, address: Address) -> Result<
     let front = Address(address.0.wrapping_sub(8));
     let memory: [u8; FRONT + 8] = process
         .read(front)
-        .map_err(|why| format!("{address}: {why}"))?;
+        .map_err(|why| format!("cannot read the code at {address}: {why}"))?;
     let same = |i: usize| code[i] == memory[i] || (memory[i] == BREAKPOINT && i == FRONT);
     if !(0..code.len()).all(same) {
         return Err(format!(
-            "the code around {address} is not the one in {}",
+            "the code at {address} differs from {}",
             mapping.path
         ));
     }
     if !ends_with_call(&code[..FRONT]) {
-        return Err(format!("no call ends in front of {address}"));
+        return Err(format!("there is no call instruction before {address}"));
     }
     Ok(Place { file: link, offset })
 }
 
-/// Whether a call instruction ends where these bytes end.
+/// Whether these bytes end with a call instruction.
 fn ends_with_call(code: &[u8]) -> bool {
     let ends = |bytes: usize| code.len().checked_sub(bytes).map(|at| &code[at..]);
     if let Some([0xe8, ..]) = ends(5) {
         return true;
     }
-    // A call through a register or through memory is ff, then a byte whose middle bits are 010. The
-    // other bits say what follows.
+    // An indirect call is `ff /2`: the middle bits of the ModRM byte are 010. The other bits
+    // determine the length.
     let length = |form: u8| {
         let address_byte = usize::from(form & 0xc0 != 0xc0 && form & 7 == 4);
         let distance = match form & 0xc0 {
@@ -139,8 +140,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_call_is_recognised_by_the_bytes_in_front_of_its_return_address() {
-        // From an assembler: call rel32; call *%rax; call *%r12; call *0x10(%rax);
+    fn calls_are_recognized_by_the_bytes_before_the_return_address() {
+        // Assembler output for: call rel32; call *%rax; call *%r12; call *0x10(%rax);
         // call *disp32(%rip); call *0x8(%rsp); call *0x100(%rbx); call *(%rax,%rcx,8).
         for code in [
             [0x90, 0x90, 0x90, 0xe8, 1, 2, 3, 4],
@@ -154,7 +155,7 @@ mod tests {
         ] {
             assert!(ends_with_call(&code), "{code:02x?}");
         }
-        // A jump through a register, a push, and plain instructions are no calls.
+        // Not calls: an indirect jump, a push, and mov and xor instructions.
         for code in [
             [0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xff, 0xe0],
             [0x90, 0x90, 0x90, 0x90, 0x90, 0x41, 0x57, 0x41],

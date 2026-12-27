@@ -1,8 +1,9 @@
 /*
- * Follows some files through the kernel's page cache. What happens to a page becomes a bit in one of two sets, see periods.h.
+ * Traces the page cache events of the model files. Each event sets bits for its pages in one of two
+ * sets, see periods.h.
  *
- * The programs are loaded after those that sit on the engine and share the periods with them. Like these, they use at most 48
- * bytes of stack, see build.rs.
+ * These programs are loaded after the engine probes and share the "periods" map with them. Like the
+ * probes, they use at most 48 bytes of stack, see build.rs.
  */
 #include "kernel_types.h"
 #include <bpf/bpf_helpers.h>
@@ -14,7 +15,7 @@
 extern void bpf_rcu_read_lock(void) __ksym;
 extern void bpf_rcu_read_unlock(void) __ksym;
 
-/* User space sets the number of entries: one for every 4,096 pages of each file. */
+/* User space sets the number of entries: one per 4,096 pages of each file. */
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(map_flags, BPF_F_MMAPABLE);
@@ -23,7 +24,7 @@ struct {
 	__type(value, struct tt_block);
 } blocks SEC(".maps");
 
-/* One for every 64 of those. */
+/* One entry per 64 blocks. */
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(map_flags, BPF_F_MMAPABLE);
@@ -32,7 +33,7 @@ struct {
 	__type(value, struct tt_touched);
 } touched SEC(".maps");
 
-/* One for each file. */
+/* One entry per file. */
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(map_flags, BPF_F_MMAPABLE);
@@ -41,7 +42,7 @@ struct {
 	__type(value, struct tt_counts);
 } counts SEC(".maps");
 
-/* And here again. Only find_file writes into it. */
+/* One entry per file. Only find_file writes to this map. */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 1);
@@ -58,10 +59,12 @@ struct {
 } answer SEC(".maps");
 
 /*
- * Notes what has happened to the pages of one word. For one page the events come one after the other, and the program of one has
- * ended before the next begins, because the kernel holds the lock of the unit, or that of the table, in between. So the bits of a
- * page always show the last event. Neighbours in the same word can change at the same time, therefore every change of a bit is an
- * atomic operation. A look before the change is safe: nobody else changes the bits of these pages now.
+ * Records an event for some pages of one word.
+ *
+ * Events of the same page never overlap, because the kernel holds the folio lock or the i_pages
+ * lock while it reports them. So the bits always show the latest event of a page, and it is safe to
+ * test them before changing them. Other pages of the same word can have events at the same time,
+ * which is why every change is an atomic operation.
  * KERNEL(7.0, 7.4): mm/filemap.c __filemap_add_folio, filemap_add_folio, __filemap_remove_folio, delete_from_page_cache_batch
  */
 static __always_inline void note(struct tt_bits *bits, __u32 word, __u64 pages, __u64 first, bool added)
@@ -80,7 +83,7 @@ static __always_inline void note(struct tt_bits *bits, __u32 word, __u64 pages, 
 		__sync_fetch_and_or(&bits->first[word], first);
 }
 
-/* This function and the next one have a stack of their own, because that of their caller is full. */
+/* This function and the next one are not inlined, because the caller has no stack space left. */
 static __noinline void count_added(__u32 file, __u64 target, __u64 period, __u64 pages)
 {
 	struct tt_counts *of = bpf_map_lookup_elem(&counts, &file);
@@ -98,19 +101,22 @@ static __noinline void touch(__u32 block, __u64 period)
 	__u64 bit = 1ULL << (block & 63);
 	struct tt_touched *of = bpf_map_lookup_elem(&touched, &at);
 
-	/* Most events hit a block that others have hit in the same period. */
+	/* The bit is already set for most events. */
 	if (of && !(READ_ONCE(of->set[period & 1]) & bit))
 		__sync_fetch_and_or(&of->set[period & 1], bit);
 }
 
-/* Where the kernel's records of all page frames begin. Zero when it does not say so. */
+/* Start of the kernel's array of struct page (vmemmap). 0 if unknown. */
 static __u64 frames;
 
 /*
- * Whether a page belongs to another file than the one with this table. On btrfs every subvolume counts its files anew, and the
- * events name them all by the device of the whole file system. But the record of a unit says which file it belongs to, and where
- * it lies follows from the number of its first page frame. When the record has another place in the file than the event, the
- * records are not where they were looked for, and then the numbers of the file have to do.
+ * Returns whether a page belongs to a different file with the same inode and device number. This
+ * happens on btrfs, where every subvolume has its own inode numbers, but the events contain the
+ * device number of the whole file system.
+ *
+ * The address of a folio follows from the page frame number, and the folio points to the
+ * address_space of its file. If the index in the folio doesn't match the event, the array of struct
+ * page isn't where we expect it, and the inode and device number have to be enough.
  * KERNEL(7.0, 7.4): include/asm-generic/memory_model.h __pfn_to_page
  */
 static __always_inline bool is_another(__u64 table, __u64 frame, __u64 index)
@@ -123,8 +129,8 @@ static __always_inline bool is_another(__u64 table, __u64 frame, __u64 index)
 	return !bpf_core_read(&value, sizeof(value), &unit->mapping) && value != table;
 }
 
-/* The file that a page belongs to, when it is one of those that are followed. The pages of all files come by here. This function
- * has a stack of its own, because that of its caller is full. */
+/* Returns the traced file that a page belongs to, or null. This runs for the pages of all files on
+ * the system. Not inlined, because the caller has no stack space left. */
 static __noinline struct tt_file *the_file(struct trace_event_raw_mm_filemap_op_page_cache *ctx)
 {
 	struct tt_file_id id = { ctx->i_ino, ctx->s_dev };
@@ -149,7 +155,8 @@ static __always_inline int changed(struct trace_event_raw_mm_filemap_op_page_cac
 	index = ctx->index;
 	order = ctx->order;
 	key = (__u32)(file->first_block + index / TT_BLOCK_PAGES);
-	/* A unit that is too large or lies crooked, or a page behind the end that the file had at the start. */
+	/* The event can't be recorded if the folio is too large or misaligned, or if the page is
+	 * beyond the end that the file had when tracing started. */
 	block = order > TT_LARGEST_ORDER || index & ((1ULL << order) - 1) || index / TT_BLOCK_PAGES >= file->blocks
 			? 0
 			: bpf_map_lookup_elem(&blocks, &key);
@@ -162,7 +169,7 @@ static __always_inline int changed(struct trace_event_raw_mm_filemap_op_page_cac
 	if (added)
 		count_added((__u32)file->number, p->target, period, 1ULL << order);
 	touch(key, period);
-	/* A unit of fewer than 64 pages lies inside one word. A larger one fills whole words. */
+	/* A folio with fewer than 64 pages is within one word. A larger one covers whole words. */
 	if (order < 6) {
 		note(&block->set[period & 1], index >> 6, ((1ULL << (1U << order)) - 1) << (index & 63), 1ULL << (index & 63), added);
 	} else {
@@ -173,8 +180,9 @@ static __always_inline int changed(struct trace_event_raw_mm_filemap_op_page_cac
 	return 0;
 }
 
-/* The oldest kind of tracepoint program. The newer ones can be interrupted by themselves, and the kernel then drops the second
- * run. */
+/* These are classic tracepoint programs, which run with preemption disabled. Raw tracepoint
+ * programs can be preempted, and the kernel then skips an event that triggers the same program on
+ * that CPU. */
 SEC("tp/filemap/mm_filemap_add_to_page_cache")
 int on_added(struct trace_event_raw_mm_filemap_op_page_cache *ctx)
 {
@@ -187,7 +195,7 @@ int on_removed(struct trace_event_raw_mm_filemap_op_page_cache *ctx)
 	return changed(ctx, false);
 }
 
-/* What was found out about the file at an address. Only one thread asks at a time. */
+/* Results of the callback below. Only one find_file request runs at a time. */
 static struct tt_file_id found;
 static __u64 table_of_found;
 static __u64 read_ahead_of_found;
@@ -203,21 +211,23 @@ static long look(struct task_struct *task, struct vm_area_struct *vma, void *ctx
 	found.ino = file->f_inode->i_ino;
 	found.dev = file->f_inode->i_sb->s_dev;
 	table_of_found = (__u64)file->f_mapping;
-	/* What the disk was set to when the file was opened, unless somebody has given advice about it since.
+	/* The read-ahead setting that the disk had when the file was opened, unless posix_fadvise
+	 * has changed it since.
 	 * KERNEL(7.0, 7.4): mm/readahead.c file_ra_state_init, mm/fadvise.c generic_fadvise */
 	read_ahead_of_found = file->f_ra.ra_pages;
 	return 0;
 }
 
 /*
- * Runs on request, once for each file. Finds out how the page events name the file that user space has mapped at this address, and
- * from then on it is followed. Asked this way it also fits file systems on which "stat" gives other numbers. Two files with the
- * same numbers cannot both be followed.
+ * Called by user space, once per file. Finds out which inode and device number the page cache
+ * events contain for the file that is mapped at this address, and starts tracing it. This also
+ * works on file systems where stat() returns other numbers. Two files with the same numbers can't
+ * both be traced.
  */
 SEC("syscall")
 int find_file(struct tt_mapped *mapped)
 {
-	/* The kernel does not take the question itself as the value of a map. */
+	/* A copy, because bpf_map_update_elem doesn't accept a pointer into the argument. */
 	struct tt_file file = mapped->file;
 	__u64 at;
 	long failed;
@@ -230,15 +240,17 @@ int find_file(struct tt_mapped *mapped)
 	mapped->read_ahead = read_ahead_of_found;
 	if (!file.table)
 		return 0;
-	/* KERNEL(7.0, 7.4): arch/x86/kernel/head64.c vmemmap_base. Other processors have no such variable. */
+	/* KERNEL(7.0, 7.4): arch/x86/kernel/head64.c vmemmap_base.
+	 * Other architectures don't have this variable. */
 	if (!frames && !bpf_kallsyms_lookup_name("vmemmap_base", sizeof("vmemmap_base"), 0, &at))
 		bpf_probe_read_kernel(&frames, sizeof(frames), (void *)at);
 	return bpf_map_update_elem(&files, &found, &file, BPF_NOEXIST);
 }
 
 /*
- * The entries of the kernel's table are pointers whose two lowest bits say what they are. The first entry of a unit points to it.
- * The others only say where the first one is, and they stay when the unit is evicted: then the first one is a note about that.
+ * The two lowest bits of an xarray entry contain its type. The first entry of a folio points to it,
+ * and the others are siblings that refer to the first one. When the folio is evicted, the siblings
+ * stay, and the first entry becomes a shadow entry.
  * KERNEL(7.0, 7.4): include/linux/xarray.h xa_is_value, xa_is_internal, xa_is_node, xa_to_node, xa_is_sibling
  * KERNEL(7.0, 7.4): mm/filemap.c page_cache_delete, lib/xarray.c xas_store
  */
@@ -248,14 +260,17 @@ int find_file(struct tt_mapped *mapped)
 #define IS_UNIT(entry) ((entry) && ((entry) & 3) == 0)
 #define IS_SAME_AS_BEFORE(entry) (IS_INTERNAL(entry) && (entry) < (63 << 2 | 2))
 
-/* One node of the table, copied, and how many pages an entry in it stands for, as a power of two. Only one thread asks at a time. */
+/* Copies of the slots of two nodes, and the shift of the node that go_down returns: each of its
+ * slots covers 2^level pages. Only one read_table request runs at a time. */
 static __u64 upper[64], lower[64], level;
 
 /*
- * What the last entry said that did not only repeat the one before: whether it was a unit, and whether its bytes had arrived. All
- * bits are set for yes. These stand in memory because of the kernel's checker. It goes through a program, and every value that a
- * register or a place on the stack can have is a case of its own. A loop then has so many cases that kernel 6.12 gives up after a
- * million steps. About memory it assumes nothing.
+ * State of the last entry that wasn't a sibling: whether it was a folio, and whether that folio was
+ * up to date. Each is either 0 or has all bits set.
+ *
+ * These are global variables because of the verifier. It tracks the possible values of registers
+ * and stack slots, and the loops below would then exceed its limit of one million instructions on
+ * kernel 6.12. It doesn't track the contents of global variables.
  */
 static volatile __u64 present, ready;
 static unsigned long flags;
@@ -274,7 +289,7 @@ static __always_inline void look_at(__u64 entry)
 		ready = ~0ULL;
 }
 
-/* Down to the node that has one entry for each word of the block, or as far as the table goes. */
+/* Walks down to the node that has one slot per word of the block, or as far as the tree goes. */
 static __noinline __u64 go_down(struct address_space *file, __u64 index)
 {
 	__u64 entry = 0;
@@ -286,7 +301,7 @@ static __noinline __u64 go_down(struct address_space *file, __u64 index)
 		if (!IS_NODE(entry))
 			break;
 		bpf_core_read(&shift, sizeof(shift), &NODE(entry)->shift);
-		/* The uppermost node ends the table: the pages behind it are not there. */
+		/* Pages beyond the range of the root node are not cached. */
 		if (shift > 58 || (i == 0 && index >> shift > 63))
 			return 0;
 		if (shift <= 6)
@@ -298,8 +313,10 @@ static __noinline __u64 go_down(struct address_space *file, __u64 index)
 }
 
 /*
- * The 64 pages of one word, from the node that holds one entry for each. This function and the next one are not static, so the
- * kernel checks each of them once and by itself. A static one it checks anew for every case that its caller can be in.
+ * Reads the 64 pages of a word from the node that has one slot per page.
+ *
+ * This function and the next one are not static, so the verifier checks each of them once, on its
+ * own. It would check a static function again for every state of the caller.
  */
 __noinline int read_word(struct tt_table *table, __u32 word, __u64 node)
 {
@@ -322,7 +339,7 @@ __noinline int read_word(struct tt_table *table, __u32 word, __u64 node)
 	return 0;
 }
 
-/* The words of a block, from the node that holds one entry for each. */
+/* Reads the words of a block from the node that has one slot per word. */
 __noinline int read_words(struct tt_table *table, __u64 node)
 {
 	int i;
@@ -335,7 +352,7 @@ __noinline int read_words(struct tt_table *table, __u64 node)
 
 		if (IS_NODE(entry)) {
 			read_word(table, i, entry);
-			/* Only what is no node is ever repeated. */
+			/* A node has no siblings. */
 			look_at(0);
 			continue;
 		}
@@ -350,9 +367,9 @@ __noinline int read_words(struct tt_table *table, __u64 node)
 }
 
 /*
- * Runs on request. Reads from the kernel's own table which pages of one block it holds, and in which units. It changes nothing. The
- * page cache can be asked about its pages by a system call too. But that answer does not tell a page that is absent from one whose
- * read has not ended, and it says nothing about the units.
+ * Called by user space. Reads which pages of a block are in the page cache, and in which folios,
+ * without changing anything. mincore() isn't enough for this, because it doesn't distinguish a
+ * missing page from one that is still being read, and doesn't report folios.
  */
 SEC("syscall")
 int read_table(struct tt_question *question)
@@ -363,7 +380,7 @@ int read_table(struct tt_question *question)
 	int i;
 
 	table = bpf_map_lookup_elem(&answer, &only);
-	/* Another number of places in a node would mean another table. */
+	/* This code only works with 64 slots per node. Kernels with CONFIG_BASE_SMALL have 16. */
 	if (!table || bpf_core_field_size(((struct xa_node *)0)->slots) != sizeof(upper))
 		return 1;
 	bpf_for(i, 0, TT_BLOCK_WORDS) {
@@ -377,9 +394,10 @@ int read_table(struct tt_question *question)
 		if (level == 6)
 			read_words(table, entry);
 		else if (level == 0)
-			read_word(table, 0, entry); /* a table of at most 64 pages */
+			read_word(table, 0, entry); /* the tree covers at most 64 pages */
 	} else if (IS_UNIT(entry) && block == 0) {
-		/* A table that holds nothing but the first page has no node. */
+		/* If only the first page is cached, there is no node, and the root entry points to
+		 * its folio. */
 		look_at(entry);
 		table->present[0] = present & 1;
 		table->first[0] = present & 1;

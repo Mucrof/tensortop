@@ -1,13 +1,12 @@
-//! Prints what the reader finds in a model file, one tensor on each line.
+//! Prints the tensors of a model file, one per line.
 //!
 //! ```text
 //! cargo run -p tt-model --example table -- MODEL.gguf
 //! ```
 //!
-//! Lines that begin with `#` speak of the whole model. The others have these columns, with a tab
-//! between them: the number of the file, the first byte in that file, the size in bytes, the type,
-//! the shape with the length of a row first, how a pass reads it, what an engine does with it when
-//! it loads the model, and the name.
+//! Lines that start with `#` describe the whole model. The other lines have these columns,
+//! separated by tabs: file number, offset in that file, size in bytes, type, shape (row length
+//! first), what a pass reads of the tensor, what llama.cpp does with it at load, and name.
 
 use std::collections::HashSet;
 use std::io::{self, BufWriter, ErrorKind, Write};
@@ -30,16 +29,16 @@ fn main() -> ExitCode {
         }
     };
     match print(&model, &mut BufWriter::new(io::stdout().lock())) {
-        // Whoever reads this has seen enough.
+        // A broken pipe is not an error: `head`, for example, exits as soon as it has enough lines.
         Err(why) if why.kind() != ErrorKind::BrokenPipe => {
-            eprintln!("ERROR the table cannot be written: {why}");
+            eprintln!("ERROR cannot write the table: {why}");
             ExitCode::FAILURE
         }
         _ => ExitCode::SUCCESS,
     }
 }
 
-/// Names come from the file, so signs that a terminal would obey are written out.
+/// Names come from the file and could contain terminal escape sequences, so they are escaped.
 fn print(model: &Model, out: &mut impl Write) -> io::Result<()> {
     writeln!(out, "# name\t{}", model.name().escape_debug())?;
     let architecture = &model.table().architecture;
@@ -49,18 +48,18 @@ fn print(model: &Model, out: &mut impl Write) -> io::Result<()> {
         writeln!(out, "# file\t{}\t{name}", file.size_bytes)?;
     }
     writeln!(out, "# layers\t{}", model.layers().len())?;
-    writeln!(out, "# sets of experts\t{}", model.expert_sets().len())?;
+    writeln!(out, "# expert sets\t{}", model.expert_sets().len())?;
     let token = model.one_token();
     let least = if token.incomplete { " or more" } else { "" };
     writeln!(out, "# one token reads\t{}{least}", token.total_bytes())?;
-    writeln!(out, "# of these in experts\t{}", token.expert_bytes)?;
+    writeln!(out, "# of that in experts\t{}", token.expert_bytes)?;
     let converted: HashSet<TensorNo> = model.converted_at_load().collect();
     let bytes: u64 = converted
         .iter()
         .map(|tensor| model.piece_bytes(Piece::Tensor(*tensor)))
         .sum();
-    writeln!(out, "# converted tensors\t{}", converted.len())?;
-    writeln!(out, "# converted bytes\t{bytes}")?;
+    writeln!(out, "# repacked tensors\t{}", converted.len())?;
+    writeln!(out, "# repacked bytes\t{bytes}")?;
     for (no, tensor) in model.tensors() {
         let range = tensor.range;
         write!(
@@ -79,7 +78,7 @@ fn print(model: &Model, out: &mut impl Write) -> io::Result<()> {
         )?;
         let load = match tensor.skipped {
             true => "skipped",
-            false if converted.contains(&no) => "converted",
+            false if converted.contains(&no) => "repacked",
             false => "mapped",
         };
         writeln!(out, "{load}\t{}", tensor.name.escape_debug())?;

@@ -1,24 +1,24 @@
-//! Which pages of a model's files are in RAM, now and after earlier lines.
+//! Which pages of a model's files are in RAM, now and as of earlier lines.
 //!
-//! The pages of all files are counted through, and cut into blocks. Every block has its own list of
-//! changes. A list begins with the whole state of the block, and a new one is begun after some
-//! changes, so that no question has to go back far.
+//! Page numbers count through all files. The pages are divided into blocks, and each block has its
+//! own change log. The log is split into parts that each start with the complete state of the
+//! block, so a query only has to look at a single part.
 
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::numbers::place;
 use crate::past::Line;
 
-/// Pages that lie side by side, up to, but not including, `end`.
+/// A run of consecutive pages, excluding `end`, that are cached in folios of the same size.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Pages {
     pub first: u32,
     pub end: u32,
-    /// The kernel keeps them in units of two to the power of this many pages.
+    /// Folio order: a folio has `2^unit` pages.
     pub unit: u8,
 }
 
-/// The same pages in ascending order, each once. When two runs name a page, the later one counts.
+/// Sorts the runs and removes overlaps. If two runs contain the same page, the later one wins.
 pub(crate) fn in_order(mut runs: Vec<Pages>) -> Vec<Pages> {
     runs.retain(|run| run.first < run.end);
     if runs.windows(2).all(|two| two[0].end <= two[1].first) {
@@ -26,7 +26,7 @@ pub(crate) fn in_order(mut runs: Vec<Pages>) -> Vec<Pages> {
     }
     let mut ends: BTreeMap<u32, (u32, u8)> = BTreeMap::new();
     for run in runs {
-        // What stands there already keeps only the pages before and behind the new run.
+        // Existing runs only keep the pages before and after the new one.
         if let Some((first, (end, unit))) = ends.range(..run.first).next_back().map(copied)
             && end > run.first
         {
@@ -51,39 +51,38 @@ fn copied<K: Copy, V: Copy>((key, value): (&K, &V)) -> (K, V) {
     (*key, *value)
 }
 
-/// What is known about a page.
+/// State of a page.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub(crate) struct State {
     pub in_ram: bool,
-    /// As it was last seen.
+    /// Folio order, as last seen.
     pub unit: u8,
 }
 
-/// Pages of a block, counted from its start, that have the same state from a line on.
+/// Pages of a block, relative to its start, that have the same state from a line on.
 #[derive(Clone, Copy, Debug)]
 struct Change {
     line: Line,
     first: u16,
     last: u16,
     state: State,
-    /// So many pages of the block are in RAM after this change. Whoever asks about a large tensor
-    /// does not have to look at every page.
+    /// Number of pages of the whole block that are in RAM after this change. With this, a query for
+    /// a large tensor doesn't have to add them up.
     block_in_ram: u16,
 }
 
-/// Some changes, one after the other. The first ones give the state of the whole block.
+/// A section of a block's change log. The first changes describe the whole block.
 #[derive(Default, Debug)]
 struct Part {
-    /// The line of its first change.
+    /// Line of its first change.
     line: Line,
     changes: Vec<Change>,
-    /// So many changes find room before the next part begins.
+    /// Number of changes that fit before a new part is started.
     most: usize,
 }
 
-/// Nearly every question and every change is about the newest part. It lies in the list of all
-/// blocks, where it is found faster than behind another pointer. It is empty as long as nothing was
-/// told about the block.
+/// The change log of a block. Almost all queries and changes only need the newest part, so it's
+/// stored inline to avoid a pointer lookup. It's empty until something is reported about the block.
 #[derive(Default, Debug)]
 struct Block {
     newest: Part,
@@ -91,25 +90,27 @@ struct Block {
     older: VecDeque<Part>,
 }
 
-/// A small block, so that few changes meet in one, and not too many blocks in a large model.
+/// Minimum block size and maximum number of blocks. Smaller blocks have fewer changes each, but a
+/// large model would need too many of them.
 const LEAST_PAGES: u32 = 512;
 const MOST_BLOCKS: u32 = 65_536;
-/// Fewer would write the state of a block too often, and more would make a question slow.
+/// Limits for the changes in a part. With fewer of them, the complete state of a block would be
+/// stored too often. With more, queries would be slow.
 const LEAST_CHANGES: usize = 16;
 const MOST_CHANGES: usize = 1_024;
 
 #[derive(Debug)]
 pub(crate) struct Ram {
-    /// A page has two to the power of this many bytes.
+    /// A page has `2^page_shift` bytes.
     page_shift: u32,
-    /// A block has two to the power of this many pages.
+    /// A block has `2^shift` pages.
     shift: u32,
     blocks: Vec<Block>,
     bytes: usize,
 }
 
 impl Ram {
-    /// There can be at most 2^31 pages: then a block has no more than 2^15.
+    /// Supports up to 2^31 pages. A block then has at most 2^15 of them, so offsets fit into `u16`.
     pub(crate) fn new(pages: u32, page_bytes: u64) -> Ram {
         let block = pages.div_ceil(MOST_BLOCKS).next_power_of_two();
         let block = block.max(LEAST_PAGES);
@@ -123,12 +124,12 @@ impl Ram {
         }
     }
 
-    /// The memory that the changes take.
+    /// Memory used by the changes.
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
 
-    /// Tells the state of these pages after a line, run by run in ascending order.
+    /// Calls `tell` with the state of these pages as of a line, run by run in ascending order.
     pub(crate) fn each(&self, line: Line, first: u32, end: u32, mut tell: impl FnMut(Pages, bool)) {
         let mut from = first;
         while from < end {
@@ -156,8 +157,8 @@ impl Ram {
         }
     }
 
-    /// How many of the bytes from `start` to `end` are in RAM after a line, counted through all
-    /// pages.
+    /// Returns how many of the bytes from `start` to `end` are in RAM as of a line. Offsets count
+    /// through all files.
     pub(crate) fn bytes_in_ram(&self, line: Line, start: u64, end: u64) -> u64 {
         let block_shift = self.page_shift + self.shift;
         let (mut bytes, mut from) = (0, start);
@@ -197,7 +198,8 @@ impl Ram {
             .map_or(&[], |block| block.changes(line))
     }
 
-    /// Takes in pages that came into RAM or left it. Tells every block of which a part is over.
+    /// Records pages that were read or evicted. Calls `over` for each block in which a new part
+    /// replaced an older one.
     pub(crate) fn change(
         &mut self,
         line: Line,
@@ -233,7 +235,8 @@ impl Ram {
         }
     }
 
-    /// Takes in all pages that are in RAM. The others are not, and keep the size of their unit.
+    /// Records a snapshot of all pages that are in RAM. All other pages are marked as not in RAM,
+    /// but keep their last known folio size.
     pub(crate) fn look(&mut self, line: Line, in_ram: &[Pages], mut over: impl FnMut(u32)) {
         let mut rest = in_ram;
         for block in (0..).take(self.blocks.len()) {
@@ -241,7 +244,7 @@ impl Ram {
             let last = start | self.within();
             let of_block = rest.partition_point(|run| run.first <= last);
             let listed = &rest[..of_block];
-            // The last run can go on in the next block.
+            // The last run may continue in the next block.
             let done = rest.partition_point(|run| run.end - 1 <= last);
             rest = &rest[done..];
             let old = self.state(block);
@@ -285,7 +288,7 @@ impl Ram {
         }
     }
 
-    /// Forgets the oldest part of a block.
+    /// Drops the oldest part of a block.
     pub(crate) fn forget_part(&mut self, block: u32) {
         let block = self.blocks.get_mut(place(block));
         if let Some(part) = block.and_then(|block| block.older.pop_front()) {
@@ -293,12 +296,12 @@ impl Ram {
         }
     }
 
-    /// The last page of a block, counted from its start.
+    /// Offset of the last page in a block.
     fn within(&self) -> u32 {
         (1 << self.shift) - 1
     }
 
-    /// The runs of a block as they are now, in ascending order. Empty when nothing was ever told.
+    /// Returns the current runs of a block in ascending order. Empty if nothing was ever reported.
     fn state(&self, block: u32) -> Vec<Change> {
         let newest = &self.blocks[place(block)].newest;
         if newest.changes.is_empty() {
@@ -307,7 +310,7 @@ impl Ram {
         joined(&newest.changes, Line::MAX, offset(self.within()))
     }
 
-    /// Whether an older part stays behind a new one.
+    /// Adds a change to a block. Returns whether this replaced an older part with a new one.
     fn add(&mut self, block: u32, mut change: Change) -> bool {
         let last = offset(self.within());
         let Some(Block { newest: part, .. }) = self.blocks.get_mut(place(block)) else {
@@ -328,17 +331,17 @@ impl Ram {
             part.changes.push(change);
             return false;
         }
-        // The new part begins with the state after this change.
+        // Start the new part with the state after this change.
         let mut changes = part.changes.clone();
         changes.push(change);
         let state = joined(&changes, change.line, last);
         self.begin_part(block, state)
     }
 
-    /// Whether an older part stays behind the new one.
+    /// Starts a new part with the given state. Returns whether it replaced an older one.
     fn begin_part(&mut self, block: u32, mut state: Vec<Change>) -> bool {
-        // They are read from the last one on, and then every one of them goes on where the one
-        // before it ended.
+        // `paint` starts with the last change. In reverse order, each run continues where the
+        // previous one ended.
         state.reverse();
         state.shrink_to_fit();
         let there = in_ram(&state, 0, offset(self.within()));
@@ -360,7 +363,7 @@ impl Ram {
         !is_first
     }
 
-    /// The memory of all changes, counted again.
+    /// Same as `bytes`, but recomputed from scratch.
     #[cfg(test)]
     pub(crate) fn counted(&self) -> usize {
         let of_block = |block: &Block| {
@@ -381,7 +384,7 @@ impl Part {
 }
 
 impl Block {
-    /// The changes that count for a line.
+    /// Returns the changes that apply as of a line.
     fn changes(&self, line: Line) -> &[Change] {
         let mut part = &self.newest;
         if part.line > line {
@@ -401,7 +404,8 @@ impl Block {
     }
 }
 
-/// Tells the state of these pages in ascending order. A later change lies over an earlier one.
+/// Calls `tell` with the state of these pages in ascending order. Later changes override earlier
+/// ones.
 fn paint(
     mut changes: &[Change],
     mut first: u16,
@@ -414,7 +418,7 @@ fn paint(
             continue;
         }
         if first < change.first {
-            // A part has a limited number of changes, so this does not go deep.
+            // The number of changes in a part limits the recursion depth.
             paint(before, first, change.first - 1, tell);
         }
         tell(first.max(change.first), last.min(change.last), change.state);
@@ -426,7 +430,7 @@ fn paint(
     tell(first, last, State::default());
 }
 
-/// The state after all of these changes, as few runs in ascending order.
+/// Combines all of these changes into as few runs as possible, in ascending order.
 fn joined(changes: &[Change], line: Line, last: u16) -> Vec<Change> {
     let mut runs: Vec<Change> = Vec::new();
     paint(
@@ -447,7 +451,7 @@ fn joined(changes: &[Change], line: Line, last: u16) -> Vec<Change> {
     runs
 }
 
-/// How many of these pages are in RAM after all of the changes.
+/// Returns how many of these pages are in RAM after all of the changes.
 fn in_ram(changes: &[Change], first: u16, last: u16) -> u16 {
     let mut pages = 0;
     paint(changes, first, last, &mut |first, last, state| {
@@ -462,17 +466,17 @@ fn offset(page: u32) -> u16 {
     u16::try_from(page).unwrap_or(u16::MAX)
 }
 
-/// Pages in ascending order, each run up to, but not including, its end. It is asked how many bytes
-/// of a tensor lie in them. The tensors come in the order in which they lie in the files, so what
-/// the next question is about is near what the last one was about.
+/// Sorted runs of pages (excluding their end), used to look up how many bytes of a tensor they
+/// contain. Tensors are usually looked up in file order, so each search starts where the previous
+/// one ended.
 pub(crate) struct Listed<'a> {
     runs: &'a [(u32, u32)],
     page_shift: u32,
-    /// The first run that does not lie before the last question.
+    /// The first run that doesn't end before the previous lookup.
     next: usize,
 }
 
-/// So many runs are looked at one by one before the rest is searched.
+/// Number of runs to check one by one before switching to a binary search.
 const NEAR: usize = 8;
 
 impl Listed<'_> {
@@ -484,7 +488,7 @@ impl Listed<'_> {
         }
     }
 
-    /// How many bytes from `start` to `end` lie in these pages.
+    /// Returns how many of the bytes from `start` to `end` are in these pages.
     pub(crate) fn bytes(&mut self, start: u64, end: u64) -> u64 {
         let byte = |page: u32| u64::from(page) << self.page_shift;
         let is_before = |(_, last): &(u32, u32)| byte(*last) <= start;
@@ -509,7 +513,7 @@ impl Listed<'_> {
     }
 }
 
-/// How many pages these runs have, each counted once.
+/// Returns the number of distinct pages in these runs.
 pub(crate) fn pages_in(mut runs: Vec<(u32, u32)>) -> u64 {
     runs.sort_unstable();
     let (mut pages, mut done) = (0, 0);
@@ -538,7 +542,7 @@ mod tests {
     }
 
     #[test]
-    fn a_later_run_wins_where_two_name_a_page() {
+    fn later_run_wins_if_runs_overlap() {
         let runs = vec![
             run(5, 9, 1),
             run(0, 6, 2),
@@ -557,7 +561,7 @@ mod tests {
     }
 
     #[test]
-    fn the_past_stays_as_it_was_when_pages_come_and_go() {
+    fn earlier_states_survive_later_changes() {
         let mut ram = Ram::new(2_000, 4_096);
         ram.look(1, &[run(100, 700, 0)], |_| {});
         ram.change(2, &[run(300, 600, 2)], false, |_| {});
@@ -584,9 +588,9 @@ mod tests {
         assert_eq!(states(&ram, 0, 100, 101), [(100, 101, 0, false)]);
     }
 
-    /// The same changes with a state that is written out page by page.
+    /// Compares `Ram` with a simple model that stores the state of every page after every line.
     #[test]
-    fn many_changes_give_the_state_that_a_simple_list_has() {
+    fn random_changes_match_a_page_by_page_model() {
         let mut ram = Ram::new(1_500, 4_096);
         let mut simple = vec![State::default(); 1_500];
         let mut then = Vec::new();

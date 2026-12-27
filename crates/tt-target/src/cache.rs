@@ -1,47 +1,48 @@
-//! Which pages of the model files are in RAM. The kernel's events and its answers are joined here,
-//! and told in the words of the session.
+//! Tracks which pages of the model files are in the page cache. Page events update the state, and
+//! queries verify it.
 //!
-//! "In RAM" is said here of every page that the kernel's table holds, also while its bytes are still
-//! on their way, because that is what the events tell.
+//! A page counts as "in RAM" as soon as it is in the page cache, even if its data hasn't been read
+//! from disk yet, because that is when the kernel raises the event.
 //!
-//! Which rows of a table were read is the text itself. So a page that lies wholly in one tensor is
-//! listed only when it is known that the engine does not read this tensor by row. Of all others the
-//! bytes are counted. A page with bytes of two tensors is always listed.
+//! The rows that the engine reads from an embedding table reveal the text. A page that is entirely
+//! inside one tensor is therefore only listed if the engine is known not to read that tensor by
+//! row. For all other tensors, only the number of bytes is reported. Pages that contain parts of
+//! two tensors are always listed.
 
 use tt_model::{FileNo, Model, PageRange, PageSize, TensorNo};
 use tt_probe::{Pages, Taken, Word};
 use tt_session::{PageRun, TableBytes, TableTraffic};
 
-/// The kernel answers for so many words of 64 pages at once.
+/// Number of 64-page words in a block. The page cache is queried one block at a time.
 const BLOCK_WORDS: usize = 64;
 const _: () = assert!(
     Pages::IN_BLOCK == 64 * BLOCK_WORDS as u64,
     "a block has 64 words"
 );
 
-/// What is known about 64 pages that lie side by side.
+/// State of 64 consecutive pages, one bit per page.
 #[derive(Clone, Copy, Default)]
 struct State {
     in_ram: u64,
-    /// An event or an answer has told something about the page.
+    /// The state of the page is known from an event or a query.
     known: u64,
-    /// The page is the first of the unit in which the kernel keeps it. It holds for pages in RAM.
+    /// The page is the first of its folio. Only valid for pages in RAM.
     first: u64,
-    /// Only counted, never listed.
+    /// The page is only counted, not listed, because its tensor may be read by row.
     hidden: u64,
-    /// No answer to the running question counts for the page yet.
+    /// The running query hasn't returned a reliable result for the page yet.
     open: u64,
 }
 
 /// One file of a model.
 struct File {
-    /// The place of its model among those that are followed.
+    /// Index of the model, in the order in which the models were added.
     model: usize,
     no: FileNo,
     pages: u64,
-    /// Whole blocks, so the last ones can lie behind the end of the file.
+    /// Covers whole blocks, so the last words can be past the end of the file.
     words: Vec<State>,
-    /// The pages that hold nothing but one tensor, in ascending order.
+    /// For each tensor, the pages that contain nothing else. In ascending order.
     inner: Vec<Inner>,
 }
 
@@ -51,44 +52,44 @@ struct Inner {
     listed: bool,
 }
 
-/// What a question found out about 64 pages.
+/// Query result for 64 pages, one bit per page.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct Seen {
-    /// `mincore`: the page is in RAM with its bytes.
+    /// According to `mincore`, the page is resident and its data has been read.
     pub ram: u64,
-    /// The kernel's table holds the page.
+    /// The page is in the page cache (the `i_pages` XArray of the file).
     pub present: u64,
-    /// And its bytes have arrived.
+    /// The page is in the page cache and its data has been read.
     pub ready: u64,
     pub first: u64,
 }
 
-/// The place of a file among all files that are followed, and the number of 4,096 pages in it.
+/// Index of a file among all traced files, and index of a block of 4,096 pages in that file.
 pub type BlockAt = (usize, u64);
 
-/// The answer about one block.
+/// Query result for one block.
 pub type Block = (BlockAt, [Seen; BLOCK_WORDS]);
 
-/// What a comparison with an answer has shown.
+/// Result of [`Cache::compare`].
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub struct Compared {
-    /// The blocks with pages that have to be asked for again.
+    /// Blocks with pages that have to be queried again.
     pub again: Vec<BlockAt>,
-    /// How many pages the events were wrong about. They are right now.
+    /// Number of pages whose state was wrong because an event was lost. They have been corrected.
     pub differed: u64,
-    /// The models about which something is known that was not known before.
+    /// Models for which the query has shown something new.
     pub news: Vec<usize>,
 }
 
-/// What a period did to the files of one model.
+/// Page cache changes of one model during an interval.
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub struct Moved {
     pub read: Vec<PageRun>,
     pub gone: Vec<PageRun>,
     pub tables: Vec<TableTraffic>,
-    /// What was read of pages that had been read before in the same period.
+    /// Bytes of pages that were read more than once in the interval, without the first time.
     pub again_bytes: u64,
-    /// Another process than the engine has added some of the pages.
+    /// Some of the pages were read by another process than the engine.
     pub by_others: bool,
 }
 
@@ -98,7 +99,7 @@ impl Moved {
     }
 }
 
-/// The pages of all model files that are followed.
+/// The page cache state of all traced model files.
 pub struct Cache {
     page: PageSize,
     models: usize,
@@ -129,7 +130,7 @@ impl File {
         file
     }
 
-    /// Marks the pages that are only counted.
+    /// Updates which pages are hidden, after a change of `Inner::listed`.
     fn hide(&mut self) {
         self.words.iter_mut().for_each(|word| word.hidden = 0);
         for inner in self.inner.iter().filter(|inner| !inner.listed) {
@@ -139,10 +140,11 @@ impl File {
         }
     }
 
-    /// Notes what happened to 64 pages, and gives how many of the hidden ones came and left for each
-    /// tensor. `is_new` says that all of it has happened since the question.
+    /// Applies the events for 64 pages. Adds the bytes of hidden pages that were read or evicted to
+    /// `moved`, per tensor. `is_new` is set if all events are from after the start of the running
+    /// query.
     fn apply(&mut self, word: &Word, is_new: bool, moved: &mut Vec<TableTraffic>, page_bytes: u64) {
-        // The array of the kernel has room for whole blocks, and so has this one.
+        // Can't fail, because the eBPF map also consists of whole blocks.
         let Some(state) = self.words.get_mut(word.at) else {
             return;
         };
@@ -151,8 +153,8 @@ impl File {
         state.in_ram = after;
         state.known |= word.read | word.gone;
         state.first = state.first & !word.read | word.first & word.read;
-        // Of what has happened since the question the events know better than any answer. After an
-        // older one, another can have come that was lost, and then the answer knows better.
+        // An event from after the start of the query is newer than its result. After an older
+        // event, there may have been another one that was lost, so the result still counts.
         if is_new {
             state.open &= !(word.read | word.gone);
         }
@@ -170,8 +172,8 @@ impl File {
             .take_while(|i| i.pages.start < here.end);
         for inner in inside.filter(|i| !i.listed) {
             let mask = mask_in(inner.pages, word.at);
-            // A page that left and came back within the period counts in both numbers. How it was
-            // before is not known of a page that nobody has told anything about.
+            // A page that was evicted and read again counts in both numbers. If the previous state
+            // of a page is unknown, only its events count.
             let read_bytes = bytes(word.read & mask);
             let gone_bytes = bytes(before & known & mask) + bytes(word.read & known & mask)
                 - bytes(after & known & mask)
@@ -193,11 +195,11 @@ impl File {
         }
     }
 
-    /// These pages as runs of units of the same size, without those that are hidden. The words have
-    /// to be in ascending order.
+    /// Groups the pages into runs of folios of the same size, without the hidden pages. `words`
+    /// must be in ascending order.
     fn runs(&self, words: impl Iterator<Item = (usize, u64)>) -> Vec<PageRun> {
         let mut runs = Vec::new();
-        // The unit that is being put together.
+        // The folio that is being assembled.
         let mut unit: Option<PageRange> = None;
         for (at, pages) in words {
             let Some(state) = self.words.get(at) else {
@@ -230,8 +232,8 @@ impl File {
         runs
     }
 
-    /// Adds a unit to the runs. An event that nobody saw can leave pages that are no unit. They are
-    /// cut into parts that could be some.
+    /// Adds a folio to the runs. After a lost event, the range may not be a valid folio. It is then
+    /// split into aligned powers of two.
     fn tell(&self, unit: PageRange, runs: &mut Vec<PageRun>) {
         let mut at = unit.start;
         while at < unit.end {
@@ -266,7 +268,7 @@ impl File {
         }
     }
 
-    /// The pages of a word that lie behind the end of the file. A unit can reach there.
+    /// Returns the bits of a word that are past the end of the file. A folio can extend beyond it.
     fn behind(&self, at: usize) -> u64 {
         match self.pages.saturating_sub(at_page(at)) {
             left @ 0..64 => u64::MAX << left,
@@ -276,7 +278,6 @@ impl File {
 }
 
 impl Cache {
-    /// No model is followed yet.
     pub fn new(page: PageSize) -> Cache {
         Cache {
             page,
@@ -285,8 +286,8 @@ impl Cache {
         }
     }
 
-    /// All files of this model are followed as well, behind those of the others. Nothing is known about
-    /// them yet.
+    /// Adds the files of a model after the existing ones. The state of their pages is unknown until
+    /// they are queried.
     pub fn add(&mut self, model: &Model) {
         for (no, _) in (0..).zip(model.files()) {
             let file = File::new(self.models, FileNo(no), model, self.page);
@@ -295,7 +296,7 @@ impl Cache {
         self.models += 1;
     }
 
-    /// From here on, exactly those tensors of this model are listed that are named here.
+    /// Sets which tensors of a model are listed page by page.
     pub fn list(&mut self, model: usize, is_listed: impl Fn(TensorNo) -> bool) {
         for file in self.files.iter_mut().filter(|file| file.model == model) {
             let mut changed = false;
@@ -310,7 +311,7 @@ impl Cache {
         }
     }
 
-    /// From here on this tensor is not listed.
+    /// Stops listing the pages of this tensor.
     pub fn hide(&mut self, model: usize, tensor: TensorNo) {
         for file in self.files.iter_mut().filter(|file| file.model == model) {
             for inner in file.inner.iter_mut().filter(|i| i.tensor == tensor) {
@@ -320,9 +321,9 @@ impl Cache {
         }
     }
 
-    /// Takes in a period, and says for each model what it did. `is_new` says that it began after the
-    /// question whose answer is still to come. A period says nothing about files that were added after
-    /// it was taken.
+    /// Applies the events of an interval and returns the changes for each model. `is_new` is set if
+    /// the interval began after the start of the running query. `taken` doesn't contain files that
+    /// were added after it was collected.
     pub fn apply(&mut self, taken: &Taken, is_new: bool) -> Vec<Moved> {
         let mut all = vec![Moved::default(); self.models];
         for (file, taken) in self.files.iter_mut().zip(&taken.files) {
@@ -334,7 +335,7 @@ impl Cache {
             for word in words {
                 file.apply(word, is_new, &mut moved.tables, self.page.bytes());
             }
-            // The units of pages that have gone are those in which they were before.
+            // Evicted pages are reported with the folio size that they had before.
             moved
                 .read
                 .extend(file.runs(words.iter().map(|word| (word.at, word.read))));
@@ -345,7 +346,8 @@ impl Cache {
         all
     }
 
-    /// Everything of a model that is in RAM.
+    /// Returns the pages of a model that are in RAM, and the number of bytes for tensors whose
+    /// pages aren't listed.
     pub fn in_ram(&self, model: usize) -> (Vec<PageRun>, Vec<TableBytes>) {
         let (mut pages, mut tables) = (Vec::new(), Vec::new());
         for file in self.files.iter().filter(|file| file.model == model) {
@@ -368,7 +370,7 @@ impl Cache {
         (pages, tables)
     }
 
-    /// Begins a question about all pages. It names the blocks to ask for.
+    /// Starts a query for all pages. Returns the blocks to query.
     pub fn ask(&mut self) -> Vec<BlockAt> {
         let mut blocks = Vec::new();
         for (no, file) in self.files.iter_mut().enumerate() {
@@ -378,17 +380,21 @@ impl Cache {
         blocks
     }
 
-    /// Compares an answer with the events. All periods that had begun before the answer was
-    /// complete have to be here. It counts for a page to which nothing has happened since the
-    /// question, and only when everybody agrees: `mincore`, the kernel's table, and what is known.
-    /// For the others, these differences pass by themselves:
+    /// Compares a query result with the state from the events. All intervals that began before the
+    /// query finished must have been applied already.
     ///
-    /// - The page is there, and its bytes are not. Then `mincore` says no and the table yes.
-    /// - The event of its removal comes shortly before the removal. Then both say yes, the events no.
-    /// - The page is there, and its event is still to come. Then the table says yes, the events no.
+    /// The result for a page is used if there was no event for it since the query started, and if
+    /// `mincore`, the page cache and the known state agree. Some differences resolve themselves, so
+    /// these pages are queried again:
     ///
-    /// With `last` nothing stays open. What differs then is an event that was lost, and the answer is
-    /// right.
+    /// - The page was just added and is still being read. It is in the page cache, but `mincore`
+    ///   doesn't report it yet.
+    /// - The page is about to be evicted. The event comes shortly before the removal, so the query
+    ///   still finds the page.
+    /// - The page was just added, and its event hasn't arrived yet.
+    ///
+    /// If `last` is set, the result is used for all remaining pages, because a difference that
+    /// persists was caused by a lost event.
     pub fn compare(&mut self, answer: &[Block], last: bool) -> Compared {
         let mut result = Compared::default();
         for ((no, block), seen) in answer {
@@ -401,7 +407,7 @@ impl Cache {
                 let Some(state) = file.words.get_mut(at) else {
                     break;
                 };
-                // `mincore` does not know pages behind the end.
+                // `mincore` doesn't report pages past the end of the file.
                 let ram = seen.ram | seen.ready & behind;
                 let agreed = !(ram ^ seen.present)
                     & !(ram ^ seen.ready)
@@ -437,12 +443,12 @@ fn place(number: u64) -> usize {
     usize::try_from(number).unwrap_or(usize::MAX)
 }
 
-/// The first page of a word.
+/// Returns the number of the first page in a word.
 fn at_page(word: usize) -> u64 {
     word as u64 * 64
 }
 
-/// The bits of these pages in one word.
+/// Returns the bits of these pages in one word.
 fn mask_in(pages: PageRange, word: usize) -> u64 {
     let bits = |page: u64| page.saturating_sub(at_page(word)).min(64);
     let below = |bits: u64| match bits {
@@ -452,7 +458,7 @@ fn mask_in(pages: PageRange, word: usize) -> u64 {
     below(bits(pages.end)) & !below(bits(pages.start))
 }
 
-/// The words that hold these pages, each with their bits.
+/// Returns the words that contain these pages, with the bits of the pages in each.
 fn masks(pages: PageRange) -> impl Iterator<Item = (usize, u64)> {
     let words = place(pages.start / 64)..place(pages.end.div_ceil(64));
     words.map(move |word| (word, mask_in(pages, word)))
@@ -472,8 +478,9 @@ pub mod tests {
     pub const MATRIX: TensorNo = TensorNo(1);
     pub const SCORES: TensorNo = TensorNo(2);
 
-    /// A file of 200 pages with three tensors. For itself the first one has the pages 1 to 69, the
-    /// second 71 to 129, the third 131 to 199. The pages 0, 70 and 130 belong to two.
+    /// A file of 200 pages with three tensors. Pages 1 to 69 are entirely inside the first one, 71
+    /// to 129 inside the second and 131 to 199 inside the third. Page 0 is shared with the header,
+    /// 70 and 130 by two tensors.
     pub fn model() -> Model {
         let half = PAGE / 2;
         let ends = [half, 70 * PAGE + half, 130 * PAGE + half, 200 * PAGE];
@@ -527,8 +534,8 @@ pub mod tests {
         cache.apply(&taken, true).remove(0)
     }
 
-    /// First page, page behind the last one, unit.
-    fn plain(runs: &[PageRun]) -> Vec<(u64, u64, u8)> {
+    /// Start page, end page (exclusive) and folio order of each run.
+    fn tuples(runs: &[PageRun]) -> Vec<(u64, u64, u8)> {
         let one = |run: &PageRun| (run.pages.start, run.pages.end, run.unit);
         runs.iter().map(one).collect()
     }
@@ -538,30 +545,30 @@ pub mod tests {
         tables.iter().map(one).collect()
     }
 
-    fn bytes(tables: &[TableBytes]) -> Vec<(TensorNo, u64)> {
+    fn page_counts(tables: &[TableBytes]) -> Vec<(TensorNo, u64)> {
         tables.iter().map(|t| (t.tensor, t.bytes / PAGE)).collect()
     }
 
     #[test]
-    fn a_page_is_listed_when_its_tensor_is_or_when_it_has_two() {
+    fn only_shared_pages_and_listed_tensors_are_listed() {
         let mut cache = cache();
         let all = u64::MAX;
         let words = [word(0, all, 0, all), word(1, all, 0, all)];
         let moved = apply(&mut cache, &words);
-        assert_eq!(plain(&moved.read), [(0, 1, 0), (70, 71, 0)]);
+        assert_eq!(tuples(&moved.read), [(0, 1, 0), (70, 71, 0)]);
         assert_eq!(traffic(&moved.tables), [(TABLE, 69, 0), (MATRIX, 57, 0)]);
-        // A list has named the matrix.
+        // A graph has shown that the matrix isn't read by row.
         cache.list(0, |tensor| tensor == MATRIX);
         let (pages, tables) = cache.in_ram(0);
-        assert_eq!(plain(&pages), [(0, 1, 0), (70, 128, 0)]);
-        assert_eq!(bytes(&tables), [(TABLE, 69)]);
+        assert_eq!(tuples(&pages), [(0, 1, 0), (70, 128, 0)]);
+        assert_eq!(page_counts(&tables), [(TABLE, 69)]);
         let moved = apply(&mut cache, &[word(1, 0, all, 0)]);
-        assert_eq!(plain(&moved.gone), [(70, 128, 0)]);
+        assert_eq!(tuples(&moved.gone), [(70, 128, 0)]);
         assert_eq!(traffic(&moved.tables), [(TABLE, 0, 6)]);
     }
 
     #[test]
-    fn a_page_that_comes_twice_is_listed_once_and_its_bytes_are_counted() {
+    fn repeated_reads_are_only_counted_in_again_bytes() {
         let mut cache = cache();
         let taken = Taken {
             files: vec![InFile {
@@ -572,35 +579,36 @@ pub mod tests {
             ..Taken::default()
         };
         let moved = cache.apply(&taken, true).remove(0);
-        assert_eq!(plain(&moved.read), [(0, 1, 2)]);
+        assert_eq!(tuples(&moved.read), [(0, 1, 2)]);
         assert_eq!(traffic(&moved.tables), [(TABLE, 3, 1)]);
         assert_eq!(moved.again_bytes, 3 * PAGE);
     }
 
     #[test]
-    fn a_unit_is_told_by_its_size() {
+    fn folio_sizes_are_derived_from_the_first_pages() {
         let mut cache = cache();
         cache.list(0, |_| true);
         let all = u64::MAX;
-        // Which pages were read, the first pages of units, and the runs.
+        // For each word: its index, the pages that were read and the first pages of folios. Then
+        // the expected runs.
         let table = [
-            // One unit in both words.
+            // One folio that spans both words.
             (vec![(0, all, 1), (1, all, 0)], vec![(0, 128, 7)]),
-            // Two of them, and one of 64.
+            // Two folios of 32 pages, then one of 64.
             (
                 vec![(0, all, 1 | 1 << 32), (1, all, 1)],
                 vec![(0, 64, 5), (64, 128, 6)],
             ),
-            // Four side by side, each of its own, then one of four.
+            // Four single pages, then a folio of four.
             (vec![(0, 0xff, 0b1_1111)], vec![(0, 4, 0), (4, 8, 2)]),
-            // A gap ends a unit, although nobody said that a new one begins.
+            // A gap ends a folio, even if no first page is marked after it.
             (vec![(0, 0b1111_0011, 1)], vec![(0, 2, 1), (4, 8, 2)]),
-            // Seven pages are no unit. They are told as those that could be.
+            // Seven pages can't be one folio, so they are split into valid sizes.
             (
                 vec![(0, 0b1111_1110, 0)],
                 vec![(1, 2, 0), (2, 4, 1), (4, 8, 2)],
             ),
-            // The file ends within the unit.
+            // The file ends inside the folio.
             (vec![(3, all, 1)], vec![(192, 200, 6)]),
         ];
         for (words, runs) in table {
@@ -608,30 +616,32 @@ pub mod tests {
             let words: Vec<Word> = words
                 .map(|(at, read, first)| word(at, read, 0, first))
                 .collect();
-            assert_eq!(plain(&apply(&mut cache, &words).read), runs, "{words:?}");
-            // A unit leaves as it was.
+            assert_eq!(tuples(&apply(&mut cache, &words).read), runs, "{words:?}");
+            // Evicting the pages gives the same runs.
             let gone: Vec<Word> = words.iter().map(|w| word(w.at, 0, w.read, 0)).collect();
-            assert_eq!(plain(&apply(&mut cache, &gone).gone), runs, "{gone:?}");
+            assert_eq!(tuples(&apply(&mut cache, &gone).gone), runs, "{gone:?}");
         }
-        // The pages of the table are not told, but the size of the unit is.
+        // The pages of the embedding table are hidden, but the folio size of the others is still
+        // correct.
         cache.list(0, |tensor| tensor != TABLE);
         let words = [word(0, all, 0, 1), word(1, all, 0, 0)];
         assert_eq!(
-            plain(&apply(&mut cache, &words).read),
+            tuples(&apply(&mut cache, &words).read),
             [(0, 1, 7), (70, 128, 7)]
         );
     }
 
     #[test]
-    fn what_was_there_and_what_came_less_what_left_is_there() {
-        // Whether the page was there, came, left at last; then the pages that came and that left.
+    fn resident_bytes_equal_previous_plus_read_minus_evicted() {
+        // Whether the page was in RAM before, was read, and was evicted at the end. Then the
+        // expected number of pages read and evicted.
         let table = [
             (false, 1, 0, (1, 0)),
             (false, 1, 1, (1, 1)),
-            // Its coming was lost.
+            // The event for reading it was lost.
             (false, 0, 1, (0, 0)),
             (true, 0, 1, (0, 1)),
-            // It left and came back.
+            // It was evicted and read again.
             (true, 1, 0, (1, 1)),
             (true, 1, 1, (1, 2)),
         ];
@@ -647,12 +657,12 @@ pub mod tests {
             assert_eq!(traffic(&moved.tables), expected, "{before} {read} {gone}");
             let (_, tables) = cache.in_ram(0);
             let after = u64::from(before) + came - left;
-            assert_eq!(bytes(&tables).first().map_or(0, |t| t.1), after);
+            assert_eq!(page_counts(&tables).first().map_or(0, |t| t.1), after);
         }
     }
 
-    /// The answer about the one block. The pages of word 1 are given, no others are there.
-    fn seen(ram: u64, present: u64, ready: u64, first: u64) -> Vec<Block> {
+    /// Query result for the only block, with these pages in word 1 and no others.
+    fn query_result(ram: u64, present: u64, ready: u64, first: u64) -> Vec<Block> {
         let mut seen = [Seen::default(); BLOCK_WORDS];
         seen[1] = Seen {
             ram,
@@ -664,64 +674,64 @@ pub mod tests {
     }
 
     #[test]
-    fn an_answer_counts_when_all_agree() {
+    fn query_result_is_used_if_all_sources_agree() {
         let mut cache = cache();
         cache.list(0, |_| true);
         assert_eq!(cache.ask(), [(0, 0)]);
-        // The bytes of page 65 are on their way.
-        let result = cache.compare(&seen(0b01, 0b11, 0b01, 0b11), false);
+        // Page 65 is still being read.
+        let result = cache.compare(&query_result(0b01, 0b11, 0b01, 0b11), false);
         assert_eq!(result.again, [(0, 0)]);
-        // Then they are there. The first question has settled all the others.
-        let result = cache.compare(&seen(0b11, 0b11, 0b11, 0b11), false);
+        // The read has finished. All other pages were settled by the first result.
+        let result = cache.compare(&query_result(0b11, 0b11, 0b11, 0b11), false);
         assert_eq!((result.again.len(), result.differed), (0, 0));
-        assert_eq!(plain(&cache.in_ram(0).0), [(64, 66, 0)]);
-        // The same answer once more tells nothing new.
+        assert_eq!(tuples(&cache.in_ram(0).0), [(64, 66, 0)]);
+        // The same result again changes nothing.
         cache.ask();
-        let result = cache.compare(&seen(0b11, 0b11, 0b11, 0b11), false);
+        let result = cache.compare(&query_result(0b11, 0b11, 0b11, 0b11), false);
         assert_eq!(result, Compared::default());
-        // The kernel has joined the two pages without an event.
+        // The kernel has merged the two pages into one folio without raising an event.
         cache.ask();
-        let result = cache.compare(&seen(0b11, 0b11, 0b11, 0b01), false);
+        let result = cache.compare(&query_result(0b11, 0b11, 0b11, 0b01), false);
         assert_eq!((result.news, result.differed), (vec![0], 0));
-        assert_eq!(plain(&cache.in_ram(0).0), [(64, 66, 1)]);
+        assert_eq!(tuples(&cache.in_ram(0).0), [(64, 66, 1)]);
     }
 
     #[test]
-    fn events_since_the_question_count_more_than_the_answer() {
+    fn events_after_the_query_started_override_its_result() {
         let mut cache = cache();
         cache.list(0, |_| true);
         cache.ask();
         apply(&mut cache, &[word(1, 0b10, 0, 0b10)]);
-        // The answer is older than the event.
-        let result = cache.compare(&seen(0b01, 0b01, 0b01, 0b01), false);
+        // The result is older than the event.
+        let result = cache.compare(&query_result(0b01, 0b01, 0b01, 0b01), false);
         assert_eq!((result.again.len(), result.differed), (0, 0));
-        assert_eq!(plain(&cache.in_ram(0).0), [(64, 66, 0)]);
+        assert_eq!(tuples(&cache.in_ram(0).0), [(64, 66, 0)]);
     }
 
     #[test]
-    fn a_lost_event_is_noticed_and_repaired() {
+    fn lost_event_is_detected_and_corrected() {
         let mut cache = cache();
         cache.list(0, |_| true);
         cache.ask();
-        cache.compare(&seen(0b11, 0b11, 0b11, 0b11), false);
+        cache.compare(&query_result(0b11, 0b11, 0b11, 0b11), false);
         cache.ask();
-        let answer = seen(0b10, 0b10, 0b10, 0b10);
-        // An event can come a moment later, so the page is asked for again.
+        let answer = query_result(0b10, 0b10, 0b10, 0b10);
+        // The event may still arrive, so the page is queried again.
         let result = cache.compare(&answer, false);
         assert_eq!((result.again.len(), result.differed), (1, 0));
         let result = cache.compare(&answer, true);
         assert_eq!((result.again.len(), result.differed), (0, 1));
         assert_eq!(result.news, [0]);
-        assert_eq!(plain(&cache.in_ram(0).0), [(65, 66, 0)]);
+        assert_eq!(tuples(&cache.in_ram(0).0), [(65, 66, 0)]);
     }
 
     #[test]
-    fn a_model_that_comes_later_has_the_files_behind_the_others() {
+    fn files_of_a_new_model_are_added_after_the_existing_ones() {
         let mut cache = cache();
         cache.list(0, |_| true);
         assert_eq!(cache.ask(), [(0, 0)]);
         cache.add(&model());
-        // This period was taken before, so it has one file only.
+        // This interval was collected before that, so it only contains one file.
         let page = |bit: u32| InFile {
             words: vec![word(1, 1 << bit, 0, 1 << bit)],
             ..InFile::default()
@@ -730,31 +740,31 @@ pub mod tests {
             files: vec![page(3)],
             ..Taken::default()
         };
-        let read = |moved: &[Moved]| -> Vec<_> { moved.iter().map(|m| plain(&m.read)).collect() };
+        let read = |moved: &[Moved]| -> Vec<_> { moved.iter().map(|m| tuples(&m.read)).collect() };
         let moved = cache.apply(&taken, true);
         assert_eq!(read(&moved), [vec![(67, 68, 0)], vec![]]);
         assert!(moved[1].is_nothing());
-        // So has the answer to the question from before.
-        let result = cache.compare(&seen(0b1001, 0b1001, 0b1001, 0b1001), false);
+        // The same goes for the result of the running query.
+        let result = cache.compare(&query_result(0b1001, 0b1001, 0b1001, 0b1001), false);
         assert_eq!((result.news, result.again), (vec![0], vec![]));
-        assert_eq!(plain(&cache.in_ram(1).0), []);
+        assert_eq!(tuples(&cache.in_ram(1).0), []);
 
         cache.list(1, |_| true);
         taken.files.push(page(4));
         let moved = cache.apply(&taken, true);
         assert_eq!(read(&moved), [vec![(67, 68, 0)], vec![(68, 69, 0)]]);
         assert_eq!(cache.ask(), [(0, 0), (1, 0)]);
-        assert_eq!(plain(&cache.in_ram(0).0), [(64, 65, 0), (67, 68, 0)]);
-        assert_eq!(plain(&cache.in_ram(1).0), [(68, 69, 0)]);
+        assert_eq!(tuples(&cache.in_ram(0).0), [(64, 65, 0), (67, 68, 0)]);
+        assert_eq!(tuples(&cache.in_ram(1).0), [(68, 69, 0)]);
     }
 
     #[test]
-    fn a_unit_can_reach_behind_the_end_of_the_file() {
+    fn folio_can_extend_past_the_end_of_the_file() {
         let mut cache = cache();
         cache.list(0, |_| true);
         let blocks = cache.ask();
         let mut answer = [Seen::default(); BLOCK_WORDS];
-        // The file has eight pages in its last word, and `mincore` knows no others.
+        // The last word has eight pages of the file. `mincore` doesn't report the others.
         answer[3] = Seen {
             ram: 0xff,
             present: u64::MAX,
@@ -763,12 +773,12 @@ pub mod tests {
         };
         let result = cache.compare(&[(blocks[0], answer)], false);
         assert_eq!((result.again.len(), result.differed), (0, 0));
-        assert_eq!(plain(&cache.in_ram(0).0), [(192, 200, 6)]);
+        assert_eq!(tuples(&cache.in_ram(0).0), [(192, 200, 6)]);
     }
 
-    /// Whoever keeps a list of what is told knows at any time what is in RAM.
+    /// Applying all reported changes must give the same state as `in_ram`.
     #[test]
-    fn the_told_periods_lead_to_the_told_state() {
+    fn reported_changes_add_up_to_the_reported_state() {
         let mut number = 1u64;
         let mut random = || {
             number ^= number << 13;
@@ -779,11 +789,11 @@ pub mod tests {
         let mut cache = cache();
         cache.list(0, |tensor| tensor == SCORES);
         cache.ask();
-        cache.compare(&seen(0, 0, 0, 0), false);
+        cache.compare(&query_result(0, 0, 0, 0), false);
         let mut listed: BTreeSet<u64> = BTreeSet::new();
         let mut counted = [0u64; 3];
         for round in 0..500 {
-            // Each bit is set in a quarter of the cases.
+            // Each bit is set with a probability of 1/4.
             let mut words: Vec<Word> = Vec::new();
             for at in 0..4 {
                 let (read, gone) = (random() & random(), random() & random());
@@ -804,7 +814,7 @@ pub mod tests {
             let now = pages.iter().flat_map(|run| run.pages.start..run.pages.end);
             assert!(now.eq(listed.iter().copied()), "round {round}");
             let mut now = [0; 3];
-            for (tensor, pages) in bytes(&tables) {
+            for (tensor, pages) in page_counts(&tables) {
                 now[place(u64::from(tensor.0))] = pages;
             }
             assert_eq!(now, counted, "round {round}");

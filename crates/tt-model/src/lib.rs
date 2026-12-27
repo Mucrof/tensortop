@@ -1,9 +1,10 @@
-//! What a model file holds: its tensors, layers and experts, and where the bytes of each are.
+//! Parses GGUF model files into tensors, layers and experts, with the byte range of each.
 //!
-//! A model file is a GGUF file or the parts of a split one. This crate reads only its header, knows
-//! what every tensor is for and how an engine reads it, and answers with ranges of bytes. It makes
-//! no other system call than reading the files that it is given, and it knows nothing about running
-//! engines or about how something is shown.
+//! A model is a single file or all parts of a split one. Only the headers are read. What a tensor
+//! is for, and which of its bytes a pass reads, is derived from its name and shape.
+//!
+//! The crate does no I/O except reading the files it is given. Running engines and the display are
+//! handled elsewhere.
 
 #![forbid(unsafe_code)]
 

@@ -1,4 +1,4 @@
-//! Which bytes a question is about.
+//! Translates the part of a model that a query is about into byte ranges of its tensors.
 
 use std::ops::Range;
 
@@ -6,19 +6,19 @@ use super::PAGE;
 use crate::Part;
 use crate::story::{Model, Tensor};
 
-/// The number of a file and of a page in it.
+/// File number, and page number within that file.
 pub(super) type Page = (u32, u64);
 
-/// The part of one tensor that a question is about.
+/// The bytes of one tensor that a query is about.
 pub(super) struct Asked<'a> {
-    /// The place of the tensor in its model.
+    /// Index of the tensor in its model.
     pub number: usize,
     pub tensor: &'a Tensor,
     pub pieces: Vec<Piece>,
 }
 
-/// Bytes that lie side by side, counted from the start of the tensor. In a stack they all belong to
-/// one expert.
+/// A contiguous byte range, relative to the start of the tensor. In a stacked expert tensor, all of
+/// it belongs to one expert.
 pub(super) struct Piece {
     pub bytes: Range<u64>,
     pub expert: Option<u32>,
@@ -39,7 +39,7 @@ impl Asked<'_> {
         self.bytes() == self.tensor.size_bytes
     }
 
-    /// The pages that hold a piece, and how many of its bytes lie in each.
+    /// The pages that contain a piece, and how many of its bytes are in each.
     pub(super) fn pages(&self, piece: &Piece) -> Vec<(Page, u64)> {
         let start = self.tensor.offset_bytes + piece.bytes.start;
         let end = self.tensor.offset_bytes + piece.bytes.end;
@@ -53,7 +53,7 @@ impl Asked<'_> {
     }
 }
 
-/// The question, tensor by tensor. A byte that belongs to two of the parts stands there once.
+/// Splits a query by tensor. A byte that belongs to several parts is included once.
 pub(super) fn asked<'a>(model: &'a Model, part: &Part) -> Vec<Asked<'a>> {
     let mut question = Vec::new();
     for (number, tensor) in model.tensors.iter().enumerate() {
@@ -117,7 +117,7 @@ fn collect(tensor: &Tensor, part: &Part, ranges: &mut Vec<Range<u64>>) {
     }
 }
 
-/// The same bytes in ranges that do not overlap.
+/// Merges ranges that overlap or touch.
 fn joined(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
     ranges.sort_unstable_by_key(|range| range.start);
     let mut joined: Vec<Range<u64>> = Vec::new();

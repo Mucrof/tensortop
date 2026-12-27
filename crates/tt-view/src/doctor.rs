@@ -1,4 +1,4 @@
-//! What tensortop can see on this machine, as text.
+//! Text output of `tensortop doctor`: which data sources work on this machine.
 
 use tt_session::Source;
 
@@ -6,25 +6,26 @@ use crate::paper::wrap;
 use crate::sources::SOURCES;
 use crate::words::{count, plain};
 
-/// What came of trying a source.
+/// Result of testing a source.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Tried {
     Works,
-    /// The kernel lets nobody else do it.
+    /// The kernel only allows root to use it.
     NeedsRoot,
-    /// Something is missing or answers wrongly: the end of a sentence.
+    /// Something is missing or returned wrong results. Contains the reason, worded as the end of a
+    /// sentence.
     Fails(String),
 }
 
-/// So many lines of what was said are shown. The last ones say the most.
+/// Maximum number of log lines to show. The last ones are the most useful.
 const MOST_SAID: usize = 50;
 
-/// `versions` are those of tensortop and of the kernel. `said` is everything that was said when the
-/// kernel refused something, and can have many lines.
+/// `versions` are those of tensortop and the kernel. `said` is everything that was logged when the
+/// kernel refused something, which can be many lines.
 pub fn page(versions: (&str, &str), sources: &[(Source, Tried)], said: &str, root: bool) -> String {
     let (tensortop, kernel) = (plain(versions.0), plain(versions.1));
     let mut lines = vec![
-        format!("What tensortop {tensortop} can see with Linux {kernel}:"),
+        format!("tensortop {tensortop} on Linux {kernel}:"),
         String::new(),
     ];
     let mut before = None;
@@ -33,43 +34,43 @@ pub fn page(versions: (&str, &str), sources: &[(Source, Tried)], said: &str, roo
         let tried = tried.map(|(_, tried)| tried);
         let state = match tried {
             Some(Tried::Works) => "works".to_owned(),
-            Some(Tried::NeedsRoot) if !root => "not tried".to_owned(),
-            Some(_) if tried == before => "missing for the same reason.".to_owned(),
+            Some(Tried::NeedsRoot) if !root => "not tested".to_owned(),
+            Some(_) if tried == before => "unavailable for the same reason.".to_owned(),
             Some(Tried::NeedsRoot) => {
-                "missing: root has fewer rights here than that takes.".to_owned()
+                "unavailable: root lacks the required capabilities.".to_owned()
             }
-            Some(Tried::Fails(why)) => format!("missing: {}.", plain(why)),
-            None => "missing: tensortop cannot look at this yet.".to_owned(),
+            Some(Tried::Fails(why)) => format!("unavailable: {}.", plain(why)),
+            None => "not implemented yet.".to_owned(),
         };
         before = tried;
         let mut name = name;
         for line in wrap(&state, 80 - 16) {
             lines.push(format!("  {name:14}{line}"));
-            // It stands in front of the first line only.
+            // Only the first line starts with the name.
             name = "";
         }
     }
     let any = |wanted: fn(&Tried) -> bool| sources.iter().any(|(_, tried)| wanted(tried));
     if any(|tried| *tried == Tried::NeedsRoot) {
         let what_then = if root {
-            "That is usual in a container. Run tensortop outside of it."
+            "This is normal in a container. Run tensortop outside of it."
         } else {
-            "Only root can try the others: run \"sudo tensortop doctor\"."
+            "Run \"sudo tensortop doctor\" to test the others."
         };
         lines.extend([String::new(), what_then.to_owned()]);
     }
     if any(|tried| matches!(tried, Tried::Fails(_))) {
-        let usual = "The kernels that current distributions ship have all that tensortop needs.";
+        let usual = "The kernels of current distributions support everything that tensortop needs.";
         lines.extend([String::new(), usual.to_owned()]);
     }
     let said: Vec<&str> = said.lines().collect();
     if !said.is_empty() {
-        lines.push("For a report, this was said when the kernel refused something:".to_owned());
+        lines.push("Output of the kernel, for a bug report:".to_owned());
         lines.push(String::new());
         let left_out = said.len().saturating_sub(MOST_SAID);
         if left_out > 0 {
             let left_out = count(u64::try_from(left_out).unwrap_or(u64::MAX));
-            lines.push(format!("  ({left_out} lines are left out here)"));
+            lines.push(format!("  ({left_out} lines omitted)"));
         }
         let shown = said.iter().skip(left_out);
         lines.extend(shown.map(|line| format!("  {}", plain(line))));
@@ -95,9 +96,10 @@ mod tests {
     }
 
     #[test]
-    fn every_source_has_a_line_and_the_same_reason_is_told_once() {
+    fn repeated_reasons_are_shown_once() {
         let events = Tried::Fails(
-            "the kernel refused a probe on the page cache: failed to attach BPF program".to_owned(),
+            "the kernel rejected a probe on the page cache: failed to attach BPF program"
+                .to_owned(),
         );
         let tried = [
             Tried::Works,
@@ -107,18 +109,18 @@ mod tests {
             Tried::Works,
         ];
         let expected = "\
-What tensortop 0.1.0 can see with Linux 7.0.0-48-generic:
+tensortop 0.1.0 on Linux 7.0.0-48-generic:
 
   used tensors  works
   used experts  works
-  in RAM        missing: the kernel refused a probe on the page cache: failed to
-                attach BPF program.
-  from disk     missing for the same reason.
-  touched       missing: tensortop cannot look at this yet.
+  in RAM        unavailable: the kernel rejected a probe on the page cache:
+                failed to attach BPF program.
+  from disk     unavailable for the same reason.
+  accessed      not implemented yet.
   text          works
 
-The kernels that current distributions ship have all that tensortop needs.
-For a report, this was said when the kernel refused something:
+The kernels of current distributions support everything that tensortop needs.
+Output of the kernel, for a bug report:
 
   libbpf: no such\\u{1b}[2J
   libbpf: event
@@ -128,18 +130,21 @@ For a report, this was said when the kernel refused something:
     }
 
     #[test]
-    fn what_can_be_done_depends_on_root() {
-        let nobody = || ALL.map(|_| Tried::NeedsRoot);
-        let page = shown(nobody(), "", false);
-        assert_eq!(page.matches("  not tried\n").count(), 5);
-        let sudo = "\n\nOnly root can try the others: run \"sudo tensortop doctor\".\n";
+    fn advice_depends_on_root() {
+        let needs_root = || ALL.map(|_| Tried::NeedsRoot);
+        let page = shown(needs_root(), "", false);
+        assert_eq!(page.matches("  not tested\n").count(), 5);
+        let sudo = "\n\nRun \"sudo tensortop doctor\" to test the others.\n";
         assert!(page.ends_with(sudo), "{page}");
 
-        let page = shown(nobody(), "", true);
-        let first = "  used tensors  missing: root has fewer rights here than that takes.\n";
+        let page = shown(needs_root(), "", true);
+        let first = "  used tensors  unavailable: root lacks the required capabilities.\n";
         assert!(page.contains(first), "{page}");
-        assert_eq!(page.matches("  missing for the same reason.\n").count(), 3);
-        let container = "\n\nThat is usual in a container. Run tensortop outside of it.\n";
+        assert_eq!(
+            page.matches("  unavailable for the same reason.\n").count(),
+            3
+        );
+        let container = "\n\nThis is normal in a container. Run tensortop outside of it.\n";
         assert!(page.ends_with(container), "{page}");
 
         let page = shown(ALL.map(|_| Tried::Works), "", true);
@@ -147,11 +152,11 @@ For a report, this was said when the kernel refused something:
     }
 
     #[test]
-    fn of_a_long_explanation_the_end_is_shown() {
+    fn long_log_is_truncated_at_the_start() {
         let said: String = (1..=2050).map(|line| format!("line {line}\n")).collect();
-        let fails = || Tried::Fails("the kernel refused the programs".to_owned());
+        let fails = || Tried::Fails("the kernel rejected the programs".to_owned());
         let page = shown(ALL.map(|_| fails()), &said, true);
-        let end = "\n\n  (2,000 lines are left out here)\n  line 2001\n  line 2002\n";
+        let end = "\n\n  (2,000 lines omitted)\n  line 2001\n  line 2002\n";
         assert!(page.contains(end), "{page}");
         assert!(page.ends_with("\n  line 2050\n"));
     }

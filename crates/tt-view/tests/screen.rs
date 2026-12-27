@@ -1,7 +1,8 @@
-//! The screen over a session that is filled from recordings: what the keys do, and that a picture
-//! says what is known from the recording.
+//! Tests of the screen with sessions from synthetic recordings: what the keys do, and whether the
+//! pictures match the known answers.
 
-// The setting that lets tests unwrap does not reach the functions beside them.
+// The clippy option that allows unwrap in tests only covers functions marked `#[test]`, not the
+// helpers in this file.
 #![allow(clippy::unwrap_used)]
 
 use std::collections::BTreeSet;
@@ -56,11 +57,11 @@ fn drawn(screen: &mut Screen, session: &Session) -> Vec<String> {
     rows(&screen.picture(session, 80, 24))
 }
 
-/// A long recording is looked at so many times, and a short one after each observation.
+/// Maximum number of pictures to draw per recording. Short ones are drawn after every observation.
 const LOOKS: usize = 200;
 
 #[test]
-fn every_moment_of_a_recording_can_be_drawn() {
+fn every_state_of_a_recording_can_be_drawn() {
     for made in recordings() {
         let mut session = empty();
         let letters = ['w', 'h', 'p', 's'].map(|letter| vec![Key::Character(letter)]);
@@ -83,23 +84,23 @@ fn every_moment_of_a_recording_can_be_drawn() {
             if no % every != 0 {
                 continue;
             }
-            // One after the other, so that all of them see something of every recording.
+            // Use the screens in turn, so that each of them draws parts of every recording.
             let next = no / every % screens.len();
             let screen = &mut screens[next];
             let rows = drawn(screen, &session);
             let what = format!("{}, observation {no}", made.label);
             assert!(rows[0].starts_with(" tensortop"), "{what}: {}", rows[0]);
             assert!(rows[23].ends_with("q quit"), "{what}: {}", rows[23]);
-            // Where something would cover something else, there is this sign.
+            // This character marks overlapping text.
             assert!(!rows.join("").contains('#'), "{what}: {rows:#?}");
         }
     }
 }
 
-/// A screen remembers what old passes read from the disk. Nobody may see that it does not ask the
-/// session again: neither above the map, nor in the list of the passes.
+/// A screen caches what old passes read from disk. That must not make a difference, neither in the
+/// lines above the map nor in the list of passes.
 #[test]
-fn a_screen_that_was_there_all_the_time_shows_the_same_as_a_new_one() {
+fn long_running_screen_matches_a_new_one() {
     for made in recordings() {
         let (mut session, mut old) = (empty(), live());
         let observations = observations(&made);
@@ -122,7 +123,8 @@ fn a_screen_that_was_there_all_the_time_shows_the_same_as_a_new_one() {
     }
 }
 
-/// An amount in the unit of the whole, for the sizes that the made-up passes have.
+/// Formats an amount in the unit of the total. Only supports the sizes that occur in the
+/// recordings.
 fn amount(bytes: u64, whole: u64) -> String {
     assert!((1 << 10..1 << 20).contains(&bytes), "{bytes}");
     let tenths = (bytes * 10 + 512) / 1024;
@@ -133,14 +135,14 @@ fn amount(bytes: u64, whole: u64) -> String {
     }
 }
 
-/// The pass that an answer is about.
+/// Returns the pass that an answer is about.
 fn pass_of<'a>(made: &'a MadeRecording, answer: &Answer) -> &'a MadePass {
     let mut passes = made.passes.iter();
     let pass = passes.find(|pass| (pass.model, pass.pass) == (answer.model, answer.pass));
     pass.unwrap()
 }
 
-/// What this pass read from the disk: of the model, and of something else.
+/// Returns how many bytes this pass read from disk: from the model, and from anywhere else.
 fn read_by(pass: &MadePass, about_all: &Answer) -> Option<(u64, u64)> {
     let OfNoPiece {
         again_bytes,
@@ -158,7 +160,7 @@ fn percent(part: u64, whole: u64) -> String {
 }
 
 #[test]
-fn the_head_says_about_a_pass_what_is_known_from_the_recording() {
+fn head_matches_the_expected_answers() {
     let (mut compared, mut others) = (0, 0);
     for made in recordings() {
         let session = played(&made);
@@ -179,7 +181,7 @@ fn the_head_says_about_a_pass_what_is_known_from_the_recording() {
                 Used::Yes { at_least: true, .. } => "≥ ",
                 _ => "",
             };
-            // Where there is little room, one of the two numbers has to do.
+            // If there's little room, only one of the two numbers is shown.
             let [first, second] = match answer.used {
                 Used::No => ["used 0".to_owned(), "used 0".to_owned()],
                 Used::Yes { bytes, .. } => [
@@ -187,7 +189,7 @@ fn the_head_says_about_a_pass_what_is_known_from_the_recording() {
                     percent(bytes, answer.size_bytes),
                 ]
                 .map(|amount| format!("used {least}{amount}")),
-                Used::Unknown(_) => ["used: not known".to_owned(), "used: not known".to_owned()],
+                Used::Unknown(_) => ["used: unknown".to_owned(), "used: unknown".to_owned()],
             };
             let row = rows[1].replace("at least", "≥");
             assert!(
@@ -197,7 +199,7 @@ fn the_head_says_about_a_pass_what_is_known_from_the_recording() {
             let row = rows[2].strip_prefix(" from disk   ");
             let row = row.unwrap_or_else(|| panic!("{what}"));
             match read_by(pass_of(&made, answer), answer) {
-                None => assert!(row.starts_with("not known"), "{what}"),
+                None => assert!(row.starts_with("unknown"), "{what}"),
                 Some((read, other)) => {
                     let words: Vec<&str> = row.split([' ', ',']).take(2).collect();
                     let shown = if read == 0 {
@@ -205,8 +207,8 @@ fn the_head_says_about_a_pass_what_is_known_from_the_recording() {
                     } else {
                         words.join(" ")
                     };
-                    assert!(stands_for(&shown, Some(read)), "{what}");
-                    let is_named = row.contains(" not of the model");
+                    assert!(matches_amount(&shown, Some(read)), "{what}");
+                    let is_named = row.contains(" other data");
                     let counts = other > 0 && other >= read / 10;
                     assert_eq!(is_named, counts, "{what}");
                     others += u32::from(is_named && row.contains(" in passes "));
@@ -217,14 +219,13 @@ fn the_head_says_about_a_pass_what_is_known_from_the_recording() {
     }
     assert!(
         compared > 10 && others > 0,
-        "{compared} passes were compared, {others} of them read something else together"
+        "{compared} passes compared, {others} with other reads in a shared interval"
     );
 }
 
-/// Some numbers of a pass can be wrong. Whoever looks at them on another page than the map has to
-/// know it as well.
+/// If some numbers of a pass may be wrong, every page about it has to say so, not just the map.
 #[test]
-fn every_page_about_a_pass_says_which_of_its_numbers_are_in_doubt() {
+fn uncertain_and_lost_numbers_are_reported_on_every_page() {
     let (mut uncertain, mut incomplete, mut compared) = (0, 0, 0);
     for made in recordings() {
         let session = played(&made);
@@ -239,10 +240,10 @@ fn every_page_about_a_pass_says_which_of_its_numbers_are_in_doubt() {
             for page in ["map", "layer", "tensor"] {
                 let text = rows(&screen.picture(&session, 120, 60)).join("\n");
                 let what = format!("{}, pass {}, {page}: {text}", made.label, answer.pass);
-                let doubt = " may have been read for something else.";
+                let doubt = " may belong to other passes or programs.";
                 assert_eq!(text.contains(doubt), in_doubt, "{what}");
-                let missing = " missing. Press s to see of what.";
-                assert_eq!(text.contains(missing), lost > 0, "{what}");
+                let lost_events = " lost. Press s for details.";
+                assert_eq!(text.contains(lost_events), lost > 0, "{what}");
                 screen.press(Key::Enter, &session);
             }
             uncertain += u32::from(in_doubt);
@@ -253,10 +254,10 @@ fn every_page_about_a_pass_says_which_of_its_numbers_are_in_doubt() {
     assert!((1..compared).contains(&uncertain) && (1..compared).contains(&incomplete));
 }
 
-/// The columns of the list have the same places in every picture. What a pass read can still grow,
-/// also after its end, and nobody may take such a number for the whole of it.
+/// The columns are at the same positions in every picture. The disk reads of a pass can still grow
+/// after its end, and have to be marked as incomplete until then.
 #[test]
-fn the_list_of_passes_says_what_is_known_from_the_recording() {
+fn pass_list_matches_the_expected_answers() {
     let (mut compared, mut so_far, mut bounds, mut between) = (0, 0, 0, 0);
     let mut uncertain = 0;
     for made in recordings() {
@@ -277,7 +278,7 @@ fn the_list_of_passes_says_what_is_known_from_the_recording() {
             };
             let column = |from, to| of_row(&rows[chosen], from, to);
 
-            // The latest pass is the first one, so what was read after a pass stands above it.
+            // The latest pass is at the top, so what was read after a pass is in the row above it.
             let traffic = pass.read_afterwards.unwrap_or_default();
             let again = pass.of_no_piece_afterwards.map_or(0, |of| of.again_bytes);
             let read = traffic.read_bytes + again;
@@ -287,7 +288,7 @@ fn the_list_of_passes_says_what_is_known_from_the_recording() {
                 let shown = of_row(above, 60, 70);
                 assert_eq!(shown.starts_with("≤ "), traffic.uncertain, "{what}");
                 let shown = shown.trim_start_matches("≤ ");
-                assert!(stands_for(shown, Some(read)), "{what}");
+                assert!(matches_amount(shown, Some(read)), "{what}");
                 between += u32::from(again > 0);
             }
 
@@ -317,12 +318,12 @@ fn the_list_of_passes_says_what_is_known_from_the_recording() {
                     let traffic = answer.traffic.unwrap();
                     assert_eq!(disk.starts_with("≤ "), traffic.uncertain, "{what}");
                     let disk = disk.trim_start_matches("≤ ");
-                    assert!(stands_for(disk, Some(read)), "{what}");
+                    assert!(matches_amount(disk, Some(read)), "{what}");
                     let part = percent(traffic.used_bytes, used_bytes.max(1));
                     let expected = match (traffic.at_least, least.is_empty()) {
                         _ if traffic.so_far => "so far".to_owned(),
                         _ if used_bytes == 0 || shared => String::new(),
-                        // When both can be more, their share can be anything.
+                        // If both are lower bounds, the percentage is unknown.
                         (true, false) => "?".to_owned(),
                         (true, true) if traffic.used_bytes == 0 => "?".to_owned(),
                         (true, true) => format!("≥ {part}"),
@@ -334,16 +335,14 @@ fn the_list_of_passes_says_what_is_known_from_the_recording() {
                     assert_eq!(share, expected, "{what}");
                 }
             }
-            // The sign stands in the last column as well, with another meaning.
+            // The explanation below the list begins with the same symbol.
             let signs = rows[3..]
                 .iter()
-                .filter(|row| !row.contains("something else"));
+                .filter(|row| !row.contains("other passes or programs"));
             let marked = signs
                 .map(|row| of_row(row, 60, 70))
                 .any(|disk| disk.starts_with('≤'));
-            let explained = rows
-                .iter()
-                .any(|row| row.starts_with(" Where \"from disk\" says ≤"));
+            let explained = rows.iter().any(|row| row.starts_with(" ≤ means that "));
             assert_eq!(explained, marked, "{what}");
             uncertain += u32::from(marked);
             compared += 1;
@@ -354,10 +353,10 @@ fn the_list_of_passes_says_what_is_known_from_the_recording() {
     assert!(seen.iter().all(|seen| *seen > 0), "{seen:?}");
 }
 
-/// The text of a recording can hold every character. What stands out in the picture are the words of
-/// the pass, as far as a terminal has something to show for them.
+/// A recording can contain any character. The highlighted part of the picture must be the text of
+/// the pass, except for characters that a terminal can't display.
 #[test]
-fn the_words_of_every_pass_are_those_of_the_recording() {
+fn highlighted_text_matches_the_recording() {
     let mut compared = 0;
     for made in recordings() {
         let session = played(&made);
@@ -389,7 +388,7 @@ fn the_words_of_every_pass_are_those_of_the_recording() {
                 Some(text) => text.chars().filter_map(shown).collect(),
                 None => "[?]".to_owned(),
             };
-            // A letter that takes two columns has a blank in the second one.
+            // The second cell of a wide character contains a space.
             assert_eq!(words.replace(' ', ""), expected.replace(' ', ""), "{what}");
             compared += u32::from(is_there && pass.text.is_some());
         }
@@ -397,10 +396,11 @@ fn the_words_of_every_pass_are_those_of_the_recording() {
     assert!(compared > 3, "only {compared} passes were compared");
 }
 
-/// The kernel reads on beyond what somebody asked for. So pages of the file arrive of a tensor that
-/// the engine reads from a copy, and of the next one, which it reads on the GPU.
+/// Read-ahead brings in pages of the file that belong to a copied tensor and to the next one, which
+/// is on the GPU. The engine reads neither of them from the file, so they must not be shown as read
+/// from disk.
 #[test]
-fn a_tensor_with_a_copy_did_not_come_from_the_disk_when_its_pages_of_the_file_did() {
+fn tensors_outside_the_file_are_not_shown_as_read_from_disk() {
     let made = recording("homes");
     let copied = Part::Tensor("blk.1.attn_output.weight".to_owned());
     let mut answers = made.answers.iter().filter(|answer| answer.part == copied);
@@ -416,9 +416,9 @@ fn a_tensor_with_a_copy_did_not_come_from_the_disk_when_its_pages_of_the_file_di
     assert_eq!(layer.unwrap(), "   1      █ █", "{rows:#?}");
 }
 
-/// Somebody else can have written a recording, and nobody has to believe its numbers.
+/// Recordings are untrusted input and can contain any number.
 #[test]
-fn numbers_as_large_as_a_recording_can_hold_are_drawn() {
+fn maximum_numbers_in_a_recording_do_not_overflow() {
     for (label, name) in [
         ("passes", "again"),
         ("passes", "other"),
@@ -446,7 +446,7 @@ fn numbers_as_large_as_a_recording_can_hold_are_drawn() {
     }
 }
 
-/// The first line without its left side, and the number of the pass.
+/// Returns the label at the right end of the title, and the number of the shown pass.
 fn state(screen: &mut Screen, session: &Session) -> (String, u64) {
     let rows = drawn(screen, session);
     let (_, word) = rows[0].rsplit_once("  ").unwrap();
@@ -455,13 +455,13 @@ fn state(screen: &mut Screen, session: &Session) -> (String, u64) {
 }
 
 #[test]
-fn the_user_can_stop_at_a_pass_and_go_through_the_others() {
+fn pause_and_arrow_keys_select_a_pass() {
     let made = recording("first");
     let session = played(&made);
     let latest = made.passes.last().unwrap().pass;
     let mut screen = live();
-    let following = ("MADE UP LIVE".to_owned(), latest);
-    let paused = |pass| ("MADE UP PAUSED".to_owned(), pass);
+    let following = ("SYNTHETIC LIVE".to_owned(), latest);
+    let paused = |pass| ("SYNTHETIC PAUSED".to_owned(), pass);
     assert_eq!(state(&mut screen, &session), following);
     for (key, expected) in [
         (Key::Character(' '), paused(latest)),
@@ -469,7 +469,7 @@ fn the_user_can_stop_at_a_pass_and_go_through_the_others() {
         (Key::Left, paused(latest - 2)),
         (Key::Right, paused(latest - 1)),
         (Key::Right, paused(latest)),
-        // There is no later one.
+        // There is no later pass.
         (Key::Right, paused(latest)),
         (Key::Character(' '), following.clone()),
         (Key::Left, paused(latest - 1)),
@@ -492,10 +492,10 @@ fn small_model(no: u32, at: u64) -> Observation {
     from_line(&line).unwrap().unwrap()
 }
 
-/// Every model counts its own passes. So a number alone would mean another pass as soon as the
+/// Each model numbers its own passes, so the number alone would refer to a different pass once the
 /// engine has another model.
 #[test]
-fn a_pause_holds_the_model_as_long_as_anything_is_known_about_it() {
+fn paused_screen_keeps_an_unloaded_model_until_it_is_dropped() {
     let (mut session, mut screen) = (empty(), live());
     let mut held = Vec::new();
     let mut observations = observations(&recording("models"));
@@ -511,12 +511,12 @@ fn a_pause_holds_the_model_as_long_as_anything_is_known_about_it() {
     let map = held.iter().position(String::is_empty).unwrap();
     let rows = drawn(&mut screen, &session);
     assert_eq!(rows[1..map], held[1..map]);
-    let sentence = "This model is not loaded any more.";
+    let sentence = "This model has been unloaded.";
     assert!(rows.join("\n").contains(sentence), "{rows:#?}");
-    assert!(rows[23].contains(" m other model "), "{rows:#?}");
+    assert!(rows[23].contains(" m next model "), "{rows:#?}");
     assert!(!held.join("\n").contains(sentence), "{held:#?}");
 
-    let following = ("MADE UP LIVE, NUMBERS MISSING".to_owned(), 5);
+    let following = ("SYNTHETIC LIVE, DATA LOST".to_owned(), 5);
     let mut other = live();
     other.stay_at(ModelNo(1), PassNo(2));
     for (screen, key) in [(&mut screen, Key::End), (&mut other, Key::Character('m'))] {
@@ -524,8 +524,8 @@ fn a_pause_holds_the_model_as_long_as_anything_is_known_about_it() {
         assert_eq!(state(screen, &session), following, "{key:?}");
     }
 
-    // So many models that went away are remembered. The first one is known until as many others have
-    // gone after it.
+    // The session keeps the last 16 unloaded models. The first one is dropped once 16 others have
+    // been unloaded after it.
     screen.stay_at(ModelNo(1), PassNo(2));
     for no in 10..10 + 16 {
         assert_eq!(state(&mut screen, &session).1, 2, "{no}");
@@ -537,11 +537,11 @@ fn a_pause_holds_the_model_as_long_as_anything_is_known_about_it() {
     assert_eq!(state(&mut screen, &session), following);
 }
 
-/// Every engine has a session of its own, with another model and other passes under the same numbers.
+/// Each engine has its own session, in which the same numbers refer to other models and passes.
 #[test]
-fn the_screen_turns_to_the_next_engine_when_the_user_does_not_look_back() {
+fn screen_switches_to_the_next_engine_unless_paused() {
     let (mut first, mut next) = (played(&recording("passes")), played(&recording("reasons")));
-    // Both have a second model that nobody uses.
+    // Both get a second model without any passes.
     for session in [&mut first, &mut next] {
         let at = session.engine().now.0;
         session.observe(small_model(9, at)).unwrap();
@@ -562,13 +562,13 @@ fn the_screen_turns_to_the_next_engine_when_the_user_does_not_look_back() {
         }
         open(&mut screen, &first);
         drawn(&mut screen, &first);
-        // The user looks at a pass, and then follows the engine again.
+        // The user selects a pass, and later returns to the latest one.
         screen.press(Key::Left, &first);
         assert!(!screen.turns_to_next());
         let text = drawn(&mut screen, &first).join("\n");
-        let sentence = "Another engine has come. Press End to see it.";
+        let sentence = "Another engine is active. Press End to switch to it.";
         assert!(text.contains(sentence), "{text}");
-        // On the map this key also chooses the other model.
+        // On the map, the second key also selects the other model.
         for key in [Key::End, Key::Character('m')] {
             screen.press(key, &first);
         }
@@ -577,10 +577,10 @@ fn the_screen_turns_to_the_next_engine_when_the_user_does_not_look_back() {
     }
 }
 
-/// A server gives its model back and loads it again. After that only the lists of new passes say
-/// where it reads the model. A pass that was chosen shows it as it was.
+/// A server unloads its model and loads it again. After that, the tensor locations are unknown
+/// until a new pass shows them. An earlier pass still has the old locations.
 #[test]
-fn where_a_model_is_read_is_known_from_the_passes_since_its_load() {
+fn tensor_locations_are_unknown_after_a_reload() {
     let (mut session, mut screen) = (empty(), live());
     let mut now = None;
     let mut seen = BTreeSet::new();
@@ -590,10 +590,10 @@ fn where_a_model_is_read_is_known_from_the_passes_since_its_load() {
                 now = Some(("?", "unknown until the first pass"));
             }
             Observation::ModelGone { .. } => {
-                now = Some(("not now", "not loaded"));
+                now = Some(("unloaded", "not loaded"));
             }
             Observation::List(_) | Observation::PassBegan(_) => {
-                now = Some(("converted", "converted"));
+                now = Some(("repacked", "repacked"));
             }
             _ => {}
         }
@@ -622,22 +622,22 @@ fn where_a_model_is_read_is_known_from_the_passes_since_its_load() {
     let text = drawn(&mut screen, &session).join("\n");
     for words in [
         " NO MODEL",
-        " read from   16 KiB converted",
-        " This model is not loaded any more.",
+        " read from   16 KiB repacked",
+        " This model has been unloaded.",
     ] {
         assert!(text.contains(words), "{text}");
     }
 }
 
 #[test]
-fn a_page_opens_and_closes_with_its_key() {
+fn page_keys_open_and_close_pages() {
     let session = played(&recording("first"));
     let mut screen = live();
     let map = drawn(&mut screen, &session);
     for (key, words) in [
         ('p', "from disk  of used"),
-        ('s', "What tensortop can see of this engine"),
-        ('?', "Above the columns"),
+        ('s', "Data sources"),
+        ('?', " Columns"),
     ] {
         for back in [Key::Character(key), Key::Escape, Key::Enter] {
             screen.press(Key::Character(key), &session);
@@ -650,22 +650,22 @@ fn a_page_opens_and_closes_with_its_key() {
     assert_eq!(screen.press(Key::Character('q'), &session), Wish::Quit);
 }
 
-/// Presses the keys that lead from the map to the layer of a tensor.
+/// Presses the keys that open the layer of a tensor, starting from the map.
 fn open_layer(screen: &mut Screen, session: &Session, model: ModelNo, name: &str) {
     let model = session.model(model).unwrap();
     let layer = model.tensor(model.find(name).unwrap()).unwrap().layer;
     let mut layers = model.layers().iter();
     let place = layers.position(|other| Some(other.number) == layer);
-    // The first key chooses the first layer.
+    // The first press selects the first layer.
     for _ in 0..=place.unwrap_or(model.layers().len()) {
         screen.press(Key::Down, session);
     }
     screen.press(Key::Enter, session);
 }
 
-/// Text that stands for this amount, as exact as two digits can be. Without an amount it has to say
-/// that nobody knows it.
-fn stands_for(text: &str, bytes: Option<u64>) -> bool {
+/// Whether the text shows this amount, within the precision of two digits. An unknown amount has to
+/// be shown as `?`.
+fn matches_amount(text: &str, bytes: Option<u64>) -> bool {
     let Some(bytes) = bytes else {
         return text == "?";
     };
@@ -680,9 +680,9 @@ fn stands_for(text: &str, bytes: Option<u64>) -> bool {
     (shown - bytes as f64).abs() <= bytes as f64 / 20.0
 }
 
-/// The columns of the list have the same places in every picture of this size.
+/// The columns are at the same positions in every picture of this size.
 #[test]
-fn the_page_of_a_layer_says_of_every_tensor_what_is_known_from_the_recording() {
+fn layer_page_matches_the_expected_answers() {
     let mut compared = 0;
     for made in recordings() {
         let session = played(&made);
@@ -710,7 +710,7 @@ fn the_page_of_a_layer_says_of_every_tensor_what_is_known_from_the_recording() {
             };
 
             assert!(
-                stands_for(&column(28, 37), Some(answer.size_bytes)),
+                matches_amount(&column(28, 37), Some(answer.size_bytes)),
                 "{what}"
             );
             let sum = |of: fn(&InMemory) -> u64| answer.homes.iter().map(of).sum::<u64>();
@@ -718,7 +718,10 @@ fn the_page_of_a_layer_says_of_every_tensor_what_is_known_from_the_recording() {
             let text = column(37, 47);
             assert_eq!(text.starts_with("≥ "), unknown > 0 && in_ram > 0, "{what}");
             let known = (unknown == 0 || in_ram > 0).then_some(in_ram);
-            assert!(stands_for(text.trim_start_matches("≥ "), known), "{what}");
+            assert!(
+                matches_amount(text.trim_start_matches("≥ "), known),
+                "{what}"
+            );
             let window = answer.window;
             let passes = match (window.used_in, window.unknown_in) {
                 (0, 1..) => "?".to_owned(),
@@ -727,14 +730,14 @@ fn the_page_of_a_layer_says_of_every_tensor_what_is_known_from_the_recording() {
             };
             assert_eq!(column(47, 58), passes, "{what}");
             let read = answer.traffic.map(|disk| disk.read_bytes);
-            assert!(stands_for(&column(58, 69), read), "{what}");
+            assert!(matches_amount(&column(58, 69), read), "{what}");
             let at =
                 |home: &InMemory| home.in_ram_bytes + home.not_in_ram_bytes + home.unknown_bytes;
-            let names = ["file", "converted", "copied", "GPU", "not known", "not yet"];
+            let names = ["file", "repacked", "copied", "GPU", "unknown"];
             let mut bytes: Vec<u64> = answer.homes.iter().map(at).collect();
-            // What no list has named counts at the file, but nobody has seen it read there.
+            // Tensors with an unknown location count under the file, but are shown as unknown.
             bytes[0] -= answer.unnamed_bytes;
-            bytes.push(answer.unnamed_bytes);
+            bytes[4] += answer.unnamed_bytes;
             for (name, bytes) in names.iter().zip(bytes) {
                 assert_eq!(column(70, 120).contains(name), bytes > 0, "{name}: {what}");
             }
@@ -744,10 +747,10 @@ fn the_page_of_a_layer_says_of_every_tensor_what_is_known_from_the_recording() {
     assert!(compared > 50, "only {compared} tensors were compared");
 }
 
-/// The map of the last passes says how many of them used something. Where nobody knows it of some of
-/// them, the number is the least that it can be, and nobody may take it for the exact one.
+/// The window view shows how many of the last passes used something. If that's unknown for some of
+/// them, the number is a lower bound and has to be marked as one.
 #[test]
-fn the_map_of_the_last_passes_marks_a_number_that_can_be_too_small() {
+fn window_map_marks_lower_bounds() {
     let (mut exact, mut bounds) = (0, 0);
     for made in recordings() {
         let session = played(&made);
@@ -766,7 +769,7 @@ fn the_map_of_the_last_passes_marks_a_number_that_can_be_too_small() {
             let rows = rows(&screen.picture(&session, 120, 60));
             let window = answer.window;
             let used = match (window.used_in, window.unknown_in) {
-                (0, 1..) => "used by how many passes: not known".to_owned(),
+                (0, 1..) => "number of passes unknown".to_owned(),
                 (used, 0) => format!("used by {used} of {} passes", window.passes),
                 (used, _) => format!("used by at least {used} of {} passes", window.passes),
             };
@@ -774,7 +777,7 @@ fn the_map_of_the_last_passes_marks_a_number_that_can_be_too_small() {
             let table = format!("  {used}, ");
             assert!(rows.iter().any(|row| row.contains(&table)), "{what}");
 
-            // In a window of this size, every tensor and every expert has cells of its own.
+            // In a window of this size, every tensor and every expert has its own cells.
             let mut others = made.answers.iter();
             let one_is_a_bound = others.any(|other| {
                 let window = other.window;
@@ -791,12 +794,13 @@ fn the_map_of_the_last_passes_marks_a_number_that_can_be_too_small() {
     assert!(exact > 10 && bounds > 10, "{exact} exact, {bounds} bounds");
 }
 
-const ROWS_NOT_TOLD: &str = "Which of its rows are in RAM is not told";
+const ROWS_NOT_TOLD: &str = "individual rows would reveal the text";
+const ONLY_THE_SUM: &str = "this may be an embedding table";
 
-/// In a wide window every page of these small tensors has a cell, and the cells of an expert stand
-/// between two lines. So the bytes in RAM can be added up from the picture.
+/// In a wide window, every page of these small tensors has its own cell, and there's a line between
+/// two experts. The bytes in RAM can therefore be added up from the picture.
 #[test]
-fn the_strip_of_a_tensor_shows_what_is_known_from_the_recording() {
+fn tensor_strip_matches_the_expected_answers() {
     let (mut compared, mut partly_in_ram) = (0, 0);
     for made in recordings() {
         let session = played(&made);
@@ -837,10 +841,13 @@ fn the_strip_of_a_tensor_shows_what_is_known_from_the_recording() {
                 assert!(rows.iter().any(|row| row.contains(ROWS_NOT_TOLD)), "{what}");
                 continue;
             }
-            if !rows.iter().any(|row| row.contains(" for one page of ")) {
+            if !rows
+                .iter()
+                .any(|row| row.contains(" Each cell is one page of "))
+            {
                 continue;
             }
-            // Without the numbers before the first line and the empty text behind the last one.
+            // Skip the expert numbers before the first line and the empty text after the last one.
             let experts = strip.iter().flat_map(|row| {
                 let experts = row.trim_end_matches('|').split('|');
                 experts.skip(1).collect::<Vec<_>>()
@@ -864,13 +871,13 @@ fn the_strip_of_a_tensor_shows_what_is_known_from_the_recording() {
             let [in_ram, not_in_ram, partly, unknown] = seen;
             assert!(in_ram <= sum(|at| at.in_ram_bytes), "{what}");
             assert!(not_in_ram <= sum(|at| at.not_in_ram_bytes), "{what}");
-            // A picture that shows less than the sum above it has to say why.
+            // If the strip shows less than the total above it, the page has to explain why.
             let says = |words: &str| rows.iter().any(|row| row.contains(words));
             let table = matches!(tensor.reading, Reading::ByRowAndWhole { .. });
             let hidden = unknown > 0 && sum(|at| at.unknown_bytes) == 0;
             assert_eq!(says(ROWS_NOT_TOLD), hidden && table, "{what}");
-            assert_eq!(says("Only the sum is told"), hidden && !table, "{what}");
-            // A tensor in two places counts at both, but the strip shows it once.
+            assert_eq!(says(ONLY_THE_SUM), hidden && !table, "{what}");
+            // A tensor in two locations counts in both, but the strip shows it once.
             let at_homes = sum(|at| at.in_ram_bytes + at.not_in_ram_bytes + at.unknown_bytes);
             if partly == 0 && unknown == 0 && at_homes == answer.size_bytes {
                 assert_eq!(in_ram, sum(|at| at.in_ram_bytes), "{what}");
@@ -887,7 +894,7 @@ fn the_strip_of_a_tensor_shows_what_is_known_from_the_recording() {
     );
 }
 
-/// Tensors that the engine never loads are counted at the file, but they must not be shown as mapped.
+/// Tensors that the engine never loads count under the file, but must not be shown as mapped.
 #[test]
 fn sources_page_shows_tensor_locations() {
     let (mut all_used, mut partly_used, mut without_graph) = (0, 0, 0);
@@ -973,7 +980,7 @@ fn locations_are_unknown_before_the_first_pass() {
         has(" read from   unknown until the first pass"),
         "{tensor:#?}"
     );
-    assert!(has(" used        no pass seen yet"), "{tensor:#?}");
+    assert!(has(" used        no passes yet"), "{tensor:#?}");
 }
 
 #[test]
@@ -987,12 +994,12 @@ fn locations_found_by_a_memory_search_are_shown() {
     let locations: Vec<&str> = locations
         .filter_map(|row| row.split_whitespace().last())
         .collect();
-    assert_eq!(locations, ["?", "converted", "file"], "{layer:#?}");
+    assert_eq!(locations, ["?", "repacked", "file"], "{layer:#?}");
 }
 
-/// Another page is a look aside.
+/// Pages such as the help open on top of the current page.
 #[test]
-fn escape_leads_out_again_and_a_page_that_covers_a_layer_leads_back_to_it() {
+fn escape_returns_to_the_previous_page() {
     let session = played(&recording("first"));
     let mut screen = live();
     let map = drawn(&mut screen, &session);
@@ -1024,9 +1031,9 @@ fn escape_leads_out_again_and_a_page_that_covers_a_layer_leads_back_to_it() {
     assert_eq!(drawn(&mut screen, &session), map);
 }
 
-/// In the list the latest pass stands at the top, so the way down leads back.
+/// The latest pass is at the top of the list, so the down key goes back in time.
 #[test]
-fn a_pass_that_is_chosen_in_the_list_is_the_one_on_the_map() {
+fn pass_selected_in_the_list_is_shown_on_the_map() {
     let made = recording("first");
     let session = played(&made);
     let latest = made.passes.last().unwrap().pass;
@@ -1043,9 +1050,9 @@ fn a_pass_that_is_chosen_in_the_list_is_the_one_on_the_map() {
     assert_eq!(state(&mut screen, &session).1, latest - 1);
 }
 
-/// A name of a file or an error can hold what a terminal obeys.
+/// File names and error messages can contain escape sequences.
 #[test]
-fn a_sentence_from_outside_is_shown_until_the_end_and_cannot_command_the_terminal() {
+fn notes_are_escaped_and_stay_on_the_screen() {
     let session = played(&recording("first"));
     let mut screen = live();
     let notes = screen.notes();
@@ -1059,17 +1066,17 @@ fn a_sentence_from_outside_is_shown_until_the_end_and_cannot_command_the_termina
         "{text}"
     );
     let (before, _) = state(&mut screen, &session);
-    assert_ne!(before, "NOT FOLLOWED");
+    assert_ne!(before, "DETACHED");
 
     notes.say_last("Following ended: the engine is stuck.");
     let rows = rows(&screen.picture(&session, 80, 40));
     let place = |start: &str| rows.iter().position(|row| row.contains(start)).unwrap();
-    // The latest one comes first.
+    // The latest message comes first.
     assert!(place("Following ended") < place("The recording ended"));
 }
 
 #[test]
-fn a_session_without_any_observation_has_a_picture() {
+fn empty_session_can_be_drawn() {
     let session = empty();
     let mut screen = live();
     for key in [

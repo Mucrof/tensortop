@@ -1,7 +1,7 @@
-//! The parts of a GGUF file as bytes.
+//! Building blocks of a GGUF file.
 //!
-//! Nothing here checks anything, so that a broken file can be put together from the same parts as
-//! a sound one.
+//! Nothing is validated here, so malformed files can be built from the same functions as valid
+//! ones.
 
 // ENGINE(llama.cpp b13710): ggml/include/gguf.h
 // ENGINE(llama.cpp b13710): ggml/src/gguf.cpp gguf_init_from_reader
@@ -10,10 +10,10 @@ use crate::numbers::Numbers;
 
 pub(crate) const MAGIC: [u8; 4] = *b"GGUF";
 pub(crate) const VERSION: u32 = 3;
-/// What counts when the file has no key `general.alignment`.
+/// Default if the file has no `general.alignment` key.
 pub(crate) const USUAL_ALIGNMENT: u32 = 32;
 
-/// How the numbers of a tensor are stored.
+/// Data type of a tensor.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Type {
     F32,
@@ -23,7 +23,7 @@ pub(crate) enum Type {
     Q4K,
     Q6K,
     Mxfp4,
-    /// None that exists. A reader knows neither its blocks nor their size.
+    /// Not a real type, so a reader can't know its block size.
     Unknown,
 }
 
@@ -42,7 +42,7 @@ impl Type {
         }
     }
 
-    /// How many numbers a block holds, and its size in bytes.
+    /// Numbers per block, and size of a block in bytes.
     // ENGINE(llama.cpp b13710): ggml/src/ggml.c type_traits
     fn block(self) -> (u64, u64) {
         match self {
@@ -65,8 +65,8 @@ impl Type {
         self.blocks(shape) * self.block().1
     }
 
-    /// One block of numbers that are finite and small, so that an engine can compute with them.
-    /// The scales stand where the engine's own structures have them.
+    /// One block of small, finite numbers that an engine can compute with. The scales are at the
+    /// same offsets as in llama.cpp's block structs.
     // ENGINE(llama.cpp b13710): ggml/src/ggml-common.h block_q4_0, block_q8_0, block_q4_K,
     // block_q6_K, block_mxfp4
     pub(crate) fn random_block(self, numbers: &mut Numbers) -> Vec<u8> {
@@ -78,7 +78,7 @@ impl Type {
         match self {
             Type::F32 => numbers.weight().to_le_bytes().to_vec(),
             Type::F16 => {
-                // The sign and the digits are random, the size lies between 2^-7 and 2^-6.
+                // Random sign and mantissa, with an absolute value between 2^-7 and 2^-6.
                 let [low, high, ..] = numbers.bytes();
                 vec![low, 0x20 | (high & 0x83)]
             }
@@ -97,7 +97,7 @@ impl Type {
     }
 }
 
-/// The value of a key: the number of its type, and its bytes.
+/// A metadata value: type number and encoded bytes.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct Value {
     pub(crate) type_number: u32,
@@ -143,7 +143,7 @@ impl Value {
         }
     }
 
-    /// Several values, which have to be of one type.
+    /// An array. All of its values must have the same type.
     pub(crate) fn list(items: &[Value]) -> Value {
         let type_number = items.first().map_or(Value::TEXT, |item| item.type_number);
         let mut bytes = type_number.to_le_bytes().to_vec();
@@ -156,7 +156,7 @@ impl Value {
     }
 }
 
-/// A length as the format writes it.
+/// Encodes a length as a 64-bit integer.
 fn length(count: usize) -> [u8; 8] {
     let mut bytes = [0; 8];
     for (to, from) in bytes.iter_mut().zip(count.to_le_bytes()) {
@@ -165,12 +165,12 @@ fn length(count: usize) -> [u8; 8] {
     bytes
 }
 
-/// A text: its length, then its bytes.
+/// A string: its length, followed by its bytes.
 pub(crate) fn text(bytes: &[u8]) -> Vec<u8> {
     [&length(bytes.len())[..], bytes].concat()
 }
 
-/// A key with its value.
+/// A metadata key with its value.
 pub(crate) fn key(name: &str, value: &Value) -> Vec<u8> {
     [
         &text(name.as_bytes())[..],
@@ -180,7 +180,7 @@ pub(crate) fn key(name: &str, value: &Value) -> Vec<u8> {
     .concat()
 }
 
-/// What the file says about one tensor. The offset counts from the start of the data.
+/// The tensor info entry of one tensor. The offset is relative to the data section.
 pub(crate) fn record(name: &str, shape: &[u64], type_number: u32, offset_bytes: u64) -> Vec<u8> {
     let mut bytes = text(name.as_bytes());
     bytes.extend(shape.iter().map(|_| 1).sum::<u32>().to_le_bytes());
@@ -190,7 +190,7 @@ pub(crate) fn record(name: &str, shape: &[u64], type_number: u32, offset_bytes: 
     bytes
 }
 
-/// The start of a file. The counts are given and not counted, because a broken file can lie.
+/// The file header. The counts are parameters, because a malformed file can contain wrong ones.
 pub(crate) fn head(version: u32, tensors: u64, keys: u64) -> Vec<u8> {
     let mut bytes = MAGIC.to_vec();
     bytes.extend(version.to_le_bytes());
@@ -199,7 +199,7 @@ pub(crate) fn head(version: u32, tensors: u64, keys: u64) -> Vec<u8> {
     bytes
 }
 
-/// Fills up with zeros to a multiple of the alignment.
+/// Pads with zeros to a multiple of the alignment.
 pub(crate) fn pad(bytes: &mut Vec<u8>, alignment: u32) {
     while !u64::try_from(bytes.len()).is_ok_and(|size| size.is_multiple_of(alignment.into())) {
         bytes.push(0);

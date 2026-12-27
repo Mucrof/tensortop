@@ -1,4 +1,4 @@
-//! Two models that work together, and the first one alone with a head that proposes tokens.
+//! A main model with a draft model, and then the main model alone with an MTP head.
 
 use tt_fixtures::{Ended, MadeState, Part, Used};
 
@@ -6,10 +6,10 @@ use crate::{NO_PASSES, after, at_the_end, exactly, in_ram, moved, pass, recordin
 
 const HEAD: &str = "blk.1.nextn.eh_proj.weight";
 
-/// Call 1 reads the prompt in the first model, calls 2 to 4 are passes of the helper, and call 5
-/// checks what it has proposed.
+/// Call 1 processes the prompt in the main model, calls 2 to 4 are passes of the draft model, and
+/// call 5 checks the tokens that it proposed.
 #[test]
-fn a_helper_counts_its_own_passes() {
+fn draft_model_passes_are_numbered_separately() {
     let calls: Vec<(u64, u32, u64, u32)> = recording("models")
         .passes
         .iter()
@@ -21,7 +21,8 @@ fn a_helper_counts_its_own_passes() {
         (3, 2, 2, 0),
         (4, 2, 3, 0),
         (5, 1, 2, 3),
-        // The model has come back under a new number. Calls 7 and 9 are passes of its head.
+        // The model was loaded again and got a new number. Calls 7 and 9 are passes of its MTP
+        // head.
         (6, 3, 1, 0),
         (8, 3, 2, 1),
         (10, 3, 3, 1),
@@ -29,33 +30,33 @@ fn a_helper_counts_its_own_passes() {
         (12, 3, 5, 0),
     ];
     assert_eq!(calls, expected);
-    // Every token of call 5 asks for an output.
+    // Every token of call 5 requests logits.
     assert!(pass("models", 1, 2).generates);
     assert_eq!(pass("models", 1, 2).disk_shared_with, []);
 }
 
-/// The prompt read three rows of 256 bytes and three matrices, one of them from the disk. The last
-/// tensor stands in no list, and half of it is in RAM.
+/// The prompt pass used three rows of 256 bytes and three matrices, one of which it read from disk.
+/// The last tensor isn't in any graph, and half of it is in RAM.
 #[test]
-fn a_model_can_have_two_files() {
+fn split_model_counts_both_files() {
     let everything = after("models", 1, 1, &Part::Everything);
     assert_eq!(everything.size_bytes, 73728);
     assert_eq!(everything.homes[0], in_ram(73728 - 4096, 4096));
     assert_eq!(everything.used, exactly(3 * 256 + 3 * 16384));
     assert_eq!(everything.traffic, moved(16384, 16384, 0));
-    // Between the two passes a page of the first file left RAM, and the second one read it again.
+    // Between the two passes, a page of the first file was evicted. The second pass read it again.
     assert_eq!(pass("models", 1, 1).read_afterwards, moved(0, 0, 4096));
     let attention = after("models", 1, 2, &tensor("blk.0.attn_output.weight"));
     assert_eq!(attention.traffic, moved(4096, 4096, 0));
-    // The helper has read its own output matrix.
+    // The draft model read its own output matrix.
     let output = after("models", 2, 1, &tensor("output.weight"));
     assert_eq!(output.traffic, moved(4096, 4096, 0));
 }
 
-/// Calls 6 and 7 share a period. Only the head uses the last tensor, but its passes are no passes of
-/// the model.
+/// Calls 6 and 7 share an interval. Only the MTP head uses the last tensor, but its passes don't
+/// count as passes of the model.
 #[test]
-fn a_head_uses_what_was_read_with_it() {
+fn mtp_head_pass_counts_as_user_of_shared_traffic() {
     let last = after("models", 3, 1, &tensor(HEAD));
     assert_eq!((last.used, last.last_use), (Used::No, None));
     assert_eq!(last.traffic, moved(8192, 8192, 0));
@@ -63,7 +64,7 @@ fn a_head_uses_what_was_read_with_it() {
     let table = after("models", 3, 1, &tensor("token_embd.weight"));
     assert_eq!(table.used, exactly(2 * 256));
     assert_eq!(table.traffic, moved(4096, 3 * 256, 0));
-    // Call 9 has a period of its own, between two passes of the model.
+    // Call 9 has its own interval, between two passes of the model.
     assert_eq!(pass("models", 3, 2).read_afterwards, moved(4096, 4096, 0));
     assert_eq!(
         after("models", 3, 2, &tensor(HEAD)).traffic,
@@ -71,9 +72,9 @@ fn a_head_uses_what_was_read_with_it() {
     );
 }
 
-/// The line of the period that calls 11 and 12 share stands before the end of call 12.
+/// Calls 11 and 12 share an interval, which is reported before call 12 ends.
 #[test]
-fn the_end_of_the_next_pass_can_change_an_answer() {
+fn answer_can_change_when_next_pass_of_shared_interval_ends() {
     let (last, slow) = (pass("models", 3, 4), pass("models", 3, 5));
     assert_eq!(
         (&last.disk_shared_with[..], &slow.disk_shared_with[..]),
@@ -83,13 +84,14 @@ fn the_end_of_the_next_pass_can_change_an_answer() {
     assert_eq!(table(4), moved(4096, 3 * 256, 0));
     assert_eq!(table(5), moved(4096, 3 * 256, 0));
     assert_eq!(slow.ended, Ended::Took { ns: 2_000_900_000 });
-    // Behind the end of call 12 stand its last period, the counters, and the end of the target.
+    // After the end of call 12 there are three more lines: its last interval, the counters, and the
+    // end of the process.
     let lines = recording("models").text.lines().count();
     assert_eq!(last.last_line, u64::try_from(lines).unwrap() - 3);
 }
 
 #[test]
-fn only_what_is_left_counts_at_the_end() {
+fn final_state_covers_only_loaded_model() {
     let models = recording("models");
     assert_eq!(models.models, [3]);
     let sources = ["tensors", "experts", "ram", "disk"].map(|source| (source, MadeState::Working));
@@ -103,8 +105,8 @@ fn only_what_is_left_counts_at_the_end() {
         models.lost,
         [("tensors".to_owned(), 1), ("disk".to_owned(), 2 + 3)]
     );
-    // Three passes of the model have generated since it came back, and nobody has seen the disk in
-    // one of them. The last pass reads a prompt.
+    // Three passes have generated tokens since the model was loaded again, and the disk traffic of
+    // one of them is unknown. The last pass processes a prompt.
     let now = at_the_end("models", 3, 5, &tensor("output.weight"));
     assert_eq!((now.window.passes, now.window.used_in), (3, 3));
     assert_eq!(now.window.traffic, None);
@@ -113,7 +115,7 @@ fn only_what_is_left_counts_at_the_end() {
 }
 
 #[test]
-fn text_comes_through_as_it_was() {
+fn special_characters_in_text_are_escaped() {
     let text = pass("models", 3, 1).text.as_deref();
     assert_eq!(text, Some("\"\\ \u{1}\r\n\t\u{7f}/ µ \u{2028}\u{1f600}"));
     let line = r#""text":"\"\\ \u0001\u000d\u000a\u0009"#;

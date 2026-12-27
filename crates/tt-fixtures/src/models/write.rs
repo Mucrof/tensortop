@@ -1,4 +1,4 @@
-//! Writes a model into its files, and notes what stands where.
+//! Writes a model to its files and records where every tensor is.
 
 use std::fs;
 use std::io;
@@ -10,7 +10,7 @@ use crate::numbers::Numbers;
 use crate::{Made, MadeTensor, Read};
 
 impl Plan {
-    /// Writes the files of this model into `dir`.
+    /// Writes the files of this model to `dir`.
     pub(super) fn write(&self, dir: &Path) -> io::Result<Made> {
         let parts = self.parts();
         let count = parts.len();
@@ -51,7 +51,7 @@ impl Plan {
         parts
     }
 
-    /// The bytes of one file, and what stands where in it.
+    /// Returns the contents of one file and a description of its tensors.
     fn file(
         &self,
         file: u16,
@@ -113,7 +113,7 @@ impl Plan {
         Ok((bytes, made))
     }
 
-    /// Only the first file of a split model says what the model is.
+    /// Metadata of one file. Only the first file of a split model describes the model.
     // ENGINE(llama.cpp b13710): src/llama-arch.cpp LLM_KV_SPLIT_NO
     fn keys_of_file(&self, file: u16) -> io::Result<Vec<(String, Value)>> {
         let mut keys = Vec::new();
@@ -136,8 +136,8 @@ impl Plan {
 }
 
 impl Tensor {
-    /// The bytes of the tensor. The norms are ones, as in a model that was never trained: a norm
-    /// with random numbers would make the numbers behind it grow from layer to layer.
+    /// Contents of the tensor. All norms are 1, as in an untrained model, because random ones would
+    /// make the activations grow from layer to layer.
     fn contents(&self, numbers: &mut Numbers) -> Vec<u8> {
         let blocks = 0..self.kind.blocks(&self.shape);
         if self.name.contains("norm") {
@@ -149,7 +149,7 @@ impl Tensor {
     }
 }
 
-/// What a pass over one token reads of a tensor.
+/// Number of bytes that a pass over one token reads from a tensor.
 fn one_token_bytes(tensor: &MadeTensor) -> u64 {
     if !tensor.loaded {
         return 0;

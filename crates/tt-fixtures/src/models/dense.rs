@@ -5,8 +5,8 @@ use crate::gguf::Type::{F16, Q4_0, Q8_0};
 use crate::gguf::Value;
 use crate::{Place, Read};
 
-/// Layers without experts. The tensors of a layer stand in the order of their names, so the
-/// matrices of the attention do not stand in the order of the map.
+/// A model without experts. The tensors of a layer are sorted by name, so the attention matrices
+/// aren't stored in the order in which the map shows them.
 // ENGINE(llama.cpp b13710): src/models/llama.cpp load_arch_tensors
 pub(super) fn dense(label: &'static str, layers: u32, hidden: u64) -> Plan {
     let mut tensors = ends(Q8_0, WIDTH);
@@ -27,7 +27,8 @@ pub(super) fn dense(label: &'static str, layers: u32, hidden: u64) -> Plan {
     plan(label, "llama", keys("llama", WIDTH, layers, &more), tensors)
 }
 
-/// Without an output matrix the engine uses the token table for both.
+/// A model with tied embeddings: it has no output matrix, so llama.cpp uses the embedding table
+/// instead.
 pub(super) fn tied() -> Plan {
     let mut plan = dense("tied", 3, 128);
     plan.tensors.retain(|tensor| tensor.place != Place::Output);
@@ -39,10 +40,10 @@ pub(super) fn tied() -> Plan {
     plan
 }
 
-/// Keys with values of every type, which a reader has to step over to reach the tensors.
+/// A model with metadata values of every type. A reader has to skip them to get to the tensors.
 pub(super) fn every_value() -> Plan {
     let mut plan = dense("every-value", 3, 128);
-    // The number of each type, and the size of one value.
+    // Type number, and size of one value in bytes.
     let numbers: [(u32, usize); 11] = [
         (0, 1),
         (1, 1),
