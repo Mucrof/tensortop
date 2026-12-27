@@ -132,6 +132,27 @@ fn a_token_table_is_read_whole_when_nothing_else_makes_the_scores() {
     }
 }
 
+/// These choose between answers that stand in the text. They look up the rows of those answers in the
+/// matrix that turns a result into scores elsewhere, and in the token table when they have none.
+#[test]
+fn a_model_that_chooses_an_answer_reads_the_output_matrix_by_row() {
+    let tokens: Line = ("token_embd.weight", Q4_0, &[64, 96]);
+    let output: Line = ("output.weight", Q4_0, &[64, 96]);
+    let by_row = Reading::ByRow { rows: 96 };
+    for architecture in ["clef", "clef-omni", "clef2"] {
+        let both = model(architecture, &[tokens, output]);
+        assert_eq!(reading(&both, "output.weight"), by_row);
+        assert_eq!(reading(&both, "token_embd.weight"), by_row);
+        let alone = model(architecture, &[tokens]);
+        assert_eq!(reading(&alone, "token_embd.weight"), by_row);
+        // A row has two blocks of 18 bytes.
+        for (model, token_bytes) in [(both, 72), (alone, 36)] {
+            assert_eq!(model.one_token().total_bytes(), token_bytes);
+            assert_eq!(model.converted_at_load().count(), 0);
+        }
+    }
+}
+
 #[test]
 fn the_file_says_for_all_layers_or_for_each_how_many_experts_a_token_uses() {
     let stack: &[u64] = &[64, 32, 8];

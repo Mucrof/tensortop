@@ -110,7 +110,7 @@ impl Model {
             .zip(places)
             .map(|(entry, place)| {
                 let scores_too = scores_with_table && entry.name == "token_embd.weight";
-                Tensor::new(entry, place, scores_too)
+                Tensor::new(entry, place, &table.architecture, scores_too)
             })
             .collect();
         mark_skipped(&mut tensors);

@@ -26,10 +26,15 @@ pub struct Tensor {
 impl Tensor {
     /// `scores_too` says of a table that the engine also computes the scores with it, which reads
     /// all of its rows.
-    pub(crate) fn new(entry: &TableEntry, range: ByteRange, scores_too: bool) -> Tensor {
+    pub(crate) fn new(
+        entry: &TableEntry,
+        range: ByteRange,
+        architecture: &str,
+        scores_too: bool,
+    ) -> Tensor {
         let name = Name::parse(&entry.name);
         let shape = without_ones(&entry.shape);
-        let kind = kind(name, &shape);
+        let kind = kind(name, &shape, architecture);
         let size = range.len_bytes();
         let reading = match kind {
             Kind::Experts => {

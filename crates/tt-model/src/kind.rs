@@ -167,15 +167,23 @@ pub(crate) fn guesses_ahead(name: Name) -> bool {
     name.layer.is_some() && name.base.starts_with("nextn.")
 }
 
+/// Whether a model of this architecture chooses between answers that stand in the text. It gives no
+/// word piece a score, and looks up the words of the answers in what is the output matrix elsewhere.
+// ENGINE(llama.cpp b13710): src/models/clef.cpp llama_clef_head::load_tensors
+// ENGINE(llama.cpp b13710): src/llama-arch.cpp LLM_ARCH_NAMES
+fn chooses_an_answer(architecture: &str) -> bool {
+    ["clef", "clef-omni", "clef2"].contains(&architecture)
+}
+
 /// Whether a model of this architecture without an output matrix computes its scores with the token
-/// table. Those that turn a text into one list of numbers have no scores.
+/// table. Those that turn a text into one list of numbers have no scores either.
 // ENGINE(llama.cpp b13710): src/models/bert.cpp load_arch_tensors
 pub(crate) fn scores_with_token_table(architecture: &str) -> bool {
-    !architecture.contains("bert")
+    !architecture.contains("bert") && !chooses_an_answer(architecture)
 }
 
 /// `shape` is without the ones at its end, which some writers add.
-pub(crate) fn kind(name: Name, shape: &[u64]) -> Kind {
+pub(crate) fn kind(name: Name, shape: &[u64], architecture: &str) -> Kind {
     let weight = name.suffix == "weight";
     let matrix = weight && shape.len() >= 2;
     match name.base {
@@ -184,6 +192,7 @@ pub(crate) fn kind(name: Name, shape: &[u64]) -> Kind {
         base if TABLES.contains(&base) && weight => Kind::Table,
         base if ROUTERS.contains(&base) => Kind::Router,
         base if base.contains("norm") => Kind::Norm,
+        "output" if matrix && chooses_an_answer(architecture) => Kind::Table,
         "output" if matrix => Kind::Output,
         base if base.ends_with("_shexp") && matrix => Kind::SharedExperts,
         base if matrix && (base.starts_with("attn_") || base.starts_with("cross_attn_")) => {
@@ -282,7 +291,8 @@ mod tests {
             ("something.new", matrix, Kind::Other),
         ];
         for (name, shape, expected) in table {
-            assert_eq!(kind(Name::parse(name), shape), expected, "{name}");
+            let found = kind(Name::parse(name), shape, "llama");
+            assert_eq!(found, expected, "{name}");
         }
     }
 }
