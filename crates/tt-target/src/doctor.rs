@@ -420,7 +420,10 @@ fn memory(asker: &Asker<'_>, page_bytes: u64) -> Tried {
     let answer = asker.answer(&Question::Copies { round: 0, pieces });
     black_box(written);
     match answer {
-        Some(Answer::Copies { in_ram, .. }) if in_ram == [[(0, 3 * page_bytes)]] => Ok(()),
+        Some(Answer::Copies {
+            in_ram: Some(in_ram),
+            ..
+        }) if in_ram == [[(0, 3 * page_bytes)]] => Ok(()),
         _ => Err(no_answer("the memory of a process")),
     }
 }

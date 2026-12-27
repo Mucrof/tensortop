@@ -44,10 +44,11 @@ pub enum Question {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Answer {
     Pages(Vec<Block>),
-    /// The bytes that are in RAM, for each piece and counted from its start.
+    /// The bytes that are in RAM, for each piece and counted from its start. None when the look at
+    /// the engine's memory has failed.
     Copies {
         round: u32,
-        in_ram: Vec<Vec<Bytes>>,
+        in_ram: Option<Vec<Vec<Bytes>>>,
     },
     /// The kernel does not say it in a way that is known here.
     Unknown(Reason),
@@ -63,7 +64,7 @@ pub struct Asker<'a> {
 }
 
 impl Asker<'_> {
-    /// None when nobody waits for the answer any more, or when the process has just ended.
+    /// None when nobody waits for the answer any more.
     pub fn answer(&self, question: &Question) -> Option<Answer> {
         match question {
             Question::Pages {
@@ -79,18 +80,17 @@ impl Asker<'_> {
                 }
                 self.blocks(blocks)
             }
-            Question::Copies { round, pieces } => {
-                let map = File::open(self.process.file("pagemap")).ok()?;
-                let mut in_ram = Vec::with_capacity(pieces.len());
-                for piece in pieces {
-                    in_ram.push(in_memory(&map, *piece, self.page_bytes, self.leaving).ok()?);
-                }
-                Some(Answer::Copies {
-                    round: *round,
-                    in_ram,
-                })
-            }
+            Question::Copies { round, pieces } => Some(Answer::Copies {
+                round: *round,
+                in_ram: self.copies(pieces).ok(),
+            }),
         }
+    }
+
+    fn copies(&self, pieces: &[(Address, u64)]) -> io::Result<Vec<Vec<Bytes>>> {
+        let map = File::open(self.process.file("pagemap"))?;
+        let piece = |piece: &_| in_memory(&map, *piece, self.page_bytes, self.leaving);
+        pieces.iter().map(piece).collect()
     }
 
     fn blocks(&self, blocks: &[BlockAt]) -> Option<Answer> {

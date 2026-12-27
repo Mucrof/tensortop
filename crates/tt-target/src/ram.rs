@@ -76,8 +76,8 @@ pub struct Ram {
     looking_ns: Option<u64>,
     /// Looking takes time of the engine's processors. So it is not done all the time.
     look_after_ns: u64,
-    /// How much of the engine was swapped out at the last look.
-    swap_bytes: u64,
+    /// How much of the engine was swapped out at the last look. None when that has failed.
+    swap_bytes: Option<u64>,
 }
 
 impl Ram {
@@ -117,7 +117,7 @@ impl Ram {
             round: 0,
             looking_ns: None,
             look_after_ns: 0,
-            swap_bytes: 0,
+            swap_bytes: Some(0),
         }
     }
 
@@ -152,6 +152,13 @@ impl Ram {
         match answer {
             Answer::Pages(blocks) => self.answer = Some(blocks),
             Answer::Copies { round, in_ram } if round == self.round => {
+                if let Some(since) = self.looking_ns.take() {
+                    self.look_after_ns = now_ns + 10 * now_ns.saturating_sub(since);
+                }
+                let Some(in_ram) = in_ram else {
+                    self.swap_bytes = None;
+                    return None;
+                };
                 let mut in_ram = in_ram.into_iter();
                 for of in &mut self.models {
                     for (copy, in_ram) in of.copies.iter_mut().zip(&mut in_ram) {
@@ -159,9 +166,6 @@ impl Ram {
                         of.due |= copy.in_ram != in_ram;
                         copy.in_ram = in_ram;
                     }
-                }
-                if let Some(since) = self.looking_ns.take() {
-                    self.look_after_ns = now_ns + 10 * now_ns.saturating_sub(since);
                 }
             }
             Answer::Copies { .. } => {}
@@ -222,8 +226,8 @@ impl Ram {
         }
         // Without swap the copies stay where they are.
         let may_look = self.looking_ns.is_none() && now_ns >= self.look_after_ns;
-        if swap_bytes != self.swap_bytes && may_look {
-            self.swap_bytes = swap_bytes;
+        if self.swap_bytes != Some(swap_bytes) && may_look {
+            self.swap_bytes = Some(swap_bytes);
             self.look(now_ns);
         }
         lost
@@ -388,7 +392,7 @@ fn in_both(one: &[Bytes], other: &[Bytes]) -> Vec<Bytes> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "a test may stop where it stands")]
 mod tests {
-    use std::sync::mpsc::{Receiver, channel};
+    use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
     use tt_probe::{InFile, Word};
 
@@ -478,11 +482,11 @@ mod tests {
         assert_eq!(ram.due(0), None, "without the copies it would be wrong");
         let answer = |round| Answer::Copies {
             round,
-            in_ram: vec![
+            in_ram: Some(vec![
                 vec![(0, 100), (200, 300)],
                 vec![(50, 250)],
                 vec![(8, 16), (32, 40)],
-            ],
+            ]),
         };
         ram.answered(answer(0), 0);
         assert_eq!(ram.due(0), None, "an answer to an older question");
@@ -591,9 +595,8 @@ mod tests {
         // The first look takes a second. So the next one comes after ten more.
         let answer = |round| Answer::Copies {
             round,
-            in_ram: vec![vec![]],
+            in_ram: Some(vec![vec![]]),
         };
-        let is_copies = |question| matches!(question, Ok(Question::Copies { .. }));
         assert!(is_copies(questions.try_recv()));
         ram.second(0, 2, 2 * SECOND);
         ram.answered(answer(1), 2 * SECOND);
@@ -604,6 +607,25 @@ mod tests {
         ram.answered(answer(2), 12 * SECOND);
         ram.second(0, 2, 40 * SECOND);
         assert!(questions.try_recv().is_err(), "nothing has changed");
+    }
+
+    fn is_copies(question: Result<Question, TryRecvError>) -> bool {
+        matches!(question, Ok(Question::Copies { .. }))
+    }
+
+    #[test]
+    fn a_look_that_has_failed_is_repeated() {
+        let (mut ram, questions) = known(0);
+        let copy = Some((Address(PAGE), PAGE));
+        ram.named(0, iter_of(SCORES, How::Whole, copy), 0);
+        for round in 1..4 {
+            assert!(is_copies(questions.try_recv()));
+            let in_ram = (round == 3).then(|| vec![vec![(0, PAGE)]]);
+            ram.answered(Answer::Copies { round, in_ram }, 0);
+            assert_eq!(ram.due(0).is_some(), round == 3);
+            ram.second(0, 0, u64::from(round) * SECOND);
+        }
+        assert!(questions.try_recv().is_err());
     }
 
     #[test]
