@@ -23,7 +23,7 @@ pub(crate) struct Beside<'a> {
     pub window: bool,
 }
 
-/// Why no work list says where the engine reads something.
+/// Why the location of a tensor is unknown.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Unnamed {
     /// The engine has given back the memory of the model.
@@ -39,7 +39,7 @@ impl Unnamed {
     /// some of it has a name.
     pub(crate) fn of(loaded: &Loaded, whole: &Facts) -> Unnamed {
         match loaded.presence {
-            _ if whole.homes.unnamed_bytes < whole.size_bytes => Unnamed::NotUsed,
+            _ if named_bytes(whole) > 0 => Unnamed::NotUsed,
             Presence::Gone => Unnamed::NotLoaded,
             Presence::Loading | Presence::Loaded => Unnamed::NoPass,
         }
@@ -200,7 +200,16 @@ fn largest_first(homes: &Homes, unnamed: Unnamed, colours: Colours) -> Vec<(Span
     parts
 }
 
-/// The bytes of which a work list says that the engine reads them there.
+/// Size of the tensors that a compute graph has used since the model was loaded. The other tensors were
+/// only found by a memory search, or their location is unknown.
+pub(crate) fn named_bytes(whole: &Facts) -> u64 {
+    let homes = &whole.homes;
+    whole
+        .size_bytes
+        .saturating_sub(homes.unnamed_bytes + homes.only_placed_bytes)
+}
+
+/// Bytes that the engine is known to read from the file mapping.
 pub(crate) fn read_at_the_file(homes: &Homes) -> u64 {
     homes.file.bytes().saturating_sub(homes.unnamed_bytes)
 }

@@ -716,8 +716,8 @@ const TITLES: &str = "name type bytes in RAM read from";
 
 #[test]
 #[ignore = "needs root and the engine"]
-fn root_show_tells_where_the_engine_reads_each_tensor() {
-    // The way of loading, and where the engine then reads its experts and everything else.
+fn root_show_prints_the_same_table_for_idle_and_busy_engines() {
+    // Load options, and the resulting location of the expert tensors and of the other tensors.
     let ways = [
         (&[][..], "converted", "file"),
         (&["--no-repack"], "file", "file"),
@@ -727,8 +727,17 @@ fn root_show_tells_where_the_engine_reads_each_tensor() {
         let place = place("show");
         let model = routed(&place, 6).unwrap();
         let server = Server::start(&model.file, options, &[]).unwrap();
+        if options.contains(&"none") {
+            // The engine only uses its copies now, so the page cache of the file must not matter.
+            throw_out(&model.file);
+        }
+        let begin = Instant::now();
+        let idle = shown(&server);
+        let took = begin.elapsed();
+        assert!(took < Duration::from_secs(2), "{took:?}");
         let (printed, said) = server.busy_during(|| shown(&server));
         assert_eq!(said, "");
+        assert_eq!(idle, (printed.clone(), said));
 
         let file = tt_model::open(&model.file).unwrap();
         let tensors: Vec<&Tensor> = file.tensors().map(|(_, tensor)| tensor).collect();
@@ -786,40 +795,6 @@ fn throw_out(file: &Path) {
         let left = Command::new("fincore").args(count).arg(file).output();
         left.unwrap().stdout.trim_ascii() == b"0"
     });
-}
-
-/// It computes nothing, so nobody learns where it reads its tensors. It does so from copies here,
-/// and the file is not in RAM any more.
-#[test]
-#[ignore = "needs root and the engine"]
-fn root_show_does_not_wait_long_for_an_idle_engine() {
-    let place = place("show_idle");
-    let model = routed(&place, 6).unwrap();
-    let server = Server::start(&model.file, &["--load-mode", "none"], &[]).unwrap();
-    throw_out(&model.file);
-    let begin = Instant::now();
-    let (printed, said) = shown(&server);
-    let took = begin.elapsed();
-    let seconds = Duration::from_secs;
-    assert!((seconds(3)..seconds(10)).contains(&took), "{took:?}");
-    let idle = "The engine is idle, so it is not known where it reads its tensors, and the bytes in \
-                RAM are those of the file. A request while \"tensortop show\" runs tells the rest.\n";
-    assert_eq!(said, idle);
-
-    let [titles, tensors @ .., sums] = &printed[..] else {
-        panic!("{printed:?}");
-    };
-    assert_eq!(titles, TITLES);
-    assert_eq!(tensors.len(), 75);
-    assert!(tensors.iter().all(|line| line.ends_with(" unknown")));
-    // Whoever reads the front of the file brings some of the first tensors back.
-    let (behind, _): (Vec<&String>, _) = tensors.iter().partition(|l| l.starts_with("blk.5."));
-    assert_eq!(behind.len(), 12);
-    assert!(
-        behind.iter().all(|line| line.ends_with(" 0 unknown")),
-        "{behind:?}"
-    );
-    assert!(sums.ends_with(" unknown 3088384"), "{sums}");
 }
 
 /// It has copied the model and closed the file, and nothing in it names the file. Such an engine looks

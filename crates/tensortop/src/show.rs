@@ -16,10 +16,10 @@ use crate::options::Which;
 use crate::replay::KEEP_BYTES;
 use crate::say;
 
-/// So long the engine has time to begin a pass that names its tensors. One that is idle begins none.
-const FOR_A_PASS: Duration = Duration::from_secs(3);
-/// So long the kernel has time to say what is in RAM. With a large model that can take a second.
-const FOR_RAM: Duration = Duration::from_secs(10);
+/// How long to wait for tensor locations, which come from a pass or a memory search.
+const LOCATIONS_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long to wait for the page cache query. It can take a second for a large model.
+const RAM_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn show(which: &Which) -> anyhow::Result<End> {
     let (pid, engine) = the_one(which)?;
@@ -34,8 +34,12 @@ pub fn show(which: &Which) -> anyhow::Result<End> {
             Observation::TargetGone { .. } => has_ended = true,
             _ => {}
         }
-        // The other observations change nothing that is waited for. One of these comes every second.
-        let can_be_enough = matches!(observation, Observation::InRam(_) | Observation::Alive(_));
+        // Only these observations can complete the table. `Alive` arrives once a second, which
+        // guarantees that the timeouts are checked.
+        let can_be_enough = matches!(
+            observation,
+            Observation::Placed(_) | Observation::InRam(_) | Observation::Alive(_)
+        );
         let taken = session.observe(observation);
         wrong = wrong.take().or(taken.err());
         match can_be_enough && is_enough(known(&session), since.elapsed()) {
@@ -67,7 +71,7 @@ pub fn show(which: &Which) -> anyhow::Result<End> {
     Ok(printed)
 }
 
-/// Whether nothing more is worth waiting for.
+/// Whether the table is complete or the timeouts have expired.
 fn is_enough(known: Known, waited: Duration) -> bool {
-    (known.homes || waited >= FOR_A_PASS) && (known.in_ram || waited >= FOR_RAM)
+    (known.homes || waited >= LOCATIONS_TIMEOUT) && (known.in_ram || waited >= RAM_TIMEOUT)
 }

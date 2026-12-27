@@ -16,9 +16,8 @@ fn played(recording: &MadeRecording) -> Session {
     session
 }
 
-/// Nobody has to wait for anything then, because nothing more will be known.
 #[test]
-fn a_model_that_the_engine_has_given_back_is_not_shown() {
+fn unloaded_models_are_not_shown() {
     let made = recordings().into_iter().find(|made| made.label == "sleep");
     let mut session = Session::new(64 << 20);
     let (mut without, mut loading) = (0, 0);
@@ -41,7 +40,7 @@ fn a_model_that_the_engine_has_given_back_is_not_shown() {
             EngineState::Loading if models.iter().all(|model| model.pass().is_none()) => {
                 let open = show::left_open(&session);
                 assert!(
-                    open[0].starts_with("The engine still loads the model"),
+                    open[0].starts_with("The model is still loading"),
                     "{open:?}"
                 );
                 loading += 1;
@@ -52,9 +51,34 @@ fn a_model_that_the_engine_has_given_back_is_not_shown() {
     assert!(without > 1 && loading > 1, "{without}, {loading}");
 }
 
+#[test]
+fn unknown_values_are_explained() {
+    // An engine whose tensors were not found, one with a single unknown tensor, and a model with an
+    // MTP layer after its first pass.
+    let cases = [
+        (
+            "waiting",
+            "The engine is idle and its tensors were not found",
+        ),
+        (
+            "idle",
+            "Tensors with the location \"unknown\" were not used",
+        ),
+        ("homes", "1 tensor is not loaded by default"),
+    ];
+    for (label, expected) in cases {
+        let made = recordings().into_iter().find(|made| made.label == label);
+        let session = played(&made.unwrap());
+        let said = show::left_open(&session);
+        let found = said.iter().any(|sentence| sentence.starts_with(expected));
+        assert!(found, "{label}: {said:?}");
+        assert_eq!(show::known(&session).homes, label == "homes", "{label}");
+    }
+}
+
 const HOMES: [&str; 5] = ["file", "converted", "copied", "GPU", "unknown"];
 
-/// The places that the answer names. Nobody knows where a tensor is read that no pass has used.
+/// The expected locations. Unknown if no pass has used the tensor and no search has found it.
 fn homes(answer: &Answer) -> String {
     if answer.unnamed_bytes > 0 {
         return "unknown".to_owned();
@@ -78,17 +102,26 @@ fn number(word: &str) -> u64 {
     word.parse().unwrap()
 }
 
-/// The answers are about single tensors, but not about those that hold experts, and about all
-/// tensors together.
+/// The recordings have answers for single tensors, except for stacked expert tensors, and for the whole
+/// model.
 #[test]
-fn every_line_says_what_is_known_from_the_recording() {
+fn table_matches_the_expected_answers() {
     let (mut tables, mut compared) = (0, 0);
     for made in recordings() {
         let session = played(&made);
-        let of_pass = |answer: &&Answer| answer.pass > 0 && answer.part == Part::Everything;
-        for whole in made.answers.iter().filter(of_pass) {
-            let model = ModelNo(whole.model);
-            let after = session.after(model, PassNo(whole.pass)).unwrap();
+        let passes = made.answers.iter().filter(|answer| answer.pass > 0);
+        let passes = passes.map(|whole| {
+            let after = session.after(ModelNo(whole.model), PassNo(whole.pass));
+            (whole, after.unwrap(), &made.answers)
+        });
+        let now = made.now.iter().map(|whole| {
+            let now = session.now(ModelNo(whole.model));
+            (whole, now.unwrap(), &made.now)
+        });
+        for (whole, after, answers) in passes.chain(now) {
+            if whole.part != Part::Everything {
+                continue;
+            }
             let table = show::table(&[after]);
             let what = format!("{}, pass {}:\n{table}", made.label, whole.pass);
             let lines = table.lines().map(|line| line.split_whitespace().collect());
@@ -121,7 +154,7 @@ fn every_line_says_what_is_known_from_the_recording() {
                 let part = Part::Tensor(tensor.name.clone());
                 let is_it =
                     |a: &&Answer| (a.model, a.pass, &a.part) == (whole.model, whole.pass, &part);
-                if let Some(answer) = made.answers.iter().find(is_it) {
+                if let Some(answer) = answers.iter().find(is_it) {
                     assert_eq!((ram, from), (&*in_ram(answer), &*homes(answer)), "{what}");
                     compared += 1;
                 }
@@ -141,7 +174,7 @@ fn every_line_says_what_is_known_from_the_recording() {
                 said[HOMES.iter().position(|known| *known == home).unwrap()] = number(bytes);
             }
             assert_eq!(said, sums, "{what}");
-            // What no pass has used counts at the file in the answers.
+            // The answers count tensors with an unknown location at the file.
             let [file, converted, copied, gpu, unknown] = said;
             let [in_file, in_converted, in_copied, in_gpu, elsewhere] = whole
                 .homes

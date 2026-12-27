@@ -6,7 +6,7 @@ use tt_session::{Facts, Machine, Matched, Source, SourceState, Start};
 
 use crate::Origin;
 use crate::below::{Hint, always, end_of_page};
-use crate::beside::read_at_the_file;
+use crate::beside::{named_bytes, read_at_the_file};
 use crate::head::title;
 use crate::moment::{Loaded, Moment, everything};
 use crate::paper::{FAINT, PLAIN, Paper, STRONG, wrap};
@@ -113,21 +113,25 @@ fn works(source: Source, moment: &Moment, whole: Option<&Facts>) -> String {
         Source::Tensors => {
             let engine = moment.start.and_then(|start| start.engine.as_ref());
             let of = engine.map(|engine| format!(" of {}", plain(&engine.name)));
-            let list = format!("From the work list{}.", of.unwrap_or_default());
+            let of = of.unwrap_or_default();
             let matched = moment.model.as_ref().and_then(|loaded| loaded.matched);
             match matched {
-                Some(Matched { tensors, matched }) => {
-                    format!("{list} {matched} of {tensors} tensors in it match the model.")
+                Some(Matched { tensors, matched }) => format!(
+                    "From the compute graph{of}. {matched} of {tensors} tensors match the model file."
+                ),
+                None if whole.is_some_and(|whole| whole.homes.only_placed_bytes > 0) => {
+                    "Found by searching the engine's memory, because no pass has run yet."
+                        .to_owned()
                 }
-                None => list,
+                None => format!("From the compute graph{of}."),
             }
         }
         Source::Experts => match moment.model.as_ref().and_then(unseen_experts) {
             Some(why) => why,
             None => "Read from the engine while each layer runs.".to_owned(),
         },
-        Source::Ram => match whole.and_then(homes) {
-            Some(homes) => homes,
+        Source::Ram => match whole.and_then(locations) {
+            Some(locations) => locations,
             None => "The kernel says which pages it holds.".to_owned(),
         },
         Source::Disk => match whole.map(|whole| read_at_the_file(&whole.homes)) {
@@ -162,30 +166,33 @@ fn unseen_experts(loaded: &Loaded) -> Option<String> {
     None
 }
 
-/// `The engine reads 0.98 GiB in the file and 2.94 GiB in converted copies.` None as long as no pass
-/// has shown it since the model was loaded.
-fn homes(whole: &Facts) -> Option<String> {
+/// `0.98 GiB mapped from the file, 2.94 GiB repacked.` Returns `None` if no location is known.
+fn locations(whole: &Facts) -> Option<String> {
     let homes = &whole.homes;
     let of_all = |bytes| like(bytes, whole.size_bytes);
     let parts: Vec<String> = [
-        (read_at_the_file(homes), "in the file"),
-        (homes.converted.bytes(), "in converted copies"),
-        (homes.copied.bytes(), "in plain copies"),
-        (homes.gpu.bytes(), "in the GPU's memory"),
-        (homes.unknown.bytes(), "at an unknown place"),
+        (read_at_the_file(homes), "mapped from the file"),
+        (homes.converted.bytes(), "repacked"),
+        (homes.copied.bytes(), "copied to RAM"),
+        (homes.gpu.bytes(), "on the GPU"),
+        (homes.unknown.bytes(), "at an unknown location"),
     ]
     .into_iter()
     .filter(|(bytes, _)| *bytes > 0)
-    .map(|(bytes, place)| format!("{} {place}", of_all(bytes)))
+    .map(|(bytes, location)| format!("{} {location}", of_all(bytes)))
     .collect();
-    let unnamed = match homes.unnamed_bytes {
-        0 => String::new(),
-        bytes => format!(
-            " No pass since the load has used the other {}.",
-            of_all(bytes)
-        ),
+    let more = match (named_bytes(whole), homes.unnamed_bytes) {
+        (1.., unnamed) => match unnamed + homes.only_placed_bytes {
+            0 => String::new(),
+            unused => format!(
+                " No pass has used {} since the model was loaded.",
+                of_all(unused)
+            ),
+        },
+        (0, 0) => String::new(),
+        (0, unnamed) => format!(" The location of {} is unknown.", of_all(unnamed)),
     };
-    (!parts.is_empty()).then(|| format!("The engine reads {}.{unnamed}", list(&parts)))
+    (!parts.is_empty()).then(|| format!("{}.{more}", parts.join(", ")))
 }
 
 /// The engine, the machine, and who wrote a recording.

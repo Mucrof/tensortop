@@ -124,6 +124,15 @@ pub fn in_ram(at: Address, pages: &mut [u8], page_bytes: u64) -> io::Result<()> 
     checked(unsafe { libc::mincore(start, bytes, pages.as_mut_ptr()) }).map(drop)
 }
 
+/// Makes pages of the test process read-only. The memory must not be written to afterwards.
+#[cfg(test)]
+pub fn make_read_only(at: Address, bytes: usize) -> io::Result<()> {
+    let at = usize::try_from(at.0).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let start = std::ptr::without_provenance_mut(at);
+    // SAFETY: changing the protection doesn't touch the content. A later write crashes the test.
+    checked(unsafe { libc::mprotect(start, bytes, libc::PROT_READ) }).map(drop)
+}
+
 /// Waits until everything has ended that ran in the kernel without interruption when this was called:
 /// a program for a page event, or the removal of a page whose event had just been raised.
 /// KERNEL(7.0, 7.4): kernel/sched/membarrier.c MEMBARRIER_CMD_GLOBAL calls synchronize_rcu

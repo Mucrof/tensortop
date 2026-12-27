@@ -10,7 +10,7 @@ use tt_session::{
 
 use crate::beside::{home_word, in_ram};
 use crate::state::{name, why};
-use crate::words::plain;
+use crate::words::{plain, several};
 
 /// Stands for what nobody knows. It is no number, because nothing is a number too.
 const UNKNOWN: &str = "unknown";
@@ -76,7 +76,7 @@ fn of(model: &After, tensor: TensorNo) -> Facts {
 /// Where the engine reads a tensor, and how many bytes it has there. One that it reads in two places
 /// has them twice.
 fn homes(facts: &Facts) -> Vec<(&'static str, u64)> {
-    // Until a pass says where the engine reads something, it counts at the file.
+    // A tensor whose location is unknown is counted at the file.
     if facts.homes.unnamed_bytes > 0 {
         return vec![(UNKNOWN, facts.size_bytes)];
     }
@@ -118,12 +118,12 @@ fn in_columns(rows: &[Row]) -> String {
     lines.collect()
 }
 
-/// Whether a line of every tensor would be complete.
+/// Whether the line of every tensor would be complete.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Known {
-    /// A pass has named every tensor, or none ever will.
+    /// The location of every loaded tensor is known, or can't be determined.
     pub homes: bool,
-    /// The same for what is in RAM at these places.
+    /// The same for the number of bytes in RAM.
     pub in_ram: bool,
 }
 
@@ -133,9 +133,9 @@ pub fn known(session: &Session) -> Known {
         in_ram: true,
     };
     for model in models(session) {
-        for (no, _) in model.model().tensors() {
+        for (no, tensor) in model.model().tensors() {
             let facts = of(&model, no);
-            known.homes &= facts.homes.unnamed_bytes == 0;
+            known.homes &= facts.homes.unnamed_bytes == 0 || tensor.skipped;
             let Homes {
                 file,
                 converted,
@@ -165,6 +165,14 @@ fn why_not(session: &Session, source: Source) -> Option<String> {
     }
 }
 
+/// Whether the location of every tensor is unknown.
+fn no_location_known(model: &After) -> bool {
+    let tensors = model.model().tensors();
+    let all: Vec<Piece> = tensors.map(|(no, _)| Piece::Tensor(no)).collect();
+    let facts = model.facts(&all);
+    facts.homes.unnamed_bytes == facts.size_bytes
+}
+
 /// Why there is no table, because no model is loaded as far as anybody knows.
 pub fn no_model(session: &Session) -> String {
     let what = match session.models().is_empty() {
@@ -177,42 +185,49 @@ pub fn no_model(session: &Session) -> String {
     )
 }
 
-/// What the table leaves open, and why: one sentence for each reason.
+/// Explains the unknown values in the table, one sentence for each reason.
 pub fn left_open(session: &Session) -> Vec<String> {
-    const OF_THE_FILE: &str = "the bytes in RAM are those of the file";
+    const OF_THE_FILE: &str = "\"in RAM\" counts the page cache of the file";
     let known = known(session);
     let models = models(session);
     let mut said = Vec::new();
     if let Some(why) = why_not(session, Source::Tensors) {
-        said.push(format!(
-            "Where the engine reads its tensors is not known: {why}."
-        ));
-    } else if models.iter().all(|model| model.pass().is_none()) {
+        said.push(format!("Tensor locations are unknown: {why}."));
+    } else if !known.homes {
         said.push(match session.engine().state {
+            _ if !models.iter().all(no_location_known) => format!(
+                "Tensors with the location \"{UNKNOWN}\" were not used by any pass and not found in \
+                 the engine's memory. For these, {OF_THE_FILE}."
+            ),
             EngineState::NoPasses => format!(
-                "The engine computes, but no pass has begun meanwhile. So it is not known where it \
-                 reads its tensors, and {OF_THE_FILE}. A pass over a long text takes a while: try \
-                 it again."
+                "The engine is busy, but no pass has started yet, so tensor locations are unknown \
+                 and {OF_THE_FILE}. A long prompt can cause this. Try again later."
             ),
             EngineState::Loading => format!(
-                "The engine still loads the model, so it is not known yet where it will read the \
-                 tensors, and {OF_THE_FILE}. Try it again in a moment."
+                "The model is still loading, so tensor locations are unknown and {OF_THE_FILE}. Try \
+                 again in a moment."
             ),
             _ => format!(
-                "The engine is idle, so it is not known where it reads its tensors, and \
-                 {OF_THE_FILE}. A request while \"tensortop show\" runs tells the rest."
+                "The engine is idle and its tensors were not found in memory, so their locations \
+                 are unknown and {OF_THE_FILE}. Send a request while \"tensortop show\" is running."
             ),
         });
-    } else if !known.homes {
-        said.push(format!(
-            "What stands here as {UNKNOWN} was used by no pass meanwhile. So it is not known where \
-             the engine reads it, and {OF_THE_FILE}."
-        ));
+    }
+    let not_loaded = models.iter().flat_map(|model| {
+        let skipped = model.model().tensors().filter(|(_, tensor)| tensor.skipped);
+        skipped.filter(|(no, _)| of(model, *no).homes.unnamed_bytes > 0)
+    });
+    match not_loaded.count() {
+        0 => {}
+        count => said.push(format!(
+            "{} not loaded by default, for example because of an MTP layer.",
+            several(count as u64, "tensor is", "tensors are")
+        )),
     }
     if let Some(why) = why_not(session, Source::Ram) {
-        said.push(format!("What is in RAM is not known: {why}."));
+        said.push(format!("RAM usage is unknown: {why}."));
     } else if !known.in_ram {
-        said.push("What is in RAM is not known, because the answer took too long.".to_owned());
+        said.push("RAM usage is incomplete because the query took too long.".to_owned());
     }
     said
 }

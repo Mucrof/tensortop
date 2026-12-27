@@ -6,7 +6,7 @@ use crate::{
 };
 
 /// A weight as the engine describes it.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Weight {
     pub name: String,
     /// The number of its type.

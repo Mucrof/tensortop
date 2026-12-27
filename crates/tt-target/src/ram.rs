@@ -3,7 +3,12 @@
 //! Everything is asked at the start, and again when a model comes. From then on the events say what
 //! changes. Once a minute, and whenever events were lost, everything is asked again.
 
-use std::{collections::BTreeMap, mem, sync::mpsc::Sender, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    mem,
+    sync::mpsc::Sender,
+    time::Duration,
+};
 
 use tt_model::{Model, PageSize, Reading, TensorNo};
 use tt_probe::Taken;
@@ -45,6 +50,8 @@ struct Copy {
     tensor: TensorNo,
     at: Address,
     bytes: u64,
+    /// Found by a memory search. No compute graph has named it yet.
+    only_seen: bool,
     /// None until somebody has looked.
     in_ram: Option<Vec<Bytes>>,
 }
@@ -280,7 +287,7 @@ impl Ram {
         let Some(of) = self.models.get_mut(model) else {
             return;
         };
-        let mut look = false;
+        let (mut named, mut copies) = (BTreeSet::new(), BTreeMap::new());
         for (no, how, copy) in tensors {
             let Some(tensor) = place(no).and_then(|no| of.tensors.get_mut(no)) else {
                 continue;
@@ -292,25 +299,70 @@ impl Ram {
                 self.cache.hide(model, no);
                 of.due = true;
             }
-            let Some((at, bytes)) = copy else {
-                continue;
-            };
-            if of
-                .copies
-                .iter()
-                .all(|copy| (copy.tensor, copy.at) != (no, at))
-            {
-                of.copies.push(Copy {
-                    tensor: no,
-                    at,
-                    bytes: bytes.min(tensor.size_bytes),
-                    in_ram: None,
-                });
-                (look, of.due) = (true, true);
-            }
+            named.insert(no.0);
+            copies.extend(copy.map(|(at, bytes)| ((no.0, at), bytes.min(tensor.size_bytes))));
         }
-        if look {
+        let before = of.copies.len();
+        of.copies.retain_mut(|copy| {
+            if copies.remove(&(copy.tensor.0, copy.at)).is_some() {
+                copy.only_seen = false;
+                return true;
+            }
+            // The compute graph reads the tensor from another address, so drop the search result.
+            !(copy.only_seen && named.contains(&copy.tensor.0))
+        });
+        let has_dropped = of.copies.len() < before;
+        of.due |= has_dropped;
+        let new = copies.into_iter().map(|((no, at), bytes)| Copy {
+            tensor: TensorNo(no),
+            at,
+            bytes,
+            only_seen: false,
+            in_ram: None,
+        });
+        let new: Vec<Copy> = new.collect();
+        if has_dropped && new.is_empty() {
+            self.look_anew();
+        }
+        self.add_copies(model, new, now_ns);
+    }
+
+    /// Adds copies that a memory search has found. No compute graph has named these tensors since the
+    /// model was loaded.
+    pub fn seen(
+        &mut self,
+        model: usize,
+        copies: impl Iterator<Item = (TensorNo, (Address, u64))>,
+        now_ns: u64,
+    ) {
+        let Some(of) = self.models.get(model) else {
+            return;
+        };
+        let copies = copies.filter_map(|(tensor, (at, bytes))| {
+            Some(Copy {
+                tensor,
+                at,
+                bytes: bytes.min(of.tensors.get(place(tensor)?)?.size_bytes),
+                only_seen: true,
+                in_ram: None,
+            })
+        });
+        let copies = copies.collect();
+        self.add_copies(model, copies, now_ns);
+    }
+
+    fn add_copies(&mut self, model: usize, copies: Vec<Copy>, now_ns: u64) {
+        if !copies.is_empty() {
+            self.models[model].due = true;
+            self.models[model].copies.extend(copies);
             self.look(now_ns);
+        }
+    }
+
+    /// Restarts a running query after copies were removed, because its result would still include them.
+    fn look_anew(&mut self) {
+        if let Some(since_ns) = self.looking_ns {
+            self.look(since_ns);
         }
     }
 
@@ -320,10 +372,7 @@ impl Ram {
             of.copies.clear();
             (of.due, of.quiet) = (true, false);
         }
-        // An answer that is on its way still counts its copies.
-        if let Some(since_ns) = self.looking_ns {
-            self.look(since_ns);
-        }
+        self.look_anew();
     }
 
     /// Whoever is told has forgotten this model, and with it what the lists have named.
@@ -390,13 +439,13 @@ impl Ram {
                 start,
                 end,
             };
-            if tensor(no).is_some_and(|tensor| tensor.by_row) {
+            if is_listed(no) {
+                copies.extend(in_ram.into_iter().map(copied));
+            } else {
                 // Which of its pages were not swapped out says which rows were read. So it is told
                 // how many bytes there are, as if they lay at the start.
                 let bytes = in_ram.iter().map(|(start, end)| end - start).sum();
                 copies.extend((bytes > 0).then(|| copied((0, bytes))));
-            } else {
-                copies.extend(in_ram.into_iter().map(copied));
             }
         }
         Some((pages, copies, tables))
@@ -526,7 +575,7 @@ mod tests {
         let copies = copies.map(|(no, how, at)| (no, how, Some((Address(at << 32), 2 * bytes))));
         ram.named(0, copies, 0);
         let size = bytes - PAGE / 2;
-        let pieces = [(1, size), (2, size), (3, bytes)];
+        let pieces = [(3, bytes), (1, size), (2, size)];
         let pieces = pieces
             .map(|(at, bytes)| (Address(at << 32), bytes))
             .to_vec();
@@ -538,9 +587,9 @@ mod tests {
         let answer = |round| Answer::Copies {
             round,
             in_ram: Some(vec![
+                vec![(8, 16), (32, 40)],
                 vec![(0, 100), (200, 300)],
                 vec![(50, 250)],
-                vec![(8, 16), (32, 40)],
             ]),
         };
         ram.answered(answer(0), 0);
@@ -606,6 +655,56 @@ mod tests {
         ram.answered(only(80), 0);
         ram.settled(0);
         assert_eq!(listed(&mut ram), (vec![(80, 81)], 0));
+    }
+
+    #[test]
+    fn copies_from_a_search_are_replaced_by_the_compute_graph() {
+        let (mut ram, questions) = known(0);
+        let at = |no: u64| (Address(no << 32), PAGE);
+        let round = |no| match questions.try_iter().last() {
+            Some(Question::Copies { round, pieces }) => {
+                assert_eq!(round, no);
+                pieces
+            }
+            other => panic!("expected a query about copies, got {other:?}"),
+        };
+        let answer = |ram: &mut Ram, round, in_ram: &[Bytes]| {
+            let in_ram = Some(in_ram.iter().map(|bytes| vec![*bytes]).collect());
+            ram.answered(Answer::Copies { round, in_ram }, 0);
+        };
+        let copies = |ram: &mut Ram| {
+            let copies = ram.due(0).unwrap().1.into_iter();
+            copies
+                .map(|c| (c.tensor, c.start, c.end))
+                .collect::<Vec<_>>()
+        };
+
+        ram.seen(0, [(MATRIX, at(1)), (SCORES, at(2))].into_iter(), 0);
+        assert_eq!(round(1), [at(1), at(2)]);
+        assert_eq!(ram.due(0), None, "the copies are not counted yet");
+        answer(&mut ram, 1, &[(100, 200), (300, 500)]);
+        // These may be embedding tables, so only the total is reported and not which pages are resident.
+        assert_eq!(copies(&mut ram), [(MATRIX, 0, 100), (SCORES, 0, 200)]);
+
+        // The graph confirms the address, so no new query is needed.
+        ram.named(0, iter_of(MATRIX, How::Whole, Some(at(1))), 0);
+        assert_eq!(copies(&mut ram), [(MATRIX, 100, 200), (SCORES, 0, 200)]);
+        // Another graph reads the tensor from a second address. Both copies count.
+        ram.named(0, iter_of(MATRIX, How::Whole, Some(at(3))), 0);
+        assert_eq!(round(2), [at(1), at(2), at(3)]);
+        // Before the result arrives, a graph reads this tensor from the file instead.
+        ram.named(0, iter_of(SCORES, How::Whole, None), 0);
+        assert_eq!(round(3), [at(1), at(3)]);
+        answer(&mut ram, 2, &[(0, 1), (0, 2), (0, 3)]);
+        assert_eq!(ram.due(0), None, "outdated result with three copies");
+        answer(&mut ram, 3, &[(100, 200), (150, 250)]);
+        assert_eq!(copies(&mut ram), [(MATRIX, 150, 200)]);
+
+        // A copy that the graph reads elsewhere replaces the one from the search.
+        ram.forget(0);
+        ram.seen(0, [(SCORES, at(4))].into_iter(), 0);
+        ram.named(0, iter_of(SCORES, How::Whole, Some(at(5))), 0);
+        assert_eq!(round(5), [at(5)]);
     }
 
     fn iter_of(

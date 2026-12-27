@@ -143,7 +143,7 @@ impl Asker<'_> {
 /// The bytes of a piece of the engine's memory that are in RAM, after its `pagemap`. The kernel holds
 /// a lock of the engine for this, and lets go of it after every 512 pages.
 /// KERNEL(7.0, 7.4): fs/proc/task_mmu.c pagemap_read
-fn in_memory(
+pub fn in_memory(
     map: &File,
     (start, bytes): (Address, u64),
     page_bytes: u64,

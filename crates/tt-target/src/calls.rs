@@ -29,6 +29,7 @@ use crate::{
     ask::Answer,
     list::{List, News, Product},
     memory::Address,
+    record::Weight,
     rows::Unseen,
 };
 
@@ -85,6 +86,8 @@ pub enum Message {
         elsewhere_bytes: u64,
     },
     Answer(Answer),
+    /// Result of a memory search: the tensors that were found, grouped by buffer.
+    Found(Vec<Vec<Weight>>),
     /// All periods have been told that had begun before the last answer about pages.
     Settled,
 }

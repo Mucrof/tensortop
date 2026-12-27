@@ -1,11 +1,15 @@
-//! Follows an engine: attaches the programs, and hands over what comes of it.
+//! Attaches the eBPF programs to an engine and reports what they observe.
 //!
-//! One thread reads what the programs send, copies work lists, and takes the periods of the page
-//! cache. A list has to be here before its pass is over, also when the engine keeps every processor
-//! busy, so this thread goes before all others and does nothing that can wait. A second one asks
-//! what is in RAM, which can take a second. The thread that calls [`Engine::follow`] does the rest:
-//! it puts a probe on every new address that a compute call returns to, looks things up in the model
-//! file, reads the counters once a second, and tells the session.
+//! Four threads share the work:
+//!
+//! - The reader receives the events, copies compute graphs out of the engine and collects page cache
+//!   activity. It must copy a graph before the pass ends, even if the engine keeps all CPUs busy, so
+//!   it runs with real-time priority and does nothing that can wait.
+//! - The asker queries which pages are resident. That can take a second for a large model.
+//! - The searcher scans the engine's memory for tensors while the engine is idle.
+//! - The caller of [`Engine::follow`] does the rest: it attaches a probe to every new return address of
+//!   the compute function, looks up tensors in the model file, polls the counters once a second, and
+//!   passes the observations on.
 
 use std::{
     cell::{Cell, RefCell},
@@ -39,6 +43,7 @@ use crate::{
     place::{self, Place},
     ram::Ram,
     rows::{Rows, Unseen},
+    search::Searcher,
     story::{Story, state_of_disk},
     system::{self, Bell, now_ns, wait},
 };
@@ -195,6 +200,7 @@ impl Engine {
         let (news, done, answered) = (bell()?, bell()?, bell()?);
         let (to_here, messages) = mpsc::channel();
         let (ask, questions) = mpsc::channel();
+        let (search, searches) = mpsc::channel();
         let leaving = AtomicBool::new(false);
         let (events, resets) = (programs.events()?, programs.resets());
         let follow_later = pages.as_ref().map(|pages| {
@@ -204,14 +210,14 @@ impl Engine {
         });
 
         thread::scope(|scope| {
-            // It goes away with this closure, whatever happens, and with it the end of the channel
-            // on which the asking thread waits.
-            let mut story = Story::new(process, files, now_ns(), tell);
+            // It goes away with this closure, whatever happens, and with it the ends of the channels
+            // on which the threads wait that ask and search.
+            let mut story = Story::new(process, files, now_ns(), tell).searching(search);
             if let Some(follow) = &follow_later {
                 story = story.watching(Ram::new(start.page, ask), follow);
             }
             let live = Live {
-                lists: Lists::new(process, layout),
+                lists: Lists::new(process, layout.clone()),
                 resets,
             };
             let send = {
@@ -242,6 +248,22 @@ impl Engine {
                         }
                     }
                 })
+            });
+            let searcher = scope.spawn({
+                let send = send.clone();
+                let searcher = Searcher {
+                    process,
+                    layout,
+                    page_bytes,
+                    leaving: &leaving,
+                };
+                move || {
+                    for request in searches {
+                        if let Some(found) = searcher.search(request) {
+                            send(Message::Found(found));
+                        }
+                    }
+                }
             });
             let reader = scope.spawn({
                 let (news, bells, pages) = (&news, [&done, &answered], pages.as_ref());
@@ -378,6 +400,8 @@ impl Engine {
                 .map_err(|_| Error::System("reading the events failed".to_owned()));
             let asked = asker.map_or(Ok(()), |asker| asker.join());
             asked.map_err(|_| Error::System("asking what is in RAM failed".to_owned()))?;
+            let searched = searcher.join();
+            searched.map_err(|_| Error::System("searching the memory failed".to_owned()))?;
             for message in messages.try_iter() {
                 story.take(message, now_ns());
             }

@@ -50,6 +50,7 @@ pub struct FileId {
 pub struct Mapping {
     pub start: Address,
     pub end: Address,
+    pub writable: bool,
     pub executable: bool,
     /// Where in the file it begins.
     pub offset_bytes: u64,
@@ -93,6 +94,7 @@ impl Mappings {
             Some(Mapping {
                 start: Address(hex(start)?),
                 end: Address(hex(end)?),
+                writable: rights.contains('w'),
                 executable: rights.contains('x'),
                 offset_bytes: hex(offset)?,
                 file: (inode != 0).then_some(FileId { device, inode }),
@@ -269,6 +271,10 @@ mod tests {
         let lines: Vec<&Mapping> = maps.iter().collect();
         assert_eq!((lines.len(), lines[0].path.as_str()), (3, "/a b/lib x.so"));
         assert!(lines[0].executable && lines[1].path.is_empty() && lines[2].path == "[heap]");
+        assert_eq!(
+            lines.iter().map(|m| m.writable).collect::<Vec<_>>(),
+            [false, true, true]
+        );
         assert_eq!(lines[1].file, None);
         let (last, behind) = (Address(0x7f00_0000_0fff), Address(0x7f00_0000_1000));
         assert_eq!(

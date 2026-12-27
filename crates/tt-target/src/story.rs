@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     mem,
-    sync::Arc,
+    sync::{Arc, mpsc::Sender},
     time::Duration,
 };
 
@@ -12,8 +12,8 @@ use tt_model::{Model, SetNo, TensorNo, TensorType};
 use tt_probe::Taken;
 use tt_session::{
     CallNo, ChosenExperts, DiskPeriod, ExpertProduct, Home, How, InRam, ListNo, MOST_GONE, ModelNo,
-    Observation, PassBegan, PassEnded, Presence, Read, Reason, SchedulerNo, Source, SourceState,
-    Start, TableRows, Time, WorkList,
+    Observation, PassBegan, PassEnded, Placed, Presence, Read, Reason, SchedulerNo, Source,
+    SourceState, Start, TableRows, Time, WorkList,
 };
 
 use crate::{
@@ -26,6 +26,7 @@ use crate::{
     presence::{Sight, Stay},
     ram::Ram,
     record::Weight,
+    search::{SearchRequest, TensorKey},
 };
 
 /// A period names so many passes at most. No engine computes more while a period is taken.
@@ -34,6 +35,13 @@ const MOST_PASSES: usize = 1000;
 const SOON: Duration = Duration::from_millis(50);
 /// So often somebody looks at everything that shows which models it has.
 const SECOND: Duration = Duration::from_secs(1);
+/// llama.cpp runs a warm-up pass right after loading a model, and its compute graph contains the
+/// location of every tensor. Wait this long for it before falling back to a memory search.
+/// ENGINE(llama.cpp b13710): common/common.cpp common_init_from_params
+const WARM_UP: Duration = Duration::from_millis(500);
+/// Number of searches without a result before giving up. The delay between them starts at one second
+/// and doubles each time.
+const MAX_FAILED_SEARCHES: u32 = 6;
 
 /// Notes from now on which pages of further models come and leave, and gives the time since when.
 pub type Follow<'a> = dyn Fn(&mut [OnDisk]) -> Result<u64, Reason> + 'a;
@@ -71,6 +79,18 @@ struct Of {
     left: u64,
     /// All that holds only until it does so again.
     named: Named,
+    /// `None` once a memory search has found tensors of this model, or after too many failed searches.
+    search: Option<PendingSearch>,
+}
+
+/// Schedule of the memory searches for a loaded model. They stop as soon as a compute graph shows where
+/// its tensors are.
+#[derive(Clone, Copy, Default)]
+struct PendingSearch {
+    /// Earliest time of the next search.
+    next_ns: u64,
+    /// Number of searches that found nothing.
+    failed: u32,
 }
 
 /// What the work lists have said about a model since it was loaded.
@@ -135,6 +155,10 @@ pub struct Story<'a, T> {
     /// None when nobody can see what is in RAM.
     ram: Option<Ram>,
     follow: Option<&'a Follow<'a>>,
+    /// Sends requests to the search thread.
+    search: Option<Sender<SearchRequest>>,
+    /// Set while a search is running: the value of `left` when it was requested.
+    searching: Option<u64>,
     /// The kernel says what it reads. For files in memory it does not.
     sees_disk: bool,
     /// The passes that a period can still belong to, each with its model. There is none when nobody
@@ -182,6 +206,8 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
             lacks_file: false,
             ram: None,
             follow: None,
+            search: None,
+            searching: None,
             sees_disk: false,
             passes: BTreeMap::new(),
             watched: Time(0),
@@ -196,6 +222,12 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
             ram.add(&model.model);
         }
         (self.ram, self.follow) = (Some(ram), Some(follow));
+        self
+    }
+
+    /// Enables the memory search, which finds the tensors of an idle engine.
+    pub fn searching(mut self, search: Sender<SearchRequest>) -> Story<'a, T> {
+        self.search = Some(search);
         self
     }
 
@@ -222,16 +254,10 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
             || self.models.values().any(|of| of.stay.is_closed())
             || self.files.have_changed();
         if is_due {
-            self.look_ns = now_ns.saturating_add(nanoseconds(SECOND));
-            let maps = self.process.mappings().unwrap_or_default();
-            // A process that ends gives its memory back first. That is no news about its models.
-            if maps.is_empty() {
+            if !self.look_now(now_ns) {
                 return SECOND;
             }
-            self.maps = maps;
-            self.files.look(&self.maps);
-            self.follow_new(now_ns);
-            self.tell_presence(now_ns);
+            self.search_if_due(now_ns);
             self.tell_ram(now_ns);
         }
         let pause = match self.has_one(Presence::Loading) || !self.has_one(Presence::Loaded) {
@@ -244,6 +270,140 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
             true => pause,
             false => pause.max(took * 20),
         }
+    }
+
+    /// Checks which models are loaded. Returns false if the process is exiting.
+    fn look_now(&mut self, now_ns: u64) -> bool {
+        self.look_ns = now_ns.saturating_add(nanoseconds(SECOND));
+        let maps = self.process.mappings().unwrap_or_default();
+        // An exiting process loses its mappings first. That doesn't mean its models were unloaded.
+        if maps.is_empty() {
+            return false;
+        }
+        self.maps = maps;
+        self.files.look(&self.maps);
+        self.follow_new(now_ns);
+        self.tell_presence(now_ns);
+        true
+    }
+
+    fn loaded(&self) -> impl Iterator<Item = (usize, &Of)> {
+        let models = self.models.iter();
+        let loaded = models.filter(|(_, of)| of.stay.presence() == Presence::Loaded);
+        loaded.map(|(on_disk, of)| (*on_disk, of))
+    }
+
+    /// Requests a memory search if it is due for a loaded model that no compute graph has named yet.
+    fn search_if_due(&mut self, now_ns: u64) {
+        let is_due = |of: &Of| {
+            let search = of.search.filter(|_| of.named.lists.is_empty());
+            search.is_some_and(|search| search.next_ns <= now_ns)
+        };
+        let is_wanted = self.loaded().any(|(_, of)| is_due(of));
+        let Some(search) = &self.search else {
+            return;
+        };
+        if !is_wanted || self.searching.is_some() || self.failed {
+            return;
+        }
+        // Search for the tensors of all loaded models. Models can share tensor names, and the complete
+        // set shows which model a buffer belongs to.
+        let models = self.loaded().map(|(on_disk, _)| &self.files.found[on_disk]);
+        let mut request = SearchRequest::default();
+        for (_, tensor) in models.flat_map(|of| of.model.tensors()) {
+            let keys = match tensor.skipped {
+                true => &mut request.optional,
+                false => &mut request.required,
+            };
+            keys.push(TensorKey {
+                name: tensor.name.clone(),
+                ty: tensor.ty.0,
+                size_bytes: tensor.range.len_bytes(),
+            });
+        }
+        // Sending only fails during shutdown, when the receiver is gone.
+        let _ = search.send(request);
+        self.searching = Some(self.left);
+    }
+
+    /// Handles the result of a memory search.
+    fn found(&mut self, buffers: Vec<Vec<Weight>>, now_ns: u64) {
+        let left = self.searching.take();
+        // If a model was loaded or unloaded during the search, some addresses may be stale. Discard the
+        // result and let the next check request a new search.
+        if self.look_now(now_ns) && left == Some(self.left) && !self.failed {
+            self.place(buffers, now_ns);
+        }
+    }
+
+    /// Reports the location of every tensor that was found and that no compute graph has named yet.
+    fn place(&mut self, buffers: Vec<Vec<Weight>>, now_ns: u64) {
+        let mut found: BTreeMap<usize, Vec<(TensorNo, Home, Weight)>> = BTreeMap::new();
+        for weights in buffers {
+            if let Some(on_disk) = self.model_of(&weights) {
+                let of = found.entry(on_disk).or_default();
+                of.extend(weights.into_iter().filter_map(|weight| {
+                    let (tensor, home) = self.place_of(&weight, on_disk)?;
+                    Some((tensor, home, weight))
+                }));
+            }
+        }
+        let at = self.time(now_ns);
+        for (on_disk, of) in &mut self.models {
+            let Some(search) = &mut of.search else {
+                continue;
+            };
+            let Some(found) = found.remove(on_disk).filter(|found| !found.is_empty()) else {
+                search.failed += 1;
+                search.next_ns = now_ns + (nanoseconds(SECOND) << (search.failed - 1));
+                of.search = of
+                    .search
+                    .filter(|search| search.failed < MAX_FAILED_SEARCHES);
+                continue;
+            };
+            of.search = None;
+            let model = &self.files.found[*on_disk].model;
+            let named = of.named.weights.iter();
+            let named = named.filter_map(|no| model.find(&self.weights.get(no.0)?.0.name));
+            let named: HashSet<TensorNo> = named.collect();
+            let new = || found.iter().filter(|(tensor, ..)| !named.contains(tensor));
+            let mut tensors: Vec<_> = new().map(|(tensor, home, _)| (*tensor, *home)).collect();
+            tensors.sort_unstable_by_key(|(tensor, _)| *tensor);
+            if tensors.is_empty() {
+                continue;
+            }
+            (self.tell)(Observation::Placed(Placed {
+                model: of.no,
+                at,
+                tensors,
+            }));
+            if let Some(ram) = &mut self.ram {
+                let copies = new().filter(|(_, home, _)| is_copy(*home));
+                let copies = copies.map(|(no, _, of)| (*no, (of.data, of.size_bytes)));
+                ram.seen(*on_disk, copies, now_ns);
+            }
+        }
+    }
+
+    /// Returns the loaded model that the tensors of a buffer belong to, or `None` if two models match
+    /// equally well.
+    fn model_of(&self, weights: &[Weight]) -> Option<usize> {
+        let fit = |on_disk| self.fit(weights.iter(), &self.files.found[on_disk]);
+        let mut fits: Vec<_> = self.loaded().map(|(no, _)| (fit(no), no)).collect();
+        fits.sort_unstable();
+        let (best, on_disk) = fits.pop()?;
+        let is_clear = fits.last().is_none_or(|(next, _)| *next < best);
+        (is_clear && best != (0, 0)).then_some(on_disk)
+    }
+
+    /// Returns the matching tensor of this model and its location. Returns `None` if the model has no
+    /// such tensor, or if the data is in the model's file but at the wrong offset.
+    fn place_of(&self, weight: &Weight, on_disk: usize) -> Option<(TensorNo, Home)> {
+        let found = &self.files.found[on_disk];
+        let tensor = found.model.find(&weight.name)?;
+        let is_it = is_same(weight, &found.model, tensor) && !self.is_misplaced(weight, found);
+        let home = home(weight, &self.maps, &self.files);
+        is_it.then(|| (tensor, self.home_of(weight, home, found)))
     }
 
     /// What was in the memory of the engine at the last look.
@@ -300,6 +460,10 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
             return;
         };
         let model = of.no;
+        of.search = (presence == Presence::Loaded).then(|| PendingSearch {
+            next_ns: at_ns.saturating_add(nanoseconds(WARM_UP)),
+            failed: 0,
+        });
         if presence != Presence::Loaded {
             self.left += 1;
             (of.left, of.left_ns) = (self.left, at_ns);
@@ -359,8 +523,9 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         }
     }
 
-    /// Nobody waits for an answer about RAM any more.
+    /// Closes the channels to the RAM and search threads, so that they can finish.
     pub fn stop_asking(&mut self) {
+        self.search = None;
         if let Some(ram) = &mut self.ram {
             ram.stop_asking();
         }
@@ -421,6 +586,7 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
                     self.tell(Observation::SourceChanged { source, state, at });
                 }
             }
+            Message::Found(buffers) => self.found(buffers, now_ns),
             Message::Settled => {
                 let differed = self.ram.as_mut().map_or(0, |ram| ram.settled(now_ns));
                 self.lost_pages(differed, now_ns);
@@ -775,10 +941,7 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
             if how == How::Rows {
                 tables.push((*no, tensor));
             }
-            let home = match self.maps.at(weight.data) {
-                Some(m) if *home == Home::File && found.file_at(m).is_none() => Home::Unknown,
-                _ => *home,
-            };
+            let home = self.home_of(weight, *home, found);
             let read = Read { tensor, how, home };
             if !reads.contains(&read) {
                 reads.push(read);
@@ -832,12 +995,11 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
             let (weight, home) = self.weights.get(no.0)?;
             Some((*no, found.model.find(&weight.name)?, *how, weight, *home))
         };
-        let copied = |home| matches!(home, Home::Converted | Home::Copied);
         for (no, _, _, weight, home) in list.reads.iter().filter_map(of_model) {
             of.named.weights.insert(no);
             let mapping = self.maps.at(weight.data);
             let is_in_file = |mapping| home == Home::File && found.file_at(mapping).is_some();
-            if let Some(mapping) = mapping.filter(|mapping| copied(home) || is_in_file(mapping)) {
+            if let Some(mapping) = mapping.filter(|mapping| is_copy(home) || is_in_file(mapping)) {
                 let places = of.named.places.entry(mapping.start);
                 places.or_insert((weight.data, home));
             }
@@ -845,7 +1007,7 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         if let Some(ram) = &mut self.ram {
             let named = list.reads.iter().filter_map(of_model);
             let named = named.map(|(_, tensor, how, weight, home)| {
-                let copy = copied(home).then_some((weight.data, weight.size_bytes));
+                let copy = is_copy(home).then_some((weight.data, weight.size_bytes));
                 (tensor, how, copy)
             });
             ram.named(on_disk, named, now_ns);
@@ -865,6 +1027,7 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
             left_ns: 0,
             left: 0,
             named: Named::default(),
+            search: Some(PendingSearch::default()),
         };
         self.models.insert(on_disk, of);
         let found = &self.files.found[on_disk];
@@ -921,26 +1084,41 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
                 .filter_map(|(no, _)| Some(&self.weights.get(no.0)?.0))
         };
         let score = |(no, on_disk): (usize, &OnDisk)| {
-            let inside = |w: &&Weight| {
-                self.maps
-                    .at(w.data)
-                    .is_some_and(|m| on_disk.file_at(m).is_some())
-            };
-            let model = &on_disk.model;
-            let same = |w: &&Weight| model.find(&w.name).is_some_and(|t| is_same(w, model, t));
             let of = self.models.get(&no);
-            (
-                weights().filter(inside).count(),
-                weights().filter(same).count(),
-                of.is_none_or(|of| of.stay.presence() != Presence::Gone),
-            )
+            let is_there = of.is_none_or(|of| of.stay.presence() != Presence::Gone);
+            (self.fit(weights(), on_disk), is_there)
         };
         let found = self.files.found.iter().enumerate();
-        let scores: Vec<(usize, usize, bool)> = found.map(score).collect();
+        let scores: Vec<((usize, usize), bool)> = found.map(score).collect();
         let best = scores.iter().max();
-        let best = best.filter(|(inside, same, _)| (*inside, *same) != (0, 0))?;
+        let best = best.filter(|(fit, _)| *fit != (0, 0))?;
         // The first of the best: the files stand in the order in which they were found.
         scores.iter().position(|score| score == best)
+    }
+
+    /// Returns how many of the tensors are mapped from the model's files, and how many match a tensor of
+    /// the model by name, type and size.
+    fn fit<'w>(
+        &self,
+        weights: impl Iterator<Item = &'w Weight>,
+        on_disk: &OnDisk,
+    ) -> (usize, usize) {
+        let model = &on_disk.model;
+        weights.fold((0, 0), |(inside, same), weight| {
+            let mapping = self.maps.at(weight.data);
+            let is_inside = mapping.is_some_and(|m| on_disk.file_at(m).is_some());
+            let tensor = model.find(&weight.name);
+            let is_same = tensor.is_some_and(|tensor| is_same(weight, model, tensor));
+            (inside + usize::from(is_inside), same + usize::from(is_same))
+        })
+    }
+
+    /// Like [`home`], but the location is unknown if the tensor is mapped from another model's file.
+    fn home_of(&self, weight: &Weight, home: Home, found: &OnDisk) -> Home {
+        match self.maps.at(weight.data) {
+            Some(m) if home == Home::File && found.file_at(m).is_none() => Home::Unknown,
+            _ => home,
+        }
     }
 
     /// Says that the engine computes a model whose file is not known. While another one is loaded
@@ -992,27 +1170,30 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
 
     /// The first weight that lies in a file of the model, and not where the file has it.
     fn misplaced(&self, list: &List, on_disk: &OnDisk) -> Option<String> {
-        let wrong = |weight: &&Weight| {
-            let Some(mapping) = self.maps.at(weight.data) else {
-                return false;
-            };
-            let Some(file) = on_disk.file_at(mapping) else {
-                return false;
-            };
-            let tensor = on_disk
-                .model
-                .find(&weight.name)
-                .and_then(|t| on_disk.model.tensor(t));
-            !tensor.is_some_and(|t| {
-                usize::try_from(t.range.file.0) == Ok(file)
-                    && t.range.start == mapping.in_file(weight.data)
-            })
-        };
         let mut weights = list
             .reads
             .iter()
             .filter_map(|(no, _)| Some(&self.weights.get(no.0)?.0));
-        weights.find(wrong).map(|weight| weight.name.clone())
+        let wrong = weights.find(|weight| self.is_misplaced(weight, on_disk));
+        wrong.map(|weight| weight.name.clone())
+    }
+
+    /// Whether the data is in one of the model's files, but not at the offset given there.
+    fn is_misplaced(&self, weight: &Weight, on_disk: &OnDisk) -> bool {
+        let Some(mapping) = self.maps.at(weight.data) else {
+            return false;
+        };
+        let Some(file) = on_disk.file_at(mapping) else {
+            return false;
+        };
+        let tensor = on_disk
+            .model
+            .find(&weight.name)
+            .and_then(|t| on_disk.model.tensor(t));
+        !tensor.is_some_and(|t| {
+            usize::try_from(t.range.file.0) == Ok(file)
+                && t.range.start == mapping.in_file(weight.data)
+        })
     }
 }
 
@@ -1041,6 +1222,11 @@ fn is_same(weight: &Weight, model: &Model, tensor: TensorNo) -> bool {
     model
         .tensor(tensor)
         .is_some_and(|t| t.ty == TensorType(weight.ty) && t.range.len_bytes() == weight.size_bytes)
+}
+
+/// Whether this is a copy in anonymous memory.
+fn is_copy(home: Home) -> bool {
+    matches!(home, Home::Converted | Home::Copied)
 }
 
 /// Decided by the address alone. The names of the engine's buffers are no guide.
@@ -1778,26 +1964,312 @@ mod tests {
 
     /// Writes a model with one tensor of so many bytes, which take no room on the disk.
     fn hollow(path: &Path, tensor_bytes: u64) {
-        let name = b"a.weight";
-        let header = [
-            &b"GGUF"[..],
-            &3_u32.to_le_bytes(),
-            // One tensor and no setting.
-            &[1, 0, u64::try_from(name.len()).unwrap()]
-                .map(u64::to_le_bytes)
-                .concat(),
-            name,
-            // One dimension, as numbers of four bytes, at the beginning.
-            &1_u32.to_le_bytes(),
-            &(tensor_bytes / 4).to_le_bytes(),
-            &[0; 12],
-        ];
-        let mut bytes = header.concat();
-        bytes.resize(bytes.len().next_multiple_of(32), 0);
-        fs::write(path, &bytes).unwrap();
-        let all = u64::try_from(bytes.len()).unwrap() + tensor_bytes;
+        hollow_with(path, &[("a.weight", tensor_bytes)]);
+    }
+
+    /// Like `hollow`, with these tensors one after the other. Sizes must be multiples of 32. Returns the
+    /// file offset of the first tensor.
+    fn hollow_with(path: &Path, tensors: &[(&str, u64)]) -> u64 {
+        let bytes = |number: usize| u64::try_from(number).unwrap().to_le_bytes();
+        let mut header = [&b"GGUF"[..], &3_u32.to_le_bytes()].concat();
+        // No metadata entries.
+        header.extend([bytes(tensors.len()), bytes(0)].concat());
+        let mut all: u64 = 0;
+        for (name, tensor_bytes) in tensors {
+            header.extend(bytes(name.len()));
+            header.extend(name.as_bytes());
+            // One dimension, type F32.
+            header.extend(1_u32.to_le_bytes());
+            header.extend((tensor_bytes / 4).to_le_bytes());
+            header.extend(0_u32.to_le_bytes());
+            header.extend(all.to_le_bytes());
+            all += tensor_bytes;
+        }
+        header.resize(header.len().next_multiple_of(32), 0);
+        fs::write(path, &header).unwrap();
+        let first = u64::try_from(header.len()).unwrap();
         let file = File::options().write(true).open(path).unwrap();
-        file.set_len(all).unwrap();
+        file.set_len(first + all).unwrap();
+        first
+    }
+
+    /// The tensor of a 64-byte hollow model, located in the heap of the shell process.
+    fn in_the_heap(shell: &Shell) -> Weight {
+        let maps = shell.process().mappings().unwrap();
+        let heap = maps.iter().find(|m| m.path == "[heap]").unwrap();
+        Weight {
+            name: "a.weight".to_owned(),
+            ty: 0,
+            size_bytes: 64,
+            data: heap.start,
+            converted: false,
+            experts: 1,
+        }
+    }
+
+    fn placed(told: &[Observation]) -> Vec<Placed> {
+        let placed = |o: &Observation| match o {
+            Observation::Placed(placed) => Some(placed.clone()),
+            _ => None,
+        };
+        told.iter().filter_map(placed).collect()
+    }
+
+    #[test]
+    fn failed_searches_are_retried_with_backoff_then_given_up() {
+        let dir = Directory::new("idle");
+        let path = dir.0.join("model.gguf");
+        hollow(&path, 64);
+        let shell = Shell::new(&["-m", path.to_str().unwrap()]);
+        let files = Files::new(shell.process(), &[]).unwrap();
+        let (search, searches) = channel();
+        let mut told = Vec::new();
+        let story = Story::new(shell.process(), files, 0, |o| told.push(o));
+        let mut story = story.searching(search);
+        let mut searched = Vec::new();
+        for second in 0..100 {
+            let now_ns = second * 1_000_000_000;
+            story.look(|| now_ns);
+            for request in searches.try_iter() {
+                let key = TensorKey {
+                    name: "a.weight".to_owned(),
+                    ty: 0,
+                    size_bytes: 64,
+                };
+                let expected = SearchRequest {
+                    required: vec![key],
+                    optional: Vec::new(),
+                };
+                assert_eq!(request, expected);
+                searched.push(second);
+                // A check while the search is running must not start another one.
+                story.look(|| now_ns + 1);
+                story.take(Message::Found(Vec::new()), now_ns);
+            }
+        }
+        assert_eq!(searched, [0, 1, 3, 7, 15, 31]);
+        drop(story);
+        assert_eq!(placed(&told), []);
+    }
+
+    /// llama.cpp only loads the MTP layer with extra options.
+    #[test]
+    fn tensors_skipped_by_default_are_optional_in_a_search() {
+        let dir = Directory::new("optional");
+        let made = tt_fixtures::model(&dir.0, "skipped-layer").unwrap();
+        let files = Files::new(Process::own(), &made.files).unwrap();
+        let (search, searches) = channel();
+        let story = Story::new(Process::own(), files, 0, |_| {});
+        let mut story = story.searching(search);
+        story.begin(start(&[Source::Tensors]), 0);
+        story.search_if_due(0);
+        let request = searches.try_recv().unwrap();
+        let names = |keys: Vec<TensorKey>| {
+            let names = keys.into_iter().map(|key| key.name);
+            names.collect::<HashSet<String>>()
+        };
+        let expected = |loaded: bool| {
+            let tensors = made.tensors.iter().filter(|of| of.loaded == loaded);
+            tensors.map(|of| of.name.clone()).collect::<HashSet<_>>()
+        };
+        assert!(!expected(false).is_empty());
+        assert_eq!(names(request.required), expected(true));
+        assert_eq!(names(request.optional), expected(false));
+    }
+
+    #[test]
+    fn search_result_is_discarded_if_a_model_was_reloaded_meanwhile() {
+        let dir = Directory::new("found");
+        let path = dir.0.join("model.gguf");
+        hollow(&path, 64);
+        let mut shell = Shell::new(&["-m", path.to_str().unwrap()]);
+        let files = Files::new(shell.process(), &[]).unwrap();
+        let (search, searches) = channel();
+        let weight = in_the_heap(&shell);
+        let found = || Message::Found(vec![vec![weight.clone()]]);
+        let mut told = Vec::new();
+        let story = Story::new(shell.process(), files, 0, |o| told.push(o));
+        let mut story = story.searching(search);
+        let looks_at = |story: &mut Story<'_, _>, at_ms: u64| {
+            story.look(|| at_ms * 1_000_000);
+            searches.try_iter().count()
+        };
+        assert_eq!(looks_at(&mut story, 0), 1);
+        // The engine starts to reload the model before the result arrives.
+        shell.open(&[&path]);
+        story.take(found(), 50_000_000);
+        assert_eq!(looks_at(&mut story, 1050), 0, "still loading");
+        shell.open(&[]);
+        assert_eq!(looks_at(&mut story, 1100), 0);
+        assert_eq!(looks_at(&mut story, 1150), 0, "waits for the warm-up pass");
+        assert_eq!(looks_at(&mut story, 2150), 1);
+        story.take(found(), 2_200_000_000);
+        assert_eq!(looks_at(&mut story, 9000), 0, "already found");
+
+        // After the next reload a compute graph arrives in time, so no search is needed.
+        shell.open(&[&path]);
+        assert_eq!(looks_at(&mut story, 10_000), 0);
+        shell.open(&[]);
+        story.take(news(vec![weight.clone()]), 10_050_000_000);
+        let began = Message::Began {
+            call: 1,
+            at_ns: 10_050_000_000,
+            scheduler: Address(1),
+            list: Arc::new(whole(&[0])),
+        };
+        story.take(began, 10_050_000_000);
+        assert_eq!(looks_at(&mut story, 12_000), 0);
+        drop(story);
+        let expected = Placed {
+            model: ModelNo(1),
+            at: Time(2_200_000_000),
+            tensors: vec![(TensorNo(0), Home::Copied)],
+        };
+        assert_eq!(placed(&told), [expected]);
+        assert_eq!(lists(&told).len(), 1);
+    }
+
+    /// A draft model has the same tensor names as the main model, and some tensors can even have the same
+    /// size.
+    #[test]
+    fn buffer_is_assigned_to_the_best_matching_model() {
+        let dir = Directory::new("helper");
+        let paths = ["main.gguf", "helper.gguf"].map(|name| dir.0.join(name));
+        let names = [["same", "own"], ["same", "other"]];
+        let of_model = |i: usize| {
+            let first = hollow_with(&paths[i], &names[i].map(|name| (name, 8288)));
+            let size = usize::try_from(fs::metadata(&paths[i]).unwrap().len()).unwrap();
+            let mapped = Mapped::new(&File::open(&paths[i]).unwrap(), size).unwrap();
+            (mapped, first)
+        };
+        let mapped = [of_model(0), of_model(1)];
+        let memory = Box::new(0_u8);
+        let copy = |name: &str| Weight {
+            name: name.to_owned(),
+            ty: 0,
+            size_bytes: 8288,
+            data: Address(u64::try_from((&raw const *memory).addr()).unwrap()),
+            converted: false,
+            experts: 1,
+        };
+        let in_file = |i: usize| Weight {
+            data: mapped[i].0.address().plus(mapped[i].1),
+            ..copy("same")
+        };
+        // The locations reported for these buffers, by model number.
+        let told = |is_gone: bool, buffers: Vec<Vec<Weight>>| {
+            let mut told = Vec::new();
+            let files = Files::new(Process::own(), &paths).unwrap();
+            let mut story = Story::new(Process::own(), files, 0, |o| told.push(o));
+            story.begin(start(&[Source::Tensors]), 0);
+            story.maps = story.process.mappings().unwrap();
+            if is_gone {
+                let main = story.models.get_mut(&0).unwrap();
+                main.stay.becomes(Presence::Gone);
+            }
+            story.place(buffers, 0);
+            drop(story);
+            let placed = placed(&told).into_iter();
+            placed
+                .map(|of| (of.model.0, of.tensors))
+                .collect::<Vec<_>>()
+        };
+        let of = |homes: &[(u32, Home)]| {
+            let homes = homes.iter().map(|(no, home)| (TensorNo(*no), *home));
+            homes.collect::<Vec<_>>()
+        };
+        let one = || vec![copy("same")];
+        assert_eq!(told(false, vec![one()]), [], "matches both models");
+        assert_eq!(told(true, vec![one()]), [(2, of(&[(0, Home::Copied)]))]);
+        let both = vec![vec![copy("same"), copy("own")], vec![in_file(1)]];
+        let expected = [
+            (1, of(&[(0, Home::Copied), (1, Home::Copied)])),
+            (2, of(&[(0, Home::File)])),
+        ];
+        assert_eq!(told(false, both), expected);
+        // Data in the other model's file has an unknown location.
+        let strange = vec![vec![in_file(0), in_file(1), copy("own")]];
+        let expected = [(0, Home::File), (0, Home::Unknown), (1, Home::Copied)];
+        assert_eq!(told(false, strange), [(1, of(&expected))]);
+    }
+
+    /// The compute graph takes precedence over search results, and a tensor at the wrong file offset is
+    /// ignored.
+    #[test]
+    fn search_reports_only_tensors_missing_from_compute_graphs() {
+        // Other tests map model files in this process too, so use unique tensor names and sizes.
+        let names = ["here", "wrong", "named", "converted", "copied", "far"];
+        let dir = Directory::new("placed");
+        let path = dir.0.join("model.gguf");
+        let first = hollow_with(&path, &names.map(|name| (name, 8224)));
+        let size = usize::try_from(fs::metadata(&path).unwrap().len()).unwrap();
+        let mapped = Mapped::new(&File::open(&path).unwrap(), size).unwrap();
+        let memory = [Box::new(0_u8), Box::new(0_u8)];
+        let own = |place: &u8| Address(u64::try_from((&raw const *place).addr()).unwrap());
+        let weight = |no: usize, data: Address| Weight {
+            name: names[no].to_owned(),
+            ty: 0,
+            size_bytes: 8224,
+            data,
+            converted: no == 3,
+            experts: 1,
+        };
+        let in_file = |no: u64| mapped.address().plus(first + 8224 * no);
+
+        let files = Files::new(Process::own(), &[path]).unwrap();
+        let (ask, questions) = channel();
+        let ram = Ram::new(PageSize::new(4096).unwrap(), ask);
+        let mut told = Vec::new();
+        let story = Story::new(Process::own(), files, 1000, |o| told.push(o));
+        let mut story = story.watching(ram, &|_| Ok(1000));
+        story.begin(start(&[Source::Tensors, Source::Ram]), 1000);
+        story.take(news(vec![weight(2, in_file(2))]), 1000);
+        story.take(began(1, 1, &whole(&[0])), 1000);
+        let copies = [weight(3, own(&memory[0])), weight(4, own(&memory[1]))];
+        let pieces: Vec<_> = copies.iter().map(|of| (of.data, of.size_bytes)).collect();
+        let [converted, copied] = copies;
+        let of_file = vec![
+            weight(0, in_file(0)),
+            weight(1, in_file(3)),
+            weight(2, in_file(2)),
+        ];
+        // A tensor can be in two buffers, but always with the same size.
+        let other = Weight {
+            size_bytes: 64,
+            ..weight(5, own(&memory[1]))
+        };
+        let twice = vec![copied, weight(0, own(&memory[1])), other];
+        story.place(
+            vec![
+                of_file,
+                vec![converted],
+                twice,
+                vec![weight(5, Address(16))],
+            ],
+            5000,
+        );
+        let of_copies = |question| match question {
+            Question::Copies { pieces, .. } => Some(pieces),
+            Question::Pages { .. } => None,
+        };
+        let asked = questions.try_iter().find_map(of_copies).unwrap();
+        assert_eq!(asked, [pieces[0], pieces[1], pieces[1]]);
+        // A second result must not be reported again.
+        story.place(vec![vec![weight(0, in_file(0))]], 6000);
+        drop(story);
+        let expected = [
+            (0, Home::File),
+            (0, Home::Copied),
+            (3, Home::Converted),
+            (4, Home::Copied),
+            (5, Home::Unknown),
+        ];
+        let expected = Placed {
+            model: ModelNo(1),
+            at: Time(4000),
+            tensors: expected.map(|(no, home)| (TensorNo(no), home)).to_vec(),
+        };
+        assert_eq!(placed(&told), [expected]);
     }
 
     /// What an engine does until somebody looks at it, 50 ms after the last time.

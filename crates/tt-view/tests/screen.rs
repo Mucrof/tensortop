@@ -587,10 +587,10 @@ fn where_a_model_is_read_is_known_from_the_passes_since_its_load() {
     for told in observations(&recording("sleep")) {
         match told {
             Observation::ModelFound { .. } | Observation::ModelLoading { .. } => {
-                now = Some(("?", "not known yet"));
+                now = Some(("?", "unknown until the first pass"));
             }
             Observation::ModelGone { .. } => {
-                now = Some(("not now", "nowhere, because the model is not loaded"));
+                now = Some(("not now", "not loaded"));
             }
             Observation::List(_) | Observation::PassBegan(_) => {
                 now = Some(("converted", "converted"));
@@ -828,7 +828,7 @@ fn the_strip_of_a_tensor_shows_what_is_known_from_the_recording() {
                 rows.iter().any(|row| row.starts_with(&format!(" {name} "))),
                 "{what}"
             );
-            let unnamed = " read from   not known, because no pass since the load has used it";
+            let unnamed = " read from   unknown, not used since the model was loaded";
             let is_unnamed = rows.iter().any(|row| row == unnamed);
             assert_eq!(is_unnamed, answer.unnamed_bytes > 0, "{what}");
             let strip: Vec<&String> = rows.iter().filter(|row| row.ends_with('|')).collect();
@@ -887,58 +887,72 @@ fn the_strip_of_a_tensor_shows_what_is_known_from_the_recording() {
     );
 }
 
-/// A file can hold tensors that the engine does not even load. They count at the file, but nobody has
-/// seen the engine read them there.
+/// Tensors that the engine never loads are counted at the file, but they must not be shown as mapped.
 #[test]
-fn the_sources_say_where_the_engine_reads_the_model_and_what_no_pass_has_used() {
-    let (mut whole, mut with_more) = (0, 0);
+fn sources_page_shows_tensor_locations() {
+    let (mut all_used, mut partly_used, mut without_graph) = (0, 0, 0);
     for made in recordings() {
         let session = played(&made);
-        let everything = |answer: &&Answer| answer.part == Part::Everything && answer.pass > 0;
-        for answer in made.answers.iter().filter(everything) {
-            let mut screen = live();
-            screen.stay_at(ModelNo(answer.model), PassNo(answer.pass));
-            screen.press(Key::Character('s'), &session);
-            let rows = rows(&screen.picture(&session, 100, 40));
-            let what = format!("{}, pass {}: {rows:#?}", made.label, answer.pass);
-            let text = rows.iter().map(|row| row.trim()).collect::<Vec<_>>();
-            let text = text.join(" ");
-            if !text.contains("The engine reads ") {
-                // Nobody can say it when nobody knows what is in RAM.
-                assert!(
-                    rows.iter().any(|row| row.starts_with(" in RAM         no")),
-                    "{what}"
-                );
+        let now = made.now.iter().filter(|_| made.models.len() == 1);
+        let passes = made.answers.iter().filter(|answer| answer.pass > 0);
+        let now = now.map(|answer| (answer, None));
+        let passes = passes.map(|answer| (answer, Some(PassNo(answer.pass))));
+        for (answer, pass) in passes.chain(now) {
+            if answer.part != Part::Everything {
                 continue;
             }
-            // `The engine reads 88 KiB in the file and 16 KiB in plain copies.`
-            let told = text.split("The engine reads ").nth(1).unwrap();
-            let told = told.split(". ").next().unwrap();
-            let at =
-                |home: &InMemory| home.in_ram_bytes + home.not_in_ram_bytes + home.unknown_bytes;
-            let [file, copies @ ..] = answer.homes.each_ref().map(at);
-            let words = [
-                ("in the file", file - answer.unnamed_bytes),
-                ("in converted copies", copies[0]),
-                ("in plain copies", copies[1]),
-                ("in the GPU's memory", copies[2]),
-                ("at an unknown place", copies[3]),
-            ];
-            for (words, bytes) in words {
-                assert_eq!(told.contains(words), bytes > 0, "{words}: {what}");
+            let mut screen = live();
+            if let Some(pass) = pass {
+                screen.stay_at(ModelNo(answer.model), pass);
             }
-            let more = text.contains("No pass since the load has used the other ");
-            assert_eq!(more, answer.unnamed_bytes > 0, "{what}");
-            whole += u32::from(!more);
-            with_more += u32::from(more);
+            screen.press(Key::Character('s'), &session);
+            let rows = rows(&screen.picture(&session, 100, 40));
+            let what = format!("{}, {pass:?}: {rows:#?}", made.label);
+            let text = rows.iter().map(|row| row.trim()).collect::<Vec<_>>();
+            let text = text.join(" ");
+            let has = |source: &str| {
+                let line = format!(" {source:<14} yes");
+                rows.iter().any(|row| row.starts_with(&line))
+            };
+
+            let bytes =
+                |home: &InMemory| home.in_ram_bytes + home.not_in_ram_bytes + home.unknown_bytes;
+            let [file, copies @ ..] = answer.homes.each_ref().map(bytes);
+            let locations = [
+                ("mapped from the file", file - answer.unnamed_bytes),
+                ("repacked", copies[0]),
+                ("copied to RAM", copies[1]),
+                ("on the GPU", copies[2]),
+                ("at an unknown location", copies[3]),
+            ];
+            for (words, bytes) in locations {
+                let expected = has("in RAM") && bytes > 0;
+                assert_eq!(text.contains(words), expected, "{words}: {what}");
+            }
+            // Tensors that no compute graph has used since the model was loaded.
+            let unused = answer.unnamed_bytes + answer.only_placed_bytes;
+            let has_graph = unused < answer.size_bytes;
+            let is_known = has("in RAM") && locations.iter().any(|(_, bytes)| *bytes > 0);
+            let expected = is_known && has_graph && unused > 0;
+            assert_eq!(text.contains("No pass has used "), expected, "{what}");
+            let expected = is_known && !has_graph && answer.unnamed_bytes > 0;
+            assert_eq!(text.contains("The location of "), expected, "{what}");
+            let is_searched = answer.pass == 0 && answer.only_placed_bytes > 0;
+            assert_eq!(text.contains("Found by searching"), is_searched, "{what}");
+            all_used += u32::from(is_known && unused == 0);
+            partly_used += u32::from(is_known && has_graph && unused > 0);
+            without_graph += u32::from(is_known && !has_graph);
         }
     }
-    assert!(whole > 5 && with_more > 5, "{whole} and {with_more}");
+    let counts = [all_used, partly_used, without_graph];
+    assert!(
+        all_used > 5 && partly_used > 5 && without_graph > 0,
+        "{counts:?}"
+    );
 }
 
-/// Before the first pass there is no work list, so nothing may look as if somebody knew it.
 #[test]
-fn before_the_first_pass_nobody_knows_where_the_engine_reads_a_tensor() {
+fn locations_are_unknown_before_the_first_pass() {
     let session = played(&recording("waiting"));
     let mut screen = live();
     let [down, enter] = [Key::Down, Key::Enter];
@@ -954,10 +968,26 @@ fn before_the_first_pass_nobody_knows_where_the_engine_reads_a_tensor() {
     assert!(!columns.is_empty(), "{layer:#?}");
     assert!(columns.iter().all(|sign| *sign == '?'), "{layer:#?}");
     let tensor = page(&mut screen, &[enter]);
-    let said = " read from   not known yet";
-    assert!(tensor.iter().any(|row| row == said), "{tensor:#?}");
-    let sources = page(&mut screen, &[Key::Character('s')]);
-    assert!(!sources.join(" ").contains("engine reads"), "{sources:#?}");
+    let has = |line: &str| tensor.iter().any(|row| row == line);
+    assert!(
+        has(" read from   unknown until the first pass"),
+        "{tensor:#?}"
+    );
+    assert!(has(" used        no pass seen yet"), "{tensor:#?}");
+}
+
+#[test]
+fn locations_found_by_a_memory_search_are_shown() {
+    let session = played(&recording("idle"));
+    let mut screen = live();
+    screen.press(Key::Down, &session);
+    screen.press(Key::Enter, &session);
+    let layer = drawn(&mut screen, &session);
+    let locations = layer.iter().filter(|row| row.contains(" F32 "));
+    let locations: Vec<&str> = locations
+        .filter_map(|row| row.split_whitespace().last())
+        .collect();
+    assert_eq!(locations, ["?", "converted", "file"], "{layer:#?}");
 }
 
 /// Another page is a look aside.

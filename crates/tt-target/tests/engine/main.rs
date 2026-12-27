@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, reason = "a test may stop where it stands")]
 
 mod files;
+mod idle;
 mod loads;
 mod next;
 mod pages;

@@ -227,9 +227,9 @@ fn in_file(model: &Model, tensor: &Tensor) -> Vec<(&'static str, Line<'static>)>
 fn read_from(at: &Homes, unnamed: Unnamed, colours: Colours) -> Line<'static> {
     let why = match unnamed {
         _ if at.unnamed_bytes == 0 => return homes(at, unnamed, colours),
-        Unnamed::NotLoaded => "nowhere, because the model is not loaded",
-        Unnamed::NoPass => "not known yet",
-        Unnamed::NotUsed => "not known, because no pass since the load has used it",
+        Unnamed::NotLoaded => "not loaded",
+        Unnamed::NoPass => "unknown until the first pass",
+        Unnamed::NotUsed => "unknown, not used since the model was loaded",
     };
     Line::from(why)
 }
@@ -246,6 +246,9 @@ fn amount_in_ram(facts: &Facts) -> String {
 
 /// `9.0 MiB 13 % in this pass, and by 64 of the last 64 passes`
 fn used(loaded: &Loaded, no: TensorNo, now: &Use) -> String {
+    if loaded.pass.is_none() {
+        return "no pass seen yet".to_owned();
+    }
     let piece = [Piece::Tensor(no)];
     let whole = loaded.model.piece_bytes(piece[0]);
     let now = match now {

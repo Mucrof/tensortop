@@ -24,6 +24,7 @@ mod presence;
 mod ram;
 mod record;
 mod rows;
+mod search;
 mod story;
 mod system;
 

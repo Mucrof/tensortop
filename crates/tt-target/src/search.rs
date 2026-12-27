@@ -1,0 +1,498 @@
+//! Searches the engine's memory for the tensors of a loaded model.
+//!
+//! llama.cpp keeps a `ggml_tensor` struct for every weight as long as the model is loaded. The
+//! struct contains the name, type and shape of the tensor, which are also in the model file, so a
+//! memory scan can find it. That way tensor locations are known even if the engine is idle and
+//! there is no compute graph to read them from.
+//!
+//! Freed memory keeps its old content until it is reused, so a scan can also find structs of a
+//! model that has been unloaded. A match only counts if the buffer it points to is still in use and
+//! contains the tensor's data.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs::File,
+    mem,
+    ops::Range,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+use crate::{
+    ask::in_memory,
+    ggml::{HOLDS_WEIGHTS, Layout, tensor},
+    memory::{Address, Mapping, Mappings, Process},
+    record::{Record, Weight},
+    system,
+};
+
+/// Maximum amount of engine memory to scan. The heap is scanned first, and llama.cpp's tensor
+/// structs are near its start, so the limit only matters if a tensor can't be found.
+const MAX_SCAN_BYTES: u64 = 256 << 20;
+/// Amount of memory to read at once.
+const CHUNK_BYTES: usize = 4 << 20;
+/// ggml allocates tensor structs at multiples of this.
+/// ENGINE(llama.cpp b13710): ggml/include/ggml.h GGML_MEM_ALIGN
+const STEP: usize = 16;
+/// Offsets of the first two function pointers in `ggml_backend_buffer`. The first may be null.
+/// ENGINE(llama.cpp b13710): ggml/src/ggml-backend-impl.h struct ggml_backend_buffer_i
+const FUNCTIONS: [usize; 2] = [0, 8];
+/// The context pointer of a buffer is stored right before its size. For a CPU buffer, the context
+/// is the address of the buffer's data.
+/// ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_cpu_buffer_get_base
+const CONTEXT_BEFORE_SIZE: usize = 8;
+
+/// Identifies a tensor by its properties in the model file.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct TensorKey {
+    pub name: String,
+    /// The `ggml_type` number.
+    pub ty: u32,
+    pub size_bytes: u64,
+}
+
+/// The tensors to search for, from all loaded models.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub struct SearchRequest {
+    /// The search ends once all of these are found.
+    pub required: Vec<TensorKey>,
+    /// Tensors that llama.cpp doesn't load by default. They are reported if found, but the search
+    /// doesn't continue just for them.
+    pub optional: Vec<TensorKey>,
+}
+
+pub struct Searcher<'a> {
+    pub process: Process,
+    pub layout: Layout,
+    pub page_bytes: u64,
+    /// Set on shutdown to cancel a running search.
+    pub leaving: &'a AtomicBool,
+}
+
+impl Searcher<'_> {
+    /// Returns the tensors that were found, grouped by buffer. A tensor that the engine keeps in two
+    /// buffers is in both groups. Returns `None` if the search was cancelled.
+    pub fn search(&self, request: SearchRequest) -> Option<Vec<Vec<Weight>>> {
+        let pagemap = File::open(self.process.file("pagemap"));
+        let (Ok(maps), Ok(pagemap)) = (self.process.mappings(), pagemap) else {
+            return Some(Vec::new());
+        };
+        let missing: HashSet<TensorKey> = request.required.into_iter().collect();
+        let wanted: HashSet<TensorKey> = missing.iter().cloned().chain(request.optional).collect();
+        let types: BTreeSet<u32> = wanted.iter().map(|key| key.ty).collect();
+        let mut scan = Scan {
+            of: self,
+            maps: &maps,
+            wanted,
+            types: types.into_iter().collect(),
+            missing,
+            buffers: HashMap::new(),
+            found: BTreeMap::new(),
+            budget_bytes: MAX_SCAN_BYTES,
+            scratch: vec![0; CHUNK_BYTES + self.layout.tensor_bytes],
+        };
+        for mapping in searchable(&maps) {
+            // Only read resident pages. Reading the others would swap them back in.
+            let size = mapping.end.0 - mapping.start.0;
+            let whole = (mapping.start, size);
+            let resident = in_memory(&pagemap, whole, self.page_bytes, self.leaving);
+            for (start, end) in resident.unwrap_or_default() {
+                scan.read(mapping.start.0 + start..mapping.start.0 + end);
+            }
+            // Finish the current mapping even if nothing is missing. A second model can contain a
+            // tensor with the same name, type and size.
+            if scan.missing.is_empty() || scan.should_stop() {
+                break;
+            }
+        }
+        let cancelled = self.leaving.load(Ordering::Relaxed);
+        let found = scan.found.into_values();
+        (!cancelled).then(|| found.map(|of| of.into_iter().collect()).collect())
+    }
+}
+
+/// Writable anonymous mappings: the heap first, then the others from small to large. The largest
+/// ones contain tensor data and are the least likely to contain structs.
+fn searchable(maps: &Mappings) -> Vec<&Mapping> {
+    let mut found: Vec<&Mapping> = maps
+        .iter()
+        .filter(|mapping| mapping.writable && mapping.file.is_none())
+        .collect();
+    found.sort_by_key(|mapping| (mapping.path != "[heap]", mapping.end.0 - mapping.start.0));
+    found
+}
+
+struct Scan<'a> {
+    of: &'a Searcher<'a>,
+    maps: &'a Mappings,
+    wanted: HashSet<TensorKey>,
+    /// The distinct types in `wanted`, for a cheap first check.
+    types: Vec<u32>,
+    /// Required tensors that have not been found yet.
+    missing: HashSet<TensorKey>,
+    /// Address range of each buffer seen so far, or `None` if the buffer is not a live weight buffer.
+    buffers: HashMap<Address, Option<Range<u64>>>,
+    /// The tensors found in each buffer. A set, because the engine can have several copies of the
+    /// same struct.
+    found: BTreeMap<Address, BTreeSet<Weight>>,
+    budget_bytes: u64,
+    scratch: Vec<u8>,
+}
+
+impl Scan<'_> {
+    fn should_stop(&self) -> bool {
+        self.budget_bytes == 0 || self.of.leaving.load(Ordering::Relaxed)
+    }
+
+    /// Scans a range of resident memory for tensor structs.
+    fn read(&mut self, range: Range<u64>) {
+        let struct_bytes = self.of.layout.tensor_bytes;
+        let mut scratch = mem::take(&mut self.scratch);
+        for start in range.clone().step_by(CHUNK_BYTES) {
+            if self.should_stop() {
+                break;
+            }
+            // Chunks overlap by one struct, so that one on the boundary is not missed.
+            let count = usize::try_from(range.end - start).unwrap_or(usize::MAX);
+            let into = &mut scratch[..count.min(CHUNK_BYTES + struct_bytes)];
+            let read = system::read_up_to(self.of.process.0, start, into);
+            let bytes = &into[..read.unwrap_or(0)];
+            self.budget_bytes = self.budget_bytes.saturating_sub(bytes.len() as u64);
+            let offsets = (0..CHUNK_BYTES).step_by(STEP);
+            let structs = offsets.map_while(|at| bytes.get(at..at + struct_bytes));
+            for tensor in structs.map(Record) {
+                if self.may_be_weight(&tensor) {
+                    self.check(&tensor);
+                }
+            }
+        }
+        self.scratch = scratch;
+    }
+
+    /// Cheap check that rejects nearly everything that is not a weight.
+    fn may_be_weight(&self, tensor: &Record<'_>) -> bool {
+        self.types.contains(&tensor.u32(tensor::TYPE))
+            && tensor.operation() == self.of.layout.operations.none
+            && !tensor.address(tensor::BUFFER).is_none()
+            && !tensor.address(tensor::DATA).is_none()
+            && tensor.view_of().is_none()
+    }
+
+    /// Adds the tensor to `found` if it is one of the wanted ones and its buffer is live.
+    fn check(&mut self, tensor: &Record<'_>) {
+        let weight = tensor.weight();
+        let key = TensorKey {
+            name: weight.name.clone(),
+            ty: weight.ty,
+            size_bytes: weight.size_bytes,
+        };
+        if !self.wanted.contains(&key) {
+            return;
+        }
+        let buffer = tensor.address(tensor::BUFFER);
+        let known = self.buffers.get(&buffer).cloned();
+        let range = known.unwrap_or_else(|| {
+            let range = self.buffer_range(buffer);
+            self.buffers.insert(buffer, range.clone());
+            range
+        });
+        // CPU buffers must contain the data. For GPU buffers the context is not an address, and the
+        // data isn't mapped into the process. Data inside a buffer that is no longer mapped is stale.
+        let is_mapped = self.maps.at(weight.data).is_some();
+        if range.is_some_and(|range| range.contains(&weight.data.0) == is_mapped) {
+            self.missing.remove(&key);
+            self.found.entry(buffer).or_default().insert(weight);
+        }
+    }
+
+    /// Returns the address range of a weight buffer. Returns `None` for other buffers and for freed
+    /// ones, whose function pointers have usually been overwritten.
+    fn buffer_range(&self, buffer: Address) -> Option<Range<u64>> {
+        let layout = &self.of.layout;
+        let size = layout.buffer_size;
+        let context = size.checked_sub(CONTEXT_BEFORE_SIZE)?;
+        let mut bytes = vec![0; layout.buffer_usage.max(size) + 8];
+        let whole = [(buffer, bytes.len())];
+        self.of.process.read_pieces(&whole, &mut bytes).ok()?;
+        let fields = Record(&bytes);
+        let is_code = |at: Address| self.maps.at(at).is_some_and(|mapping| mapping.executable);
+        let [first, second] = FUNCTIONS.map(|at| fields.address(at));
+        let is_live = (first.is_none() || is_code(first)) && is_code(second);
+        let has_weights = fields.u32(layout.buffer_usage) == HOLDS_WEIGHTS;
+        let start = fields.u64(context);
+        let end = start.saturating_add(fields.u64(size));
+        (is_live && has_weights).then_some(start..end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fmt::Write, sync::Mutex};
+
+    use super::*;
+    use crate::ggml::Operations;
+
+    const PAGE: usize = 4096;
+    // Field offsets in the fake buffer struct.
+    const CONTEXT: usize = 16;
+    const SIZE: usize = 24;
+    const USAGE: usize = 32;
+    const BUFFER_BYTES: usize = 48;
+    /// These tests scan the memory of the test process, including memory that another test has just
+    /// freed, so they can't run at the same time.
+    static ALONE: Mutex<()> = Mutex::new(());
+
+    fn searcher(leaving: &AtomicBool) -> Searcher<'_> {
+        let operations = Operations {
+            count: 2,
+            none: 0,
+            look_up_rows: 1,
+            multiply_experts: 1,
+            add_experts: None,
+            views: Vec::new(),
+        };
+        Searcher {
+            process: Process::own(),
+            layout: Layout {
+                tensor_bytes: tensor::BYTES,
+                buffer_usage: USAGE,
+                buffer_size: SIZE,
+                operations,
+                version: None,
+            },
+            page_bytes: PAGE as u64,
+            leaving,
+        }
+    }
+
+    /// Page-aligned memory of the test process that stands in for the engine's memory.
+    struct Memory {
+        bytes: Vec<u8>,
+        first: usize,
+    }
+
+    impl Memory {
+        /// Allocations of this size always come straight from `mmap`, so untouched pages are not
+        /// resident. Smaller ones may reuse memory that has been touched before.
+        fn new(pages: usize) -> Memory {
+            const FRESH_BYTES: usize = 40 << 20;
+            let bytes = vec![0_u8; FRESH_BYTES.max((pages + 1) * PAGE)];
+            let start = bytes.as_ptr().addr();
+            let first = start.next_multiple_of(PAGE) - start;
+            Memory { bytes, first }
+        }
+
+        fn address(&self, at: usize) -> Address {
+            Address((self.bytes.as_ptr().addr() + self.first + at) as u64)
+        }
+
+        fn write(&mut self, at: usize, bytes: &[u8]) {
+            let at = self.first + at;
+            self.bytes[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+
+        fn write_u64(&mut self, at: usize, number: u64) {
+            self.write(at, &number.to_le_bytes());
+        }
+
+        /// Writes the struct of a live weight buffer with this data range.
+        fn buffer(&mut self, at: usize, (start, bytes): (Address, u64)) {
+            for function in FUNCTIONS {
+                self.write_u64(at + function, code());
+            }
+            self.write_u64(at + CONTEXT, start.0);
+            self.write_u64(at + SIZE, bytes);
+            self.write_u64(at + USAGE, HOLDS_WEIGHTS.into());
+        }
+
+        /// Writes the struct of a 64-byte tensor.
+        fn weight(&mut self, at: usize, name: &str, buffer: Address, data: Address) {
+            self.write(at + tensor::TYPE, &7_u32.to_le_bytes());
+            self.write_u64(at + tensor::BUFFER, buffer.0);
+            for i in 0..4 {
+                self.write_u64(at + tensor::SIZES + 8 * i, 1);
+                self.write_u64(at + tensor::STRIDES + 8 * i, 64);
+            }
+            self.write_u64(at + tensor::DATA, data.0);
+            self.write(at + tensor::NAME, name.as_bytes());
+        }
+    }
+
+    /// An address in executable memory.
+    fn code() -> u64 {
+        (code as fn() -> u64 as *const ()).addr() as u64
+    }
+
+    fn keys(names: &[&str]) -> Vec<TensorKey> {
+        let key = |name: &&str| TensorKey {
+            name: (*name).to_owned(),
+            ty: 7,
+            size_bytes: 64,
+        };
+        names.iter().map(key).collect()
+    }
+
+    fn search(required: &[&str], optional: &[&str]) -> Vec<Vec<Weight>> {
+        let request = SearchRequest {
+            required: keys(required),
+            optional: keys(optional),
+        };
+        searcher(&AtomicBool::new(false)).search(request).unwrap()
+    }
+
+    fn names(found: &[Vec<Weight>]) -> Vec<&str> {
+        found.iter().flatten().map(|of| of.name.as_str()).collect()
+    }
+
+    #[test]
+    fn only_tensors_in_live_weight_buffers_are_found() {
+        type Change = fn(&mut Memory, usize);
+        // Every case has a page of its own with the tensor struct, its buffer struct and the data.
+        const BUFFER: usize = 512;
+        const DATA: usize = 1024;
+        let _alone = ALONE.lock();
+        let cases: &[(&str, bool, Change)] = &[
+            ("unchanged", true, |_, _| {}),
+            ("first function is null", true, |m, at| {
+                m.write_u64(at + BUFFER, 0)
+            }),
+            ("first function is not code", false, |m, at| {
+                m.write_u64(at + BUFFER, m.address(at).0)
+            }),
+            ("second function is not code", false, |m, at| {
+                m.write_u64(at + BUFFER + 8, m.address(at).0)
+            }),
+            ("second function is null", false, |m, at| {
+                m.write_u64(at + BUFFER + 8, 0)
+            }),
+            ("buffer is not for weights", false, |m, at| {
+                m.write_u64(at + BUFFER + USAGE, 0)
+            }),
+            ("data outside of its buffer", false, |m, at| {
+                m.write_u64(at + tensor::DATA, m.address(at + DATA).0 + 64);
+            }),
+            ("data on a GPU", true, |m, at| {
+                m.write_u64(at + tensor::DATA, 16)
+            }),
+            ("buffer no longer mapped", false, |m, at| {
+                m.write_u64(at + tensor::DATA, 16);
+                m.write_u64(at + BUFFER + CONTEXT, 16);
+            }),
+            ("data is null", false, |m, at| {
+                m.write_u64(at + tensor::DATA, 0)
+            }),
+            ("buffer is null", false, |m, at| {
+                m.write_u64(at + tensor::BUFFER, 0)
+            }),
+            ("buffer address is invalid", false, |m, at| {
+                m.write_u64(at + tensor::BUFFER, 16)
+            }),
+            ("other type", false, |m, at| {
+                m.write(at + tensor::TYPE, &[8])
+            }),
+            ("other size", false, |m, at| {
+                m.write_u64(at + tensor::SIZES + 24, 2)
+            }),
+            ("result of an operation", false, |m, at| {
+                m.write(at + tensor::OPERATION, &[1])
+            }),
+            ("view", false, |m, at| m.write_u64(at + tensor::VIEW_OF, 16)),
+            ("other name", false, |m, at| {
+                m.write(at + tensor::NAME, b"O")
+            }),
+        ];
+        let mut memory = Memory::new(cases.len());
+        for (no, (name, _, change)) in cases.iter().enumerate() {
+            let at = no * PAGE;
+            let data = memory.address(at + DATA);
+            memory.buffer(at + BUFFER, (data, 64));
+            memory.weight(at, name, memory.address(at + BUFFER), data);
+            change(&mut memory, at);
+        }
+        let all: Vec<&str> = cases.iter().map(|(name, ..)| *name).collect();
+        let expected = cases.iter().filter(|(_, is_found, _)| *is_found);
+        let expected: Vec<&str> = expected.map(|(name, ..)| *name).collect();
+        assert_eq!(names(&search(&all, &[])), expected);
+    }
+
+    #[test]
+    fn scan_covers_chunk_boundaries_and_skips_nonresident_pages() {
+        const STRUCTS_FROM: usize = 2 * PAGE;
+        let _alone = ALONE.lock();
+        let count = 2 * CHUNK_BYTES / tensor::BYTES;
+        let pages = (STRUCTS_FROM + count * tensor::BYTES).div_ceil(PAGE);
+        let mut memory = Memory::new(pages);
+        let (first, second) = (memory.address(0), memory.address(BUFFER_BYTES));
+        // The second page stays untouched, so it must not become resident.
+        let whole = (memory.address(0), (pages * PAGE) as u64);
+        memory.buffer(0, whole);
+        memory.buffer(BUFFER_BYTES, whole);
+        let mut name = String::new();
+        for no in 0..count {
+            let at = STRUCTS_FROM + no * tensor::BYTES;
+            name.clear();
+            write!(name, "tensor {no}").unwrap();
+            let buffer = if no % 3 == 0 { second } else { first };
+            memory.weight(at, &name, buffer, memory.address(at));
+        }
+        // A duplicate struct must be reported once.
+        let data = memory.address(STRUCTS_FROM + 7 * tensor::BYTES);
+        memory.weight(1024, "tensor 7", first, data);
+
+        let all: Vec<String> = (0..count).map(|no| format!("tensor {no}")).collect();
+        let all: Vec<&str> = all.iter().map(String::as_str).collect();
+        let found = search(&all, &[]);
+        let counts: Vec<usize> = found.iter().map(Vec::len).collect();
+        assert_eq!(counts, [count - count.div_ceil(3), count.div_ceil(3)]);
+        let pagemap = File::open("/proc/self/pagemap").unwrap();
+        let start = (memory.address(0), 3 * PAGE as u64);
+        let resident = in_memory(&pagemap, start, PAGE as u64, &AtomicBool::new(false)).unwrap();
+        assert_eq!(
+            resident,
+            [(0, PAGE as u64), (2 * PAGE as u64, 3 * PAGE as u64)]
+        );
+    }
+
+    #[test]
+    fn search_ends_once_all_required_tensors_are_found() {
+        const FENCES: [usize; 2] = [0, 3 * PAGE];
+        const NEAR: usize = PAGE;
+        const FAR: usize = 4 * PAGE;
+        const DATA: usize = 1024;
+        let _alone = ALONE.lock();
+        let mut memory = Memory::new(5);
+        for (at, name) in [(NEAR, "near"), (FAR, "far")] {
+            let data = memory.address(at + DATA);
+            memory.buffer(at + 512, (data, 64));
+            memory.weight(at, name, memory.address(at + 512), data);
+        }
+        // Two read-only pages split the memory into a small mapping, which is scanned early, and a
+        // large one.
+        for at in FENCES {
+            system::make_read_only(memory.address(at), PAGE).unwrap();
+        }
+        assert_eq!(names(&search(&["near"], &["far"])), ["near"]);
+        assert_eq!(names(&search(&["near", "far"], &[])), ["near", "far"]);
+        assert_eq!(names(&search(&["far"], &["near"])), ["near", "far"]);
+    }
+
+    #[test]
+    fn heap_is_scanned_first_then_mappings_by_size() {
+        let maps = Mappings::parse(
+            "100000-200000 rw-p 00000000 00:00 0 \n\
+             300000-301000 r--p 00000000 00:00 0 \n\
+             400000-402000 rw-p 00000000 00:00 0 \n\
+             500000-900000 rw-p 00000000 00:00 0                          [heap]\n\
+             a00000-a01000 rw-s 00000000 08:01 1234                       /a file\n\
+             b00000-b01000 rw-p 00000000 00:00 0                          [stack]\n",
+        );
+        let starts: Vec<u64> = searchable(&maps).iter().map(|of| of.start.0).collect();
+        assert_eq!(starts, [0x50_0000, 0xb0_0000, 0x40_0000, 0x10_0000]);
+    }
+
+    #[test]
+    fn cancelled_search_returns_none() {
+        let cancelled = AtomicBool::new(true);
+        let request = SearchRequest::default();
+        assert_eq!(searcher(&cancelled).search(request), None);
+    }
+}
