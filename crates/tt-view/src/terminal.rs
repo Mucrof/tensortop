@@ -8,7 +8,7 @@ mod print;
 use std::io;
 use std::sync::mpsc;
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::buffer::Buffer;
@@ -59,8 +59,8 @@ enum Event {
 
 /// Something to look at.
 trait Sight {
-    /// How long a picture stays when nothing happens. The next one also finds out that the terminal
-    /// is gone, so there always is a next one.
+    /// How long a picture stays at least when nothing happens. The next one also finds out that the
+    /// terminal is gone, so there always is a next one.
     const STAYS: Duration;
 
     fn press(&mut self, key: Key) -> io::Result<Wish>;
@@ -119,11 +119,13 @@ fn run<S: Sight>(mut sight: S) -> io::Result<End> {
     let mut drawn = None;
     loop {
         let (width, height) = window()?;
+        let begins = Instant::now();
         let picture = sight.picture(width, height)?;
+        let stays = stays(S::STAYS, begins.elapsed());
         held.write(&changes(drawn.as_ref(), &picture)?)?;
         drawn = Some(picture);
         // One picture answers all the keys that came in while the last one was written.
-        let first = events.recv_timeout(S::STAYS);
+        let first = events.recv_timeout(stays);
         for event in first.into_iter().chain(events.try_iter()) {
             match event {
                 Event::Key(key) if sight.press(key)? == Wish::GoOn => {}
@@ -134,6 +136,14 @@ fn run<S: Sight>(mut sight: S) -> io::Result<End> {
             }
         }
     }
+}
+
+/// How long a picture stays that took so long to make. One of a model with ten thousand experts is a
+/// lot of work, and the engine needs the processors more than the screen does. So drawing gets about
+/// a tenth of one processor. But a picture can also take long because the whole machine stood still.
+fn stays(least: Duration, took: Duration) -> Duration {
+    const LONGEST: Duration = Duration::from_secs(1);
+    took.saturating_mul(10).clamp(least, LONGEST)
 }
 
 /// The size of the window. A serial line, for example, does not know it and says 0. Then the user sees
@@ -180,6 +190,15 @@ mod tests {
         // What follows switches the colours off.
         assert!(rest.split('\u{1b}').skip(1).all(|code| code.ends_with('m')));
         assert!(!written(Some(&next), &next).contains('H'));
+    }
+
+    #[test]
+    fn a_picture_stays_longer_when_it_was_a_lot_of_work() {
+        let after = |took| stays(Following::STAYS, Duration::from_millis(took)).as_millis();
+        assert_eq!([0, 5, 20, 55].map(after), [200, 200, 200, 550]);
+        // The machine stood still for two minutes.
+        assert_eq!(after(120_000), 1000);
+        assert_eq!(stays(Browsing::STAYS, Duration::ZERO).as_millis(), 1000);
     }
 
     #[test]
