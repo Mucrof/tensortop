@@ -181,19 +181,62 @@ fn the_list_of_passes_names_their_words() {
     let scene = scenes::text().run(1, of_a_prompt).run(2, ONE_TOKEN);
     let mut look = Look::default();
     look.page = Page::Passes;
-    let mut work = |scene: &Scene| -> Vec<String> {
-        let rows = rows(&drawn(scene, &mut look, 80, 24));
+    let work = |scene: &Scene, look: &mut Look| -> Vec<String> {
+        let rows = rows(&drawn(scene, look, 80, 24));
         let of_row = |row: &String| row.chars().skip(20).take(20).collect::<String>();
         let rows = rows[2..7].iter().map(of_row);
         rows.map(|row| row.trim_end().to_owned()).collect()
     };
     let listed = ["tokens", "1   lay", "1   It", "40 of a prompt", "1   rope"];
-    assert_eq!(work(&scene), listed);
+    assert_eq!(work(&scene, &mut look), listed);
+    let mut lost = scene;
+    lost.forget_the_words(2);
+    let listed = ["tokens", "1  [?]", "1  [?]", "40 of a prompt", "1   rope"];
+    assert_eq!(work(&lost, &mut look), listed);
     let without = ["tokens", "1", "1", "40 of a prompt", "1"];
-    assert_eq!(
-        work(&scenes::low_memory().run(1, of_a_prompt).run(2, ONE_TOKEN)),
-        without
-    );
+    let scene = scenes::low_memory().run(1, of_a_prompt).run(2, ONE_TOKEN);
+    assert_eq!(work(&scene, &mut look), without);
+    // Nothing is lost when nobody has asked for it, and this key asks too late.
+    look.text = Some(true);
+    assert_eq!(work(&scene, &mut look), without);
+}
+
+/// A pass that reads two words can go on with two answers, unless a helper model has proposed one of
+/// them.
+#[test]
+fn words_that_can_be_those_of_several_answers_are_said_to_be_mixed() {
+    let two = Like {
+        tokens: 2,
+        ..ONE_TOKEN
+    };
+    let helped = Like { helpers: 3, ..two };
+    let of_a_prompt = Like {
+        kind: PassKind::Prompt,
+        ..two
+    };
+    for (like, expected) in [
+        (ONE_TOKEN, false),
+        (two, true),
+        (helped, false),
+        (of_a_prompt, false),
+    ] {
+        let scene = scenes::text().run(3, like).run(2, ONE_TOKEN);
+        for page in [Page::Map, Page::Passes] {
+            let mut look = Look::default();
+            look.page = page;
+            let mut says_it = || {
+                let rows = rows(&drawn(&scene, &mut look, 80, 40));
+                let sentence =
+                    " When the engine answers several requests at once, their words are mixed.";
+                rows.iter().any(|row| row == sentence)
+            };
+            assert_eq!(says_it(), expected, "{page:?} {like:?}");
+        }
+        let mut look = Look::default();
+        look.text = Some(false);
+        let rows = rows(&drawn(&scene, &mut look, 80, 40));
+        assert!(!rows.iter().any(|row| row.ends_with("mixed.")), "{like:?}");
+    }
 }
 
 /// The records of some passes are lost, and the text has a gap.

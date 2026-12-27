@@ -68,15 +68,23 @@ pub(crate) fn page(paper: &mut Paper, moment: &Moment, look: &Look) {
     let list = List {
         loaded,
         whole: whole(loaded),
-        words: text::is_shown(look, moment.sources),
+        words: text::is_shown(look, moment.sources) && text::is_known(moment.sources),
         listed: listed(loaded),
     };
     // Above the list stand the title and the names of the columns, and below it a blank row, the
     // sentences and the keys.
     let taken = usize::from(ROWS) + wrap_all(&sentences, width).len() + 2;
-    let mut shown = list.shown(usize::from(paper.height()).saturating_sub(taken));
-    if shown.any(|(_, listed)| list.is_uncertain(listed)) {
+    let room = usize::from(paper.height()).saturating_sub(taken);
+    let shown: Vec<&Listed> = list.shown(room).map(|(_, listed)| listed).collect();
+    if shown.iter().any(|listed| list.is_uncertain(listed)) {
         sentences.push(AT_MOST.to_owned());
+    }
+    if list.words {
+        let passes = shown.iter().filter_map(|listed| match listed {
+            Listed::Pass(pass) => Some(*pass),
+            Listed::Between(_) => None,
+        });
+        sentences.extend(text::mixed(passes));
     }
     let end = end_of_page(paper, &sentences, width, &hints);
     list.draw(paper, end.saturating_sub(1));
@@ -112,7 +120,8 @@ struct List<'a> {
     loaded: &'a Loaded<'a>,
     /// The bytes of all tensors.
     whole: u64,
-    /// Whether the words of each pass stand beside their number.
+    /// Whether the words of each pass stand beside their number. Nobody has them when they were not
+    /// asked for.
     words: bool,
     listed: Vec<Listed<'a>>,
 }
@@ -219,8 +228,8 @@ impl List<'_> {
         let words = paper.text(WORK, row, &work(pass), style) + 2;
         let room = WORDS_END.saturating_sub(words);
         // The beginning of a word would say nothing.
-        if let Some(text) = text::of_pass(pass, room).filter(|_| self.words && room > 5) {
-            paper.text(words, row, &text, PLAIN);
+        if self.words && room > 5 {
+            paper.text(words, row, &text::of_pass(pass, room), PLAIN);
         }
     }
 }

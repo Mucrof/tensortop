@@ -302,13 +302,15 @@ fn map_page(
         unknown_use: &seen.unknown_use,
         counts: look.window,
     };
+    let room = paper.height().saturating_sub(map.end() + 1);
+    let text = shows_text.then(|| text::below_the_map(moment, loaded, head.width, room));
+    let text = text.unwrap_or_default();
     let mut sentences = sentences(moment, Some(found));
+    sentences.extend(text.sentence);
     sentences.extend(about_the_model(moment, loaded, &whole, dense));
     sentences.extend(layout.columns.several_in_a_cell());
-    let room = paper.height().saturating_sub(map.end() + 1);
-    let text = shows_text.then(|| text::lines(moment, loaded, head.width, room));
     let below = Below {
-        text: text.unwrap_or_default(),
+        text: text.lines,
         legend: legend::lines(
             &seen,
             look,

@@ -115,7 +115,7 @@ pub struct Scene {
 }
 
 /// What one more pass is like.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Like {
     pub tokens: u32,
     pub kind: PassKind,

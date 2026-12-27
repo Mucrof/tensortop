@@ -24,6 +24,9 @@ const LINE_END: char = '¶';
 /// can be divided by this. So the lines break at the same places while the text grows.
 const BEGINS_AT: u64 = 1024;
 
+/// About passes in which several answers can go on.
+const MIXED: &str = "When the engine answers several requests at once, their words are mixed.";
+
 /// So many passes before the one that is shown can be needed.
 pub(crate) const PASSES_BEFORE: u64 = 2 * BEGINS_AT;
 
@@ -40,17 +43,27 @@ pub(crate) fn is_known(sources: &BTreeMap<Source, SourceState>) -> bool {
     sources.get(&Source::Text) == Some(&SourceState::Working)
 }
 
+/// What is there to see of the text, and what has to be said about it.
+#[derive(Default)]
+pub(crate) struct Text {
+    pub lines: Vec<Line<'static>>,
+    pub sentence: Option<String>,
+}
+
 /// The lines for a part of the rows below the map. On a screen there are as many for every pass, so
 /// that nothing below them moves while the text grows.
-pub(crate) fn lines(moment: &Moment, loaded: &Loaded, width: u16, room: u16) -> Vec<Line<'static>> {
+pub(crate) fn below_the_map(moment: &Moment, loaded: &Loaded, width: u16, room: u16) -> Text {
     let width = width.saturating_sub(columns(NAME) + 2);
     let said = |sentence: String| vec![Line::styled(sentence, PLAIN)];
+    let mut sentence = None;
     let mut lines = match (moment.sources.get(&Source::Text), moment.origin) {
         (Some(SourceState::Working), _) => {
-            let rows = room.div_ceil(3).min(ROWS_MOST);
-            let mut lines = end_of_text(loaded, width, usize::from(rows));
+            let rows = usize::from(room.div_ceil(3).min(ROWS_MOST));
+            let passes = together(loaded, usize::from(width) * rows);
+            sentence = mixed(passes.iter().copied());
+            let mut lines = end_of_text(&passes, width, rows);
             if !moment.printed {
-                lines.resize(usize::from(rows), Line::default());
+                lines.resize(rows, Line::default());
             }
             lines
         }
@@ -67,21 +80,33 @@ pub(crate) fn lines(moment: &Moment, loaded: &Loaded, width: u16, room: u16) -> 
     for (line, name) in lines.iter_mut().zip(names.chain(blanks)) {
         line.spans.insert(0, name);
     }
-    lines
+    Text { lines, sentence }
 }
 
-/// The words of one pass, for a place of this width. None when they are not known.
-pub(crate) fn of_pass(pass: &Pass, width: u16) -> Option<String> {
+/// A pass can read the next word of several answers, and nobody knows whose word is whose. An engine
+/// can also guess several words of one answer without a helper model, and that looks the same.
+// ENGINE(llama.cpp b13710): common/arg.cpp --spec-ngram-mod-n-max
+pub(crate) fn mixed<'a>(mut passes: impl Iterator<Item = &'a Pass>) -> Option<String> {
+    let can_be = |pass: &Pass| {
+        let several = pass.tokens > 1 && pass.helpers == 0;
+        several && pass.kind == PassKind::Generating && pass.text.is_some()
+    };
+    passes.any(can_be).then(|| MIXED.to_owned())
+}
+
+/// The words of one pass, for a place of this width.
+pub(crate) fn of_pass(pass: &Pass, width: u16) -> String {
     let mut words = Paragraph::default();
-    let characters = pass.text.as_ref()?.chars();
+    let text = pass.text.as_deref().unwrap_or(NOT_KNOWN);
+    let characters = text.chars();
     characters.filter_map(of_text).for_each(|c| words.push(c));
     let letters = words.letters().map(|letter| letter.symbol);
-    Some(cut(&letters.collect::<String>(), width))
+    cut(&letters.collect::<String>(), width)
 }
 
-/// At most so many lines, up to the words of the pass that is shown.
-fn end_of_text(loaded: &Loaded, width: u16, rows: usize) -> Vec<Line<'static>> {
-    let paragraphs = paragraphs(&together(loaded, usize::from(width) * rows));
+/// At most so many lines, up to the words of the last one of these passes.
+fn end_of_text(passes: &[&Pass], width: u16, rows: usize) -> Vec<Line<'static>> {
+    let paragraphs = paragraphs(passes);
     let paragraphs = paragraphs.iter().map(Paragraph::letters);
     if rows == 1 {
         // A line that has just begun would be without the words before it.
