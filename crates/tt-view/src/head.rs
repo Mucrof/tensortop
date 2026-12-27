@@ -121,7 +121,6 @@ impl Head<'_> {
         let Some(pass) = self.loaded.pass else {
             return;
         };
-        paper.text(1, row, "from disk", self.word(Place::Disk));
         let end = self.width.saturating_sub(1);
         let room = |text: &str| end.saturating_sub(VALUES + columns(text) + BEFORE_BARS);
         let [full, short] = from_disk(pass, self.whole.disk);
@@ -130,32 +129,40 @@ impl Head<'_> {
         } else {
             full
         };
-        paper.text(VALUES, row, &text, PLAIN);
-        let room = usize::from(room(&text));
         let read: Vec<Option<u64>> = self
             .loaded
             .up_to_this()
             .rev()
-            .take(room)
+            .take(usize::from(room(&text)))
             .map(|pass| (self.loaded.disk)(pass.no).map(|disk| disk.read_bytes))
             .collect();
+        let mut parts = vec![
+            Part::at(1, [Line::styled("from disk", self.word(Place::Disk))]),
+            Part::at(VALUES, [Line::from(text)]),
+        ];
         let beside = self.whole.beside_copy_bytes;
-        if read.iter().all(|read| *read == Some(0)) && beside > 0 {
-            let named = |name, place| Span::styled(name, of_word(place, self.colours, PLAIN));
-            let text = Line::from(vec![
-                Span::raw(format!("{} of ", bytes(beside))),
-                named("the file", Place::File),
-                Span::raw(" lie unused in RAM beside "),
-                named("the copy", Place::Copy),
-            ]);
-            return paper.parts(row, self.width, &[Part::at_end([text])], &[]);
-        }
         if read.iter().all(Option::is_none) {
-            return;
+            // Nobody knows, or there is no room for a single bar.
+        } else if beside > 0 && read.iter().all(|read| *read == Some(0)) {
+            parts.push(Part::at_end(self.unused(beside)));
+        } else {
+            let bars: String = bars(&read).chars().rev().collect();
+            let style = Style::new().fg(of_sign(Place::Disk, Light::Bright, self.colours));
+            parts.push(Part::at_end([Line::styled(bars, style)]));
         }
-        let bars: String = bars(&read).chars().rev().collect();
-        let style = Style::new().fg(of_sign(Place::Disk, Light::Bright, self.colours));
-        paper.text_before(end, row, &bars, style);
+        paper.parts(row, self.width, &parts, &[2, 2]);
+    }
+
+    /// What lies in RAM for nothing, in full, in short, and not at all.
+    fn unused(&self, beside: u64) -> [Line<'static>; 3] {
+        let named = |name, place| Span::styled(name, of_word(place, self.colours, PLAIN));
+        let mut short = Line::from(format!("{} of ", bytes(beside)));
+        short.push_span(named("the file", Place::File));
+        let mut full = short.clone();
+        full.push_span(" lie unused in RAM beside ");
+        full.push_span(named("the copy", Place::Copy));
+        short.push_span(" unused in RAM");
+        [full, short, Line::default()]
     }
 
     /// `last 64 passes   used 3.16 GiB 81 %  held 3.19 GiB 81 %      K/V cache 128 MiB`

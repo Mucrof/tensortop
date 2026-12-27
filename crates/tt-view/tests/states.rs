@@ -173,6 +173,31 @@ fn an_amount_that_can_still_grow_is_marked_on_every_page() {
     assert!(list[4].ends_with(" 18 %     53 MiB      8 %"), "{list:#?}");
 }
 
+/// The passes that share a zero, and what lies in RAM for nothing meanwhile, stand in one line.
+#[test]
+fn nothing_from_the_disk_leaves_room_for_the_file_that_nobody_reads() {
+    let mut scene = scenes::copies();
+    scene.share_the_disk(2);
+    let line = &drawn(&scene)[2];
+    let start = " from disk   0 in passes 69 and 70  ";
+    assert!(line.starts_with(start), "{line}");
+    let end = "  2.94 GiB of the file unused in RAM";
+    assert!(line.ends_with(end), "{line}");
+}
+
+/// That a file lies unused is said when nothing comes from the disk, and not when there is no room
+/// to show what came.
+#[test]
+fn a_pass_that_has_read_something_does_not_stand_beside_an_unused_file() {
+    let model = models::olmoe();
+    let copy = model.converted_at_load().next().unwrap();
+    let scene = Scene::new(model, 1 << 30).at_home(Home::Converted, &[copy]);
+    let mut scene = scene.counted_from(10_000_000_000).run(3, ONE_TOKEN);
+    scene.share_the_disk(2);
+    let line = &drawn(&scene)[2];
+    assert!(line.ends_with(" MiB of it used"), "{line}");
+}
+
 /// The engine tells how many rows it looked up. Whether they were different ones it does not tell.
 #[test]
 fn rows_that_were_looked_up_are_not_told_as_so_many_different_ones() {

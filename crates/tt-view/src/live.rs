@@ -262,7 +262,8 @@ fn map_page(
     };
     beside.tables(paper);
     let dense = layout.columns.blocks.is_empty();
-    if dense {
+    // Two layers in one row have no room for the words about each of them.
+    if dense && !look.halves {
         beside.layers(paper, colours);
     }
     let letters = match colours {

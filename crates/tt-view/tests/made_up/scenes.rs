@@ -8,6 +8,34 @@ use super::{Like, ONE_TOKEN, Scene, models};
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
 
+/// Every scene of this file. The example that draws them names one after the other.
+#[allow(dead_code)]
+pub const ALL: [fn() -> Scene; 23] = [
+    low_memory,
+    copies,
+    dense,
+    on_the_gpu,
+    experts_on_the_cpu,
+    deepseek,
+    prompt,
+    helper,
+    shared_disk,
+    shared_without_an_end,
+    waiting,
+    working,
+    idle,
+    end_not_seen,
+    no_passes,
+    no_model,
+    loading,
+    ended,
+    paused,
+    cut_recording,
+    not_followed,
+    sources_missing,
+    losses,
+];
+
 /// A model that is larger than the memory. The engine reads all of it from the file.
 pub fn low_memory() -> Scene {
     olmoe().run(83, ONE_TOKEN)

@@ -15,6 +15,10 @@ pub(crate) const PLAIN: Style = Style::new();
 const GAPS: [u16; 2] = [3, 2];
 const LEAST_GAP: u16 = 2;
 
+/// Stands where something would cover something else. A number that is covered in part reads like
+/// another number, so neither of the two is shown. The tests look for this sign in every picture.
+const COVERED: char = '#';
+
 /// One of several texts that stand side by side in a row.
 pub(crate) struct Part {
     stop: Stop,
@@ -88,13 +92,34 @@ impl Paper {
         if column >= self.width() || row >= self.height() {
             return column;
         }
-        self.0.set_line(column, row, line, width).0
+        let width = in_window(line.width()).min(width);
+        let columns = column..column.saturating_add(width);
+        let taken: Vec<u16> = columns
+            .filter(|column| self.is_taken(*column, row))
+            .collect();
+        let end = self.0.set_line(column, row, line, width).0;
+        for column in taken {
+            if let Some(cell) = self.0.cell_mut((column, row)) {
+                cell.set_char(COVERED);
+            }
+        }
+        end
     }
 
     pub(crate) fn sign(&mut self, column: u16, row: u16, sign: char, style: Style) {
+        let sign = if self.is_taken(column, row) {
+            COVERED
+        } else {
+            sign
+        };
         if let Some(cell) = self.0.cell_mut((column, row)) {
             cell.set_char(sign).set_style(style);
         }
+    }
+
+    fn is_taken(&self, column: u16, row: u16) -> bool {
+        let cell = self.0.cell((column, row));
+        cell.is_some_and(|cell| cell.symbol() != " ")
     }
 
     /// Colours the lower half of a cell whose upper half can belong to something else.
@@ -249,8 +274,21 @@ mod tests {
     fn drawn(width: u16, parts: &[Part], shorten: &[usize]) -> String {
         let mut paper = Paper::new(width, 1);
         paper.parts(0, width, parts, shorten);
+        read(paper)
+    }
+
+    fn read(paper: Paper) -> String {
         let cells = paper.into_buffer();
         cells.content.iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[test]
+    fn a_number_that_would_cover_another_one_does_not_look_like_a_number() {
+        let mut paper = Paper::new(12, 1);
+        paper.text(0, 0, "passes 1234", PLAIN);
+        paper.text(9, 0, "567", PLAIN);
+        paper.sign(0, 0, '1', PLAIN);
+        assert_eq!(read(paper), "#asses 12##7");
     }
 
     #[test]

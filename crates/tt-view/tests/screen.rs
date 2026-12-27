@@ -87,6 +87,8 @@ fn every_moment_of_a_recording_can_be_drawn() {
             let what = format!("{}, observation {no}", made.label);
             assert!(rows[0].starts_with(" tensortop"), "{what}: {}", rows[0]);
             assert!(rows[23].ends_with("q quit"), "{what}: {}", rows[23]);
+            // Where something would cover something else, there is this sign.
+            assert!(!rows.join("").contains('#'), "{what}: {rows:#?}");
         }
     }
 }

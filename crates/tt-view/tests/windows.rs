@@ -9,7 +9,7 @@ mod made_up;
 
 use std::path::Path;
 
-use made_up::{ONE_TOKEN, Scene, models};
+use made_up::{ONE_TOKEN, Scene, models, scenes};
 use ratatui::buffer::Buffer;
 use tt_fixtures::{Made, Place, Row};
 use tt_model::Model;
@@ -67,7 +67,14 @@ fn looks() -> Vec<(Look, Colours)> {
     looks
 }
 
+/// Where something would cover something else, there is this sign.
+fn nothing_is_covered(what: &str, rows: &[String]) {
+    let covered = rows.iter().any(|row| row.contains('#'));
+    assert!(!covered, "{what}: {rows:#?}");
+}
+
 fn check(what: &str, rows: &[String], (width, height): (u16, u16)) {
+    nothing_is_covered(what, rows);
     if width < 80 || height < 24 {
         let words = format!("The map needs 80 by 24. This window has {width} by {height}.");
         let all = rows.join(" ");
@@ -121,6 +128,23 @@ fn a_window_of_any_size_has_a_picture_or_says_that_it_is_too_small() {
                 &rows(&file.picture(&scene.model, width, height)),
                 (width, height),
             );
+        }
+    }
+}
+
+/// The smallest window has the least room, and every scene says something else in it.
+#[test]
+fn nothing_covers_anything_in_the_smallest_window() {
+    // Two passes share a zero, and the file lies unused beside the copies: much for one line.
+    let mut zero = scenes::copies();
+    zero.share_the_disk(2);
+    for scene in scenes::ALL.iter().map(|scene| scene()).chain([zero]) {
+        for (mut look, colours) in looks() {
+            for chosen in [None, Some(1)] {
+                look.chosen = chosen;
+                let drawn = rows(&picture(&scene.moment(), &mut look, colours, 80, 24));
+                nothing_is_covered("the smallest window", &drawn);
+            }
         }
     }
 }

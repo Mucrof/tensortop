@@ -64,27 +64,28 @@ impl Map<'_> {
                 paper.text(column, self.row, &number, FAINT);
             }
         }
-        let mut above = None;
-        for line in &self.layout.lines {
-            let chosen = self.chosen == Some(line.place);
-            // When two layers share a row, the number is that of the upper one, unless the lower
-            // one is chosen. That number is never the shorter one, so it covers the other.
-            if above != Some(line.row) || chosen {
-                let name = match line.about {
-                    About::Layer(number) => number.to_string(),
-                    About::End => "end".to_owned(),
-                    About::Table => String::new(),
-                };
-                let style = if chosen { STRONG } else { PLAIN };
-                paper.text_before(at.number_end, self.row_of(line), &name, style);
+        for lines in self.layout.lines.chunk_by(|one, next| one.row == next.row) {
+            // When two layers share a row, it has the number of the upper one, unless the lower
+            // one is chosen.
+            let chosen = lines.iter().find(|line| self.chosen == Some(line.place));
+            let Some(line) = chosen.or(lines.first()) else {
+                continue;
+            };
+            let row = self.row_of(line);
+            let name = match line.about {
+                About::Layer(number) => number.to_string(),
+                About::End => "end".to_owned(),
+                About::Table => String::new(),
+            };
+            let mut style = PLAIN;
+            if chosen.is_some() {
+                style = STRONG;
+                paper.text(0, row, CHOSEN, style);
             }
-            if chosen {
-                paper.text(0, self.row_of(line), CHOSEN, STRONG);
-            }
-            above = Some(line.row);
+            paper.text_before(at.number_end, row, &name, style);
             if let Some(table) = line.table {
                 let name = cut(&table_name(self.model, table), TABLE_NAME - 2);
-                paper.text(at.table, self.row_of(line), &name, FAINT);
+                paper.text(at.table, row, &name, FAINT);
             }
         }
     }
