@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 
 use tt_model::{Model, Piece};
 use tt_session::{
-    After, Amount, CallNo, Engine, EngineState, Facts, FromDisk, Matched, ModelNo, Pass, PassEnd,
-    PassKind, PassNo, Run, Session, Source, SourceState, Start, Use, Uses, WorkingSet,
+    After, Amount, CallNo, Engine, EngineState, Facts, FromDisk, Matched, ModelNo, OfNoPiece, Pass,
+    PassEnd, PassKind, PassNo, Run, Session, Source, SourceState, Start, Use, Uses, WorkingSet,
 };
 
 use crate::Origin;
@@ -62,8 +62,24 @@ pub struct Loaded<'a> {
     pub around: Vec<&'a Pass>,
     /// What one of these used, read from the disk, and what was read between it and the next one.
     pub used: AskPass<'a, Use>,
-    pub disk: AskPass<'a, Option<FromDisk>>,
+    pub disk: AskPass<'a, Option<ReadByPass>>,
     pub afterwards: AskPass<'a, Option<FromDisk>>,
+}
+
+/// Everything that was read from the disk for a pass, or for all passes that share its numbers.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct ReadByPass {
+    /// Of the tensors, together.
+    pub of_tensors: FromDisk,
+    pub of_none: OfNoPiece,
+}
+
+impl ReadByPass {
+    /// What was read of the model. A page that came twice counts twice, because it took the time of
+    /// two.
+    pub fn of_model_bytes(&self) -> u64 {
+        self.of_tensors.read_bytes + self.of_none.again_bytes
+    }
 }
 
 /// Several passes together.
@@ -259,22 +275,26 @@ fn passes(session: &Session, model: ModelNo, shown: PassNo, around: Around) -> V
 /// each. So an answer that cannot change any more is kept, also when the session has forgotten what
 /// it rests on.
 #[derive(Default, Debug)]
-pub(crate) struct Told(RefCell<BTreeMap<CallNo, FromDisk>>);
+pub(crate) struct Told(RefCell<BTreeMap<CallNo, ReadByPass>>);
 
 impl Told {
-    fn disk(&self, after: After) -> Option<FromDisk> {
+    fn disk(&self, after: After) -> Option<ReadByPass> {
         let pass = after.pass()?;
         let told = self.0.borrow().get(&pass.call).copied();
         if told.is_some() {
             return told;
         }
-        let disk = after.disk(&everything(after.model()))?;
+        let read = ReadByPass {
+            of_tensors: after.disk(&everything(after.model()))?,
+            of_none: after.read_of_no_piece()?,
+        };
         let has_ended = matches!(pass.end, PassEnd::Took { .. });
         // Another pass that ran at the same time can still tell what it used.
-        if has_ended && !disk.so_far && matches!(disk.used, Amount::Exactly(_)) {
-            self.0.borrow_mut().insert(pass.call, disk);
+        let is_known = matches!(read.of_tensors.used, Amount::Exactly(_));
+        if has_ended && !read.of_tensors.so_far && is_known {
+            self.0.borrow_mut().insert(pass.call, read);
         }
-        Some(disk)
+        Some(read)
     }
 
     /// Only the passes from this one on are shown now.
@@ -373,8 +393,12 @@ mod tests {
             session.observe(from_line(line).unwrap().unwrap()).unwrap();
             for no in [PassNo(1), PassNo(2)] {
                 if let Some(after) = session.after(ModelNo(1), no) {
-                    let expected = after.disk(&everything(after.model()));
-                    assert_eq!(told.disk(after), expected, "{no:?} after {line}");
+                    let of_tensors = after.disk(&everything(after.model()));
+                    let read = told.disk(after);
+                    let of_none = read.map(|read| read.of_none);
+                    let read = read.map(|read| read.of_tensors);
+                    assert_eq!(read, of_tensors, "{no:?} after {line}");
+                    assert_eq!(of_none, after.read_of_no_piece(), "{no:?} after {line}");
                 }
             }
         }

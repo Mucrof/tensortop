@@ -4,12 +4,10 @@
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use tt_model::{Reading, Tensor};
-use tt_session::{
-    Amount, AtHome, Facts, FromDisk, Machine, Pass, PassEnd, PassKind, Use, WorkingSet,
-};
+use tt_session::{Amount, AtHome, Facts, Machine, Pass, PassEnd, PassKind, Use, WorkingSet};
 
 use crate::Colours;
-use crate::moment::{Loaded, Moment, Total};
+use crate::moment::{Loaded, Moment, ReadByPass, Total};
 use crate::palette::{Light, Place, of_sign, of_word};
 use crate::paper::{FAINT, PLAIN, Paper, Part, STRONG, columns, cut};
 use crate::sources::memory;
@@ -123,18 +121,15 @@ impl Head<'_> {
         };
         let end = self.width.saturating_sub(1);
         let room = |text: &str| end.saturating_sub(VALUES + columns(text) + BEFORE_BARS);
-        let [full, short] = from_disk(pass, self.whole.disk);
-        let text = if room(&full) < LEAST_BARS {
-            short
-        } else {
-            full
-        };
+        let mut forms = from_disk(pass, (self.loaded.disk)(pass.no));
+        let fits = forms.iter().position(|text| room(text) >= LEAST_BARS);
+        let text = forms.swap_remove(fits.unwrap_or(forms.len() - 1));
         let read: Vec<Option<u64>> = self
             .loaded
             .up_to_this()
             .rev()
             .take(usize::from(room(&text)))
-            .map(|pass| (self.loaded.disk)(pass.no).map(|disk| disk.read_bytes))
+            .map(|pass| Some((self.loaded.disk)(pass.no)?.of_model_bytes()))
             .collect();
         let mut parts = vec![
             Part::at(1, [Line::styled("from disk", self.word(Place::Disk))]),
@@ -331,33 +326,46 @@ fn work(pass: &Pass) -> Vec<String> {
     ]
 }
 
-/// `100 MiB, 90 MiB of it used`, `210 MiB in passes 121 and 122, all of it used`, in full and in
-/// short.
-fn from_disk(pass: &Pass, disk: Option<FromDisk>) -> [String; 2] {
-    let Some(disk) = disk else {
+/// `100 MiB, 90 MiB of it used`, `210 MiB in passes 121 and 122, all of it used`, `0, and 12 MiB not
+/// of the model`, from the longest to the shortest. There is always one.
+fn from_disk(pass: &Pass, read: Option<ReadByPass>) -> Vec<String> {
+    let Some(read) = read else {
         let yet = match pass.end {
             PassEnd::Running => " yet",
             PassEnd::Took { .. } | PassEnd::BrokenOff => "",
         };
-        return [(); 2].map(|()| format!("not known{yet}"));
+        return vec![format!("not known{yet}")];
     };
-    let read = disk.read_bytes;
+    let (disk, of_model) = (read.of_tensors, read.of_model_bytes());
     let so_far = if disk.so_far { " so far" } else { "" };
-    let text = format!("{}{so_far}{}", bytes(read), shared(pass));
-    if read == 0 || disk.so_far {
-        return [text.clone(), text];
-    }
-    let of_it = |least: &str, used| format!("{least}{} of it used", bytes(used));
-    let used = match disk.used {
-        Amount::Exactly(0) => ["none of it used"; 2].map(str::to_owned),
-        Amount::Exactly(used) if used >= read => ["all of it used"; 2].map(str::to_owned),
-        Amount::Exactly(used) => [""; 2].map(|exactly| of_it(exactly, used)),
-        Amount::AtLeast(0) => {
-            ["how much of it was used is not known", "used: not known"].map(str::to_owned)
+    let text = format!("{}{so_far}{}", bytes(of_model), shared(pass));
+    let of_it = |least: &str, used| format!(", {least}{} of it used", bytes(used));
+    let [full, short] = match disk.used {
+        _ if of_model == 0 || disk.so_far => ["", ""].map(str::to_owned),
+        Amount::Exactly(0) => [", none of it used", ", none used"].map(str::to_owned),
+        Amount::Exactly(used) if used >= disk.read_bytes => {
+            [", all of it used", ", all used"].map(str::to_owned)
         }
+        Amount::Exactly(used) => [of_it("", used), format!(", {} used", bytes(used))],
+        Amount::AtLeast(0) => [
+            ", how much of it was used is not known",
+            ", used: not known",
+        ]
+        .map(str::to_owned),
         Amount::AtLeast(used) => AT_LEAST.map(|least| of_it(least, used)),
     };
-    used.map(|used| format!("{text}, {used}"))
+    let other = read.of_none.other_bytes;
+    let mut forms = Vec::new();
+    // Every program reads a little of its own files now and then, and that explains nothing.
+    if other > 0 && other >= of_model / 10 {
+        let other = format!("{} not of the model", bytes(other));
+        forms.extend([
+            format!("{text}{full}, and {other}"),
+            format!("{text}{short}, {other}"),
+        ]);
+    }
+    forms.extend([format!("{text}{full}"), format!("{text}{short}")]);
+    forms
 }
 
 /// Names all passes that share these numbers.
@@ -409,7 +417,7 @@ fn bars(amounts: &[Option<u64>]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use tt_session::{CallNo, ModelNo, PassNo, Time};
+    use tt_session::{CallNo, FromDisk, ModelNo, OfNoPiece, PassNo, Time};
 
     use super::*;
 
@@ -440,22 +448,25 @@ mod tests {
         };
         let ended = pass(PassEnd::Took { ns: 1 });
         const MIB: u64 = 1 << 20;
-        let said = |pass: &Pass, read, used| {
-            let disk = FromDisk {
+        let of_tensors = |read, used| ReadByPass {
+            of_tensors: FromDisk {
                 read_bytes: read * MIB,
                 used,
                 ..FromDisk::default()
-            };
-            from_disk(pass, Some(disk))
+            },
+            ..ReadByPass::default()
         };
-        let same = |text: &str| [text; 2].map(str::to_owned);
+        let said = |pass: &Pass, read, used| from_disk(pass, Some(of_tensors(read, used)));
         let nothing = Amount::Exactly(0);
-        assert_eq!(said(&ended, 0, nothing), same("0"));
-        assert_eq!(said(&ended, 9, nothing), same("9 MiB, none of it used"));
+        assert_eq!(said(&ended, 0, nothing), ["0"; 2]);
+        let none = ["9 MiB, none of it used", "9 MiB, none used"];
+        assert_eq!(said(&ended, 9, nothing), none);
         let all = Amount::Exactly(9 * MIB);
-        assert_eq!(said(&ended, 9, all), same("9 MiB, all of it used"));
+        let all_used = ["9 MiB, all of it used", "9 MiB, all used"];
+        assert_eq!(said(&ended, 9, all), all_used);
         let some = Amount::Exactly(8 * MIB);
-        assert_eq!(said(&ended, 9, some), same("9 MiB, 8 MiB of it used"));
+        let some_used = ["9 MiB, 8 MiB of it used", "9 MiB, 8 MiB used"];
+        assert_eq!(said(&ended, 9, some), some_used);
         assert_eq!(
             said(&ended, 9, Amount::AtLeast(8 * MIB)),
             [
@@ -470,16 +481,39 @@ mod tests {
                 "9 MiB, used: not known"
             ]
         );
-        let so_far = FromDisk {
-            read_bytes: 9 * MIB,
-            so_far: true,
-            ..FromDisk::default()
-        };
+        let mut so_far = of_tensors(9, nothing);
+        so_far.of_tensors.so_far = true;
         // It has ended, and what it read last is not told yet.
-        assert_eq!(from_disk(&ended, Some(so_far)), same("9 MiB so far"));
+        assert_eq!(from_disk(&ended, Some(so_far)), ["9 MiB so far"; 2]);
         let running = pass(PassEnd::Running);
-        assert_eq!(from_disk(&running, Some(so_far)), same("9 MiB so far"));
-        assert_eq!(from_disk(&running, None), same("not known yet"));
-        assert_eq!(from_disk(&ended, None), same("not known"));
+        assert_eq!(from_disk(&running, Some(so_far)), ["9 MiB so far"; 2]);
+        assert_eq!(from_disk(&running, None), ["not known yet"]);
+        assert_eq!(from_disk(&ended, None), ["not known"]);
+
+        // What came twice took the time of two, and was used if it was used once.
+        let with = |again, other, read: ReadByPass| ReadByPass {
+            of_none: OfNoPiece {
+                again_bytes: again * MIB,
+                other_bytes: other * MIB,
+                so_far: false,
+            },
+            ..read
+        };
+        let said = |read| from_disk(&ended, Some(read));
+        let twice = with(3, 0, of_tensors(9, all));
+        assert_eq!(said(twice)[0], "12 MiB, all of it used");
+        let from_swap = said(with(0, 7, of_tensors(0, nothing)));
+        assert_eq!(from_swap[0], "0, and 7 MiB not of the model");
+        assert_eq!(
+            said(with(0, 7, of_tensors(9, some))),
+            [
+                "9 MiB, 8 MiB of it used, and 7 MiB not of the model",
+                "9 MiB, 8 MiB used, 7 MiB not of the model",
+                "9 MiB, 8 MiB of it used",
+                "9 MiB, 8 MiB used",
+            ]
+        );
+        let hardly_any = said(with(0, 7, of_tensors(900, nothing)));
+        assert_eq!(hardly_any[0], "900 MiB, none of it used");
     }
 }

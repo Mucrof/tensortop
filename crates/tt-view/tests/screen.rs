@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used)]
 
 use ratatui::buffer::Buffer;
-use tt_fixtures::{Answer, InMemory, MadePass, MadeRecording, Part, Used, recordings};
+use tt_fixtures::{Answer, InMemory, MadePass, MadeRecording, OfNoPiece, Part, Used, recordings};
 use tt_model::Reading;
 use tt_session::recording::Reader;
 use tt_session::{Observation, PassNo, Session};
@@ -129,13 +129,30 @@ fn amount(bytes: u64, whole: u64) -> String {
     }
 }
 
+/// The pass that an answer is about.
+fn pass_of<'a>(made: &'a MadeRecording, answer: &Answer) -> &'a MadePass {
+    let mut passes = made.passes.iter();
+    let pass = passes.find(|pass| (pass.model, pass.pass) == (answer.model, answer.pass));
+    pass.unwrap()
+}
+
+/// What this pass read from the disk: of the model, and of something else.
+fn read_by(pass: &MadePass, about_all: &Answer) -> Option<(u64, u64)> {
+    let OfNoPiece {
+        again_bytes,
+        other_bytes,
+        ..
+    } = pass.read_of_no_piece?;
+    Some((about_all.traffic?.read_bytes + again_bytes, other_bytes))
+}
+
 fn percent(part: u64, whole: u64) -> String {
     format!("{} %", (part * 100 + whole / 2) / whole)
 }
 
 #[test]
 fn the_head_says_about_a_pass_what_is_known_from_the_recording() {
-    let mut compared = 0;
+    let (mut compared, mut others) = (0, 0);
     for made in recordings() {
         let session = played(&made);
         let whole = made
@@ -170,16 +187,32 @@ fn the_head_says_about_a_pass_what_is_known_from_the_recording() {
                 row.contains(&first) || row.contains(&second),
                 "{first} {what}"
             );
-            let disk = match answer.traffic {
-                None => " from disk   not known",
-                Some(disk) if disk.read_bytes == 0 => " from disk   0",
-                Some(_) => " from disk   ",
-            };
-            assert!(rows[2].starts_with(disk), "{what}");
+            let row = rows[2].strip_prefix(" from disk   ");
+            let row = row.unwrap_or_else(|| panic!("{what}"));
+            match read_by(pass_of(&made, answer), answer) {
+                None => assert!(row.starts_with("not known"), "{what}"),
+                Some((read, other)) => {
+                    let words: Vec<&str> = row.split([' ', ',']).take(2).collect();
+                    let shown = if read == 0 {
+                        words[0].to_owned()
+                    } else {
+                        words.join(" ")
+                    };
+                    assert!(stands_for(&shown, Some(read)), "{what}");
+                    // The names of several passes can take the room for it.
+                    let is_named = row.contains(" not of the model");
+                    let counts = other > 0 && other >= read / 10;
+                    assert!(is_named == counts || row.contains(" in passes "), "{what}");
+                    others += u32::from(is_named);
+                }
+            }
             compared += 1;
         }
     }
-    assert!(compared > 10, "only {compared} passes were compared");
+    assert!(
+        compared > 10 && others > 0,
+        "{compared} passes were compared, {others} of them read something else"
+    );
 }
 
 /// The columns of the list have the same places in every picture. What a pass read can still grow,
@@ -193,9 +226,7 @@ fn the_list_of_passes_says_what_is_known_from_the_recording() {
             answer.part == Part::Everything && Some(&answer.model) == made.models.first()
         };
         for answer in made.answers.iter().filter(about_all) {
-            let of_answer =
-                |pass: &&MadePass| (pass.model, pass.pass) == (answer.model, answer.pass);
-            let pass = made.passes.iter().find(of_answer).unwrap();
+            let pass = pass_of(&made, answer);
             let mut screen = live();
             screen.stay_at(PassNo(pass.pass));
             screen.press(Key::Character('p'), &session);
@@ -224,18 +255,19 @@ fn the_list_of_passes_says_what_is_known_from_the_recording() {
             let later = pass.disk_shared_with.iter().max();
             let (disk, share) = (column(60, 70), column(70, 80));
             let shared = !pass.disk_shared_with.is_empty();
-            match (later.filter(|later| **later > pass.pass), answer.traffic) {
+            let read = read_by(pass, answer);
+            match (later.filter(|later| **later > pass.pass), read) {
                 (Some(later), _) => {
                     assert_eq!([disk, share], [format!("with {later}"), String::new()])
                 }
                 (None, None) => assert_eq!([&*disk, &*share], ["?", ""], "{what}"),
-                (None, Some(traffic)) => {
-                    assert!(stands_for(&disk, Some(traffic.read_bytes)), "{what}");
-                    let expected = if traffic.so_far {
+                (None, Some((read, _))) => {
+                    assert!(stands_for(&disk, Some(read)), "{what}");
+                    let expected = if answer.traffic.unwrap().so_far {
                         so_far += 1;
                         "so far".to_owned()
                     } else if used_bytes > 0 && !shared {
-                        percent(traffic.read_bytes, used_bytes)
+                        percent(read, used_bytes)
                     } else {
                         String::new()
                     };

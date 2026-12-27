@@ -13,10 +13,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use tt_model::{Model, PageSize, Piece, Reading, SetNo, Tensor, TensorNo};
 use tt_session::{
     About, Amount, AtHome, CallNo, Engine, EngineState, Facts, FromDisk, Home, Homes, Machine,
-    Matched, ModelNo, Pass, PassEnd, PassKind, PassNo, Reason, Source, SourceState, Start, Target,
-    Time, Use, Uses, WorkingSet,
+    Matched, ModelNo, OfNoPiece, Pass, PassEnd, PassKind, PassNo, Reason, Source, SourceState,
+    Start, Target, Time, Use, Uses, WorkingSet,
 };
-use tt_view::{Loaded, Moment, Origin, Total};
+use tt_view::{Loaded, Moment, Origin, ReadByPass, Total, everything};
 
 const GIB: u64 = 1 << 30;
 const KIB: u64 = 1 << 10;
@@ -82,6 +82,8 @@ pub struct Scene {
     pub disk_uncertain: bool,
     /// The latest pass has ended, and what it read last is not told yet.
     pub disk_so_far: bool,
+    /// What the engine read in the latest pass that was not from the model.
+    pub other_bytes: u64,
     /// The number of the first pass. A picture of pass 122 needs no more than some before it.
     first: u64,
     done: Vec<Done>,
@@ -141,6 +143,7 @@ impl Scene {
             experts_hidden: None,
             disk_uncertain: false,
             disk_so_far: false,
+            other_bytes: 0,
             first: 1,
             done: Vec::new(),
             homes: vec![Home::File; model.tensors().count()],
@@ -407,11 +410,23 @@ impl Scene {
         }
     }
 
-    fn disk(&self, pass: PassNo) -> Option<FromDisk> {
+    fn disk(&self, pass: PassNo) -> Option<ReadByPass> {
         let latest = self.done.last().map(|done| done.pass.no);
-        let so_far = Some(pass) == latest && self.is_so_far();
-        let disk = self.find(pass)?.disk?;
-        Some(FromDisk { so_far, ..disk })
+        if Some(pass) != latest {
+            return Some(ReadByPass {
+                of_tensors: self.find(pass)?.disk?,
+                ..ReadByPass::default()
+            });
+        }
+        let of_tensors = self.facts(&everything(&self.model)).disk?;
+        Some(ReadByPass {
+            of_tensors,
+            of_none: OfNoPiece {
+                other_bytes: self.other_bytes,
+                so_far: of_tensors.so_far,
+                ..OfNoPiece::default()
+            },
+        })
     }
 
     /// Whether the latest pass can have read more than is told.

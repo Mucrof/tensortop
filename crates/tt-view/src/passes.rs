@@ -150,13 +150,13 @@ fn line(paper: &mut Paper, row: u16, loaded: &Loaded, whole: u64, pass: &Pass, s
     ) {
         (_, Some(with)) => number(DISK, &format!("with {}", with.0)),
         (None, None) => number(DISK, "?"),
-        (Some(disk), None) => {
-            number(DISK, &bytes(disk.read_bytes));
-            if disk.so_far {
+        (Some(read), None) => {
+            number(DISK, &bytes(read.of_model_bytes()));
+            if read.of_tensors.so_far {
                 // Nobody knows the share of a number that can still grow.
                 number(OF_USED, "so far");
             } else if used_bytes > 0 && pass.disk_shared_with.is_empty() {
-                number(OF_USED, &percent_of(disk.read_bytes, used_bytes));
+                number(OF_USED, &percent_of(read.of_model_bytes(), used_bytes));
             }
         }
     }
