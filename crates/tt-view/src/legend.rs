@@ -32,7 +32,10 @@ pub(crate) fn lines(
 ) -> Vec<Line<'static>> {
     let first = match (look.halves, look.window) {
         (true, window) => vec![brightness(seen, window, colours)],
-        (false, true) => vec![bars(passes, seen.uses_unknown(), width)],
+        (false, true) => {
+            let unsure = [seen.uses_at_least(), seen.uses_unknown()];
+            vec![bars(passes, unsure, width)]
+        }
         (false, false) if printed => in_full(&look.shown),
         (false, false) => vec![signs(&look.shown, width)],
     };
@@ -154,9 +157,16 @@ fn one_line(entries: &[Entry], width: u16) -> Line<'static> {
         .unwrap_or_else(|| line(entries.len(), " "))
 }
 
-/// `passes that used it:  ▁ 1  ▂ 2  ▃ 4  ▄ 8  ▅ 16  ▆ 32  █ all 64  blank: none`
-fn bars(passes: u32, unknown: bool, width: u16) -> Line<'static> {
-    let mut line = Line::from(Span::styled("passes that used it:", FAINT));
+/// `passes that used it:  ▁ 1  ▂ 2  ▃ 4  ▄ 8  ▅ 16  ▆ 32  █ all 64  blank: none`. Some bars can be too
+/// short, or a question mark can stand in their place.
+fn bars(passes: u32, [at_least, unknown]: [bool; 2], width: u16) -> Line<'static> {
+    let name = match (at_least, unknown) {
+        (false, _) => "passes that used it:",
+        (true, false) => "passes that used it, at least:",
+        // All of it together would not fit.
+        (true, true) => "passes, at least:",
+    };
+    let mut line = Line::from(Span::styled(name, FAINT));
     let mut add = |sign: char, words: String| {
         line.push_span(Span::styled(format!("  {sign} "), PLAIN));
         line.push_span(Span::styled(words, FAINT));
@@ -185,9 +195,13 @@ fn brightness(seen: &Seen, window: bool, colours: Colours) -> Line<'static> {
     let place = seen.places().into_iter().find(coloured);
     let place = place.unwrap_or(Place::File);
     let words = if window {
+        let fewer = match seen.uses_at_least() {
+            true => "by at least one",
+            false => "by fewer",
+        };
         [
             format!("used by {OFTEN} passes or more"),
-            "by fewer".into(),
+            fewer.into(),
             "by none".into(),
         ]
     } else {
@@ -328,19 +342,27 @@ mod tests {
 
     #[test]
     fn the_bars_are_explained_as_far_as_there_are_passes() {
-        let text = |passes, unknown| bars(passes, unknown, WIDTH).to_string();
+        let text = |passes, unsure| bars(passes, unsure, WIDTH).to_string();
         assert_eq!(
-            text(64, false),
+            text(64, [false, false]),
             "passes that used it:  ▁ 1  ▂ 2  ▃ 4  ▄ 8  ▅ 16  ▆ 32  █ all 64  blank: none"
         );
         assert_eq!(
-            text(5, true),
+            text(5, [false, true]),
             "passes that used it:  ▁ 1  ▂ 2  ▃ 4  ? not known  blank: none"
         );
         // A reader can guess what a blank means.
         assert_eq!(
-            text(64, true),
+            text(64, [false, true]),
             "passes that used it:  ▁ 1  ▂ 2  ▃ 4  ▄ 8  ▅ 16  ▆ 32  █ all 64  ? not known"
+        );
+        assert_eq!(
+            text(64, [true, false]),
+            "passes that used it, at least:  ▁ 1  ▂ 2  ▃ 4  ▄ 8  ▅ 16  ▆ 32  █ all 64"
+        );
+        assert_eq!(
+            text(64, [true, true]),
+            "passes, at least:  ▁ 1  ▂ 2  ▃ 4  ▄ 8  ▅ 16  ▆ 32  █ all 64  ? not known"
         );
     }
 

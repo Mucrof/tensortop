@@ -136,9 +136,17 @@ impl Seen {
 
     /// Of some cell nobody knows how many passes used it.
     pub(crate) fn uses_unknown(&self) -> bool {
-        self.shown().any(
-            |shown| matches!(shown, Shown::Window(Uses { used: 0, unknown }, _) if *unknown > 0),
-        )
+        self.any_uses(|uses| uses.used == 0 && uses.unknown > 0)
+    }
+
+    /// Some cell was used by more passes than its bar says, or nobody knows whether it was.
+    pub(crate) fn uses_at_least(&self) -> bool {
+        self.any_uses(|uses| uses.used > 0 && uses.unknown > 0)
+    }
+
+    fn any_uses(&self, are: fn(&Uses) -> bool) -> bool {
+        self.shown()
+            .any(|shown| matches!(shown, Shown::Window(uses, _) if are(uses)))
     }
 }
 

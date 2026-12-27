@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 
 use ratatui::text::{Line, Span};
 use tt_model::{Piece, Reading, Tensor, TensorNo};
-use tt_session::{Amount, AtHome, Facts, Home, Homes, Use};
+use tt_session::{Amount, AtHome, Facts, Home, Homes, Use, Uses};
 
 use crate::Colours;
 use crate::layout::{self, About};
@@ -90,9 +90,13 @@ impl Beside<'_> {
             None => "in RAM: not known".to_owned(),
         };
         if self.window {
-            let uses = (self.loaded.uses)(&table);
             let passes = self.loaded.window.passes;
-            return format!("used by {} of {passes} passes, {in_ram}", uses.used);
+            let used = match (self.loaded.uses)(&table) {
+                Uses { used, unknown: 0 } => format!("used by {used} of {passes} passes"),
+                Uses { used: 0, .. } => "used by how many passes: not known".to_owned(),
+                Uses { used, .. } => format!("used by at least {used} of {passes} passes"),
+            };
+            return format!("{used}, {in_ram}");
         }
         let mut parts = vec![looked_up(tensor, &facts.used), in_ram];
         if let Some(disk) = facts.disk.filter(|disk| disk.read_bytes > 0) {

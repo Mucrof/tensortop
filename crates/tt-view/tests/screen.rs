@@ -600,6 +600,53 @@ fn the_page_of_a_layer_says_of_every_tensor_what_is_known_from_the_recording() {
     assert!(compared > 50, "only {compared} tensors were compared");
 }
 
+/// The map of the last passes says how many of them used something. Where nobody knows it of some of
+/// them, the number is the least that it can be, and nobody may take it for the exact one.
+#[test]
+fn the_map_of_the_last_passes_marks_a_number_that_can_be_too_small() {
+    let (mut exact, mut bounds) = (0, 0);
+    for made in recordings() {
+        let session = played(&made);
+        for answer in made.answers.iter().filter(|answer| answer.pass > 0) {
+            let Part::Tensor(name) = &answer.part else {
+                continue;
+            };
+            let model = session.model(ModelNo(answer.model)).unwrap();
+            let tensor = model.tensor(model.find(name).unwrap()).unwrap();
+            if !matches!(tensor.reading, Reading::ByRow { .. }) {
+                continue;
+            }
+            let mut screen = live();
+            screen.stay_at(ModelNo(answer.model), PassNo(answer.pass));
+            screen.press(Key::Character('w'), &session);
+            let rows = rows(&screen.picture(&session, 120, 60));
+            let window = answer.window;
+            let used = match (window.used_in, window.unknown_in) {
+                (0, 1..) => "used by how many passes: not known".to_owned(),
+                (used, 0) => format!("used by {used} of {} passes", window.passes),
+                (used, _) => format!("used by at least {used} of {} passes", window.passes),
+            };
+            let what = format!("{}, pass {}, {used}: {rows:#?}", made.label, answer.pass);
+            let table = format!("  {used}, ");
+            assert!(rows.iter().any(|row| row.contains(&table)), "{what}");
+
+            // In a window of this size, every tensor and every expert has cells of its own.
+            let mut others = made.answers.iter();
+            let one_is_a_bound = others.any(|other| {
+                let window = other.window;
+                let is_a_bound = window.used_in > 0 && window.unknown_in > 0;
+                (other.model, other.pass) == (answer.model, answer.pass) && is_a_bound
+            });
+            let legend = rows.iter().find(|row| row.starts_with(" passes"));
+            let legend = legend.unwrap_or_else(|| panic!("no legend: {what}"));
+            assert_eq!(legend.contains(", at least: "), one_is_a_bound, "{what}");
+            exact += u32::from(!one_is_a_bound);
+            bounds += u32::from(one_is_a_bound);
+        }
+    }
+    assert!(exact > 10 && bounds > 10, "{exact} exact, {bounds} bounds");
+}
+
 const ROWS_NOT_TOLD: &str = "Which of its rows are in RAM is not told";
 
 /// In a wide window every page of these small tensors has a cell, and the cells of an expert stand
