@@ -252,7 +252,8 @@ pub(crate) fn cut(text: &str, width: u16) -> String {
     short
 }
 
-/// The lines of a text, none longer than this unless a single word is.
+/// The lines of a text, none longer than this. A word that is longer has several, because the name of
+/// a file can be one word.
 pub(crate) fn wrap(text: &str, width: u16) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for word in text.split(' ') {
@@ -261,7 +262,25 @@ pub(crate) fn wrap(text: &str, width: u16) -> Vec<String> {
                 line.push(' ');
                 line.push_str(word);
             }
-            _ => lines.push(word.to_owned()),
+            _ => lines.extend(broken(word, width)),
+        }
+    }
+    lines
+}
+
+/// A word in pieces of this width. A recording can hold a word without an end, so it gets only so
+/// many lines.
+fn broken(word: &str, width: u16) -> Vec<String> {
+    const MOST_LINES: u16 = 8;
+    let mut lines = vec![String::new()];
+    for character in cut(word, width.saturating_mul(MOST_LINES)).chars() {
+        if let Some(line) = lines.last_mut() {
+            line.push(character);
+            // Even in the narrowest place a line has one character, or it would never end.
+            let is_too_long = columns(line) > width && line.chars().nth(1).is_some();
+            if is_too_long && let Some(character) = line.pop() {
+                lines.push(character.to_string());
+            }
         }
     }
     lines
@@ -342,6 +361,16 @@ mod tests {
         assert_eq!(cut("OLMoE-1B", 5), "OLMo…");
         assert_eq!(cut("模型模型", 5), "模型…");
         assert_eq!(wrap("one two three", 7), ["one two", "three"]);
-        assert_eq!(wrap("extraordinary", 4), ["extraordinary"]);
+        assert_eq!(
+            wrap("an extraordinary cat", 4),
+            ["an", "extr", "aord", "inar", "y", "cat"]
+        );
+        assert_eq!(wrap("模型模型", 5), ["模型", "模型"]);
+        // The narrowest places have no room for a letter, and a word can be without an end.
+        assert_eq!(wrap("ab", 0), ["…"]);
+        assert_eq!(wrap("模型", 1), ["模", "型"]);
+        let lines = wrap(&"a".repeat(1 << 20), 60);
+        assert_eq!((lines.len(), columns(&lines.concat())), (8, 480));
+        assert!(lines[7].ends_with('…'));
     }
 }
