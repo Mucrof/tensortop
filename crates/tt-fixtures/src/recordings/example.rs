@@ -484,6 +484,7 @@ pub(super) fn example() -> Story {
         label: "example",
         head: Head::with_text(),
         events: show.tell.story,
+        engine: show.tell.engine,
         parts: vec![(1, parts()), (2, vec![Part::Everything])],
         after: vec![2, 7, 14],
         odd_keys: false,

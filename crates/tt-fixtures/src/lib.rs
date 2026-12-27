@@ -122,8 +122,38 @@ pub struct MadeRecording {
     pub sources: Vec<(String, MadeState)>,
     /// How many observations of a source are missing.
     pub lost: Vec<(String, u64)>,
+    /// What the engine does after some of the lines.
+    pub engine: Vec<MadeEngine>,
     /// How much of the engine is swapped out, by the last line that says it.
     pub swap_bytes: Option<u64>,
+}
+
+/// What has to be known about the engine itself when a recording has come so far.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct MadeEngine {
+    /// The last line that is played, the first line of the recording being 1.
+    pub line: u64,
+    pub does: Doing,
+    pub since_ns: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Doing {
+    /// It has no model.
+    NoModel,
+    /// It has one, and no pass has begun yet.
+    Waiting,
+    /// Passes follow each other without a long pause.
+    Live,
+    /// A long pass runs.
+    Working,
+    /// The last pass is over, and it does nothing.
+    Idle,
+    /// It computes, and that is no pass.
+    NoPasses,
+    /// Its model went away, and it reads the next one.
+    Loading,
+    Ended,
 }
 
 /// What has to be known about a pass itself, once the whole recording was played.

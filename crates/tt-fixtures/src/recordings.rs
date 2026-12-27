@@ -5,7 +5,7 @@
 
 use crate::answers::{after_each_pass, at_the_end, made_passes};
 use crate::story::{Chosen, Disk, Event, Home, How, Model, Read, Run, Set, Tensor};
-use crate::{MadeRecording, MadeState, Part};
+use crate::{MadeEngine, MadeRecording, MadeState, Part};
 
 mod contexts;
 mod example;
@@ -17,6 +17,7 @@ mod passes;
 #[cfg(test)]
 mod possible;
 mod reasons;
+mod states;
 mod teller;
 mod units;
 mod waiting;
@@ -33,6 +34,7 @@ fn stories() -> Vec<Story> {
         first::first(),
         waiting::waiting(),
         waiting::attached(),
+        states::states(),
         homes::homes(),
         reasons::reasons(),
         passes::passes(),
@@ -51,6 +53,8 @@ struct Story {
     label: &'static str,
     head: Head,
     events: Vec<Event>,
+    /// What the engine does after some of the lines.
+    engine: Vec<MadeEngine>,
     /// The questions about each model.
     parts: Vec<(u32, Vec<Part>)>,
     /// The passes after which somebody asks. After every one when it is empty.
@@ -134,6 +138,7 @@ fn told(story: &Story) -> MadeRecording {
         models: loaded,
         sources: sources_at_the_end(&story.head, events),
         lost: lost(events),
+        engine: story.engine.clone(),
         swap_bytes: events.iter().rev().find_map(|event| match event {
             Event::Alive { swap_bytes, .. } => Some(*swap_bytes),
             _ => None,

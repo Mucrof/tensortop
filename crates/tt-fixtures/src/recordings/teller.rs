@@ -1,7 +1,7 @@
 //! Tells a story line by line, and keeps the clock and the count of the compute calls.
 
 use crate::story::{Begin, Chosen, Disk, End, Event, List, Model, Ram};
-use crate::{MadeState, Why};
+use crate::{Doing, MadeEngine, MadeState, Why};
 
 /// The time from the start of a pass to the start of the next one.
 const STEP_NS: u64 = 1_000_000;
@@ -12,6 +12,7 @@ const WAIT_NS: u64 = 1_000_000_000;
 
 pub(super) struct Teller {
     pub story: Vec<Event>,
+    pub engine: Vec<MadeEngine>,
     /// Nanoseconds since the recording began. While a pass runs that takes no longer than others, this
     /// is its start.
     pub at: u64,
@@ -24,6 +25,7 @@ impl Teller {
     pub(super) fn new() -> Teller {
         Teller {
             story: Vec::new(),
+            engine: Vec::new(),
             at: 0,
             calls: 0,
             ended: 0,
@@ -31,8 +33,18 @@ impl Teller {
     }
 
     /// The time of a line. What is told behind the end of a pass did not happen before it.
-    fn now(&self) -> u64 {
+    pub(super) fn now(&self) -> u64 {
         self.at.max(self.ended)
+    }
+
+    /// What has to be known about the engine from the lines so far: what it does, and since when.
+    pub(super) fn does(&mut self, does: Doing, since_ns: u64) {
+        self.engine.push(MadeEngine {
+            // The recording has one line before the story begins.
+            line: u64::try_from(self.story.len() + 1).unwrap_or(u64::MAX),
+            does,
+            since_ns,
+        });
     }
 
     pub(super) fn model(&mut self, model: Model) {

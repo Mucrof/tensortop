@@ -192,6 +192,7 @@ pub(super) fn homes() -> Story {
         label: "homes",
         head: Head::plain(),
         events: tell.story,
+        engine: tell.engine,
         parts: vec![(1, parts)],
         after: Vec::new(),
         odd_keys: false,

@@ -77,6 +77,7 @@ pub(super) fn long() -> Story {
         label: "long",
         head: Head::plain(),
         events: tell.story,
+        engine: tell.engine,
         parts: vec![(1, vec![Part::Everything, expert(0), expert(7)])],
         after: vec![2, 39, 40, 74, 75, 78, 79, PASSES],
         odd_keys: false,

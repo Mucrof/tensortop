@@ -183,6 +183,7 @@ pub(super) fn models() -> Story {
             (3, main_parts),
         ],
         events: tell.story,
+        engine: tell.engine,
         after: Vec::new(),
         odd_keys: true,
     }

@@ -2,15 +2,17 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::BTreeSet;
+
 use tt_fixtures::{
-    Answer, Ended, InMemory, MadePass, MadeRecording, MadeState, OfNoPiece, Part, PassRun, Traffic,
-    Used, Why,
+    Answer, Doing, Ended, InMemory, MadeEngine, MadePass, MadeRecording, MadeState, OfNoPiece,
+    Part, PassRun, Traffic, Used, Why,
 };
 use tt_model::{Model, Piece};
 use tt_session::recording::Reader;
 use tt_session::{
-    After, Amount, FromDisk, ModelNo, Observation, PassEnd, PassKind, PassNo, Reason, Run, Session,
-    SourceState, Use,
+    After, Amount, EngineState, FromDisk, ModelNo, Observation, PassEnd, PassKind, PassNo, Reason,
+    Run, Session, SourceState, Use,
 };
 
 fn observations(recording: &MadeRecording) -> Vec<Observation> {
@@ -138,6 +140,19 @@ fn answer(after: &After<'_>, wanted: &Answer) -> Answer {
     }
 }
 
+fn doing(state: EngineState) -> Doing {
+    match state {
+        EngineState::Waiting => Doing::Waiting,
+        EngineState::Live => Doing::Live,
+        EngineState::Working => Doing::Working,
+        EngineState::Idle => Doing::Idle,
+        EngineState::NoPasses => Doing::NoPasses,
+        EngineState::NoModel => Doing::NoModel,
+        EngineState::Loading => Doing::Loading,
+        EngineState::Ended => Doing::Ended,
+    }
+}
+
 /// What the session says about the pass that `wanted` is about.
 fn pass(session: &Session, wanted: &MadePass) -> MadePass {
     let (model, no) = (ModelNo(wanted.model), PassNo(wanted.pass));
@@ -214,6 +229,28 @@ fn every_answer_is_right_at_every_line() {
             recording.label
         );
     }
+}
+
+#[test]
+fn the_engine_does_what_every_story_says() {
+    let mut said = BTreeSet::new();
+    for recording in tt_fixtures::recordings() {
+        let mut session = Session::new(usize::MAX);
+        for (line, observation) in (1..).zip(observations(&recording)) {
+            session.observe(observation).unwrap();
+            for wanted in recording.engine.iter().filter(|made| made.line == line) {
+                let engine = session.engine();
+                let found = MadeEngine {
+                    line,
+                    does: doing(engine.state),
+                    since_ns: engine.since.0,
+                };
+                assert_eq!(&found, wanted, "{}", recording.label);
+                said.insert(wanted.does);
+            }
+        }
+    }
+    assert_eq!(said.len(), 8, "one of the states is in no story");
 }
 
 #[test]

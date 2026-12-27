@@ -96,6 +96,7 @@ pub(super) fn contexts() -> Story {
         head: Head::plain(),
         parts: vec![(1, all_parts(&model(Vec::new()), &[]))],
         events: tell.story,
+        engine: tell.engine,
         after: Vec::new(),
         odd_keys: false,
     }
@@ -111,6 +112,7 @@ pub(super) fn smaller() -> Story {
         label: "smaller",
         head: Head::plain(),
         events: tell.story,
+        engine: tell.engine,
         parts: vec![(1, vec![Part::Everything, output()])],
         after: vec![1, 2, 64, 65, 67],
         odd_keys: false,
@@ -127,6 +129,7 @@ pub(super) fn back() -> Story {
         label: "back",
         head: Head::plain(),
         events: tell.story,
+        engine: tell.engine,
         parts: vec![(1, vec![Part::Everything, output()])],
         after: Vec::new(),
         odd_keys: false,
