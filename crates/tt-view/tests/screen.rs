@@ -149,7 +149,10 @@ fn read_by(pass: &MadePass, about_all: &Answer) -> Option<(u64, u64)> {
 }
 
 fn percent(part: u64, whole: u64) -> String {
-    format!("{} %", (part * 100 + whole / 2) / whole)
+    match (part * 1000 + whole / 2) / whole {
+        tenths @ 1..10 => format!("0.{tenths} %"),
+        _ => format!("{} %", (part * 100 + whole / 2) / whole),
+    }
 }
 
 #[test]
@@ -221,7 +224,7 @@ fn the_head_says_about_a_pass_what_is_known_from_the_recording() {
 /// also after its end, and nobody may take such a number for the whole of it.
 #[test]
 fn the_list_of_passes_says_what_is_known_from_the_recording() {
-    let (mut compared, mut so_far) = (0, 0);
+    let (mut compared, mut so_far, mut bounds) = (0, 0, 0);
     for made in recordings() {
         let session = played(&made);
         let answers = made.answers.iter();
@@ -263,14 +266,20 @@ fn the_list_of_passes_says_what_is_known_from_the_recording() {
                 (None, None) => assert_eq!([&*disk, &*share], ["?", ""], "{what}"),
                 (None, Some((read, _))) => {
                     assert!(stands_for(&disk, Some(read)), "{what}");
-                    let expected = if answer.traffic.unwrap().so_far {
-                        so_far += 1;
-                        "so far".to_owned()
-                    } else if used_bytes > 0 && !shared {
-                        percent(read, used_bytes)
-                    } else {
-                        String::new()
+                    let traffic = answer.traffic.unwrap();
+                    let part = percent(traffic.used_bytes, used_bytes.max(1));
+                    let expected = match (traffic.at_least, least.is_empty()) {
+                        _ if traffic.so_far => "so far".to_owned(),
+                        _ if used_bytes == 0 || shared => String::new(),
+                        // When both can be more, their share can be anything.
+                        (true, false) => "?".to_owned(),
+                        (true, true) if traffic.used_bytes == 0 => "?".to_owned(),
+                        (true, true) => format!("≥ {part}"),
+                        (false, false) if traffic.used_bytes > 0 => format!("≤ {part}"),
+                        (false, _) => part,
                     };
+                    so_far += u32::from(traffic.so_far);
+                    bounds += u32::from(expected.starts_with(['≤', '≥']));
                     assert_eq!(share, expected, "{what}");
                 }
             }
@@ -278,8 +287,8 @@ fn the_list_of_passes_says_what_is_known_from_the_recording() {
         }
     }
     assert!(
-        compared > 10 && so_far > 0,
-        "{compared} passes were compared, {so_far} of them told so far"
+        compared > 10 && so_far > 0 && bounds > 0,
+        "{compared} passes were compared, {so_far} of them told so far, {bounds} with a bound"
     );
 }
 

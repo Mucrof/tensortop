@@ -12,7 +12,7 @@ use crate::map::CHOSEN;
 use crate::moment::{Around, Loaded, Moment};
 use crate::paper::{FAINT, PLAIN, Paper, STRONG, first_row};
 use crate::text;
-use crate::words::{bytes, count, duration, like, percent, percent_of, several};
+use crate::words::{bytes, count, duration, like, percent, several};
 
 /// The columns behind which the numbers end, so that they can be compared, and where the one text
 /// between them begins.
@@ -176,11 +176,13 @@ impl List<'_> {
             (None, None) => number(DISK, "?"),
             (Some(read), None) => {
                 number(DISK, &bytes(read.of_model_bytes()));
-                if read.of_tensors.so_far {
+                match used {
                     // Nobody knows the share of a number that can still grow.
-                    number(OF_USED, "so far");
-                } else if used_bytes > 0 && pass.disk_shared_with.is_empty() {
-                    number(OF_USED, &percent_of(read.of_model_bytes(), used_bytes));
+                    _ if read.of_tensors.so_far => number(OF_USED, "so far"),
+                    Use::Yes(used) if used.bytes() > 0 && pass.disk_shared_with.is_empty() => {
+                        number(OF_USED, &share(read.of_tensors.used, used));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -190,6 +192,18 @@ impl List<'_> {
         if let Some(text) = text::of_pass(pass, room).filter(|_| self.words && room > 5) {
             paper.text(words, row, &text, PLAIN);
         }
+    }
+}
+
+/// How much of what a pass used came from the disk. When both numbers can be larger, nobody knows
+/// it.
+fn share(from_disk: Amount, used: Amount) -> String {
+    let percent = percent(from_disk.bytes(), used.bytes());
+    match (from_disk, used) {
+        (Amount::Exactly(0), _) | (Amount::Exactly(_), Amount::Exactly(_)) => percent,
+        (Amount::Exactly(_), Amount::AtLeast(_)) => format!("≤ {percent}"),
+        (Amount::AtLeast(1..), Amount::Exactly(_)) => format!("≥ {percent}"),
+        (Amount::AtLeast(_), _) => "?".to_owned(),
     }
 }
 

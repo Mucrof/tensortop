@@ -95,15 +95,6 @@ pub(crate) fn percent(part: u64, whole: u64) -> String {
     }
 }
 
-/// An amount in percent of another one, which can be the smaller of the two: `8 %`, `1,240 %`.
-pub(crate) fn percent_of(amount: u64, other: u64) -> String {
-    if amount <= other || other == 0 {
-        return percent(amount, other);
-    }
-    let percent = rounded(amount.into(), other.into(), 100);
-    format!("{} %", count(u64::try_from(percent).unwrap_or(u64::MAX)))
-}
-
 /// How long something took: `12 s`, `0.40 s`, `0.018 s`, `1.8 ms`.
 pub(crate) fn duration(ns: u64) -> String {
     if ns < 10 * MILLISECOND {
@@ -244,9 +235,7 @@ mod tests {
             (0, 0, "0 %"),
         ] {
             assert_eq!(percent(share, whole), text);
-            assert_eq!(percent_of(share, whole), text);
         }
-        assert_eq!(percent_of(2480, 200), "1,240 %");
     }
 
     #[test]

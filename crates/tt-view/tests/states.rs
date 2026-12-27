@@ -235,7 +235,7 @@ fn an_amount_that_can_still_grow_is_marked_on_every_page() {
     assert!(list[3].starts_with(">    122 "), "{list:#?}");
     assert!(list[3].ends_with(" 18 %     85 MiB   so far"), "{list:#?}");
     // Of the pass before it everything is told.
-    assert!(list[4].ends_with(" 18 %     53 MiB      8 %"), "{list:#?}");
+    assert!(list[4].ends_with(" 18 %     53 MiB      7 %"), "{list:#?}");
 }
 
 /// An engine that is swapped out is slow without reading a byte of the model.

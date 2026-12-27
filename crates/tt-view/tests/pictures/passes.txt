@@ -1,8 +1,8 @@
     pass      time  tokens                    used of model  from disk  of used
->    122    0.40 s  1                     0.69 GiB     18 %     85 MiB     12 %
-     121    0.40 s  1                     0.69 GiB     18 %     53 MiB      8 %
-     120    0.40 s  1                     0.69 GiB     18 %     76 MiB     11 %
-     119    0.40 s  1                     0.69 GiB     18 %    127 MiB     18 %
+>    122    0.40 s  1                     0.69 GiB     18 %     85 MiB     11 %
+     121    0.40 s  1                     0.69 GiB     18 %     53 MiB      7 %
+     120    0.40 s  1                     0.69 GiB     18 %     76 MiB     10 %
+     119    0.40 s  1                     0.69 GiB     18 %    127 MiB     17 %
 --------------------------------------------------------------------------------
     aaaa      aaaa  aaaaaa                    aaaa aa aaaaa  aaaa aaaa  aa aaaa
 b    bbb    bbbb b  b                     bbbb bbb     bb b     bb bbb     bb b
