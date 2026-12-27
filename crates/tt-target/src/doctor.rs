@@ -121,7 +121,7 @@ type Tried = Result<(), Error>;
 pub struct Trials {
     /// How the kernel names itself.
     pub kernel: String,
-    pub sources: [(Source, Tried); 4],
+    pub sources: [(Source, Tried); 5],
     /// Everything that was said when the kernel refused something. Can have many lines.
     pub said: String,
 }
@@ -135,15 +135,20 @@ pub fn trials() -> Trials {
             let (ram, disk) = both.unwrap_or_else(|why| (Err(why.clone()), Err(why)));
             [tensors(programs), experts(programs), ram, disk]
         });
-        Ok(tried?)
+        let [tensors, experts, ram, disk] = tried?;
+        // For the kernel, the programs that also read the words are others.
+        let text = tt_probe::with(FIELDS, Text::Read, 1 << 20, text);
+        let text = text.unwrap_or_else(|why| Err(why.into()));
+        Ok([tensors, experts, ram, disk, text])
     });
-    let [tensors, experts, ram, disk] =
-        results.unwrap_or_else(|why| [(); 4].map(|()| Err(why.clone())));
+    let [tensors, experts, ram, disk, text] =
+        results.unwrap_or_else(|why| [(); 5].map(|()| Err(why.clone())));
     let sources = [
         (Source::Tensors, tensors),
         (Source::Experts, experts),
         (Source::Ram, ram),
         (Source::Disk, disk),
+        (Source::Text, text),
     ];
     let mut said = String::new();
     for (_, result) in &sources {
@@ -208,8 +213,10 @@ impl Record {
     }
 }
 
+/// The compiler does not know that somebody reads what lies there, and could leave it out.
 fn address<T>(of: &T) -> u64 {
-    std::ptr::from_ref(of).addr().try_into().unwrap_or(0)
+    let of = std::ptr::from_ref(black_box(of));
+    of.addr().try_into().unwrap_or(0)
 }
 
 /// The three functions of the engine that carry probes. Each does something else, because the
@@ -226,32 +233,45 @@ extern "C" fn reset(scheduler: u64) -> u64 {
 }
 
 #[inline(never)]
-extern "C" fn compute(scheduler: u64, list: u64, result: &Record) -> i32 {
-    black_box(scheduler + list + look_up_rows(black_box(&0), black_box(result)));
+extern "C" fn compute(scheduler: u64, list: u64, results: &[Record; 2]) -> i32 {
+    let looked_up = |result| look_up_rows(black_box(&0), black_box(result));
+    black_box(
+        results
+            .iter()
+            .map(looked_up)
+            .fold(scheduler + list, u64::wrapping_add),
+    );
     -3
 }
 
-/// A pass of an engine with one layer and one token, for which it has chosen two experts of 64.
+/// A pass of an engine over two words. For the last one of them it has chosen two experts of 64.
 #[inline(never)]
 fn pass() {
-    let chosen = [41_i32, 7];
-    let one_value_each = Record {
-        sizes: [1, 64, 1, 1],
+    let table = |values| Record {
+        sizes: [values, 64, 1, 1],
         ..Record::default()
     };
-    let numbers = Record {
+    let numbers = |numbers: &[i32; 2]| Record {
         sizes: [2, 1, 1, 1],
         strides: [4, 8, 8, 8],
-        data: address(&chosen),
+        data: address(numbers),
         ..Record::default()
     };
-    let result = Record {
-        sources: [one_value_each.address(), numbers.address()],
+    let result = |table: &Record, numbers: &Record| Record {
+        sources: [table.address(), numbers.address()],
         ..Record::default()
     };
+    let (words, experts) = ([3, 60], [41, 7]);
+    let (of_words, of_experts) = (numbers(&words), numbers(&experts));
+    // Only the table from which experts are chosen has one value in each row.
+    let (eight_values, one_value) = (table(8), table(1));
+    let results = [
+        result(&eight_values, &of_words),
+        result(&one_value, &of_experts),
+    ];
     let (scheduler, list) = black_box((5, 6));
     black_box(reset(scheduler));
-    black_box(compute(scheduler, list, black_box(&result)));
+    black_box(compute(scheduler, list, black_box(&results)));
 }
 
 /// What the programs report of two passes when they stand on these functions. The end of a call can
@@ -280,8 +300,8 @@ fn reports(programs: &Loaded<'_>, on: &[(Program, *const ())]) -> Result<Vec<Str
             What::Back { status, .. } => format!("back {status}"),
             What::Reset { scheduler } => format!("reset {scheduler}"),
             What::LookUp(numbers) => {
-                let experts: Vec<Vec<i32>> = numbers.of_tokens().map(Iterator::collect).collect();
-                format!("experts {experts:?}")
+                let numbers: Vec<Vec<i32>> = numbers.of_tokens().map(Iterator::collect).collect();
+                format!("numbers {numbers:?}")
             }
         });
     })?;
@@ -311,6 +331,8 @@ fn compare(came: &[String], expected: &[&str]) -> Tried {
     )))
 }
 
+const LOOK_UPS: [(Program, *const ()); 1] = [(Program::RowLookUp, look_up_rows as *const ())];
+
 /// The first call goes back unseen, because its return address is only known then.
 const CALLS: [&str; 5] = ["reset 5", "call 5 6", "reset 5", "call 5 6", "back -3"];
 
@@ -323,8 +345,15 @@ fn tensors(programs: &Loaded<'_>) -> Tried {
 }
 
 fn experts(programs: &Loaded<'_>) -> Tried {
-    let on = [(Program::RowLookUp, look_up_rows as *const ())];
-    compare(&reports(programs, &on)?, &["experts [[41, 7]]"; 2])
+    compare(&reports(programs, &LOOK_UPS)?, &["numbers [[41, 7]]"; 2])
+}
+
+fn text(programs: &Loaded<'_>) -> Tried {
+    let of_a_pass = ["numbers [[3], [60]]", "numbers [[41, 7]]"];
+    compare(
+        &reports(programs, &LOOK_UPS)?,
+        &[of_a_pass, of_a_pass].concat(),
+    )
 }
 
 /// So many pages has the file of the trial, one block of a question, and this one of them is read.

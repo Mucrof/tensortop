@@ -103,17 +103,23 @@ pub fn record(out: &Path, wanted: &Wanted, most_passes: Option<u64>) -> anyhow::
 
     let mut passes = Passes::until(most_passes);
     let mut failed = None;
+    let private = if wanted.text {
+        "The file will hold the words"
+    } else {
+        "Which experts were used gives a part of the text away"
+    };
     let end = engine.follow(&stop, |observation| {
         if let Observation::Start(_) = observation {
             say::say(&format!(
-                "Recording process {pid}. Which experts were used gives a part of the text away, so \
-                 the file is as private as the conversation."
+                "Recording process {pid}. {private}, so the file is as private as the conversation."
             ));
         }
         if !passes.want(&observation) {
             return;
         }
-        if failed.is_none() && let Err(why) = recording.take(&observation) {
+        if failed.is_none()
+            && let Err(why) = recording.take(&observation)
+        {
             failed = Some(why);
             stop.now();
         }

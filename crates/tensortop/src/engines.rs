@@ -56,18 +56,17 @@ pub fn cannot_follow(pid: u32, why: &Error) -> anyhow::Error {
 
 /// The only engine that fits.
 pub fn choose(wanted: &Wanted) -> anyhow::Result<(u32, Engine)> {
-    let (pid, engine) = the_one(&wanted.engine)?;
-    Ok((
-        pid,
-        if wanted.no_experts {
-            engine.without_experts()
-        } else {
-            engine
-        },
-    ))
+    let (pid, mut engine) = the_one(&wanted.engine)?;
+    if wanted.no_experts {
+        engine = engine.without_experts();
+    }
+    if wanted.text {
+        engine = engine.with_text().map_err(|why| cannot_follow(pid, &why))?;
+    }
+    Ok((pid, engine))
 }
 
-/// The same, with its experts.
+/// The same, with its experts and without the text.
 pub fn the_one(which: &Which) -> anyhow::Result<(u32, Engine)> {
     let process = which.process.as_deref();
     only_one(process, find(process, &which.model))

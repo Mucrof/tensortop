@@ -54,8 +54,9 @@ struct Running {
 pub struct Story<T> {
     process: Process,
     files: Files,
-    /// Those of each model that was found, when somebody has asked for the text.
-    words: Vec<Words>,
+    /// Those of each model that was found, for a model that has them. Empty unless somebody has asked
+    /// for the text.
+    words: Vec<Option<Words>>,
     /// The beginning of a letter with which the words of a scheduler ended. The next word goes on
     /// with it.
     unfinished: HashMap<Address, Vec<u8>>,
@@ -91,7 +92,7 @@ pub struct Story<T> {
 impl<T: FnMut(Observation)> Story<T> {
     pub fn new(
         process: Process,
-        (files, words): (Files, Vec<Words>),
+        (files, words): (Files, Vec<Option<Words>>),
         ram: Option<Ram>,
         began_ns: u64,
         tell: T,
@@ -310,6 +311,10 @@ impl<T: FnMut(Observation)> Story<T> {
         }
         self.maps = self.process.mappings().unwrap_or_default();
         self.files.look(&self.maps);
+        if !self.words.is_empty() {
+            let new = self.files.found.iter().skip(self.words.len());
+            self.words.extend(new.map(|model| model.words().ok()));
+        }
         for weight in news.weights {
             let home = home(&weight, &self.maps, &self.files);
             self.weights.push((weight, home));
@@ -367,7 +372,8 @@ impl<T: FnMut(Observation)> Story<T> {
     fn text(&mut self, scheduler: Address, words: Option<&[u32]>) -> Option<String> {
         // Without the words of this pass, nobody knows how the letter goes on.
         let mut bytes = self.unfinished.remove(&scheduler).unwrap_or_default();
-        let of = self.words.get(self.schedulers.get(&scheduler)?.on_disk)?;
+        let on_disk = self.schedulers.get(&scheduler)?.on_disk;
+        let of = self.words.get(on_disk)?.as_ref()?;
         for word in words? {
             bytes.extend(of.get(*word).unwrap_or("\u{fffd}".as_bytes()));
         }
@@ -753,7 +759,7 @@ mod tests {
     }
 
     /// The same when the text was asked for.
-    fn told_with(words: Vec<Words>, messages: Vec<Message>) -> Vec<Observation> {
+    fn told_with(words: Vec<Option<Words>>, messages: Vec<Message>) -> Vec<Observation> {
         let (process, mut told) = (Process::own(), Vec::new());
         let files = Files::new(process, &[]).unwrap();
         let tell = |observation| told.push(observation);
@@ -942,7 +948,7 @@ mod tests {
     fn a_letter_can_take_two_passes() {
         let loaded = Loaded::new("dense", "text");
         let words = [&b"caf\xc3"[..], b"\xa9", b" \xff!", b"\xe2\x82"];
-        let words = || words.iter().map(|word| word.to_vec()).collect();
+        let words = || Some(words.iter().map(|word| word.to_vec()).collect());
         let list = whole(&[0]);
         let mut messages = vec![news(vec![loaded.weight("blk.0.attn_q.weight")])];
         let passes: [(u64, Option<&[u32]>, _); 7] = [
@@ -972,6 +978,29 @@ mod tests {
         };
         let expected = passes.map(|(_, _, text)| text.map(str::to_owned));
         assert_eq!(told.iter().filter_map(text).collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn the_words_of_a_model_that_is_found_later_are_read_then() {
+        let name = "blk.1.attn_q.weight";
+        let both = ["dense", "many-layers"].map(|label| Loaded::new(label, "later"));
+        let mut messages = vec![news(both.iter().map(|one| one.weight(name)).collect())];
+        for (weight, call) in [(0, 1), (1, 2)] {
+            messages.push(began(call, call, &whole(&[weight])));
+            messages.push(Message::Ended {
+                call,
+                took_ns: 1,
+                experts: Vec::new(),
+                words: Some(vec![20]),
+            });
+        }
+        // One model was there before and has no words. That can be one of these two, but not both.
+        let told = told_with(vec![None], messages);
+        let has_text = |o: &Observation| match o {
+            Observation::PassEnded(end) => end.text.as_deref() == Some("token 20"),
+            _ => false,
+        };
+        assert!(told.iter().any(has_text), "{told:?}");
     }
 
     /// A helper model has the same names as the model that it helps.

@@ -21,6 +21,8 @@ pub enum Error {
     NoModel,
     /// A model file that the user named, or the only one that it has, cannot be read.
     BadModel(String),
+    /// The text was asked for, and none of the models has words that can be read.
+    NoWords(String),
     /// A probe has no safe place.
     NoPlace(String),
     Kernel(tt_probe::Error),
@@ -53,6 +55,10 @@ impl std::fmt::Display for Error {
                 f.write_str("no model file was found in it. Name the file with --model")
             }
             Error::BadModel(why) => write!(f, "the model file cannot be read: {why}"),
+            Error::NoWords(why) => write!(
+                f,
+                "the words of its model cannot be read: {why}. Leave out --text to follow it"
+            ),
             Error::NoPlace(why) => write!(f, "there is no safe place for a probe: {why}"),
             Error::Kernel(why) => write!(f, "{why}"),
             Error::System(why) => f.write_str(why),

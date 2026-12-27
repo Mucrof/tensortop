@@ -68,7 +68,7 @@ fn the_doctor_says_what_it_could_not_try() {
     // Whoever has made the directory runs the program.
     let is_root = fs::metadata(&place).unwrap().uid() == 0;
     let not_tried = said.matches("  not tried\n").count();
-    assert_eq!(not_tried, if is_root { 0 } else { 4 }, "{said}");
+    assert_eq!(not_tried, if is_root { 0 } else { 5 }, "{said}");
     let how = "run \"sudo tensortop doctor\"";
     assert_eq!(said.contains(how), !is_root, "{said}");
 }

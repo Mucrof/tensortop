@@ -105,6 +105,14 @@ pub struct Wanted {
     /// everything else together.
     #[arg(long, verbatim_doc_comment)]
     pub no_experts: bool,
+
+    /// Read the words that go into each pass as well
+    ///
+    /// They are somebody's text, so tensortop leaves them alone unless you
+    /// ask for them. When the engine answers several people at once, their
+    /// words are mixed.
+    #[arg(long, conflicts_with = "no_experts", verbatim_doc_comment)]
+    pub text: bool,
 }
 
 /// One of the engines that run.

@@ -104,9 +104,9 @@ Then start an engine, follow it from a second terminal, and ask it something:
 | `tensortop doctor` | Says what works on this machine, and what is missing |
 
 `attach`, `show` and `record` need root. `model` and `replay` need neither root
-nor an engine. A recording holds no text of the conversation. Treat it as
-private all the same: from the experts that were used, somebody can work out a
-part of what was written.
+nor an engine. A recording holds no text of the conversation, unless you ask for
+it with `--text`. Treat it as private all the same: from the experts that were
+used, somebody can work out a part of what was written.
 
 ## How it works
 

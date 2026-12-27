@@ -111,7 +111,8 @@ fn printed(place: &Path) -> String {
 fn root_a_recording_holds_the_experts_of_every_pass() {
     let place = place("record_passes");
     let (model, server) = engine(&place);
-    let recording = Recording::start(&place, &["--passes", "60", &server.pid().to_string()]);
+    let pid = server.pid().to_string();
+    let recording = Recording::start(&place, &["--passes", "60", "--text", &pid]);
     assert!(server.complete(&[1, 2, 3], 80).unwrap());
     let (status, said) = recording.ended();
     assert_eq!(said, "recording holds 60 passes.\n");
@@ -133,6 +134,7 @@ fn root_a_recording_holds_the_experts_of_every_pass() {
             continue;
         }
         let token = tokens[usize::try_from(call).unwrap() - 1];
+        assert_eq!(end.text, Some(format!("tok_{token}")), "pass {call}");
         for (layer, experts) in (0..).zip(&end.experts) {
             let mut known = model.experts(token, layer).to_vec();
             known.sort_unstable();
@@ -620,14 +622,14 @@ fn diagnosis(command: &mut Command) -> Vec<String> {
 #[test]
 #[ignore = "needs root"]
 fn root_the_doctor_names_what_is_missing() {
-    let last = "  touched       missing: tensortop cannot look at this yet.";
     let lines = diagnosis(Command::new(PROGRAM).arg("doctor"));
     let works = [
         "  used tensors  works",
         "  used experts  works",
         "  in RAM        works",
         "  from disk     works",
-        last,
+        "  touched       missing: tensortop cannot look at this yet.",
+        "  text          works",
     ];
     assert_eq!(lines, works);
 
@@ -643,8 +645,9 @@ fn root_the_doctor_names_what_is_missing() {
     );
     let ram = "  in RAM        missing: the kernel refused a probe on the page cache: ";
     assert!(lines[2].starts_with(ram), "{lines:?}");
-    let end = ["  from disk     missing for the same reason.", last];
-    assert_eq!(lines[lines.len() - 2..], end);
+    let disk = "  from disk     missing for the same reason.";
+    let end = [&[disk], &works[4..]].concat();
+    assert_eq!(lines[lines.len() - 3..], end);
 
     // As in a container.
     let without_rights = ["--inh-caps=-all", "--bounding-set=-all", PROGRAM, "doctor"];

@@ -55,8 +55,9 @@ pub struct Engine {
     pub(crate) files: Files,
     /// Whether it is followed which experts are used.
     pub(crate) experts: bool,
-    /// The words of each model, when somebody has asked for the text.
-    pub(crate) words: Vec<Words>,
+    /// The words of each model, for a model that has them. Empty unless somebody has asked for the
+    /// text.
+    pub(crate) words: Vec<Option<Words>>,
     library: String,
 }
 
@@ -154,6 +155,21 @@ impl Engine {
         Engine {
             experts: false,
             ..self
+        }
+    }
+
+    /// Also sees which words go into each pass. They are what somebody writes and reads, so they have
+    /// to be asked for. One model with words is enough: that for the pictures has none.
+    pub fn with_text(self) -> Result<Engine, Error> {
+        let (mut words, mut why_not) = (Vec::new(), None);
+        for model in &self.files.found {
+            let of_model = model.words();
+            why_not = why_not.or(of_model.as_ref().err().cloned());
+            words.push(of_model.ok());
+        }
+        match why_not {
+            Some(why) if words.iter().all(Option::is_none) => Err(Error::NoWords(why)),
+            _ => Ok(Engine { words, ..self }),
         }
     }
 

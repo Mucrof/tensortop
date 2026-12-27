@@ -131,6 +131,12 @@ impl Engine {
                 (SourceState::Missing(why.clone()), Some(why))
             }
         };
+        let text = match &unseen {
+            _ if self.words.is_empty() => SourceState::Off,
+            None => SourceState::Working,
+            // One probe sees both.
+            Some(why) => SourceState::Missing(why.clone()),
+        };
         let look_up = self
             .places
             .look_up
@@ -161,6 +167,7 @@ impl Engine {
             (Source::Experts, experts),
             (Source::Ram, ram),
             (Source::Disk, disk),
+            (Source::Text, text),
         ];
 
         let bell =

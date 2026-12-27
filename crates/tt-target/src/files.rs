@@ -158,7 +158,6 @@ impl OnDisk {
 
     /// The words of the model. They are read from the file that was found, whatever lies under its path
     /// by now.
-    #[cfg_attr(not(test), expect(dead_code, reason = "nobody asks for the text yet"))]
     pub fn words(&self) -> Result<Words, String> {
         let words = match &self.first {
             Some(file) => Words::of_file(file).map_err(|why| why.to_string()),

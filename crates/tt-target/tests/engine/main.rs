@@ -123,7 +123,7 @@ fn start_with(made: &Routed, variable: (&str, &str)) -> Server {
 
 /// The experts that a pass over these tokens uses in each layer. The last layer is computed only
 /// for the token whose score is asked for.
-fn expected(model: &Routed, tokens: &[u32]) -> Vec<ChosenExperts> {
+fn expected_experts(model: &Routed, tokens: &[u32]) -> Vec<ChosenExperts> {
     let layer = |layer: u32| {
         let last = layer + 1 == model.layers;
         let tokens = if last {
@@ -180,7 +180,8 @@ fn follow_a_known_model(options: &[&str], prompt: usize, written: usize) {
             "pass {i}"
         );
         let end = end.unwrap();
-        assert_eq!(end.experts, expected(&made, &tokens), "pass {i}");
+        assert_eq!(end.experts, expected_experts(&made, &tokens), "pass {i}");
+        assert_eq!(end.text, None, "nobody has asked for it");
         assert_eq!(end.rows.len(), 1, "pass {i}");
         assert_eq!(end.rows[0].rows, u64::from(begin.tokens), "pass {i}");
         assert_eq!(list.matched, 3 + 6 * 12, "every tensor of the file");
@@ -230,6 +231,39 @@ fn root_every_pass_and_expert_is_seen() {
 #[ignore = "needs root and the engine"]
 fn root_experts_that_stay_in_the_file_are_seen() {
     follow_a_known_model(&["--no-repack"], 512, 20);
+}
+
+/// A prompt goes in as several passes when it is longer than the engine computes at once.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_the_words_of_every_pass_are_seen() {
+    let made = made("words");
+    let server = Server::start(&made.file, &["-ub", "300"], &[]).unwrap();
+    let prompt: Vec<u32> = (0..700).map(|i| i * 7 % 128).collect();
+    let engine = engine(&server).with_text().unwrap();
+    let seen = follow(&server, vec![engine], || {
+        assert!(server.complete(&prompt, 40).unwrap());
+    })
+    .remove(0);
+    let mut passes = vec![prompt[..300].to_vec(), prompt[300..600].to_vec()];
+    passes.push(prompt[600..].to_vec());
+    let mut token = *prompt.last().unwrap();
+    for _ in 1..40 {
+        token = made.next(token);
+        passes.push(vec![token]);
+    }
+    let text = |tokens: &Vec<u32>| tokens.iter().map(|t| format!("tok_{t}")).collect();
+    let expected: Vec<Option<String>> = passes.iter().map(|pass| Some(text(pass))).collect();
+    let came = seen.passes();
+    let came: Vec<_> = came.iter().map(|(.., end)| end.unwrap()).collect();
+    let texts: Vec<_> = came.iter().map(|end| end.text.clone()).collect();
+    assert_eq!(texts, expected);
+    // The experts are seen as ever. A score is asked for at the end of the prompt, and before that the
+    // last layer has nothing to compute.
+    for (no, (end, tokens)) in came.iter().zip(&passes).enumerate() {
+        let layers = if no < 2 { 5 } else { 6 };
+        assert_eq!(end.experts, expected_experts(&made, tokens)[..layers]);
+    }
 }
 
 /// The two do not disturb each other, and one of them does not look at the experts. On a busy machine
