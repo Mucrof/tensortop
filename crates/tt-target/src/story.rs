@@ -1134,11 +1134,11 @@ mod tests {
         let mut story = Story::new(shell.process(), files, 1000, |o| told.push(o));
         assert_eq!(story.rest(1000), Some(Rest::NoModel));
         for message in [news(vec![weight]), began(1, 1, &whole(&[0]))] {
-            story.take(message, 1000);
+            story.take(message, 1_500_000_000);
         }
         // It computes one, and then nobody asks it any more.
-        assert_eq!(story.rest(1000), None);
-        assert_eq!(story.rest(2_000_000_000), Some(Rest::Idle));
+        assert_eq!(story.rest(2_000_000_000), None);
+        assert_eq!(story.rest(3_000_000_000), Some(Rest::Idle));
         drop(story);
         let [(Source::Tensors, SourceState::Missing(Reason::BadFile(why)))] = &changes(&told)[..]
         else {
