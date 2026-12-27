@@ -7,7 +7,7 @@ use crate::story::{Begin, End, Event, List, Model};
 pub(super) struct Seen<'a> {
     pub begin: &'a Begin,
     pub list: &'a List,
-    /// None while it runs, and for ever when an error broke it off.
+    /// None while it runs, and for ever when nobody saw its end.
     pub end: Option<&'a End>,
 }
 

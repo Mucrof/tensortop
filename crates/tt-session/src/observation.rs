@@ -149,7 +149,7 @@ pub enum Reason {
     Lost {
         records: u64,
     },
-    /// The pass still runs, or an error broke it off. Nobody saw how far it came.
+    /// The pass still runs, or nobody saw its end. So nobody knows how far it came.
     NotEnded,
     /// Which rows of a table were read is the text itself, so nobody writes it down.
     RowsAreText,
@@ -264,7 +264,7 @@ pub struct PassBegan {
     pub outputs: u32,
 }
 
-/// The same call returned. A pass that an error broke off never reports this.
+/// The same call returned. A pass that an error ended never reports this, and a report can be lost.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PassEnded {
     pub call: CallNo,

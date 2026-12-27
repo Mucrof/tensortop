@@ -46,7 +46,7 @@
 //! | `on_gpu` | | the GPU computes it |
 //! | `long_pass` | `followed` | only the first so many tokens of a pass are followed |
 //! | `lost` | `records` | so many records found no room |
-//! | `not_ended` | | the pass still ran, or an error broke it off |
+//! | `not_ended` | | the pass still ran, or nobody saw its end |
 //! | `rows_are_text` | | which rows were read is the text itself |
 //! | `not_asked` | | the user has left it out |
 //!
@@ -93,8 +93,8 @@
 //!
 //! The number counts all compute calls of the engine, for all schedulers together, so the numbers
 //! of one scheduler grow. A pass has a `begin` line when it begins and a `pass` line when it ends,
-//! so one that still runs or that an error broke off is there too. What a pass used is known from
-//! its `pass` line. Without one, nobody knows how much of its list a pass has read.
+//! so one that still runs is there too, and so is one whose end nobody saw. What a pass used is
+//! known from its `pass` line. Without one, nobody knows how much of its list a pass has read.
 //!
 //! `experts` has one entry for each entry of the list's `experts`: the numbers of the experts that
 //! were used, in ascending order. An empty list means that none was. When some are not known, those

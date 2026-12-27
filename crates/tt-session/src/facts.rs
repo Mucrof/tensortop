@@ -30,8 +30,9 @@ pub enum PassEnd {
     Took {
         ns: u64,
     },
-    /// An error ended it: the next pass began, or the engine went idle, without an end having been
-    /// seen.
+    /// Nobody saw its end, but it is over: the next pass began, its model went away, or the engine
+    /// ended or has done nothing for some seconds. An error can have ended the pass, or the record
+    /// of its end was lost.
     BrokenOff,
 }
 
@@ -231,8 +232,8 @@ pub enum EngineState {
     /// A pass began some seconds ago and has not ended, and the target computes, reads from the
     /// disk, or uses a GPU.
     Working,
-    /// The last pass has ended and none has begun for some seconds, or an error broke the last one
-    /// off.
+    /// The last pass is over and none has begun for some seconds. When nobody saw its end, that is
+    /// known from the target, which has done nothing for some seconds.
     Idle,
     /// The target has used the processor for some seconds, and no pass has begun.
     NoPasses,

@@ -168,7 +168,7 @@ pub enum Ended {
     Took {
         ns: u64,
     },
-    /// The next pass began, and this one never ended.
+    /// The next pass began, and no line has told the end of this one.
     BrokenOff,
 }
 
