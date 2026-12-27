@@ -96,7 +96,7 @@ fn measure(about: &str, session: &Session) {
         for (when, pass) in [("", None), (", far back", Some(kept[kept.len() / 2]))] {
             let mut screen = Screen::new(Colours::Full, Origin::Live);
             if let Some(pass) = pass {
-                screen.stay_at(pass);
+                screen.stay_at(MODEL, pass);
             }
             // The keys go through the layers that the first picture has shown.
             draw(&mut screen, session);

@@ -111,7 +111,6 @@ impl Look {
         (place, tensors)
     }
 
-    /// Another model has other layers, and other signs on its map.
     pub(crate) fn forget_the_map(&mut self) {
         self.top = 0;
         self.chosen = None;
@@ -352,7 +351,7 @@ pub(crate) fn hints(
         let other = if look.window { "this pass" } else { "window" };
         hints.push(hint("w", other, 2));
     }
-    if on_map && model.is_some_and(|loaded| loaded.place.1 > 1) {
+    if on_map && model.is_some_and(Loaded::has_others) {
         hints.push(hint("m", "other model", 1));
     }
     hints.push(hint("s", "sources", 3));

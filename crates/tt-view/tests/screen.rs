@@ -8,8 +8,8 @@ use ratatui::buffer::Buffer;
 use ratatui::style::Modifier;
 use tt_fixtures::{Answer, InMemory, MadePass, MadeRecording, OfNoPiece, Part, Used, recordings};
 use tt_model::Reading;
-use tt_session::recording::Reader;
-use tt_session::{Observation, PassNo, Session, Source, SourceState};
+use tt_session::recording::{Reader, from_line};
+use tt_session::{ModelNo, Observation, PassNo, Session, Source, SourceState};
 use tt_view::{Colours, Key, Origin, Screen, Wish};
 
 fn observations(recording: &MadeRecording) -> Vec<Observation> {
@@ -122,11 +122,12 @@ fn a_screen_that_was_there_all_the_time_shows_the_same_as_a_new_one() {
 
 /// An amount in the unit of the whole, for the sizes that the made-up passes have.
 fn amount(bytes: u64, whole: u64) -> String {
-    assert!((10 << 10..1 << 20).contains(&bytes), "{bytes}");
-    if whole < 1 << 20 {
-        format!("{} KiB", (bytes + 512) / 1024)
-    } else {
-        format!("0.{:02} MiB", (bytes * 100 + (1 << 19)) >> 20)
+    assert!((1 << 10..1 << 20).contains(&bytes), "{bytes}");
+    let tenths = (bytes * 10 + 512) / 1024;
+    match (whole, tenths) {
+        (0x10_0000.., _) => format!("0.{:02} MiB", (bytes * 100 + (1 << 19)) >> 20),
+        (_, ..100) => format!("{}.{} KiB", tenths / 10, tenths % 10),
+        _ => format!("{} KiB", (bytes + 512) / 1024),
     }
 }
 
@@ -160,9 +161,9 @@ fn the_head_says_about_a_pass_what_is_known_from_the_recording() {
             .answers
             .iter()
             .filter(|answer| answer.part == Part::Everything);
-        for answer in whole.filter(|answer| Some(&answer.model) == made.models.first()) {
+        for answer in whole {
             let mut screen = live();
-            screen.stay_at(PassNo(answer.pass));
+            screen.stay_at(ModelNo(answer.model), PassNo(answer.pass));
             let rows = drawn(&mut screen, &session);
             let what = format!("{}, pass {}: {rows:#?}", made.label, answer.pass);
             assert!(
@@ -223,13 +224,11 @@ fn the_list_of_passes_says_what_is_known_from_the_recording() {
     let (mut compared, mut so_far) = (0, 0);
     for made in recordings() {
         let session = played(&made);
-        let about_all = |answer: &&Answer| {
-            answer.part == Part::Everything && Some(&answer.model) == made.models.first()
-        };
-        for answer in made.answers.iter().filter(about_all) {
+        let answers = made.answers.iter();
+        for answer in answers.filter(|answer| answer.part == Part::Everything) {
             let pass = pass_of(&made, answer);
             let mut screen = live();
-            screen.stay_at(PassNo(pass.pass));
+            screen.stay_at(ModelNo(pass.model), PassNo(pass.pass));
             screen.press(Key::Character('p'), &session);
             let rows = drawn(&mut screen, &session);
             let what = format!("{}, pass {}: {rows:#?}", made.label, pass.pass);
@@ -294,12 +293,12 @@ fn the_words_of_every_pass_are_those_of_the_recording() {
         let sources = session.sources();
         let is_there = sources.get(&Source::Text) == Some(&SourceState::Working);
         for answer in &made.answers {
-            if answer.part != Part::Everything || Some(&answer.model) != made.models.first() {
+            if answer.part != Part::Everything {
                 continue;
             }
             let pass = pass_of(&made, answer);
             let mut screen = live();
-            screen.stay_at(PassNo(pass.pass));
+            screen.stay_at(ModelNo(pass.model), PassNo(pass.pass));
             let buffer = screen.picture(&session, 80, 40);
             let what = format!("{}, pass {}: {:#?}", made.label, pass.pass, rows(&buffer));
             let named = rows(&buffer).iter().any(|row| row.starts_with(" text  "));
@@ -340,7 +339,7 @@ fn a_tensor_with_a_copy_did_not_come_from_the_disk_when_its_pages_of_the_file_di
     assert!(matches!(answer.used, Used::Yes { .. }));
 
     let mut screen = live();
-    screen.stay_at(PassNo(answer.pass));
+    screen.stay_at(ModelNo(answer.model), PassNo(answer.pass));
     let rows = drawn(&mut screen, &played(&made));
     let layer = rows.iter().find(|row| row.starts_with("   1 "));
     assert_eq!(layer.unwrap(), "   1      █ █", "{rows:#?}");
@@ -384,6 +383,55 @@ fn the_user_can_stop_at_a_pass_and_go_through_the_others() {
     assert_eq!(state(&mut screen, &session).1, 1);
 }
 
+/// Every model counts its own passes. So a number alone would mean another pass as soon as the
+/// engine has another model.
+#[test]
+fn a_pause_holds_the_model_as_long_as_anything_is_known_about_it() {
+    let (mut session, mut screen) = (empty(), live());
+    let mut held = Vec::new();
+    let mut observations = observations(&recording("models"));
+    observations.retain(|told| !matches!(told, Observation::TargetGone { .. }));
+    for observation in observations {
+        if matches!(observation, Observation::ModelGone { model, .. } if model == ModelNo(1)) {
+            screen.press(Key::Character(' '), &session);
+            held = drawn(&mut screen, &session);
+        }
+        session.observe(observation).unwrap();
+    }
+    assert!(held[1].starts_with(" pass 2 "), "{held:#?}");
+    let map = held.iter().position(String::is_empty).unwrap();
+    let rows = drawn(&mut screen, &session);
+    assert_eq!(rows[1..map], held[1..map]);
+    let sentence = "This model is not loaded any more.";
+    assert!(rows.join("\n").contains(sentence), "{rows:#?}");
+    assert!(rows[23].contains(" m other model "), "{rows:#?}");
+    assert!(!held.join("\n").contains(sentence), "{held:#?}");
+
+    let following = ("MADE UP LIVE, NUMBERS MISSING".to_owned(), 5);
+    let mut other = live();
+    other.stay_at(ModelNo(1), PassNo(2));
+    for (screen, key) in [(&mut screen, Key::End), (&mut other, Key::Character('m'))] {
+        screen.press(key, &session);
+        assert_eq!(state(screen, &session), following, "{key:?}");
+    }
+
+    // So many models that went away are remembered. The first one is known until as many others have
+    // gone after it.
+    screen.stay_at(ModelNo(1), PassNo(2));
+    for no in 10..10 + 16 {
+        assert_eq!(state(&mut screen, &session).1, 2, "{no}");
+        let at = session.engine().now.0;
+        let model = format!(
+            r#"{{"model":{no},"at":{at},"name":"","architecture":"llama","experts_used":[],"value_experts_used":[],"files":[["m",4096]],"tensors":[["output.weight",0,[1024],0,0,4096]]}}"#
+        );
+        let gone = format!(r#"{{"model_gone":{no},"at":{at}}}"#);
+        for line in [model, gone] {
+            session.observe(from_line(&line).unwrap().unwrap()).unwrap();
+        }
+    }
+    assert_eq!(state(&mut screen, &session), following);
+}
+
 #[test]
 fn a_page_opens_and_closes_with_its_key() {
     let session = played(&recording("first"));
@@ -406,8 +454,8 @@ fn a_page_opens_and_closes_with_its_key() {
 }
 
 /// Presses the keys that lead from the map to the layer of a tensor.
-fn open_layer(screen: &mut Screen, session: &Session, name: &str) {
-    let model = session.now(session.models()[0]).unwrap().model();
+fn open_layer(screen: &mut Screen, session: &Session, model: ModelNo, name: &str) {
+    let model = session.model(model).unwrap();
     let layer = model.tensor(model.find(name).unwrap()).unwrap().layer;
     let mut layers = model.layers().iter();
     let place = layers.position(|other| Some(other.number) == layer);
@@ -445,12 +493,12 @@ fn the_page_of_a_layer_says_of_every_tensor_what_is_known_from_the_recording() {
             let Part::Tensor(name) = &answer.part else {
                 continue;
             };
-            if Some(&answer.model) != made.models.first() || answer.pass == 0 {
+            if answer.pass == 0 {
                 continue;
             }
             let mut screen = live();
-            screen.stay_at(PassNo(answer.pass));
-            open_layer(&mut screen, &session, name);
+            screen.stay_at(ModelNo(answer.model), PassNo(answer.pass));
+            open_layer(&mut screen, &session, ModelNo(answer.model), name);
             let rows = rows(&screen.picture(&session, 120, 60));
             let what = format!("{}, pass {}, {name}: {rows:#?}", made.label, answer.pass);
             let short = name.strip_suffix(".weight").unwrap_or(name);
@@ -513,13 +561,13 @@ fn the_strip_of_a_tensor_shows_what_is_known_from_the_recording() {
             let Part::Tensor(name) = &answer.part else {
                 continue;
             };
-            if Some(&answer.model) != made.models.first() || answer.pass == 0 {
+            if answer.pass == 0 {
                 continue;
             }
             let mut screen = live();
-            screen.stay_at(PassNo(answer.pass));
-            open_layer(&mut screen, &session, name);
-            let model = session.now(session.models()[0]).unwrap().model();
+            screen.stay_at(ModelNo(answer.model), PassNo(answer.pass));
+            open_layer(&mut screen, &session, ModelNo(answer.model), name);
+            let model = session.model(ModelNo(answer.model)).unwrap();
             let no = model.find(name).unwrap();
             let tensor = model.tensor(no).unwrap();
             let of_layer = model

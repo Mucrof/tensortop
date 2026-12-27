@@ -79,8 +79,11 @@ pub enum Command {
         /// A file that tensortop has recorded.
         file: PathBuf,
 
-        /// Stay at this pass. Press space to go on.
-        #[arg(long, value_name = "N", value_parser = pass_number)]
+        /// Stay at this pass. Press space to go on
+        ///
+        /// Every model counts its own passes. When a recording has several
+        /// models, this is the pass of the first one that has so many.
+        #[arg(long, value_name = "N", value_parser = pass_number, verbatim_doc_comment)]
         pass: Option<u64>,
 
         /// Print that pass, or the last one, as text, and end.

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use tt_session::recording::{ReadError, Reader};
-use tt_session::{CallNo, Observation, PassNo, Session, Time};
+use tt_session::{CallNo, ModelNo, Observation, PassNo, Session, Time};
 use tt_view::terminal::{self, End};
 use tt_view::{Colours, Origin, Screen};
 
@@ -91,20 +91,10 @@ pub fn locked(session: &Mutex<Session>) -> std::sync::MutexGuard<'_, Session> {
     session.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The number of the latest pass that the screen would show.
-fn latest(session: &Session) -> Option<u64> {
+/// The model that a new screen would show, and the number of its latest pass.
+fn latest(session: &Session) -> Option<(ModelNo, u64)> {
     let model = *session.models().first()?;
-    Some(session.now(model)?.pass()?.no.0)
-}
-
-/// Makes the screen stay at a pass, which has to be there.
-fn stay_at(screen: &mut Screen, session: &Mutex<Session>, pass: u64) -> anyhow::Result<()> {
-    match latest(&locked(session)) {
-        Some(last) if last >= pass => screen.stay_at(PassNo(pass)),
-        Some(last) => bail!("it has no pass {pass}, the last one is {last}"),
-        None => bail!("it has no passes at all"),
-    }
-    Ok(())
+    Some((model, session.now(model)?.pass()?.no.0))
 }
 
 /// A recording on its way into a session.
@@ -139,13 +129,17 @@ impl<R: Read> Player<R> {
         if self.next_due()?.is_none() {
             bail!("there is nothing in it");
         }
-        if pass.is_some() || print {
-            self.wind(session, pass)?;
-        } else {
-            self.begin(session)?;
-        }
-        if let Some(pass) = pass {
-            stay_at(screen, session, pass)?;
+        match pass {
+            Some(pass) => {
+                let model = self.wind_to(session, pass)?;
+                screen.stay_at(model, PassNo(pass));
+            }
+            None if print => {
+                while self.next_due()?.is_some() {
+                    self.step(session)?;
+                }
+            }
+            None => self.begin(session)?,
         }
         Ok(self)
     }
@@ -210,17 +204,37 @@ impl<R: Read> Player<R> {
         Ok(())
     }
 
-    /// Goes on to this pass without waiting, or to the end.
-    fn wind(&mut self, session: &Mutex<Session>, pass: Option<u64>) -> anyhow::Result<()> {
-        let far_enough = pass.map(|pass| pass.saturating_add(BEYOND));
-        while self.next_due()?.is_some() {
+    /// Goes on without waiting until enough is known about a pass, and says which model it belongs
+    /// to. Every model counts its own passes, so this is the one of the first model that has so many.
+    fn wind_to(&mut self, session: &Mutex<Session>, pass: u64) -> anyhow::Result<ModelNo> {
+        let mut last = None;
+        loop {
+            let is_over = self.next_due()?.is_none();
+            let gone = match &self.waiting {
+                Some(Observation::ModelGone { model, .. }) => Some(*model),
+                _ => None,
+            };
             let begins = matches!(self.waiting, Some(Observation::PassBegan(_)));
-            self.step(session)?;
-            if begins && far_enough.is_some() && latest(&locked(session)) >= far_enough {
+            if is_over || begins || gone.is_some() {
+                let shown = latest(&locked(session));
+                if let Some((model, latest)) = shown.filter(|(_, latest)| *latest >= pass) {
+                    // With the next line this model and its passes would be gone from the screen.
+                    let goes = is_over || gone == Some(model);
+                    if goes || latest >= pass.saturating_add(BEYOND) {
+                        return Ok(model);
+                    }
+                }
+                last = last.max(shown.map(|(_, latest)| latest));
+            }
+            if is_over {
                 break;
             }
+            self.step(session)?;
         }
-        Ok(())
+        match last {
+            Some(last) => bail!("it has no pass {pass}, the last one is {last}"),
+            None => bail!("it has no passes at all"),
+        }
     }
 
     /// Goes on at the speed of the recording. Whether it was cut off.

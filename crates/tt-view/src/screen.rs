@@ -2,7 +2,7 @@
 
 use ratatui::buffer::Buffer;
 use tt_model::Model;
-use tt_session::{Pass, PassNo, Session};
+use tt_session::{ModelNo, Pass, PassNo, Session};
 
 use crate::file;
 use crate::live::{Look, Page, picture, printed};
@@ -54,6 +54,8 @@ pub struct Screen {
     colours: Colours,
     origin: Origin,
     choice: Choice,
+    /// The model that the look is about.
+    model: Option<ModelNo>,
     look: Look,
     notes: Notes,
     told: Told,
@@ -65,6 +67,7 @@ impl Screen {
             colours,
             origin,
             choice: Choice::default(),
+            model: None,
             look: Look::default(),
             notes: Notes::default(),
             told: Told::default(),
@@ -77,13 +80,14 @@ impl Screen {
         self.notes.clone()
     }
 
-    /// Shows this pass until a key or another call changes that. When it is not kept, the oldest one
-    /// after it is shown.
-    pub fn stay_at(&mut self, pass: PassNo) {
-        self.choice.pass = Some(pass);
+    /// Shows this pass until a key or another call changes that, also when the engine gives the model
+    /// back meanwhile. When it is not kept, the oldest one after it is shown.
+    pub fn stay_at(&mut self, model: ModelNo, pass: PassNo) {
+        self.choice.pass = Some((model, pass));
     }
 
     pub fn press(&mut self, key: Key, session: &Session) -> Wish {
+        self.catch_up(session);
         match key {
             Key::Character('q') => return Wish::Quit,
             Key::Character('?') => self.look.turn_to(Page::Help),
@@ -92,7 +96,7 @@ impl Screen {
             Key::Character(' ') => {
                 self.choice.pass = match self.choice.pass {
                     Some(_) => None,
-                    None => self.shown(session).map(|pass| pass.no),
+                    None => self.shown(session).map(|pass| (pass.model, pass.no)),
                 };
             }
             Key::Left => self.step(session, Step::Back),
@@ -137,6 +141,7 @@ impl Screen {
         (width, height): (u16, u16),
         draw: impl FnOnce(Moment, &mut Look, Colours) -> Buffer,
     ) -> Buffer {
+        self.catch_up(session);
         let around = match self.look.page {
             Page::Passes => passes::around(height),
             Page::Map if text::is_shown(&self.look, session.sources()) => Around {
@@ -151,36 +156,45 @@ impl Screen {
     }
 
     fn shown<'a>(&self, session: &'a Session) -> Option<&'a Pass> {
-        let (model, ..) = self.choice.model(session)?;
-        self.choice.pass(session, model)
+        self.choice.pass(session, self.choice.model(session)?)
     }
 
     /// Goes to the pass before or behind the one that is shown, and stays there.
     fn step(&mut self, session: &Session, step: Step) {
-        let model = self.choice.model(session).map(|(model, ..)| model);
-        let Some((model, shown)) = model.zip(self.shown(session)) else {
+        let Some(shown) = self.shown(session) else {
             return;
         };
+        let model = shown.model;
         let next = match step {
             Step::Back => shown.no.0.checked_sub(1),
             Step::Forward if self.choice.pass.is_none() => None,
             Step::Forward => shown.no.0.checked_add(1),
         };
         let next = next.and_then(|next| find(session, model, PassNo(next)));
-        self.choice.pass = Some(next.unwrap_or(shown).no);
+        self.choice.pass = Some((model, next.unwrap_or(shown).no));
     }
 
-    /// Passes are counted for every model on its own, so the pass that was chosen means nothing to
-    /// the next one.
+    /// From a model that is not loaded any more this leads to the first of those that are.
     fn next_model(&mut self, session: &Session) {
         let models = session.models();
-        let next = self.choice.model(session).map(|(_, place, _)| place + 1);
-        let next = next.and_then(|next| models.get(next)).or(models.first());
+        let shown = self.choice.model(session);
+        let place = models.iter().position(|model| Some(*model) == shown);
+        let next = place.and_then(|place| models.get(place + 1));
         self.choice = Choice {
-            model: next.copied(),
+            model: next.or(models.first()).copied(),
             pass: None,
         };
-        self.look.forget_the_map();
+    }
+
+    /// Models come and go between two keys and between two pictures. Another one has other layers,
+    /// and other signs on its map.
+    fn catch_up(&mut self, session: &Session) {
+        self.choice = self.choice.as_far_as_known(session);
+        let model = self.choice.model(session);
+        if self.model != model {
+            self.model = model;
+            self.look.forget_the_map();
+        }
     }
 
     /// Two layers in a row need colours that differ in their brightness.

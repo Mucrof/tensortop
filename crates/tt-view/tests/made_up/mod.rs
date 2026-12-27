@@ -436,7 +436,8 @@ impl Scene {
         let prompt = prompt.map(|done| done.take_while(|done| done.pass.kind == PassKind::Prompt));
         Loaded {
             model: &self.model,
-            place: self.place,
+            place: Some(self.place.0),
+            models: self.place.1,
             pass: latest.map(|done| &done.pass),
             kept: self
                 .kept

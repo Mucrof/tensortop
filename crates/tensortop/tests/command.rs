@@ -216,6 +216,39 @@ fn one_pass_of_a_recording_is_printed() {
     }
 }
 
+/// Every model counts its own passes, and takes them along when the engine gives it back.
+#[test]
+fn a_pass_is_that_of_the_first_model_that_has_so_many() {
+    let place = place("several_models");
+    let print = |label: &str, pass: u64| {
+        let mut made = tt_fixtures::recordings().into_iter();
+        let made = made.find(|made| made.label == label);
+        recording::write(&place, &made.unwrap().text);
+        let mut command = tensortop(&place, &["replay", "recording", "--print"]);
+        let pass = pass.to_string();
+        command.args(["--pass", &pass]).output().unwrap()
+    };
+    for (label, pass, worked_on) in [
+        // The first model has two passes. The one that comes after it has five.
+        ("models", 1, " 3 tokens of a prompt "),
+        ("models", 2, " 3 tokens, some only proposed "),
+        ("models", 3, " 1,111 passes/s, 1 token "),
+        // The first model has four passes, and the one after it none.
+        ("states", 2, " 0.33 passes/s, 2 tokens "),
+    ] {
+        let output = print(label, pass);
+        let picture = succeeds(&output);
+        let line = picture.lines().nth(1).unwrap();
+        assert!(line.starts_with(&format!(" pass {pass} ")), "{picture}");
+        assert!(line.contains(worked_on), "{picture}");
+    }
+    let said = print("states", 5);
+    assert_eq!(
+        text(&said.stderr),
+        "tensortop cannot play recording: it has no pass 5, the last one is 4.\n"
+    );
+}
+
 /// What can be wrong with a recording that somebody has sent, and what is said about it.
 #[test]
 fn a_damaged_recording_is_refused_with_a_reason() {

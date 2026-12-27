@@ -93,6 +93,9 @@ pub(crate) fn sentences(moment: &Moment, found: Option<Found>) -> Vec<String> {
             if !moment.printed {
                 lines.push(looking_back(loaded));
             }
+            if loaded.place.is_none() {
+                lines.push("This model is not loaded any more.".to_owned());
+            }
             lines.extend(loaded.pass.and_then(end_not_seen));
         }
         _ if lost_sight(moment) => {}
@@ -121,7 +124,7 @@ pub(crate) fn sentences(moment: &Moment, found: Option<Found>) -> Vec<String> {
     if let Some(SourceState::Missing(why)) = moment.sources.get(&Source::Ram) {
         lines.push(because(moment, "What is in RAM is not known", why));
     }
-    if let (place, several @ 2..) = loaded.place {
+    if let (Some(place), several @ 2..) = (loaded.place, loaded.models) {
         let other = if several == 2 {
             "m to see the other"
         } else {

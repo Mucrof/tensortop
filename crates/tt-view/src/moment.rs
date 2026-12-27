@@ -43,8 +43,11 @@ pub type AskPass<'a, Answer> = Box<dyn Fn(PassNo) -> Answer + 'a>;
 /// A model, and what is known about it at the pass that is shown.
 pub struct Loaded<'a> {
     pub model: &'a Model,
-    /// The place of this model among the loaded ones, counted from 1, and how many there are.
-    pub place: (usize, usize),
+    /// The place of this model among the loaded ones, counted from 1, or None when it is not loaded
+    /// any more.
+    pub place: Option<usize>,
+    /// How many models are loaded.
+    pub models: usize,
     /// None when no pass was seen yet.
     pub pass: Option<&'a Pass>,
     /// The oldest pass that is kept, and the latest.
@@ -99,23 +102,36 @@ pub struct Total {
 pub(crate) struct Choice {
     /// None for the one that most of the work reads.
     pub model: Option<ModelNo>,
-    /// None for the latest one.
-    pub pass: Option<PassNo>,
+    /// None for the latest one. Every model counts its own passes, so a number alone would mean
+    /// another pass as soon as another model is shown.
+    pub pass: Option<(ModelNo, PassNo)>,
 }
 
 impl Choice {
-    /// The number of the model that is shown, and its place among the loaded ones.
-    pub(crate) fn model(self, session: &Session) -> Option<(ModelNo, usize, usize)> {
+    /// What is left of a choice. A session forgets a model some time after it went away, and then
+    /// nobody can show the pass of it that was chosen.
+    pub(crate) fn as_far_as_known(self, session: &Session) -> Choice {
+        let is_known = |(model, _): &(ModelNo, PassNo)| session.model(*model).is_some();
+        Choice {
+            pass: self.pass.filter(is_known),
+            ..self
+        }
+    }
+
+    /// The model that is shown. That of a chosen pass stays when the engine gives it back.
+    pub(crate) fn model(self, session: &Session) -> Option<ModelNo> {
+        if let Some((model, _)) = self.pass {
+            return Some(model);
+        }
         let models = session.models();
-        let place = models.iter().position(|no| Some(*no) == self.model);
-        let place = place.unwrap_or(0);
-        Some((*models.get(place)?, place, models.len()))
+        let chosen = self.model.filter(|model| models.contains(model));
+        chosen.or(models.first().copied())
     }
 
     /// The pass that is shown: the one that the user chose, as long as it is kept, or the oldest
     /// one after it. Otherwise the latest.
     pub(crate) fn pass(self, session: &Session, model: ModelNo) -> Option<&Pass> {
-        let Some(wanted) = self.pass else {
+        let Some((_, wanted)) = self.pass else {
             return latest(session, model);
         };
         let kept = || session.passes(model);
@@ -193,10 +209,9 @@ impl<'a> Moment<'a> {
         noted: Noted,
         told: &'a Told,
     ) -> Moment<'a> {
-        let model = choice.model(session).and_then(|(no, place, of)| {
+        let model = choice.model(session).and_then(|no| {
             let after = choice.after(session, no)?;
-            let place = (place + 1, of);
-            Some(Loaded::of(session, no, place, after, around, told))
+            Some(Loaded::of(session, no, after, around, told))
         });
         Moment {
             origin,
@@ -217,12 +232,13 @@ impl<'a> Loaded<'a> {
     fn of(
         session: &'a Session,
         no: ModelNo,
-        place: (usize, usize),
         after: After<'a>,
         around: Around,
         told: &'a Told,
     ) -> Loaded<'a> {
         let model = after.model();
+        let models = session.models();
+        let place = models.iter().position(|loaded| *loaded == no);
         let all = everything(model);
         let total = |run: Run| Total {
             passes: run.passes(),
@@ -240,7 +256,8 @@ impl<'a> Loaded<'a> {
         }
         Loaded {
             model,
-            place,
+            place: place.map(|place| place + 1),
+            models: models.len(),
             pass,
             kept: oldest.zip(newest),
             window: total(window.clone()),
@@ -261,6 +278,11 @@ impl<'a> Loaded<'a> {
                 after.read_afterwards(&everything(model))
             }),
         }
+    }
+
+    /// Whether other models are loaded.
+    pub(crate) fn has_others(&self) -> bool {
+        self.models > usize::from(self.place.is_some())
     }
 
     /// The passes up to the one that is shown.
