@@ -71,9 +71,14 @@ struct address_space {
 	struct xarray i_pages;
 };
 
+struct file_ra_state {
+	unsigned int ra_pages;
+};
+
 struct file {
 	struct address_space *f_mapping;
 	struct inode *f_inode;
+	struct file_ra_state f_ra;
 };
 
 struct vm_area_struct {

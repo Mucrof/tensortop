@@ -90,6 +90,7 @@ struct Followed {
     blocks: usize,
     /// Where the kernel's table of its pages is.
     table: u64,
+    read_ahead_pages: u64,
 }
 
 /// The programs for the page cache, at work. Dropping this ends them.
@@ -138,15 +139,17 @@ impl Pages {
         // Another thread of ours can hold the lock of our memory at this moment.
         let number = self.files.len() as u64;
         for _ in 0..100 {
-            let words = [file.address, first_block as u64, blocks as u64, number, 0];
-            let mut question = words.map(u64::to_ne_bytes);
+            let words = [file.address, first_block as u64, blocks as u64, number];
+            let mut question = [[0; 8]; 6];
+            question[..4].copy_from_slice(&words.map(u64::to_ne_bytes));
             let failed = self.run("find_file", question.as_flattened_mut())?;
             if failed == 0 {
-                let table = u64::from_ne_bytes(question[4]);
+                let [.., table, read_ahead_pages] = question.map(u64::from_ne_bytes);
                 self.files.push(Followed {
                     first_block,
                     blocks,
                     table,
+                    read_ahead_pages,
                 });
                 return Ok(());
             }
@@ -157,6 +160,14 @@ impl Pages {
             thread::sleep(Duration::from_millis(1));
         }
         Err(Error::NotFinished("somebody who changes our memory"))
+    }
+
+    /// So many pages the kernel reads at once where one of this file is missing. This is what the
+    /// disk was set to when we opened the file. An engine that has opened it earlier can have got
+    /// another number, and the kernel doubles it for whoever says that they read from the beginning
+    /// to the end.
+    pub fn read_ahead_pages(&self, file: usize) -> u64 {
+        self.files[file].read_ahead_pages
     }
 
     /// Asks the kernel's own table about a block of a file.

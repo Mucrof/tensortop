@@ -12,7 +12,7 @@ mod common;
 use std::{
     cell::RefCell,
     env,
-    fs::File,
+    fs::{self, File},
     hint::black_box,
     os::{
         fd::AsRawFd,
@@ -46,7 +46,7 @@ impl Holes {
             .and_then(|f| f.set_len(pages * PAGE))
             .unwrap();
         let file = File::open(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
+        fs::remove_file(&path).unwrap();
         let bytes = usize::try_from(pages * PAGE).unwrap();
         let (none, rights) = (std::ptr::null_mut(), libc::PROT_NONE);
         // SAFETY: the kernel chooses the place, and nobody may read or write there.
@@ -376,6 +376,39 @@ fn root_the_target_is_known_among_other_process_numbers() {
         .unwrap();
     let said = String::from_utf8_lossy(&output.stdout);
     assert!(said.contains("1 passed"), "{said}");
+}
+
+/// What the disk of a file is set to, after another part of the kernel. None for a file system that
+/// lies on no disk of its own.
+fn set_for_its_disk(file: &File) -> Option<u64> {
+    let device = file.metadata().unwrap().dev();
+    let numbers = (libc::major(device), libc::minor(device));
+    // A part of a disk has no settings. Those of the disk are one directory above.
+    let set = ["queue", "../queue"].map(|queue| {
+        let place = format!("/sys/dev/block/{}:{}", numbers.0, numbers.1);
+        fs::read_to_string(format!("{place}/{queue}/read_ahead_kb")).ok()
+    });
+    let set = set.into_iter().flatten().next()?;
+    Some(set.trim().parse::<u64>().unwrap() * 1024)
+}
+
+/// The kernel doubles the number for a file of which somebody says that they read it from the
+/// beginning to the end.
+#[test]
+#[ignore = "needs root"]
+fn root_says_how_far_the_kernel_reads_ahead() {
+    let [plain, advised] = ["plain", "advised"].map(|name| Holes::new(name, 8));
+    advised.advise(0, 8, libc::POSIX_FADV_SEQUENTIAL);
+    let done = with(FIELDS, Text::Unread, 1 << 16, |programs| {
+        let files = [plain.mapped, advised.mapped];
+        let pages = programs.follow_pages(1, &files).unwrap();
+        let set = pages.read_ahead_pages(0);
+        assert_eq!(pages.read_ahead_pages(1), 2 * set);
+        let for_the_disk = set_for_its_disk(&plain.file);
+        println!("{set} pages, and the disk is set to {for_the_disk:?} bytes");
+        assert!(for_the_disk.is_none_or(|bytes| bytes == set * PAGE));
+    });
+    done.unwrap();
 }
 
 /// The kernel's table keeps something of a unit that was evicted. It must not be taken for pages.

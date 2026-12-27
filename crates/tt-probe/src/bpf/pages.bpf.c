@@ -190,6 +190,7 @@ int on_removed(struct trace_event_raw_mm_filemap_op_page_cache *ctx)
 /* What was found out about the file at an address. Only one thread asks at a time. */
 static struct tt_file_id found;
 static __u64 table_of_found;
+static __u64 read_ahead_of_found;
 
 static long look(struct task_struct *task, struct vm_area_struct *vma, void *ctx)
 {
@@ -202,6 +203,9 @@ static long look(struct task_struct *task, struct vm_area_struct *vma, void *ctx
 	found.ino = file->f_inode->i_ino;
 	found.dev = file->f_inode->i_sb->s_dev;
 	table_of_found = (__u64)file->f_mapping;
+	/* What the disk was set to when the file was opened, unless somebody has given advice about it since.
+	 * KERNEL(7.0, 7.4): mm/readahead.c file_ra_state_init, mm/fadvise.c generic_fadvise */
+	read_ahead_of_found = file->f_ra.ra_pages;
 	return 0;
 }
 
@@ -223,6 +227,7 @@ int find_file(struct tt_mapped *mapped)
 	if (failed)
 		return failed;
 	mapped->file.table = file.table = table_of_found;
+	mapped->read_ahead = read_ahead_of_found;
 	if (!file.table)
 		return 0;
 	/* KERNEL(7.0, 7.4): arch/x86/kernel/head64.c vmemmap_base. Other processors have no such variable. */

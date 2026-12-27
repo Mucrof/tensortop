@@ -61,6 +61,7 @@ struct tt_file {
 struct tt_mapped {
 	__u64 address; /* where user space has mapped the file */
 	struct tt_file file;
+	__u64 read_ahead; /* how many pages the kernel reads ahead in it. This is an answer too */
 };
 
 /* What read_table is asked. */
