@@ -17,26 +17,41 @@ memory, or do they have to come from the disk first? How much of the model is
 used over a hundred such passes?
 
 tensortop attaches to an engine that is already running and draws the answer in
-the terminal, in colour. This engine has 2.5 GiB of memory for a model of 3.9:
+the terminal, in colour. It can also record the engine and show any pass of it
+later. This is pass 40 of a recording, printed without the colours. The engine
+had 2.5 GiB of memory for a model of 3.9:
 
 ```
- llama-server 4711     Olmoe Instruct Hf Q4_K_M   3.92 GiB
- pass 40     0.23 s   4.4 tokens/s   used 0.69 GiB 18 %    in RAM 2.32 GiB 59 %
- from disk   79 MiB, 69 MiB of it used   ██▇▄▆▄▄▅█▆▄▃▄▃▃▃▂▃▂▃▄▃▄▂▄█▅▅▄▃▄▄▃▃▃▃▃▃
+ tensortop   llama-server 1244261   Olmoe Instruct Hf Q4_K_M   3.92 GiB  REPLAY
+ pass 40     0.29 s   3.4 tokens/s   used 0.69 GiB 18 %    in RAM 2.32 GiB 59 %
+ from disk   79 MiB, 65 MiB of it used   █▇▇▄▆▄▃▅▇▅▄▃▅▃▂▃▂▂▂▃▄▂▄▂▄█▄▄▄▃▄▄▃▃▃▃▃▃
  last 39 passes   used 3.24 GiB 83 %  held 3.26 GiB 83 %      K/V cache 128 MiB
      n qkvo 0               16              32              48            63
-   0 █ ████ -▒-  ▒█●·▒--▒▒--- -█-▒█· ▒-▒▒-●- - -█▒▒--▒-·●-▒-▒·▒- - -▒▒--●▒·-
-   1 █ ████ -·-▒▒▒--●▒ -▒·· -▒-▒··▒█- -█- --▒█-▒▒▒-▒--▒- -●-▒--▒●▒-●- --- █-
-   2 █ ████ -▒-█-  ▒  -█-●▒▒●--▒-▒█·--▒▒-▒··-▒▒█▒▒--▒-●-▒▒- --▒- - ---▒▒▒--█
-   3 █ ████ - ▒  ---▒--·●-    · ▒▒--▒----●█·▒-▒- █▒-▒-●- █-▒▒▒▒-▒-█ -▒▒▒-·-●
-   4 █ ████ ▒█- -█--▒▒----▒--- -▒-▒█▒-▒---    -· ▒▒  -█●--   -··▒●--█-·█- ▒-
-   5 █ ████ -▒-▒▒--·-█▒▒-█▒   ▒▒--█▒-  ▒- █--·█----     █--▒-▒--█-▒--▒●-  -·
-   6 █ ████ ▒ ▒-█ - -   ▒▒-█▒-▒ -·-●●█▒-▒-·--█--- ---   ----▒-▒-   ●▒- -▒-●·
-   7 █ ████ -▒  -▒  -▒-   -▒█ -·--▒█  ▒--●█-▒-· -▒▒--● █--▒ █-·-·▒-·●▒-▒-▒ -
-   :
-  14 █ ████ --·█-█ -█--- --▒·▒·-·--▒-   -·-· -▒▒-·█--█-█▒●▒-▒·---·  ·▒-█- -▒
-  15 █ ████ - ▒- ▒- -▒-- -█·-  -▒█-▒- █---  █▒-·--▒●▒-   ▒-█·█- - ·█·-- -··▒
+   0 █ ████ -▒-  ▒█●-▒--▒▒-·- -█-▒●--▒-▒▒-●--- -█▒▒ -▒-·●-▒-▒-▒- - ·▒▒--●▒·-
+   1 █ ████ -·-▒▒▒·-●▒ -▒-- -▒-▒·-▒█- -█- --▒█-▒▒▒-▒--▒- ·●-▒--▒█▒·●- --·-█·
+   2 █ ████ -▒·█-  ▒- -█-●▒▒█  ▒-▒█·-·▒▒-▒··-▒▒●▒▒--▒-●-▒▒- ·-▒-   ---▒▒▒- █
+   3 █ ████ --▒- -·-▒--·█   --·-▒▒- ▒ -·-●█ ▒-▒- █▒-▒-█  █-▒▒▒▒-▒-█-·▒▒▒-· ●
+   4 █ ████ ▒█- -█--▒▒-- ·▒--- -▒-▒●▒-▒ -    --·-▒▒  ·█●-- - -··▒●--█-·█- ▒-
+   5 █ ████ -▒-▒▒--·-█▒▒ █▒   ▒▒·-█▒- -▒- █---█---      █- ▒ ▒--●-▒--▒●-  -·
+   6 █ ████ ▒ ▒-█--   --▒▒-█▒ ▒ ---●██▒ ▒-·--█ --  --   -- ·▒-▒- - █▒- -▒-█·
+   7 █ ████ -▒-  ▒  -▒-   -▒█--·--▒█  ▒--██-▒---·▒▒- █-█--▒-█-·-·▒--█▒-▒·▒ -
+   8 █ ████ ▒█▒-▒- ·-●●--▒-▒ ▒█ -█-▒▒▒---·█·-▒▒█▒---▒▒--    -▒█- ▒ ▒·▒     ▒
+   9 █ ████ ▒▒▒  -  --  -█▒-█-█--█·● -▒▒--▒--- ▒▒▒▒●--··▒█- ----●··▒▒-▒· ·▒▒
+  10 █ ████ ▒- - --█·▒--█-·▒-▒  -·--▒▒·-▒▒··▒·-██▒█▒-·--   ▒--█-▒▒█  -●-▒-·▒
+  11 █ ████ █ -▒--█●- -▒  -▒▒·▒·-·●-●-▒-▒-●-·-▒---●-  ---·  -▒▒--▒▒---▒▒-█-
+  12 █ ████ █----- ▒-●▒- -▒█·-█· ▒- -█▒·-- -●▒▒-·-  █-▒---·-▒-▒-▒▒-   --·-●-
+  13 █ ████ -·-▒-- -▒-- --█-  -  -▒-·-·----▒---█▒-▒▒█▒ -●---██▒-- ---▒-●-·-█
+  14 █ ████ ---█-● -█--- --▒·▒--··-▒--  -·-- -▒▒-·█ -█-█▒●▒-▒·-·-· -·▒-█-- ▒
+  15 █ ████   ▒- ▒- -▒-- -█·-  -▒█-▒- █--   █▒-·--▒●▒-   ▒-█-█- --·█· - -··▒
  end █ █    token table  1 row looked up, 2 % in RAM
+
+ text  way, the food, the weather, the people, and what each country is known
+       for. Do not use lists.¶
+       <|assistant|>¶
+       A journey from Lisbon to Tallinn on foot is an adventure that takes you
+       through some of the most beautiful and historic regions of Europe. The
+       route covers several countries, each with its unique culture,
+
  █ used  ● used, from disk  ▒ used lately  · in RAM  - partly  blank: not in RAM
 ```
 
@@ -55,6 +70,10 @@ say:
 - **held**: how much memory the kernel has to keep for the bytes that were used,
   because it keeps memory in pieces.
 - **K/V cache**: what the engine remembers of the text so far.
+
+Below the map stands the text that the model has read up to this pass: the end
+of the question, and then its own answer. The last word, here a comma, went into
+this pass. tensortop shows the text only when you start it with `--text`.
 
 You can pause, go back through the passes one by one, open a layer to see its
 tensors, and open a tensor to see which of its pages are in memory. Press `?`
@@ -91,7 +110,7 @@ and the headers of zlib and libelf. On Ubuntu and Debian the packages are
 Then start an engine, follow it from a second terminal, and ask it something:
 
     llama-server -m FILE.gguf --no-repack
-    sudo ./tensortop attach
+    sudo ./tensortop attach       # with --text it also shows the words
 
 | Command | What it does |
 |---|---|
@@ -100,7 +119,7 @@ Then start an engine, follow it from a second terminal, and ask it something:
 | `tensortop attach [ENGINE]` | Follows a running engine. `ENGINE` is a process number or a name, and can be left out when only one runs |
 | `tensortop show [ENGINE]` | Prints one line per tensor: its size, how much of it is in memory, and whether the engine reads it from the file or from a copy |
 | `tensortop record -o FILE [ENGINE]` | Records without a screen. `attach` records too, with `--record FILE` |
-| `tensortop replay FILE` | Plays a recording |
+| `tensortop replay FILE` | Plays a recording. With `--pass N --print` it prints one pass, as above |
 | `tensortop doctor` | Says what works on this machine, and what is missing |
 
 `attach`, `show` and `record` need root. `model` and `replay` need neither root
@@ -188,8 +207,8 @@ milliseconds remain.
 
 ## What comes next
 
-1. **Observe.** The text that the engine writes, below the map. Starting an
-   engine and watching it load. A real graphics card, and Ollama.
+1. **Observe.** Starting an engine and watching it load. A real graphics card,
+   and Ollama.
 2. **Measure.** From recordings: how much of a model is used over time. From
    series of test runs: how fast it runs with less memory than it wants.
 3. **Act.** Take the data to the developers of the engines.
