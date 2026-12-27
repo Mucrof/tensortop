@@ -1,6 +1,6 @@
 //! Writes what is observed into a file.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{OpenOptionsExt, fchown};
 use std::path::{Path, PathBuf};
@@ -26,6 +26,19 @@ pub struct Recording {
     out: Writer<File>,
     /// When it last went to the disk.
     written: Instant,
+    empty: Empty,
+}
+
+/// Deletes the file at the end when nothing was written into it. Otherwise the next try could not
+/// have its name.
+struct Empty(Option<PathBuf>);
+
+impl Drop for Empty {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 impl Recording {
@@ -49,12 +62,14 @@ impl Recording {
             path: path.to_owned(),
             out,
             written: Instant::now(),
+            empty: Empty(Some(path.to_owned())),
         })
     }
 
     /// A file that is cut off by a crash holds everything but the last second.
     pub fn take(&mut self, observation: &Observation) -> io::Result<()> {
         self.out.write(observation)?;
+        self.empty.0 = None;
         if self.written.elapsed() >= Duration::from_secs(1) {
             self.out.flush()?;
             self.written = Instant::now();
@@ -181,9 +196,31 @@ impl Passes {
 
 #[cfg(test)]
 mod tests {
+    use std::{env, process};
+
     use tt_session::recording::from_line;
 
     use super::*;
+
+    #[test]
+    fn a_recording_of_nothing_leaves_no_file() {
+        let path = env::temp_dir().join(format!("tensortop-nothing-{}", process::id()));
+        for finished in [true, false] {
+            let recording = Recording::create(&path).unwrap();
+            assert!(path.exists());
+            if finished {
+                recording.finish().unwrap();
+            } else {
+                drop(recording);
+            }
+            assert!(!path.exists());
+        }
+        let mut recording = Recording::create(&path).unwrap();
+        let line = from_line(r#"{"ended":9}"#).unwrap().unwrap();
+        recording.take(&line).unwrap();
+        recording.finish().unwrap();
+        fs::remove_file(&path).expect("what was observed stays");
+    }
 
     #[test]
     fn what_the_last_pass_read_at_its_end_is_in_the_recording() {

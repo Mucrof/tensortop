@@ -192,6 +192,24 @@ fn root_a_recording_is_whole_however_it_ends() {
     assert_eq!(fs::read(place.join("recording")).unwrap(), before);
 }
 
+/// Everything may be looked at, and no program may be loaded.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_a_recording_that_cannot_begin_leaves_no_file() {
+    let place = place("cannot_begin");
+    let (_, server) = engine(&place);
+    let output = Command::new("setpriv")
+        .args(["--bounding-set=-bpf,-perfmon,-sys_admin", PROGRAM])
+        .args(["record", "--out", "recording", &server.pid().to_string()])
+        .current_dir(&place)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert!(said.contains("root has fewer rights here"), "{said}");
+    assert!(!place.join("recording").exists());
+}
+
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_the_live_map_goes_on_until_a_key_ends_it() {
