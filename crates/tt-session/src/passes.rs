@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::numbers::count;
 use crate::past::Line;
-use crate::{CallNo, Pass, PassEnd, PassNo, Reason};
+use crate::{CallNo, Pass, PassEnd, PassNo, Reason, Time};
 
 /// So many passes stand in a group.
 const GROUP: u64 = 16;
@@ -115,10 +115,19 @@ pub(crate) enum Of<'a> {
 
 #[derive(Debug)]
 struct Group {
+    /// The number of its first pass. When everything before it was forgotten, others can be missing in
+    /// front of it.
+    first: u64,
     records: Vec<Record>,
     /// So many of them have ended.
     ended: usize,
     together: Together,
+}
+
+impl Group {
+    fn place(&self, no: u64) -> usize {
+        no.checked_sub(self.first).map_or(usize::MAX, at)
+    }
 }
 
 /// The passes of a scheduler, counted from 0. The number of a pass is one more.
@@ -130,8 +139,8 @@ pub(crate) struct Passes {
     stored: u64,
     kept: u64,
     end: u64,
-    /// The last call whose pass is not stored any more.
-    forgotten: Option<CallNo>,
+    /// The call and the start of the last pass that is not stored any more.
+    forgotten: Option<(CallNo, Time)>,
     bytes: usize,
 }
 
@@ -161,13 +170,14 @@ impl Passes {
     /// Also finds a pass that cannot be asked for any more, as long as a period names it.
     pub(crate) fn get(&self, no: u64) -> Option<&Record> {
         let (_, group) = self.group_of(no)?;
-        group.records.get(at(no % GROUP))
+        group.records.get(group.place(no))
     }
 
     fn get_mut(&mut self, no: u64) -> Option<&mut Record> {
         let group = (no / GROUP).checked_sub(self.stored / GROUP)?;
         let group = self.groups.get_mut(at(group))?;
-        group.records.get_mut(at(no % GROUP))
+        let place = group.place(no);
+        group.records.get_mut(place)
     }
 
     /// The pass of a compute call. The calls of one scheduler are in ascending order.
@@ -189,20 +199,27 @@ impl Passes {
         None
     }
 
+    /// The call and the start of the last pass, also when nothing else is known about it any more.
+    pub(crate) fn last_start(&self) -> Option<(CallNo, Time)> {
+        let last = self.last().map(|last| &last.pass);
+        last.map(|last| (last.call, last.began)).or(self.forgotten)
+    }
+
     /// Whether so old a call can have been a pass that nobody remembers.
     pub(crate) fn may_have_forgotten(&self, call: CallNo) -> bool {
-        self.forgotten.is_some_and(|last| call <= last)
+        self.forgotten.is_some_and(|(last, _)| call <= last)
     }
 
     pub(crate) fn push(&mut self, record: Record) {
         self.bytes += record.bytes();
-        if self.end.is_multiple_of(LARGE_GROUP) {
+        if self.large.is_empty() || self.end.is_multiple_of(LARGE_GROUP) {
             self.large.push_back(Together::default());
             self.bytes += size_of::<Together>();
         }
-        if self.end.is_multiple_of(GROUP) {
+        if self.groups.is_empty() || self.end.is_multiple_of(GROUP) {
             self.bytes += size_of::<Together>();
             self.groups.push_back(Group {
+                first: self.end,
                 records: Vec::with_capacity(at(GROUP)),
                 ended: 0,
                 together: Together::default(),
@@ -275,7 +292,7 @@ impl Passes {
             if is_it(Of::Several(&group.together)) {
                 let records = group
                     .records
-                    .get(at(first % GROUP)..=at((end - 1) % GROUP))?;
+                    .get(group.place(first)..=group.place(end - 1))?;
                 if let Some(found) = records.iter().rposition(|pass| is_it(Of::One(pass))) {
                     return Some(first + count(found));
                 }
@@ -296,7 +313,7 @@ impl Passes {
                 continue;
             }
             for no in run {
-                if let Some(pass) = group.records.get(at(no % GROUP)) {
+                if let Some(pass) = group.records.get(group.place(*no)) {
                     tell(Of::One(pass));
                 }
             }
@@ -317,6 +334,9 @@ impl Passes {
 
     /// Frees the passes that cannot be asked for and that no period names from this line on.
     pub(crate) fn free(&mut self, line: Line) {
+        if self.stored == self.end {
+            return;
+        }
         while self.stored < self.kept {
             let Some(record) = self.get_mut(self.stored) else {
                 return;
@@ -324,13 +344,13 @@ impl Passes {
             if record.last_period.is_some_and(|last| last >= line) {
                 return;
             }
-            let (call, bytes) = (record.pass.call, record.bytes());
+            let (start, bytes) = ((record.pass.call, record.pass.began), record.bytes());
             record.end = None;
             record.ways = Arc::default();
             record.pass.text = None;
             record.pass.disk_shared_with = Vec::new();
             self.bytes = self.bytes.saturating_sub(bytes);
-            self.forgotten = Some(call);
+            self.forgotten = Some(start);
             self.stored += 1;
             let mut gone = 0;
             if self.stored.is_multiple_of(GROUP) {
@@ -343,6 +363,12 @@ impl Passes {
                 gone += self.large.pop_front().map_or(0, |large| large.bytes());
             }
             self.bytes = self.bytes.saturating_sub(gone);
+        }
+        if self.stored == self.end {
+            // Nothing is left of this scheduler but its number of passes.
+            self.groups.clear();
+            self.large.clear();
+            self.bytes = 0;
         }
     }
 
@@ -364,7 +390,7 @@ fn at(no: u64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ModelNo, PassKind, Time};
+    use crate::{ModelNo, PassKind};
 
     fn record(no: u64) -> Record {
         Record {

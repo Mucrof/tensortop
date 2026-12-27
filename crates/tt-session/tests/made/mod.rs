@@ -60,8 +60,6 @@ struct Pass {
 /// What was made up so far, as far as the next observation depends on it.
 pub struct Maker {
     pub numbers: Numbers,
-    /// The scheduler with the first list of a model always reads most of it.
-    is_steady: bool,
     page: PageSize,
     now: u64,
     watched: u64,
@@ -91,12 +89,11 @@ const HOMES: [Home; 8] = [
 ];
 
 impl Maker {
-    pub fn new(seed: u64, is_steady: bool) -> Maker {
+    pub fn new(seed: u64) -> Maker {
         let mut numbers = Numbers(seed);
         let page = *numbers.pick(&[512, 512, 1024, 4096]);
         Maker {
             numbers,
-            is_steady,
             page: PageSize::new(page).unwrap(),
             now: 0,
             watched: 0,
@@ -337,10 +334,6 @@ impl Maker {
             true => loaded.scheduler,
             false => SchedulerNo(loaded.scheduler.0 + numbers.small(3)),
         };
-        // Another scheduler never reads as much as the first one.
-        if self.is_steady && scheduler != loaded.scheduler {
-            reads.retain(|read| read.how != How::Whole);
-        }
         Observation::List(WorkList {
             list: ListNo(u32::try_from(self.lists.len()).unwrap() + 1),
             model: loaded.no,

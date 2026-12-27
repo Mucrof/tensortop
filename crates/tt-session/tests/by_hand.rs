@@ -2,9 +2,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use tt_model::{Piece, TensorNo};
+use tt_model::{Piece, SetNo, TensorNo};
 use tt_session::recording::from_line;
-use tt_session::{Amount, FromDisk, ModelNo, PassNo, Session};
+use tt_session::{Amount, FromDisk, ModelNo, PassNo, Session, Time};
 
 const START: &str = r#"{"tensortop":1,"version":"0.1.0","page":4096,"sources":{"tensors":"working","experts":"working","ram":"working","disk":"working"}}"#;
 
@@ -251,4 +251,186 @@ fn pages_that_are_only_counted_cannot_be_listed() {
     play(&mut session, &line("[0,16,1,0]", "[0,10,1,0]"));
     assert_eq!(in_ram(&session), 3072 + 2 * 4096);
     is_refused(&mut session, "[0,8,1,0]", "");
+}
+
+/// An engine can make a new context for every question and never come back to the old ones. Each has a
+/// scheduler of its own, and what its last pass chose among this many experts takes some memory. Only
+/// the last 16 passes and the one that counts always stay.
+#[test]
+fn contexts_that_are_not_used_any_more_take_no_memory() {
+    const ROOM: usize = 80_000;
+    let mut session = Session::new(ROOM);
+    play(&mut session, START);
+    let many_experts = MODEL.replace("[64,32,4]", "[1,1,8192]");
+    play(&mut session, &many_experts.replace("[64,4]", "[1,256]"));
+    let mut call = 0;
+    let mut pass = |session: &mut Session, context: u32| {
+        call += 1;
+        let list = LIST.replace(r#""list":7"#, &format!(r#""list":{context}"#));
+        let of = format!(r#""scheduler":{context}"#);
+        play(session, &list.replace(r#""scheduler":1"#, &of));
+        let at = 1000 * call;
+        for line in [
+            format!(r#"{{"begin":{call},"at":{at},"list":{context},"tokens":1,"outputs":1}}"#),
+            format!(r#"{{"pass":{call},"ns":900,"experts":[[0,{context}]],"rows":[[0,1]]}}"#),
+        ] {
+            play(session, &line);
+            let kept = session.kept_bytes();
+            assert!(kept <= ROOM, "{kept} bytes after pass {call}");
+        }
+    };
+    let counted = |session: &Session| -> Vec<(u64, u64)> {
+        let passes = session.passes(THIS);
+        passes.map(|pass| (pass.no.0, pass.call.0)).collect()
+    };
+    for context in 1..=100 {
+        pass(&mut session, context);
+    }
+    assert_eq!(counted(&session), [(1, 1)]);
+    // Everybody has forgotten call 5, and still its context cannot begin it again.
+    let again = r#"{"begin":5,"at":200000,"list":5,"tokens":1,"outputs":1}"#;
+    let told = from_line(again).unwrap().unwrap();
+    assert!(session.observe(told).is_err());
+    // The second context comes back and takes the place of the first one. Nobody remembers its first
+    // pass, but it was one.
+    pass(&mut session, 2);
+    assert_eq!(counted(&session), [(2, 101)]);
+    pass(&mut session, 2);
+    assert_eq!(counted(&session), [(2, 101), (3, 102)]);
+    let expert = |expert| Piece::Expert {
+        set: SetNo(0),
+        expert,
+    };
+    let now = session.now(THIS).unwrap();
+    assert_eq!(now.facts(&[expert(2)]).last_use, Some(PassNo(3)));
+    assert_eq!(now.window(64).uses(&[expert(2), expert(3)]).used, 2);
+    assert_eq!(now.window(64).uses(&[expert(3)]).used, 0);
+    // Now nothing holds the first one any more.
+    for _ in 0..40 {
+        pass(&mut session, 3);
+    }
+    pass(&mut session, 1);
+    pass(&mut session, 1);
+    assert_eq!(counted(&session), [(2, 143), (3, 144)]);
+}
+
+/// A context has a pass that reads little, and much later one that reads more than those of the other.
+/// So its passes count, also the first one. That one is older than what is kept of the other context,
+/// and still everybody knows what was in RAM after it.
+#[test]
+fn the_past_reaches_back_to_the_oldest_pass_of_any_context() {
+    let list = |number: u32, scheduler: u32, reads: &str| {
+        format!(
+            r#"{{"list":{number},"model":1,"scheduler":{scheduler},"reads":[{reads}],"experts":[],"matched":1}}"#
+        )
+    };
+    let router = r#"[1,"whole","file"]"#;
+    let play_until_the_last = |keep_bytes: usize| {
+        let mut session = Session::new(keep_bytes);
+        for line in [
+            START,
+            MODEL,
+            &list(1, 1, &format!(r#"{router},[2,"whole","file"]"#)),
+            &list(2, 2, router),
+            r#"{"ram":1,"at":0,"pages":[[0,9,9,0]],"copies":[],"tables":[]}"#,
+        ] {
+            play(&mut session, line);
+        }
+        for call in 1..=20 {
+            let (at, list) = (1000 * call, if call == 2 { 2 } else { 1 });
+            // The first pass takes more memory than any other.
+            let text = "a".repeat(if call == 1 { 1_000 } else { 1 });
+            let gone = if call == 3 { "[0,9,1,0]" } else { "" };
+            for line in [
+                format!(r#"{{"begin":{call},"at":{at},"list":{list},"tokens":1,"outputs":1}}"#),
+                format!(r#"{{"pass":{call},"ns":900,"experts":[],"rows":[],"text":"{text}"}}"#),
+                format!(
+                    r#"{{"disk":[{call}],"at":{},"model":1,"read":[],"gone":[{gone}],"tables":[]}}"#,
+                    at + 900
+                ),
+            ] {
+                play(&mut session, &line);
+            }
+        }
+        session
+    };
+    let all = play_until_the_last(usize::MAX).kept_bytes();
+    let mut session = play_until_the_last(all - 500);
+    let oldest = |session: &Session| session.passes(THIS).next().map(|pass| pass.call.0);
+    assert_eq!(
+        oldest(&session),
+        Some(3),
+        "only the first pass is forgotten"
+    );
+    let all_of_it = format!(r#"{router},[2,"whole","file"],[3,"whole","file"]"#);
+    play(&mut session, &list(3, 2, &all_of_it));
+    play(
+        &mut session,
+        r#"{"begin":21,"at":21000,"list":3,"tokens":1,"outputs":1}"#,
+    );
+    assert_eq!(oldest(&session), Some(2));
+    let in_ram = |pass| {
+        let after = session.after(THIS, PassNo(pass)).unwrap();
+        after.facts(&[Piece::Tensor(TensorNo(1))]).homes.file
+    };
+    assert_eq!(in_ram(1).in_ram_bytes, 1024);
+    assert_eq!(in_ram(2).not_in_ram_bytes, 1024);
+}
+
+/// A server can load and free models for months. Of those that went away the last 16 are known.
+#[test]
+fn models_that_went_away_long_ago_are_forgotten() {
+    let of = |line: &str, number: u32| {
+        let line = line.replace(r#""list":7"#, &format!(r#""list":{number}"#));
+        line.replace(r#""model":1"#, &format!(r#""model":{number}"#))
+    };
+    let mut session = after(&[START]);
+    for number in 1..=20 {
+        let at = 1000 * number;
+        for line in [
+            of(MODEL, number),
+            of(LIST, number),
+            format!(r#"{{"begin":{number},"at":{at},"list":{number},"tokens":1,"outputs":1}}"#),
+            format!(r#"{{"model_gone":{number},"at":{at}}}"#),
+        ] {
+            play(&mut session, &line);
+        }
+    }
+    for number in 1..=20 {
+        let (no, is_known) = (ModelNo(number), number > 4);
+        assert_eq!(session.model(no).is_some(), is_known, "model {number}");
+        assert_eq!(session.passes(no).count(), usize::from(is_known));
+        assert_eq!(session.after(no, PassNo(1)).is_some(), is_known);
+        assert_eq!(session.now(no).is_some(), is_known);
+    }
+    // What is still told about an old one is no mistake.
+    for line in [
+        r#"{"pass":1,"ns":900,"experts":[[0,1]],"rows":[[0,1]]}"#,
+        r#"{"disk":[1],"at":21000,"model":1,"read":[[0,9,2,0]],"gone":[],"tables":[]}"#,
+        r#"{"ram":1,"at":21000,"pages":[],"copies":[],"tables":[]}"#,
+        &of(LIST, 1),
+        &of(LIST, 1).replace(r#""list":1"#, r#""list":21"#),
+        r#"{"begin":21,"at":21000,"list":1,"tokens":1,"outputs":1}"#,
+        r#"{"begin":22,"at":22000,"list":21,"tokens":1,"outputs":1}"#,
+        r#"{"disk":[21,22],"at":22000,"model":20,"read":[],"gone":[],"tables":[]}"#,
+        r#"{"pass":22,"ns":900,"experts":[[0,1]],"rows":[[0,1]]}"#,
+    ] {
+        play(&mut session, line);
+    }
+    assert_eq!(session.engine().now, Time(22000));
+    // Its number is not free, and it cannot go away again.
+    let is_refused = |session: &mut Session, line: &str| {
+        let told = from_line(line).unwrap().unwrap();
+        assert!(session.observe(told).is_err(), "{line}");
+    };
+    is_refused(&mut session, &of(MODEL, 1));
+    is_refused(&mut session, r#"{"model_gone":1,"at":23000}"#);
+    // Those that are loaded are never forgotten, so there is an end to it.
+    for number in 101..=164 {
+        play(&mut session, &of(MODEL, number));
+    }
+    is_refused(&mut session, &of(MODEL, 165));
+    play(&mut session, r#"{"model_gone":102,"at":23000}"#);
+    play(&mut session, &of(MODEL, 165));
+    is_refused(&mut session, &of(MODEL, 166));
 }

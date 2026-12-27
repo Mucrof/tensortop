@@ -561,10 +561,10 @@ impl Loaded {
 
     /// Frees what is needed only for questions about passes that are forgotten.
     pub(crate) fn free(&mut self) {
+        // Another scheduler can still take the place of the main one, with the passes that it had.
         let first = |stream: &Stream| Some(stream.passes.first()?.line);
-        let of_main = self.streams.get(self.main).and_then(first);
-        let of_any = || self.streams.iter().filter_map(first).min();
-        self.forget_before(of_main.or_else(of_any).unwrap_or(0));
+        let first = self.streams.iter().filter_map(first).min();
+        self.forget_before(first.unwrap_or(0));
     }
 
     /// Forgets the oldest thing that happened, though a pass that is kept needs it. False when

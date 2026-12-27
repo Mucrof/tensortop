@@ -166,7 +166,7 @@ fn both_answer_alike_after_every_line_of_every_recording() {
 /// Plays made-up observations into both, and asks after each. Gives the most passes of a model that
 /// were forgotten.
 fn play(seed: u64, lines: usize, keep_bytes: usize) -> u64 {
-    let mut maker = Maker::new(seed, keep_bytes < usize::MAX);
+    let mut maker = Maker::new(seed);
     let mut both = Both::new(keep_bytes, seed, String::new());
     assert!(both.observe(&maker.start()));
     for line in 0..lines {
@@ -202,7 +202,7 @@ fn both_say_whose_passes_count() {
     let mut changes = 0;
     for seed in 300..305 {
         let mut numbers = Numbers(seed);
-        let mut maker = Maker::new(seed, true);
+        let mut maker = Maker::new(seed);
         let mut both = Both::new(usize::MAX, seed, String::new());
         assert!(both.observe(&maker.start()));
         let loaded = maker.next();
@@ -263,7 +263,7 @@ fn both_answer_alike_when_passes_are_forgotten() {
 #[test]
 fn the_present_is_known_without_any_room_for_the_past() {
     for seed in 200..210 {
-        let mut maker = Maker::new(seed, true);
+        let mut maker = Maker::new(seed);
         let (mut fast, mut slow) = (Session::new(0), Slow::default());
         let mut numbers = Numbers(seed);
         let start = maker.start();

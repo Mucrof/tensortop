@@ -5,7 +5,7 @@
 //! the last, and nothing has to be gone through again.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use tt_model::{Model, PageSize, Piece};
@@ -58,9 +58,15 @@ const LEAST_KEPT: usize = 16;
 /// So many passes are forgotten at once at most, so that no observation takes long. The next one
 /// goes on with it.
 const MOST_AT_ONCE: usize = 64;
-/// All lists together name so many tensors at most. Lists are never forgotten, because a pass can
-/// come back to any of them.
+/// All lists together name so many tensors at most. The lists of a model are never forgotten before
+/// the model is, because a pass can come back to any of them.
 const MOST_LISTED: usize = 1 << 25;
+/// So many models are loaded at the same time at most, and all of them together have so many tensors. No
+/// engine comes near these numbers, and a damaged recording could fill the memory with more.
+const MOST_MODELS: usize = 64;
+const MOST_TENSORS: usize = 1 << 18;
+/// Of the models that went away, so many of the last ones are kept.
+const MOST_GONE: usize = 16;
 
 /// What is known about one target, now and after earlier passes.
 #[derive(Debug)]
@@ -73,6 +79,10 @@ pub struct Session {
     /// The latest time that any of them brought.
     now: Time,
     models: BTreeMap<ModelNo, Loaded>,
+    /// The models that went away so long ago that nobody remembers them.
+    old: BTreeSet<ModelNo>,
+    /// The last call that was a pass of one of these.
+    old_call: Option<CallNo>,
     lists: BTreeMap<ListNo, ListAt>,
     listed: usize,
     /// How many passes of all schedulers have begun.
@@ -104,6 +114,8 @@ impl Session {
             line: 0,
             now: Time(0),
             models: BTreeMap::new(),
+            old: BTreeSet::new(),
+            old_call: None,
             lists: BTreeMap::new(),
             listed: 0,
             begun: 0,
@@ -121,6 +133,11 @@ impl Session {
             return Err("the start has to come first, and only once".into());
         }
         let line = self.line + 1;
+        if let Some(time) = self.about_an_old_model(&observation) {
+            self.line = line;
+            self.now = self.now.max(time);
+            return Ok(());
+        }
         // Everything that can fail does so before anything changes.
         let time = match observation {
             Observation::Start(start) => {
@@ -141,6 +158,7 @@ impl Session {
                     .filter(|model| model.gone.is_none());
                 let known = known.ok_or("a model went away that was not there")?;
                 known.gone = Some((line, at));
+                self.forget_a_model();
                 self.look_at_open_passes();
                 at
             }
@@ -189,10 +207,15 @@ impl Session {
         at: Time,
         table: tt_model::Table,
     ) -> Result<(), Contradiction> {
-        if self.models.contains_key(&model) {
+        if self.models.contains_key(&model) || self.old.contains(&model) {
             return Err("two models have the same number".into());
         }
         let made = Model::new(table).map_err(|error| Contradiction(error.to_string()))?;
+        let loaded = || self.models.values().filter(|model| model.gone.is_none());
+        let tensors: usize = loaded().map(|model| model.tensors.len()).sum();
+        if loaded().count() >= MOST_MODELS || tensors + made.tensors().count() > MOST_TENSORS {
+            return Err("too many models".into());
+        }
         let page = self.page.ok_or("nobody knows the size of a page")?;
         let places = Places::new(&made, page).ok_or("the model is too large")?;
         let loaded = Loaded::new(made, places, line, at, self.begun);
@@ -281,11 +304,11 @@ impl Session {
             .ok_or("nobody knows the model")?;
         let begun_before = model.begun_before(at.stream);
         let stream = model.streams.get(at.stream).ok_or("an unknown list")?;
-        let before = stream.passes.last();
-        if before.is_some_and(|last| last.pass.call >= told.call || last.pass.began > told.at) {
+        let goes_back = |(call, began)| call >= told.call || began > told.at;
+        if stream.passes.last_start().is_some_and(goes_back) {
             return Err("a call that goes back".into());
         }
-        let is_open = before.is_some_and(|last| last.end.is_none());
+        let is_open = stream.passes.last().is_some_and(|last| last.end.is_none());
         model.name(at.list);
         let ways = Arc::clone(&model.ways);
         // The model has one of them, and this is another one.
@@ -404,7 +427,8 @@ impl Session {
 
     fn may_have_forgotten(&self, call: CallNo) -> bool {
         let mut streams = self.models.values().flat_map(|model| &model.streams);
-        streams.any(|stream| stream.passes.may_have_forgotten(call))
+        self.old_call.is_some_and(|last| call <= last)
+            || streams.any(|stream| stream.passes.may_have_forgotten(call))
     }
 
     /// Says of the last pass of every scheduler whether it still runs, as far as anybody knows.
@@ -432,22 +456,68 @@ impl Session {
         self.models.values().map(Loaded::bytes).sum()
     }
 
+    /// Forgets the model that went away first, when there are too many of them. Only its number and
+    /// those of its lists stay.
+    fn forget_a_model(&mut self) {
+        let models = self.models.iter();
+        let gone: BTreeSet<(Line, ModelNo)> = models
+            .filter_map(|(no, model)| Some((model.gone?.0, *no)))
+            .collect();
+        let first = gone.first().filter(|_| gone.len() > MOST_GONE);
+        let Some((no, of)) = first.and_then(|(_, no)| self.models.remove_entry(no)) else {
+            return;
+        };
+        let listed: usize = of.lists.iter().map(|list| list.ways.len()).sum();
+        self.listed = self.listed.saturating_sub(listed);
+        let starts = of.streams.iter().filter_map(|of| of.passes.last_start());
+        self.old_call = starts.map(|(call, _)| call).chain(self.old_call).max();
+        self.old.insert(no);
+    }
+
+    /// The time of an observation about a model that is forgotten. Nobody can ask about that one any
+    /// more, so nothing else is taken from it.
+    fn about_an_old_model(&mut self, told: &Observation) -> Option<Time> {
+        let (model, time) = match told {
+            Observation::List(list) => (list.model, Time(0)),
+            Observation::InRam(ram) => (ram.model, ram.at),
+            Observation::PassBegan(pass) => (self.lists.get(&pass.list)?.model, pass.at),
+            Observation::Disk(period) => (period.model, period.at),
+            _ => return None,
+        };
+        if !self.old.contains(&model) {
+            return None;
+        }
+        match told {
+            // A pass can still use this list.
+            Observation::List(list) => {
+                let nowhere = ListAt {
+                    model,
+                    stream: 0,
+                    list: 0,
+                };
+                self.lists.entry(list.list).or_insert(nowhere);
+            }
+            // And this pass can still end.
+            Observation::PassBegan(pass) => self.old_call = self.old_call.max(Some(pass.call)),
+            _ => {}
+        }
+        Some(time)
+    }
+
     fn forget(&mut self) {
         for _ in 0..MOST_AT_ONCE {
             if self.kept_bytes() <= self.keep_bytes {
                 return;
             }
-            let streams = self.models.iter().flat_map(|(model, of)| {
-                let streams = (0..).zip(&of.streams);
-                streams.map(move |(no, stream)| (*model, no, stream))
+            let first_passes = self.models.iter().flat_map(|(model, of)| {
+                let streams = (0..).zip(&of.streams).filter(|(no, stream)| {
+                    // The last pass that counts for a model stays as well.
+                    let kept = stream.passes.kept();
+                    kept.end - kept.start > u64::from(*no == of.main)
+                });
+                streams.filter_map(|(no, stream)| Some((stream.passes.first()?.line, *model, no)))
             });
-            // The last pass of every scheduler stays as well.
-            let more = streams.filter(|(.., stream)| {
-                let kept = stream.passes.kept();
-                kept.end - kept.start > 1
-            });
-            let oldest = more
-                .filter_map(|(model, no, stream)| Some((stream.passes.first()?.line, model, no)))
+            let oldest = first_passes
                 .min()
                 .filter(|(line, ..)| self.latest.front().is_some_and(|first| line < first));
             let did = match oldest {
@@ -502,6 +572,8 @@ impl Session {
         shown.into_iter().map(|(no, _)| *no).collect()
     }
 
+    /// None when nobody knows the model. One that went away is known until so many others have gone
+    /// after it, and then its number still belongs to it.
     pub fn model(&self, no: ModelNo) -> Option<&Model> {
         self.models.get(&no).map(|model| &model.model)
     }
