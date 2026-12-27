@@ -13,6 +13,7 @@ mod long;
 mod models;
 mod passes;
 mod reasons;
+mod sleep;
 mod units;
 mod waiting;
 

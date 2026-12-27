@@ -17,6 +17,7 @@ mod passes;
 #[cfg(test)]
 mod possible;
 mod reasons;
+mod sleep;
 mod states;
 mod teller;
 mod units;
@@ -35,6 +36,7 @@ fn stories() -> Vec<Story> {
         waiting::waiting(),
         waiting::attached(),
         states::states(),
+        sleep::sleep(),
         homes::homes(),
         reasons::reasons(),
         passes::passes(),
