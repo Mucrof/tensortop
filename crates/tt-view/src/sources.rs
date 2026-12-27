@@ -16,12 +16,13 @@ use crate::words::{bytes, count, like, list, plain};
 const STATE: u16 = 16;
 const MORE: u16 = 21;
 
-pub(crate) const SOURCES: [(Source, &str); 5] = [
+pub(crate) const SOURCES: [(Source, &str); 6] = [
     (Source::Tensors, "used tensors"),
     (Source::Experts, "used experts"),
     (Source::Ram, "in RAM"),
     (Source::Disk, "from disk"),
     (Source::Touched, "touched"),
+    (Source::Text, "text"),
 ];
 
 pub(crate) fn page(paper: &mut Paper, moment: &Moment) {
@@ -137,6 +138,7 @@ fn works(source: Source, moment: &Moment, whole: Option<&Facts>) -> String {
             None => "The kernel says which pages it reads and drops.".to_owned(),
         },
         Source::Touched => "The processor marks the memory that it touches.".to_owned(),
+        Source::Text => "The words that go into each pass.".to_owned(),
     }
 }
 

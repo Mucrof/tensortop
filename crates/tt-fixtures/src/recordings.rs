@@ -67,19 +67,27 @@ struct Head {
 }
 
 /// The sources in the order in which they are told.
-const SOURCES: [&str; 5] = ["tensors", "experts", "ram", "disk", "touched"];
+const SOURCES: [&str; 6] = ["tensors", "experts", "ram", "disk", "touched", "text"];
 
 impl Head {
     /// No date, no machine, and every source works that need not be asked for.
     fn plain() -> Head {
         let state = |source| match source {
-            "touched" => MadeState::Off,
+            "touched" | "text" => MadeState::Off,
             _ => MadeState::Working,
         };
         Head {
             about: "",
             sources: SOURCES.map(|source| (source, state(source))).to_vec(),
         }
+    }
+
+    /// The same, and somebody has asked for the text.
+    fn with_text() -> Head {
+        let mut head = Head::plain();
+        head.sources.retain(|(source, _)| *source != "text");
+        head.sources.push(("text", MadeState::Working));
+        head
     }
 
     fn line(&self) -> String {

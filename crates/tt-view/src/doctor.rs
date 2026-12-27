@@ -103,6 +103,7 @@ What tensortop 0.1.0 can see with Linux 7.0.0-48-generic:
                 attach BPF program.
   from disk     missing for the same reason.
   touched       missing: tensortop cannot look at this yet.
+  text          missing: tensortop cannot look at this yet.
 
 The kernels that current distributions ship have all that tensortop needs.
 For a report, this was said when the kernel refused something:
@@ -130,7 +131,7 @@ For a report, this was said when the kernel refused something:
         assert!(page.ends_with(container), "{page}");
 
         let page = shown(ALL.map(|_| Tried::Works), "", true);
-        assert!(page.ends_with("  touched       missing: tensortop cannot look at this yet.\n"));
+        assert!(page.ends_with("  text          missing: tensortop cannot look at this yet.\n"));
     }
 
     #[test]

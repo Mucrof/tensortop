@@ -264,6 +264,7 @@ pub(super) fn source_word(source: Source) -> &'static str {
         Source::Ram => "ram",
         Source::Disk => "disk",
         Source::Touched => "touched",
+        Source::Text => "text",
     }
 }
 

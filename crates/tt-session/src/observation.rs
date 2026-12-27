@@ -115,6 +115,9 @@ pub enum Source {
     Disk,
     /// Which memory the processor touched.
     Touched,
+    /// The words that go into each pass. Off unless somebody asks for it, because it is somebody's
+    /// text.
+    Text,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -270,7 +273,8 @@ pub struct PassEnded {
     pub experts: Vec<ChosenExperts>,
     /// One entry for each table that the work list reads by row.
     pub rows: Vec<TableRows>,
-    /// The words that were processed, when that was asked for.
+    /// The words that went into the pass. None when they are not known, also while the source of the
+    /// text works.
     pub text: Option<String>,
 }
 

@@ -24,7 +24,8 @@
 //!  "machine":{"kernel":"7.0.0","processor":"a name","memory":137438953472,"gpu":0},
 //!  "target":{"program":"llama-server","pid":4711},
 //!  "engine":{"name":"llama.cpp","version":"b13710","options":[["--threads","7"],["--api-key"]]},
-//!  "sources":{"tensors":"working","experts":{"why":"on_gpu"},"ram":"working","disk":"working","touched":"off"}}
+//!  "sources":{"tensors":"working","experts":{"why":"on_gpu"},"ram":"working","disk":"working","touched":"off",
+//!  "text":"working"}}
 //! ```
 //!
 //! (On one line, like all others.) `tensortop` is the version of this form. `date`, `machine`,
@@ -98,8 +99,9 @@
 //! `experts` has one entry for each entry of the list's `experts`: the numbers of the experts that
 //! were used, in ascending order. An empty list means that none was. When some are not known, those
 //! that were `seen` stand beside the reason. `rows` has one entry `[tensor, number of rows]` for
-//! each table that the list reads by row, and says how many rows were looked up. `text` stands
-//! there only when it was asked for.
+//! each table that the list reads by row, and says how many rows were looked up. `text` holds the
+//! words that went into the pass. It is somebody's text, so its source is off unless somebody asks
+//! for it. Without this key the words are not known, also while the source works.
 //!
 //! ## Memory and disk
 //!

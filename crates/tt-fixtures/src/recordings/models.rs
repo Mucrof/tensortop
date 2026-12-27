@@ -188,11 +188,11 @@ pub(super) fn models() -> Story {
     }
 }
 
-/// Everything that a recording can say about the machine and the engine. The last source is not
-/// listed, so it is off.
+/// Everything that a recording can say about the machine and the engine. One source is not listed,
+/// so it is off.
 fn head_with_everything() -> Head {
-    let mut head = Head::plain();
-    head.sources.pop();
+    let mut head = Head::with_text();
+    head.sources.retain(|(source, _)| *source != "touched");
     // One that only a later version knows.
     head.sources.push(("weather", MadeState::Working));
     Head {

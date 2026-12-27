@@ -482,7 +482,7 @@ pub(super) fn example() -> Story {
 
     Story {
         label: "example",
-        head: Head::plain(),
+        head: Head::with_text(),
         events: show.tell.story,
         parts: vec![(1, parts()), (2, vec![Part::Everything])],
         after: vec![2, 7, 14],

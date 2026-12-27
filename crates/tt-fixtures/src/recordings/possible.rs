@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use super::stories;
-use crate::Why;
 use crate::story::{Begin, Disk, End, Event, Home, How, List, Model, Ram, Run, Tensor};
+use crate::{MadeState, Why};
 
 const PAGE: u64 = 4096;
 /// A disk gives no less.
@@ -26,7 +26,10 @@ fn read_again(label: &str) -> Vec<Page> {
 #[test]
 fn every_story_could_have_happened() {
     for story in stories() {
-        let mut so_far = SoFar::default();
+        let mut so_far = SoFar {
+            tells_text: story.head.sources.contains(&("text", MadeState::Working)),
+            ..SoFar::default()
+        };
         for (place, event) in story.events.iter().enumerate() {
             // The first line of a recording is its head.
             let line = place + 2;
@@ -43,6 +46,8 @@ fn every_story_could_have_happened() {
 
 #[derive(Default)]
 struct SoFar<'a> {
+    /// Whether somebody has asked for the text.
+    tells_text: bool,
     at: u64,
     /// Processor time, and bytes read from the disk.
     counters: [u64; 2],
@@ -110,6 +115,7 @@ impl<'a> SoFar<'a> {
                 self.begun.insert(begin.call, begin);
             }
             Event::End(end) => {
+                must(self.tells_text || end.text.is_none(), "a text of nobody")?;
                 self.sound_end(end)?;
                 must(self.ended.insert(end.call, end).is_none(), "it ends twice")?;
             }

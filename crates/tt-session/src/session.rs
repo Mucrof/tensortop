@@ -43,12 +43,13 @@ impl From<&str> for Contradiction {
     }
 }
 
-const SOURCES: [Source; 5] = [
+const SOURCES: [Source; 6] = [
     Source::Tensors,
     Source::Experts,
     Source::Ram,
     Source::Disk,
     Source::Touched,
+    Source::Text,
 ];
 
 /// So many of the last passes always stay. Their end, and what they read from the disk, can be told

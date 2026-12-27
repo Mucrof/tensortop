@@ -575,12 +575,13 @@ fn read_target_gone(json: &mut Json) -> Result<Observation> {
 }
 
 fn source_named(word: &str) -> Option<Source> {
-    const ALL: [Source; 5] = [
+    const ALL: [Source; 6] = [
         Source::Tensors,
         Source::Experts,
         Source::Ram,
         Source::Disk,
         Source::Touched,
+        Source::Text,
     ];
     ALL.into_iter().find(|source| source_word(*source) == word)
 }

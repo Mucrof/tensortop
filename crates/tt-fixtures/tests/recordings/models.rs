@@ -93,7 +93,8 @@ fn only_what_is_left_counts_at_the_end() {
     let models = recording("models");
     assert_eq!(models.models, [3]);
     let sources = ["tensors", "experts", "ram", "disk"].map(|source| (source, MadeState::Working));
-    let expected = sources.into_iter().chain([("touched", MadeState::Off)]);
+    let others = [("touched", MadeState::Off), ("text", MadeState::Working)];
+    let expected = sources.into_iter().chain(others);
     let expected: Vec<(String, MadeState)> = expected
         .map(|(source, state)| (source.to_owned(), state))
         .collect();
