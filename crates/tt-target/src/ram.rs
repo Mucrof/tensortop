@@ -747,6 +747,16 @@ mod tests {
         ram.add_found_copies(0, [(SCORES, at(4))].into_iter(), 0);
         ram.handle_graph(0, one_tensor(SCORES, Access::Whole, Some(at(5))), 0);
         assert_eq!(round(5), [at(5)]);
+
+        // A graph that reads the tensor from the file removes its copy from the report, even if
+        // the tensor was already in a graph before the model was reloaded.
+        ram.drop_copies(0);
+        ram.add_found_copies(0, [(MATRIX, at(6)), (SCORES, at(7))].into_iter(), 0);
+        assert_eq!(round(6), [at(6), at(7)]);
+        answer(&mut ram, 6, &[(0, 100), (0, 200)]);
+        assert_eq!(copies(&mut ram), [(MATRIX, 0, 100), (SCORES, 0, 200)]);
+        ram.handle_graph(0, one_tensor(SCORES, Access::Whole, None), 0);
+        assert_eq!(copies(&mut ram), [(MATRIX, 0, 100)]);
     }
 
     fn one_tensor(

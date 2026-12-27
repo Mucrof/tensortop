@@ -2321,26 +2321,35 @@ mod tests {
             "waits for the warm-up pass"
         );
         assert_eq!(searches_at(&mut reporter, 2150), 1);
-        reporter.handle(found(), 2_200_000_000);
+        // This time the reload is complete before the result arrives.
+        shell.open(&[&path]);
+        assert_eq!(searches_at(&mut reporter, 3150), 0);
+        shell.open(&[]);
+        assert_eq!(searches_at(&mut reporter, 3200), 0);
+        reporter.handle(found(), 3_250_000_000);
+        assert_eq!(searches_at(&mut reporter, 4250), 1);
+        reporter.handle(found(), 4_300_000_000);
         assert_eq!(searches_at(&mut reporter, 9000), 0, "already found");
 
         // After the next reload a compute graph arrives in time, so no search is needed.
         shell.open(&[&path]);
         assert_eq!(searches_at(&mut reporter, 10_000), 0);
         shell.open(&[]);
-        reporter.handle(weights_message(vec![weight.clone()]), 10_050_000_000);
+        assert_eq!(searches_at(&mut reporter, 10_050), 0);
+        assert_eq!(searches_at(&mut reporter, 10_100), 0);
+        reporter.handle(weights_message(vec![weight.clone()]), 10_150_000_000);
         let began = Message::Began {
             call: 1,
-            at_ns: 10_050_000_000,
+            at_ns: 10_150_000_000,
             scheduler: Address(1),
             graph: Arc::new(graph_reading(&[0])),
         };
-        reporter.handle(began, 10_050_000_000);
+        reporter.handle(began, 10_150_000_000);
         assert_eq!(searches_at(&mut reporter, 12_000), 0);
         drop(reporter);
         let expected = FoundLocations {
             model: ModelId(1),
-            at: Time(2_200_000_000),
+            at: Time(4_300_000_000),
             tensors: vec![(TensorId(0), Location::Copied)],
         };
         assert_eq!(found_locations(&observations), [expected]);
