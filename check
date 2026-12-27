@@ -142,7 +142,7 @@ has_engine() {
 
 # Their names begin with engine_, and a plain run ignores them.
 engine_tests() {
-    has_engine && tests -- --ignored engine_
+    has_engine && tests -- --ignored --skip root_ engine_
 }
 
 # The same with root_. Only the test programs themselves run as root, and the tests of one program run one
