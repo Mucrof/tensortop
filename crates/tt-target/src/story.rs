@@ -447,7 +447,6 @@ impl<T: FnMut(Observation)> Story<T> {
         now_ns: u64,
     ) -> Option<Told> {
         let (scheduler, model_no, on_disk) = self.scheduler(scheduler, list, at)?;
-        let model = &self.files.found[on_disk].model;
         if let Some(name) = self.misplaced(list, &self.files.found[on_disk]) {
             self.failed = true;
             let why = Reason::UnknownLayout(format!("the place of {name}"));
@@ -456,6 +455,12 @@ impl<T: FnMut(Observation)> Story<T> {
             return None;
         }
 
+        if let Some(name) = self.other_file(list, &self.files.found[on_disk]) {
+            self.stop_watching(name, at);
+        }
+
+        let found = &self.files.found[on_disk];
+        let model = &found.model;
         let mut experts: Vec<(SetNo, ExpertProduct)> = Vec::new();
         let mut products = Vec::new();
         for product in &list.products {
@@ -495,11 +500,11 @@ impl<T: FnMut(Observation)> Story<T> {
             if how == How::Rows {
                 tables.push((*no, tensor));
             }
-            let read = Read {
-                tensor,
-                how,
-                home: *home,
+            let home = match self.maps.at(weight.data) {
+                Some(m) if *home == Home::File && found.file_at(m).is_none() => Home::Unknown,
+                _ => *home,
             };
+            let read = Read { tensor, how, home };
             if !reads.contains(&read) {
                 reads.push(read);
             }
@@ -615,6 +620,40 @@ impl<T: FnMut(Observation)> Story<T> {
         let best = scores.iter().max().filter(|best| **best != (0, 0))?;
         // The first of the best: the files stand in the order in which they were found.
         scores.iter().position(|score| score == best)
+    }
+
+    /// The name of a file that has weights of this model and is none of its files.
+    fn other_file(&self, list: &List, on_disk: &OnDisk) -> Option<String> {
+        if self.ram.is_none() && !self.sees_disk {
+            return None;
+        }
+        let mut looked_at: Vec<Address> = Vec::new();
+        list.reads.iter().find_map(|(no, _)| {
+            let weight = &self.weights.get(no.0)?.0;
+            let mapping = self.maps.at(weight.data)?;
+            mapping.file.as_ref()?;
+            on_disk.model.find(&weight.name)?;
+            if looked_at.contains(&mapping.start) || on_disk.file_at(mapping).is_some() {
+                return None;
+            }
+            looked_at.push(mapping.start);
+            self.files.name_at(mapping)
+        })
+    }
+
+    /// The pages that are watched are not those of which the engine reads. So nothing more is said
+    /// about RAM and the disk.
+    fn stop_watching(&mut self, other_file: String, at: Time) {
+        let had_ram = self.ram.take().is_some();
+        let saw_disk = std::mem::take(&mut self.sees_disk);
+        self.passes.clear();
+        let state = SourceState::Missing(Reason::OtherFile(other_file));
+        for (source, worked) in [(Source::Ram, had_ram), (Source::Disk, saw_disk)] {
+            if worked {
+                let state = state.clone();
+                self.tell(Observation::SourceChanged { source, state, at });
+            }
+        }
     }
 
     /// The first weight that lies in a file of the model, and not where the file has it.
@@ -1085,6 +1124,66 @@ mod tests {
         }));
     }
 
+    /// These sources work.
+    fn start(sources: &[Source]) -> Start {
+        let working = |source: &Source| (*source, SourceState::Working);
+        Start {
+            version: "0".to_owned(),
+            date: None,
+            made_up: true,
+            page: PageSize::new(4096).unwrap(),
+            machine: None,
+            target: None,
+            engine: None,
+            sources: sources.iter().map(working).collect(),
+        }
+    }
+
+    /// The user has named a model, and the engine reads the same tensors from a file that does not look
+    /// like one.
+    #[test]
+    fn nothing_is_said_about_pages_that_the_engine_does_not_read() {
+        let mut loaded = Loaded::new("dense", "other");
+        let files = Files::new(Process::own(), &loaded.made.files).unwrap();
+        let mut bytes = fs::read(&loaded.made.files[0]).unwrap();
+        bytes[..4].fill(0);
+        let other = std::env::current_exe().unwrap().with_file_name("other.bin");
+        fs::write(&other, &bytes).unwrap();
+        loaded.mapped = Mapped::new(&File::open(&other).unwrap(), bytes.len()).unwrap();
+        fs::remove_file(&other).unwrap();
+
+        let (ask, _questions) = channel();
+        let page = PageSize::new(4096).unwrap();
+        let ram = Ram::new(files.found.iter().map(|f| &f.model), page, ask);
+        let mut told = Vec::new();
+        let tell = |observation| told.push(observation);
+        let mut story = Story::new(Process::own(), (files, Vec::new()), Some(ram), 1000, tell);
+        story.begin(start(&[Source::Tensors, Source::Ram, Source::Disk]), 1000);
+        for message in [
+            news(vec![loaded.weight("blk.0.attn_q.weight")]),
+            began(1, 1, &whole(&[0])),
+            began(2, 1, &whole(&[0])),
+        ] {
+            story.take(message, 2000);
+        }
+        assert!(story.passes.is_empty());
+        drop(story);
+
+        let state = SourceState::Missing(Reason::OtherFile("other.bin".to_owned()));
+        let changed = told.iter().filter_map(|o| match o {
+            Observation::SourceChanged { source, state, .. } => Some((*source, state.clone())),
+            _ => None,
+        });
+        let expected = [Source::Ram, Source::Disk].map(|source| (source, state.clone()));
+        assert_eq!(changed.collect::<Vec<_>>(), expected);
+        // The tensors and the passes are known all the same.
+        let homes = lists(&told).iter().map(|list| list.reads[0].home).collect();
+        let passes = told
+            .iter()
+            .filter(|o| matches!(o, Observation::PassBegan(_)));
+        assert_eq!((homes, passes.count()), (vec![Home::Unknown], 2));
+    }
+
     /// The session accepts all of this, and the numbers are those of the observations before.
     #[test]
     fn a_period_names_its_passes_and_what_they_read() {
@@ -1098,18 +1197,7 @@ mod tests {
         let tell = |observation| told.push(observation);
         let of = (files, Vec::new());
         let mut story = Story::new(Process::own(), of, Some(ram), 1000, tell);
-        let sources = [Source::Tensors, Source::Ram, Source::Disk];
-        let start = Start {
-            version: "0".to_owned(),
-            date: None,
-            made_up: true,
-            page,
-            machine: None,
-            target: None,
-            engine: None,
-            sources: sources.map(|s| (s, SourceState::Working)).to_vec(),
-        };
-        story.begin(start, 1000);
+        story.begin(start(&[Source::Tensors, Source::Ram, Source::Disk]), 1000);
 
         // Nothing is in RAM.
         let Ok(Question::Pages { blocks, .. }) = questions.try_recv() else {

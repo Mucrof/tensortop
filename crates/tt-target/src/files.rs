@@ -262,6 +262,12 @@ fn path_of(file: &File) -> io::Result<PathBuf> {
     Ok(own_path(&fs::read_link(link_to(file))?).0)
 }
 
+/// Where a process has the link that leads to a mapped file, also when its path does not any more. Only
+/// root can follow it.
+fn link_at(mapping: &Mapping) -> String {
+    format!("map_files/{:x}-{:x}", mapping.start.0, mapping.end.0)
+}
+
 /// What `stat` says about a file, in the form of the mappings. There, the device can be another one.
 fn by_stat(about: &Metadata) -> FileId {
     let device = about.dev();
@@ -365,8 +371,8 @@ impl Files {
         self.left_bytes.set(most_bytes);
         for mapping in maps.iter() {
             if let Some(id) = &mapping.file {
-                let link = format!("map_files/{:x}-{:x}", mapping.start.0, mapping.end.0);
-                self.consider(Path::new(&mapping.path), id, &self.process.file(&link));
+                let link = self.process.file(&link_at(mapping));
+                self.consider(Path::new(&mapping.path), id, &link);
             }
         }
         for entry in fs::read_dir(self.process.file("fd"))
@@ -537,6 +543,19 @@ impl Files {
     pub fn model_at(&self, mapping: &Mapping) -> Option<usize> {
         let mut found = self.found.iter();
         found.position(|on_disk| on_disk.file_at(mapping).is_some())
+    }
+
+    /// The name of the file on a disk that is mapped here. None for other memory that the kernel
+    /// describes like a file: that of a GPU, and what several programs share.
+    pub fn name_at(&self, mapping: &Mapping) -> Option<String> {
+        match open_file(&self.process.file(&link_at(mapping))) {
+            Ok(file) if system::lies_in_memory(&file) => return None,
+            // Some file systems let nobody in but the user who has mounted them, and not even root.
+            Err(why) if why.kind() != io::ErrorKind::PermissionDenied => return None,
+            _ => {}
+        }
+        let (path, _) = own_path(Path::new(&mapping.path));
+        Some(path.file_name()?.to_string_lossy().into_owned())
     }
 
     /// Whether this file belongs to a model that was found.
