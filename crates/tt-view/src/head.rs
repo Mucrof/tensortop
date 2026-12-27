@@ -9,7 +9,7 @@ use tt_session::{Amount, AtHome, Facts, Machine, Pass, PassEnd, PassKind, Use, W
 use crate::Colours;
 use crate::moment::{Loaded, Moment, ReadByPass, Total};
 use crate::palette::{Light, Place, of_sign, of_word};
-use crate::paper::{FAINT, PLAIN, Paper, Part, STRONG, columns, cut};
+use crate::paper::{FAINT, PLAIN, Paper, Part, STRONG, columns, cut, in_window};
 use crate::sources::memory;
 use crate::state;
 use crate::words::{self, bytes, duration, list, percent, plain, rate, several};
@@ -120,20 +120,32 @@ impl Head<'_> {
             return;
         };
         let end = self.width.saturating_sub(1);
-        let room = |text: &str| end.saturating_sub(VALUES + columns(text) + BEFORE_BARS);
-        let mut forms = from_disk(pass, (self.loaded.disk)(pass.no));
-        let fits = forms.iter().position(|text| room(text) >= LEAST_BARS);
-        let text = forms.swap_remove(fits.unwrap_or(forms.len() - 1));
+        let left = |text: &str, gap: u16| end.checked_sub(VALUES + columns(text) + gap);
+        let room = |text: &str| left(text, BEFORE_BARS).unwrap_or(0);
+        // After the first passes there are not even so many bars.
+        let passes = self.loaded.up_to_this().take(usize::from(LEAST_BARS));
+        let least = in_window(passes.count());
+        let forms = from_disk(pass, (self.loaded.disk)(pass.no));
+        let [full, short, shortest] = &forms;
+        let text = if room(full) >= least {
+            full
+        } else if left(short, 0).is_some() {
+            // Fewer bars say less than fewer words would.
+            short
+        } else {
+            shortest
+        };
         let read: Vec<Option<u64>> = self
             .loaded
             .up_to_this()
             .rev()
-            .take(usize::from(room(&text)))
+            .take(usize::from(room(text)))
             .map(|pass| Some((self.loaded.disk)(pass.no)?.of_model_bytes()))
             .collect();
+        let words = cut(text, end.saturating_sub(VALUES));
         let mut parts = vec![
             Part::at(1, [Line::styled("from disk", self.word(Place::Disk))]),
-            Part::at(VALUES, [Line::from(text)]),
+            Part::at(VALUES, [Line::from(words)]),
         ];
         let beside = self.whole.beside_copy;
         if read.iter().all(Option::is_none) {
@@ -336,14 +348,15 @@ fn work(pass: &Pass) -> Vec<String> {
 }
 
 /// `100 MiB, 90 MiB of it used`, `210 MiB in passes 121 and 122, all of it used`, `0, and 12 MiB not
-/// of the model`, from the longest to the shortest. There is always one.
-fn from_disk(pass: &Pass, read: Option<ReadByPass>) -> Vec<String> {
+/// of the model`: in full and in short, and without the part that was used, for a line in which
+/// nothing else fits.
+fn from_disk(pass: &Pass, read: Option<ReadByPass>) -> [String; 3] {
     let Some(read) = read else {
-        let yet = match pass.end {
-            PassEnd::Running => " yet",
-            PassEnd::Took { .. } | PassEnd::BrokenOff => "",
+        let text = match pass.end {
+            PassEnd::Running => "not known yet",
+            PassEnd::Took { .. } | PassEnd::BrokenOff => "not known",
         };
-        return vec![format!("not known{yet}")];
+        return [text; 3].map(str::to_owned);
     };
     let (disk, of_model) = (read.of_tensors, read.of_model_bytes());
     let so_far = if disk.so_far { " so far" } else { "" };
@@ -370,18 +383,19 @@ fn from_disk(pass: &Pass, read: Option<ReadByPass>) -> Vec<String> {
         .map(str::to_owned),
         Amount::AtLeast(used) => AT_LEAST.map(|least| of_it(least, used)),
     };
-    let other = read.of_none.other_bytes;
-    let mut forms = Vec::new();
     // Every program reads a little of its own files now and then, and that explains nothing.
-    if other > 0 && other >= of_model / 10 {
+    let other = read.of_none.other_bytes;
+    let [and_other, other] = if other > 0 && other >= of_model / 10 {
         let other = format!("{} not of the model", bytes(other));
-        forms.extend([
-            format!("{text}{full}, and {other}"),
-            format!("{text}{short}, {other}"),
-        ]);
-    }
-    forms.extend([format!("{text}{full}"), format!("{text}{short}")]);
-    forms
+        [format!(", and {other}"), format!(", {other}")]
+    } else {
+        [String::new(), String::new()]
+    };
+    [
+        format!("{text}{full}{and_other}"),
+        format!("{text}{short}{other}"),
+        format!("{text}{other}"),
+    ]
 }
 
 /// Names all passes that share these numbers.
@@ -393,8 +407,9 @@ fn shared(pass: &Pass) -> String {
     let in_a_row = passes.windows(2).all(|two| two[1] - two[0] == 1);
     match passes.as_slice() {
         [_] => String::new(),
-        [first, _, .., last] if in_a_row && passes.len() > 2 => {
-            format!(" in passes {first} to {last}")
+        [first, _, .., last] if in_a_row => format!(" in passes {first} to {last}"),
+        [first, _, _, .., last] => {
+            format!(" in {} of the passes {first} to {last}", passes.len())
         }
         _ => {
             let numbers: Vec<String> = passes.iter().map(u64::to_string).collect();
@@ -471,37 +486,39 @@ mod tests {
         };
         let said = |pass: &Pass, read, used| from_disk(pass, Some(of_tensors(read, used)));
         let nothing = Amount::Exactly(0);
-        assert_eq!(said(&ended, 0, nothing), ["0"; 2]);
-        let none = ["9 MiB, none of it used", "9 MiB, none used"];
+        assert_eq!(said(&ended, 0, nothing), ["0"; 3]);
+        let none = ["9 MiB, none of it used", "9 MiB, none used", "9 MiB"];
         assert_eq!(said(&ended, 9, nothing), none);
         let all = Amount::Exactly(9 * MIB);
-        let all_used = ["9 MiB, all of it used", "9 MiB, all used"];
+        let all_used = ["9 MiB, all of it used", "9 MiB, all used", "9 MiB"];
         assert_eq!(said(&ended, 9, all), all_used);
         let some = Amount::Exactly(8 * MIB);
-        let some_used = ["9 MiB, 8 MiB of it used", "9 MiB, 8 MiB used"];
+        let some_used = ["9 MiB, 8 MiB of it used", "9 MiB, 8 MiB used", "9 MiB"];
         assert_eq!(said(&ended, 9, some), some_used);
         assert_eq!(
             said(&ended, 9, Amount::AtLeast(8 * MIB)),
             [
                 "9 MiB, at least 8 MiB of it used",
-                "9 MiB, ≥ 8 MiB of it used"
+                "9 MiB, ≥ 8 MiB of it used",
+                "9 MiB"
             ]
         );
         assert_eq!(
             said(&ended, 9, Amount::AtLeast(0)),
             [
                 "9 MiB, how much of it was used is not known",
-                "9 MiB, used: not known"
+                "9 MiB, used: not known",
+                "9 MiB"
             ]
         );
         let mut so_far = of_tensors(9, nothing);
         so_far.of_tensors.so_far = true;
         // It has ended, and what it read last is not told yet.
-        assert_eq!(from_disk(&ended, Some(so_far)), ["9 MiB so far"; 2]);
+        assert_eq!(from_disk(&ended, Some(so_far)), ["9 MiB so far"; 3]);
         let running = pass(PassEnd::Running);
-        assert_eq!(from_disk(&running, Some(so_far)), ["9 MiB so far"; 2]);
-        assert_eq!(from_disk(&running, None), ["not known yet"]);
-        assert_eq!(from_disk(&ended, None), ["not known"]);
+        assert_eq!(from_disk(&running, Some(so_far)), ["9 MiB so far"; 3]);
+        assert_eq!(from_disk(&running, None), ["not known yet"; 3]);
+        assert_eq!(from_disk(&ended, None), ["not known"; 3]);
 
         // What came twice took the time of two, and was used if it was used once.
         let with = |again, other, read: ReadByPass| ReadByPass {
@@ -525,11 +542,23 @@ mod tests {
             [
                 "9 MiB, 8 MiB of it used, and 7 MiB not of the model",
                 "9 MiB, 8 MiB used, 7 MiB not of the model",
-                "9 MiB, 8 MiB of it used",
-                "9 MiB, 8 MiB used",
+                "9 MiB, 7 MiB not of the model",
             ]
         );
         let hardly_any = said(with(0, 7, of_tensors(900, nothing)));
         assert_eq!(hardly_any[0], "900 MiB, none of it used");
+
+        let names = |with: &[u64]| {
+            let pass = Pass {
+                disk_shared_with: with.iter().copied().map(PassNo).collect(),
+                ..ended.clone()
+            };
+            shared(&pass)
+        };
+        assert_eq!(names(&[]), "");
+        assert_eq!(names(&[4]), " in passes 3 and 4");
+        assert_eq!(names(&[2, 5]), " in passes 2, 3 and 5");
+        assert_eq!(names(&[2, 4, 5]), " in passes 2 to 5");
+        assert_eq!(names(&[2, 5, 9]), " in 4 of the passes 2 to 9");
     }
 }

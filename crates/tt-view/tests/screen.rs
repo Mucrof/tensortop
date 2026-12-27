@@ -204,11 +204,10 @@ fn the_head_says_about_a_pass_what_is_known_from_the_recording() {
                         words.join(" ")
                     };
                     assert!(stands_for(&shown, Some(read)), "{what}");
-                    // The names of several passes can take the room for it.
                     let is_named = row.contains(" not of the model");
                     let counts = other > 0 && other >= read / 10;
-                    assert!(is_named == counts || row.contains(" in passes "), "{what}");
-                    others += u32::from(is_named);
+                    assert_eq!(is_named, counts, "{what}");
+                    others += u32::from(is_named && row.contains(" in passes "));
                 }
             }
             compared += 1;
@@ -216,7 +215,7 @@ fn the_head_says_about_a_pass_what_is_known_from_the_recording() {
     }
     assert!(
         compared > 10 && others > 0,
-        "{compared} passes were compared, {others} of them read something else"
+        "{compared} passes were compared, {others} of them read something else together"
     );
 }
 

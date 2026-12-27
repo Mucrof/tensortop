@@ -286,6 +286,22 @@ fn a_pass_that_has_read_something_does_not_stand_beside_an_unused_file() {
     assert!(!line.contains("unused"), "{line}");
 }
 
+/// What the engine reads elsewhere can be the reason why a pass takes long, so the bars for the
+/// passes before give way to it.
+#[test]
+fn what_else_the_engine_read_is_told_however_little_room_there_is() {
+    for sharing in [1, 2, 3, 40] {
+        for first in [1, 12_345_678] {
+            let scene = Scene::new(models::olmoe(), 1 << 30).counted_from(first);
+            let mut scene = scene.run(60, ONE_TOKEN);
+            scene.other_bytes = 1010 << 20;
+            scene.share_the_disk(sharing);
+            let row = &drawn(&scene)[2];
+            assert!(row.contains(" 1010 MiB not of the model"), "{row}");
+        }
+    }
+}
+
 /// The engine tells how many rows it looked up. Whether they were different ones it does not tell.
 #[test]
 fn rows_that_were_looked_up_are_not_told_as_so_many_different_ones() {
