@@ -93,6 +93,8 @@ pub struct Scene {
     pub disk_so_far: bool,
     /// What the engine read in the latest pass that was not from the model.
     pub other_bytes: u64,
+    /// Nobody knows of some tensors whether the file lies beside their copies.
+    pub beside_at_least: bool,
     /// The number of the first pass. A picture of pass 122 needs no more than some before it.
     first: u64,
     done: Vec<Done>,
@@ -155,6 +157,7 @@ impl Scene {
             disk_uncertain: false,
             disk_so_far: false,
             other_bytes: 0,
+            beside_at_least: false,
             first: 1,
             done: Vec::new(),
             homes: vec![Home::File; model.tensors().count()],
@@ -568,7 +571,11 @@ impl Scene {
             } else {
                 without_ram(sum.homes)
             },
-            beside_copy: Amount::Exactly(sum.beside_copy_bytes),
+            beside_copy: if self.beside_at_least {
+                Amount::AtLeast(sum.beside_copy_bytes)
+            } else {
+                Amount::Exactly(sum.beside_copy_bytes)
+            },
             used,
             disk: (works(Source::Disk) && !self.done.is_empty()).then_some(FromDisk {
                 uncertain: self.disk_uncertain,

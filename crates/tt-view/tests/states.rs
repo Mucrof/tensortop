@@ -201,6 +201,10 @@ fn nothing_from_the_disk_leaves_room_for_the_file_that_nobody_reads() {
     assert!(line.starts_with(start), "{line}");
     let end = "  2.94 GiB of the file unused in RAM";
     assert!(line.ends_with(end), "{line}");
+    scene.beside_at_least = true;
+    let line = &drawn(&scene)[2];
+    let end = "  ≥ 2.94 GiB of the file unused in RAM";
+    assert!(line.ends_with(end), "{line}");
 }
 
 /// That a file lies unused is said when nothing comes from the disk, and not when there is no room

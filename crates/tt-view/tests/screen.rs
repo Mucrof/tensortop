@@ -574,7 +574,7 @@ fn the_strip_of_a_tensor_shows_what_is_known_from_the_recording() {
             let table = matches!(tensor.reading, Reading::ByRowAndWhole { .. });
             let hidden = unknown > 0 && sum(|at| at.unknown_bytes) == 0;
             assert_eq!(says(ROWS_NOT_TOLD), hidden && table, "{what}");
-            assert_eq!(says("Only the sum is known"), hidden && !table, "{what}");
+            assert_eq!(says("Only the sum is told"), hidden && !table, "{what}");
             if partly == 0 && unknown == 0 {
                 assert_eq!(in_ram, sum(|at| at.in_ram_bytes), "{what}");
                 assert_eq!(not_in_ram, sum(|at| at.not_in_ram_bytes), "{what}");

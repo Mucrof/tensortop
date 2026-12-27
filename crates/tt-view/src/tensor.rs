@@ -36,9 +36,9 @@ const LINE: &str = "|";
 /// is read by row.
 const ROWS_NOT_TOLD: &str =
     "Which of its rows are in RAM is not told, because they are the text itself.";
-/// It could be a table of that kind.
+/// No pass has shown yet how the engine reads this one.
 const ONLY_THE_SUM: &str =
-    "Only the sum is known until a pass has shown how the engine reads this tensor.";
+    "Only the sum is told so far: this can be a table whose rows are the text itself.";
 
 pub(crate) fn page(
     paper: &mut Paper,

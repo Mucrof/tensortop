@@ -135,10 +135,10 @@ impl Head<'_> {
             Part::at(1, [Line::styled("from disk", self.word(Place::Disk))]),
             Part::at(VALUES, [Line::from(text)]),
         ];
-        let beside = self.whole.beside_copy.bytes();
+        let beside = self.whole.beside_copy;
         if read.iter().all(Option::is_none) {
             // Nobody knows, or there is no room for a single bar.
-        } else if beside > 0 && read.iter().all(|read| *read == Some(0)) {
+        } else if beside.bytes() > 0 && read.iter().all(|read| *read == Some(0)) {
             parts.push(Part::at_end(self.unused(beside)));
         } else {
             let bars: String = bars(&read).chars().rev().collect();
@@ -149,11 +149,13 @@ impl Head<'_> {
     }
 
     /// What lies in RAM for nothing, in full, in short, and not at all.
-    fn unused(&self, beside: u64) -> [Line<'static>; 3] {
+    fn unused(&self, beside: Amount) -> [Line<'static>; 3] {
         let named = |name, place| Span::styled(name, of_word(place, self.colours, PLAIN));
-        let mut short = Line::from(format!("{} of ", bytes(beside)));
-        short.push_span(named("the file", Place::File));
-        let mut full = short.clone();
+        let [mut full, mut short] = at_least(beside).map(|least| {
+            let mut line = Line::from(format!("{least}{} of ", bytes(beside.bytes())));
+            line.push_span(named("the file", Place::File));
+            line
+        });
         full.push_span(" lie unused in RAM beside ");
         full.push_span(named("the copy", Place::Copy));
         short.push_span(" unused in RAM");
@@ -266,8 +268,7 @@ impl Head<'_> {
         let ([full, short], bytes) = match used {
             Use::No => return vec![named("used", "0")],
             Use::Unknown(_) => return vec![named("used:", "not known")],
-            Use::Yes(Amount::Exactly(bytes)) => (["", ""], *bytes),
-            Use::Yes(Amount::AtLeast(bytes)) => (AT_LEAST, *bytes),
+            Use::Yes(amount) => (at_least(*amount), amount.bytes()),
         };
         let forms = [
             format!("{full}{}", words::part(bytes, whole)),
@@ -280,6 +281,14 @@ impl Head<'_> {
 
 /// Before an amount that can be larger, in full and in short.
 const AT_LEAST: [&str; 2] = ["at least ", "≥ "];
+
+/// What has to stand before this amount.
+fn at_least(amount: Amount) -> [&'static str; 2] {
+    match amount {
+        Amount::Exactly(_) => ["", ""],
+        Amount::AtLeast(_) => AT_LEAST,
+    }
+}
 
 /// A word and its value. The word stands back, so that the eye finds the value.
 fn named(name: &str, value: &str) -> Line<'static> {
@@ -388,10 +397,7 @@ fn shared(pass: &Pass) -> String {
 }
 
 fn held(used: &WorkingSet, whole: u64) -> Vec<Line<'static>> {
-    let [full, short] = match used.used {
-        Amount::Exactly(_) => ["", ""],
-        Amount::AtLeast(_) => AT_LEAST,
-    };
+    let [full, short] = at_least(used.used);
     match used.held_bytes {
         None => vec![named("held:", "not known"), Line::default()],
         Some(held) => vec![
