@@ -5,7 +5,7 @@
 
 use tt_fixtures::{Answer, InMemory, MadeRecording, Part, recordings};
 use tt_session::recording::Reader;
-use tt_session::{ModelNo, PassNo, Session};
+use tt_session::{EngineState, ModelNo, PassNo, Session};
 use tt_view::show;
 
 fn played(recording: &MadeRecording) -> Session {
@@ -14,6 +14,36 @@ fn played(recording: &MadeRecording) -> Session {
         session.observe(observation.unwrap()).unwrap();
     }
     session
+}
+
+/// Nobody has to wait for anything then, because nothing more will be known.
+#[test]
+fn a_model_that_the_engine_has_given_back_is_not_shown() {
+    let made = recordings().into_iter().find(|made| made.label == "sleep");
+    let mut session = Session::new(64 << 20);
+    let (mut without, mut loading) = (0, 0);
+    for observation in Reader::new(made.unwrap().text.as_bytes()).unwrap() {
+        session.observe(observation.unwrap()).unwrap();
+        let models = show::models(&session);
+        match session.engine().state {
+            EngineState::NoModel => {
+                assert!(models.is_empty());
+                let known = show::known(&session);
+                assert!(known.homes && known.in_ram);
+                without += 1;
+            }
+            EngineState::Loading if models.iter().all(|model| model.pass().is_none()) => {
+                let open = show::left_open(&session);
+                assert!(
+                    open[0].starts_with("The engine still loads the model"),
+                    "{open:?}"
+                );
+                loading += 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(without > 1 && loading > 1, "{without}, {loading}");
 }
 
 const HOMES: [&str; 5] = ["file", "converted", "copied", "GPU", "unknown"];

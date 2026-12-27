@@ -51,7 +51,10 @@ pub fn show(which: &Which) -> anyhow::Result<End> {
     }
     let models = models(&session);
     if models.is_empty() {
-        bail!("Process {pid} has no model loaded any more");
+        bail!(
+            "Process {pid} has no model loaded. An engine can give its model back while nobody asks \
+             it anything, and then it loads it for the next request"
+        );
     }
     let printed = crate::print(&table(&models))?;
     for sentence in left_open(&session) {

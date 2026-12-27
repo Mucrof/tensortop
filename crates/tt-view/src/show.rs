@@ -4,7 +4,9 @@
 //! line up.
 
 use tt_model::{Piece, TensorNo};
-use tt_session::{After, Amount, EngineState, Facts, Home, Homes, Session, Source, SourceState};
+use tt_session::{
+    After, Amount, EngineState, Facts, Home, Homes, Presence, Session, Source, SourceState,
+};
 
 use crate::beside::{home_word, in_ram};
 use crate::state::{name, why};
@@ -149,9 +151,10 @@ pub fn known(session: &Session) -> Known {
     known
 }
 
-/// All that are loaded, as they are now.
+/// All that are loaded or load, as they are now.
 pub fn models(session: &Session) -> Vec<After<'_>> {
     let models = session.models().into_iter();
+    let models = models.filter(|no| session.presence(*no) != Some(Presence::Gone));
     models.filter_map(|no| session.now(no)).collect()
 }
 
@@ -178,6 +181,10 @@ pub fn left_open(session: &Session) -> Vec<String> {
                 "The engine computes, but no pass has begun meanwhile. So it is not known where it \
                  reads its tensors, and {OF_THE_FILE}. A pass over a long text takes a while: try \
                  it again."
+            ),
+            EngineState::Loading => format!(
+                "The engine still loads the model, so it is not known yet where it will read the \
+                 tensors, and {OF_THE_FILE}. Try it again in a moment."
             ),
             _ => format!(
                 "The engine is idle, so it is not known where it reads its tensors, and \
