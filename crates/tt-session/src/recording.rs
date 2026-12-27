@@ -43,6 +43,7 @@
 //! | `kernel_refused` | `what` | the kernel has this and refused it |
 //! | `engine_lacks` | `what` | the engine has no such function |
 //! | `unknown_layout` | `what` | the engine's structures failed this check |
+//! | `other_file` | `what` | the engine reads the model from this file, which is not listed with it |
 //! | `on_gpu` | | the GPU computes it |
 //! | `long_pass` | `followed` | only the first so many tokens of a pass are followed |
 //! | `lost` | `records` | so many records found no room |

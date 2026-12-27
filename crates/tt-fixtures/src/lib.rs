@@ -219,6 +219,7 @@ pub enum Why {
     KernelRefused(String),
     EngineLacks(String),
     UnknownLayout(String),
+    OtherFile(String),
     OnGpu,
     LongPass { followed: u32 },
     Lost { records: u64 },

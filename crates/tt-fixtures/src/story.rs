@@ -393,6 +393,7 @@ fn reason(why: &Why) -> String {
         Why::KernelRefused(program) => what("kernel_refused", program),
         Why::EngineLacks(function) => what("engine_lacks", function),
         Why::UnknownLayout(check) => what("unknown_layout", check),
+        Why::OtherFile(name) => what("other_file", name),
         Why::OnGpu => r#""why":"on_gpu""#.to_owned(),
         Why::LongPass { followed } => format!(r#""why":"long_pass","followed":{followed}"#),
         Why::Lost { records } => format!(r#""why":"lost","records":{records}"#),

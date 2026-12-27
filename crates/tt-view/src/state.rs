@@ -251,6 +251,12 @@ pub(crate) fn why(reason: &Reason) -> String {
                 plain(what)
             )
         }
+        Reason::OtherFile(name) => {
+            format!(
+                "the engine reads the model from another file, {}",
+                plain(name)
+            )
+        }
         Reason::ComputedOnGpu => "the GPU computes them".to_owned(),
         Reason::LongPass { followed } => {
             let tokens = several((*followed).into(), "token", "tokens");

@@ -115,6 +115,7 @@ pub(super) fn reasons() -> Story {
             Why::EngineLacks("ggml_compute_forward_get_rows".to_owned()),
         ),
         (2, Why::UnknownLayout("names of \"tensors\"".to_owned())),
+        (1, Why::OtherFile("another-model.gguf".to_owned())),
         (1, Why::NotAsked),
     ];
     for (tokens, why) in missing {

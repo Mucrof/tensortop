@@ -242,6 +242,7 @@ fn write_reason(object: &mut Object, reason: &Reason) {
         Reason::KernelRefused(_) => "kernel_refused",
         Reason::EngineLacks(_) => "engine_lacks",
         Reason::UnknownLayout(_) => "unknown_layout",
+        Reason::OtherFile(_) => "other_file",
         Reason::ComputedOnGpu => "on_gpu",
         Reason::LongPass { .. } => "long_pass",
         Reason::Lost { .. } => "lost",
@@ -254,7 +255,8 @@ fn write_reason(object: &mut Object, reason: &Reason) {
         Reason::KernelLacks(what)
         | Reason::KernelRefused(what)
         | Reason::EngineLacks(what)
-        | Reason::UnknownLayout(what) => object.string("what", what),
+        | Reason::UnknownLayout(what)
+        | Reason::OtherFile(what) => object.string("what", what),
         Reason::LongPass { followed } => object.number("followed", followed),
         Reason::Lost { records } => object.number("records", records),
         Reason::NeedsRoot

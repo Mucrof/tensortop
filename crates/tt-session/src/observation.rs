@@ -144,6 +144,9 @@ pub enum Reason {
     EngineLacks(String),
     /// The engine's structures are not the known ones, as this check found.
     UnknownLayout(String),
+    /// The engine reads the model from this file, and the file is none of those that the model was
+    /// found in.
+    OtherFile(String),
     ComputedOnGpu,
     /// Only the first so many tokens of a pass are followed.
     LongPass {

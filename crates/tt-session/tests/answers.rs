@@ -70,6 +70,7 @@ fn why(reason: &Reason) -> Why {
         Reason::KernelRefused(what) => Why::KernelRefused(what),
         Reason::EngineLacks(what) => Why::EngineLacks(what),
         Reason::UnknownLayout(what) => Why::UnknownLayout(what),
+        Reason::OtherFile(what) => Why::OtherFile(what),
         Reason::ComputedOnGpu => Why::OnGpu,
         Reason::LongPass { followed } => Why::LongPass { followed },
         Reason::Lost { records } => Why::Lost { records },

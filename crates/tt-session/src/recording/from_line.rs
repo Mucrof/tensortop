@@ -625,6 +625,7 @@ fn read_reason(
         "kernel_refused" => Reason::KernelRefused(need(what, "what")?),
         "engine_lacks" => Reason::EngineLacks(need(what, "what")?),
         "unknown_layout" => Reason::UnknownLayout(need(what, "what")?),
+        "other_file" => Reason::OtherFile(need(what, "what")?),
         "on_gpu" => Reason::ComputedOnGpu,
         "long_pass" => Reason::LongPass {
             followed: need(followed, "followed")?,
