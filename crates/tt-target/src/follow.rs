@@ -146,7 +146,8 @@ impl Engine {
         let models = || self.files.found.iter();
         let mapped = models().flat_map(|model| model.mapped(start.page.bytes()));
         let mapped: Vec<MappedFile> = mapped.collect();
-        let pages = programs.follow_pages(self.process.0, &mapped);
+        let pages = programs.pages(self.process.0);
+        let pages = pages.and_then(|pages| pages.follow(&mapped).map(|()| pages));
         // The number of lost events belongs to it: without it, nobody knows whether to believe them.
         let pages = pages.and_then(|pages| pages.missed().map(|_| pages));
         let (ram, disk) = match &pages {
@@ -191,10 +192,11 @@ impl Engine {
             ..
         } = self;
         if let Some(pages) = &pages {
-            let mut all = (0..mapped.len()).map(|file| pages.read_ahead_pages(file) * page_bytes);
+            let mut all = (0..mapped.len()).map(|file| pages.read_ahead_pages(file));
             for model in &mut files.found {
                 let parts = model.mapped(page_bytes).count();
-                model.read_ahead_bytes = all.by_ref().take(parts).max();
+                let most_pages = all.by_ref().take(parts).max().flatten();
+                model.read_ahead_bytes = most_pages.map(|pages| pages * page_bytes);
             }
         }
 

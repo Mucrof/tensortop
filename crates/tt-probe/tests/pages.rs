@@ -20,10 +20,15 @@ use std::{
     },
     path::Path,
     process,
+    sync::atomic::{AtomicU64, Ordering::SeqCst},
+    thread,
+    time::Duration,
 };
 
 use common::attach;
-use tt_probe::{Fields, InFile, MappedFile, Pages, Program, Reader, Taken, Text, What, Word, with};
+use tt_probe::{
+    Fields, InFile, Loaded, MappedFile, Pages, Program, Reader, Taken, Text, What, Word, with,
+};
 
 const FIELDS: Fields = Fields {
     sources: 0,
@@ -149,6 +154,16 @@ fn in_file(words: Vec<Word>, added: u64, added_by_others: u64) -> InFile {
     }
 }
 
+fn follow(programs: &Loaded<'_>, pid: i32, files: &[MappedFile]) -> Pages {
+    let pages = programs.pages(pid).unwrap();
+    pages.follow(files).unwrap();
+    pages
+}
+
+fn own() -> i32 {
+    i32::try_from(process::id()).unwrap()
+}
+
 fn take(reader: &Reader<'_>, pages: &Pages) -> Option<Taken> {
     reader.take_period(pages).unwrap()
 }
@@ -188,9 +203,8 @@ fn root_every_page_is_noted_in_the_period_of_its_call() {
         reader.read().unwrap();
         let _back = attach(programs, Program::Return, *back.borrow());
 
-        let own = i32::try_from(process::id()).unwrap();
         let files = [small.mapped, large.mapped];
-        let pages = programs.follow_pages(own, &files).unwrap();
+        let pages = follow(programs, own(), &files);
         assert_eq!(take(&reader, &pages), None);
         pass(&|| {
             small.read(3, 2);
@@ -262,6 +276,130 @@ fn root_every_page_is_noted_in_the_period_of_its_call() {
     assert_eq!(calls.into_inner(), known);
 }
 
+/// An engine can open another model at any time.
+#[test]
+#[ignore = "needs root"]
+fn root_files_that_are_added_later_are_followed_as_well() {
+    let [one, two, three] = ["one", "two", "three"].map(|name| Holes::new(name, 5000));
+    let done = with(FIELDS, Text::Unread, 1 << 16, |programs| {
+        let events = programs.events().unwrap();
+        let reader = events.reader(|_| {}).unwrap();
+        let pages = programs.pages(own()).unwrap();
+        pages.end_period(1);
+        assert_eq!(take(&reader, &pages), None, "nothing is followed yet");
+        assert!(pages.table(0, 0).is_err());
+
+        pages.follow(&[one.mapped]).unwrap();
+        one.read(1, 1);
+        two.read(0, 1);
+        pages.follow(&[two.mapped, three.mapped]).unwrap();
+        one.read(2, 1);
+        two.read(6, 1);
+        three.read(4096, 1);
+        assert_eq!(pages.added_by_target(), 4);
+        pages.end_period(2);
+        let taken = take(&reader, &pages).unwrap();
+        let far = Word {
+            at: 64,
+            read: 1,
+            gone: 0,
+            first: 1,
+        };
+        let expected = [vec![low(0b110, 0)], vec![low(1 << 6, 0)], vec![far]];
+        let expected = expected.map(|words| {
+            let added = words[0].read.count_ones();
+            in_file(words, added.into(), 0)
+        });
+        assert_eq!(taken.files, expected);
+
+        // Each number leads to the table of its own file.
+        let present = |file, block| pages.table(file, block).unwrap().present[0];
+        assert_eq!([present(0, 0), present(1, 0)], [0b110, 1 << 6 | 1]);
+        assert_eq!([present(2, 0), present(2, 1)], [0, 1]);
+        assert!(pages.table(3, 0).is_err());
+        assert_eq!(pages.missed().unwrap(), 0);
+    });
+    done.unwrap();
+}
+
+/// One thread reads pages, one adds files, and one takes periods, all at the same time.
+#[test]
+#[ignore = "needs root"]
+fn root_adding_files_loses_and_moves_nothing() {
+    // While so many pages are read of every file, one more file is added. The second half is read
+    // slowly, because adding one takes a tenth of a second.
+    const TURN: u64 = 1000;
+    let files: Vec<Holes> = (0..6)
+        .map(|no| Holes::new(&format!("added-{no}"), 6 * TURN))
+        .collect();
+    let (read, added) = (AtomicU64::new(0), AtomicU64::new(0));
+    let pause = || thread::sleep(Duration::from_micros(300));
+    let done = with(FIELDS, Text::Unread, 1 << 16, |programs| {
+        let events = programs.events().unwrap();
+        let reader = events.reader(|_| {}).unwrap();
+        let pages = programs.pages(own()).unwrap();
+        let mut taken: Vec<Vec<InFile>> = Vec::new();
+        let since = thread::scope(|scope| {
+            scope.spawn(|| {
+                for page in 0..6 * TURN {
+                    files.iter().for_each(|file| file.read(page, 1));
+                    read.store(page + 1, SeqCst);
+                    let in_turn = page % TURN;
+                    while in_turn >= TURN / 2 && added.load(SeqCst) <= page / TURN {
+                        pause();
+                        if in_turn < TURN - 1 {
+                            break;
+                        }
+                    }
+                }
+            });
+            let adding = scope.spawn(|| {
+                let add = |(no, file): (u64, &Holes)| {
+                    while read.load(SeqCst) < no * TURN + TURN / 2 {
+                        pause();
+                    }
+                    pages.follow(&[file.mapped]).unwrap();
+                    added.store(no + 1, SeqCst);
+                    // The page that is being read now can have come too early.
+                    read.load(SeqCst) + 1
+                };
+                (0..).zip(&files).map(add).collect::<Vec<u64>>()
+            });
+            while read.load(SeqCst) < 6 * TURN {
+                pages.end_period(1);
+                taken.extend(take(&reader, &pages).map(|taken| taken.files));
+            }
+            adding.join().unwrap()
+        });
+        pages.end_period(1);
+        taken.extend(take(&reader, &pages).map(|taken| taken.files));
+        assert_eq!(pages.missed().unwrap(), 0);
+        println!(
+            "{} periods, and the files were added at {since:?}",
+            taken.len()
+        );
+        for (no, since) in since.into_iter().enumerate() {
+            let of_file: Vec<&InFile> = taken.iter().filter_map(|files| files.get(no)).collect();
+            let mut seen = [0_u64; (6 * TURN).div_ceil(64) as usize];
+            let mut next = 0;
+            for word in of_file.iter().flat_map(|file| &file.words) {
+                let (first, last) = (word.read.trailing_zeros(), word.read.ilog2());
+                let page = |bit: u32| word.at as u64 * 64 + u64::from(bit);
+                assert!(page(first) >= next, "a page came twice or too late");
+                next = page(last) + 1;
+                seen[word.at] |= word.read;
+            }
+            let is_missing = |page: &u64| seen[(page / 64) as usize] >> (page % 64) & 1 == 0;
+            let missing: Vec<u64> = (since..6 * TURN).filter(is_missing).collect();
+            assert_eq!(missing, [], "file {no}");
+            let bits: u32 = seen.iter().map(|word| word.count_ones()).sum();
+            let added: u64 = of_file.iter().map(|file| file.added).sum();
+            assert_eq!(added, u64::from(bits));
+        }
+    });
+    done.unwrap();
+}
+
 #[test]
 #[ignore = "needs root"]
 fn root_units_are_those_of_the_kernel() {
@@ -271,7 +409,7 @@ fn root_units_are_those_of_the_kernel() {
         let events = programs.events().unwrap();
         let reader = events.reader(|_| {}).unwrap();
         // As if somebody else read the file.
-        let pages = programs.follow_pages(1, &[file.mapped]).unwrap();
+        let pages = follow(programs, 1, &[file.mapped]);
         let read = |_| {
             (0..3000).for_each(|page| file.read(page, 1));
             assert_eq!(pages.added_by_target(), 0);
@@ -346,7 +484,7 @@ fn root_a_file_with_the_same_number_is_another_file() {
     let done = with(FIELDS, Text::Unread, 1 << 16, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|_| {}).unwrap();
-        let pages = programs.follow_pages(1, &[one.mapped]).unwrap();
+        let pages = follow(programs, 1, &[one.mapped]);
         two.read(0, 100);
         one.read(3, 1);
         two.drop(0, 100);
@@ -356,8 +494,8 @@ fn root_a_file_with_the_same_number_is_another_file() {
         assert_eq!(pages.table(0, 0).unwrap().present[0], 0b1000);
         assert_eq!(pages.missed().unwrap(), 0);
 
-        // Both at once cannot be told apart by their numbers.
-        assert!(programs.follow_pages(1, &[one.mapped, two.mapped]).is_err());
+        // The same programs cannot tell them apart by their numbers.
+        assert!(pages.follow(&[one.mapped, two.mapped]).is_err());
     });
     done.unwrap();
 }
@@ -401,9 +539,10 @@ fn root_says_how_far_the_kernel_reads_ahead() {
     advised.advise(0, 8, libc::POSIX_FADV_SEQUENTIAL);
     let done = with(FIELDS, Text::Unread, 1 << 16, |programs| {
         let files = [plain.mapped, advised.mapped];
-        let pages = programs.follow_pages(1, &files).unwrap();
-        let set = pages.read_ahead_pages(0);
-        assert_eq!(pages.read_ahead_pages(1), 2 * set);
+        let pages = follow(programs, 1, &files);
+        let set = pages.read_ahead_pages(0).unwrap();
+        assert_eq!(pages.read_ahead_pages(1), Some(2 * set));
+        assert_eq!(pages.read_ahead_pages(2), None);
         let for_the_disk = set_for_its_disk(&plain.file);
         println!("{set} pages, and the disk is set to {for_the_disk:?} bytes");
         assert!(for_the_disk.is_none_or(|bytes| bytes == set * PAGE));
@@ -420,7 +559,7 @@ fn root_a_unit_that_was_evicted_is_not_there() {
     let done = with(FIELDS, Text::Unread, 1 << 16, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|_| {}).unwrap();
-        let pages = programs.follow_pages(1, &[file.mapped]).unwrap();
+        let pages = follow(programs, 1, &[file.mapped]);
         (0..3000).for_each(|page| file.read(page, 1));
         let words = 3000_usize.div_ceil(64);
         let units = |first: &[u64]| first.iter().map(|word| word.count_ones()).sum::<u32>();

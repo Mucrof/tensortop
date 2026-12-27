@@ -185,8 +185,8 @@ impl Loaded<'_> {
     }
 
     /// The periods of page events, for the programs that are loaded later.
-    pub(crate) fn periods(&self) -> BorrowedFd<'_> {
-        self.programs.maps.periods.as_fd()
+    pub(crate) fn periods(&self) -> Result<MapHandle, Error> {
+        MapHandle::try_from(&self.programs.maps.periods).map_err(refused("the periods"))
     }
 
     /// The buffer with the records. It can go to another thread.

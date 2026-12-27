@@ -369,7 +369,8 @@ fn pages(programs: &Loaded<'_>, file: &File, page_bytes: u64) -> Result<(Tried, 
         address: mapped.address().0,
         pages: PAGES,
     }];
-    let pages = programs.follow_pages(own().0, &files)?;
+    let pages = programs.pages(own().0)?;
+    pages.follow(&files)?;
     // Whether events were lost has to be known as well.
     pages.missed()?;
     file.read_exact_at(&mut [0; 1], PAGE * page_bytes)
