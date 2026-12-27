@@ -22,7 +22,7 @@ fn size(bytes: u64) -> usize {
 }
 
 /// Which pages of the file are in RAM.
-fn in_ram(file: &File) -> Vec<bool> {
+pub fn in_ram(file: &File) -> Vec<bool> {
     let bytes = size(file.metadata().unwrap().len());
     let mut pages = vec![0_u8; bytes.div_ceil(size(PAGE))];
     let (none, rights) = (std::ptr::null_mut(), libc::PROT_NONE);
@@ -85,7 +85,7 @@ fn throw_out(pid: u32, file: &File) {
 }
 
 /// What the engine itself caused to be read from any disk since it started.
-fn read_bytes(pid: u32) -> u64 {
+pub fn read_bytes(pid: u32) -> u64 {
     let counters = fs::read_to_string(format!("/proc/{pid}/io")).unwrap();
     let line = counters
         .lines()

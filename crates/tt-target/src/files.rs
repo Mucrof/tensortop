@@ -46,7 +46,9 @@ pub struct OnDisk {
 
 /// One file of a model.
 struct Part {
+    /// As the lists of mappings name it, and as `stat` does.
     id: FileId,
+    stat: FileId,
     /// The kernel answers questions about the pages of a file only to those who have mapped it.
     mapped: Mapped,
     size_bytes: u64,
@@ -60,6 +62,7 @@ impl Part {
         let mapped = Mapped::new(file, bytes)?;
         Ok(Part {
             id: id_at(&mapped)?,
+            stat: by_stat(&file.metadata()?),
             mapped,
             size_bytes,
             in_memory: system::lies_in_memory(file),
@@ -212,6 +215,27 @@ impl OnDisk {
         self.parts.iter().position(|part| part.id == *id)
     }
 
+    /// An engine that has copied it has at least so much memory of its own. A quarter less than the
+    /// tensors have, because some models have tensors that an engine leaves out.
+    /// ENGINE(llama.cpp b13710): src/llama-model-loader.h TENSOR_SKIP
+    pub fn least_copied_bytes(&self) -> u64 {
+        let tensors = self.model.tensors();
+        let bytes = tensors.fold(0_u64, |sum, (_, of)| {
+            sum.saturating_add(of.range.len_bytes())
+        });
+        bytes / 4 * 3
+    }
+
+    /// Whether the engine has one of its files mapped.
+    pub fn is_mapped(&self, maps: &Mappings) -> bool {
+        maps.iter().any(|mapping| self.file_at(mapping).is_some())
+    }
+
+    /// Whether one of its files is among these, as `stat` names them.
+    pub fn is_among(&self, files: &HashSet<FileId>) -> bool {
+        self.parts.iter().any(|part| files.contains(&part.stat))
+    }
+
     /// Its files as this process has mapped them, for as long as this lives.
     pub fn mapped(&self, page_bytes: u64) -> impl Iterator<Item = MappedFile> {
         self.parts.iter().map(move |part| MappedFile {
@@ -312,6 +336,18 @@ fn reason(why: &io::Error) -> String {
     }
 }
 
+/// The ordinary files that a process has open now, as `stat` names them, and the links that lead to
+/// them. Most of what it has open can be connections.
+fn open_files(process: Process) -> impl Iterator<Item = (FileId, PathBuf)> {
+    let links = fs::read_dir(process.file("fd"));
+    let links = links.into_iter().flatten().flatten();
+    links.filter_map(|entry| {
+        let link = entry.path();
+        let about = fs::metadata(&link).ok()?;
+        about.is_file().then(|| (by_stat(&about), link))
+    })
+}
+
 fn begins_like_a_model(file: &File) -> bool {
     let mut start = [0; 4];
     file.read_exact_at(&mut start, 0).is_ok() && start == *b"GGUF"
@@ -325,6 +361,8 @@ pub struct Files {
     /// The paths of all files that the engine has mapped or open. When one was replaced since, the file
     /// that lies there now is not the one that the engine has.
     held: HashSet<String>,
+    /// The files that it had open at the last look, as `stat` names them.
+    pub open: HashSet<FileId>,
     /// The parts of split models that still lack others.
     loose: Vec<Loose>,
     /// Why files that look like models are none, with true for those that the user has named.
@@ -345,6 +383,7 @@ impl Files {
             process,
             seen: HashSet::new(),
             held: HashSet::new(),
+            open: HashSet::new(),
             loose: Vec::new(),
             broken: Vec::new(),
             kept: 0,
@@ -385,14 +424,24 @@ impl Files {
         }
     }
 
-    /// Looks for files that are new since the last time.
+    /// Looks for files that are new since the last time. New models stand behind the others.
     pub fn look(&mut self, maps: &Mappings) {
         self.look_within(MOST_HEADER_BYTES, maps);
     }
 
+    /// Whether the engine has opened or closed a file since the last look.
+    pub fn have_changed(&self) -> bool {
+        let now: HashSet<FileId> = open_files(self.process).map(|(id, _)| id).collect();
+        now != self.open
+    }
+
     /// The same with another bound. What is left out is looked at the next time.
     fn look_within(&mut self, most_bytes: u64, maps: &Mappings) {
-        let is_first = self.seen.is_empty();
+        // Those that the user has named are as new as the others at the first look.
+        let known = match self.seen.is_empty() {
+            true => 0,
+            false => self.found.len(),
+        };
         self.held.clear();
         self.left_bytes.set(most_bytes);
         for mapping in maps.iter() {
@@ -401,20 +450,14 @@ impl Files {
                 self.consider(Path::new(&mapping.path), id, &link);
             }
         }
-        for entry in fs::read_dir(self.process.file("fd"))
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            let link = entry.path();
-            // Most of them can be connections.
-            if let Ok(about) = fs::metadata(&link)
-                && about.is_file()
-                && let Ok(path) = fs::read_link(&link)
-            {
-                self.consider(&path, &by_stat(&about), &link);
+        let mut open = HashSet::new();
+        for (id, link) in open_files(self.process) {
+            if let Ok(path) = fs::read_link(&link) {
+                self.consider(&path, &id, &link);
             }
+            open.insert(id);
         }
+        self.open = open;
         let arguments = self.process.arguments();
         let paths = arguments.iter().flat_map(|argument| {
             let value = argument.split_once('=').map(|(_, value)| value);
@@ -429,11 +472,12 @@ impl Files {
             self.consider_argument(Path::new(path));
         }
         self.join();
-        if is_first {
-            self.add_further_files(&arguments);
+        if self.found.len() > known {
+            self.add_further_files(&arguments, known);
         }
-        if self.left_bytes.get() == 0 {
-            self.broken.push((false, TOO_MANY.to_owned()));
+        let too_many = (false, TOO_MANY.to_owned());
+        if self.left_bytes.get() == 0 && !self.broken.contains(&too_many) {
+            self.broken.push(too_many);
         }
     }
 
@@ -443,9 +487,10 @@ impl Files {
     }
 
     /// The engine can be told to take the tensors of further files for its model. They are no parts of
-    /// it by what they say about themselves.
+    /// it by what they say about themselves. The first models are `known` already, and those stay as
+    /// they are.
     /// ENGINE(llama.cpp b13710): common/arg.cpp common_params_parser_init
-    fn add_further_files(&mut self, arguments: &[String]) {
+    fn add_further_files(&mut self, arguments: &[String], known: usize) {
         let behind = |options: [&'static str; 2]| {
             let pairs = arguments.iter().zip(arguments.iter().skip(1));
             let pairs = pairs.filter(move |(option, _)| options.contains(&option.as_str()));
@@ -455,17 +500,18 @@ impl Files {
         let main = behind(["-m", "--model"]).next_back();
         let main = main.and_then(|path| id(self, path));
         let paths = behind(["--ple", "--shard"]).flat_map(|paths| paths.split(','));
-        let mut further = Vec::new();
-        for path in paths.take(MOST_PATHS) {
-            let its = id(self, path).filter(|id| Some(id) != main.as_ref());
-            let is_it = |m: &OnDisk| m.parts.len() == 1 && its.as_ref() == Some(&m.parts[0].id);
-            if let Some(place) = self.found.iter().position(is_it) {
-                further.push(self.found.remove(place));
+        let ids = paths.take(MOST_PATHS).filter_map(|path| id(self, path));
+        let ids: Vec<FileId> = ids.filter(|id| Some(id) != main.as_ref()).collect();
+        let (mut new, mut further) = (self.found.split_off(known), Vec::new());
+        for id in ids {
+            let is_it = |m: &OnDisk| m.parts.len() == 1 && m.parts[0].id == id;
+            if let Some(place) = new.iter().position(is_it) {
+                further.push(new.remove(place));
             }
         }
         let is_main = |m: &&mut OnDisk| m.parts.iter().any(|part| Some(&part.id) == main.as_ref());
         for one in further {
-            let model = match self.found.as_mut_slice() {
+            let model = match new.as_mut_slice() {
                 // An engine that downloads its model has no path of it on the command line.
                 [only] if main.is_none() => Some(only),
                 several => several.iter_mut().find(is_main),
@@ -476,8 +522,9 @@ impl Files {
                 None if main.is_some() => None,
                 None => Some(one),
             };
-            self.found.extend(left);
+            new.extend(left);
         }
+        self.found.extend(new);
     }
 
     /// Opens the file that has this path for the engine.
@@ -758,7 +805,7 @@ impl Files {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::{
         io::Write,
         process::{Child, ChildStdout, Command, Stdio},
@@ -767,14 +814,14 @@ mod tests {
     use super::*;
 
     /// A shell in the place of an engine. It has the files open that it is told to open.
-    struct Shell {
+    pub struct Shell {
         program: Child,
         answers: BufReader<ChildStdout>,
     }
 
     impl Shell {
         /// These arguments stand on its command line.
-        fn new(arguments: &[&str]) -> Shell {
+        pub fn new(arguments: &[&str]) -> Shell {
             Shell::new_in(Path::new("/"), arguments)
         }
 
@@ -795,7 +842,7 @@ mod tests {
         }
 
         /// Opens these files and closes the ones from before. There is room for seven.
-        fn open(&mut self, files: &[&Path]) {
+        pub fn open(&mut self, files: &[&Path]) {
             let close = |no| format!("exec {no}<&-\n");
             self.run((3..10).map(close).collect());
             self.open_more(3, files);
@@ -815,7 +862,13 @@ mod tests {
             assert_eq!(answer, "done\n");
         }
 
-        fn process(&self) -> Process {
+        /// Nothing is left of it but its number.
+        pub fn end(&mut self) {
+            self.program.kill().unwrap();
+            self.program.wait().unwrap();
+        }
+
+        pub fn process(&self) -> Process {
             Process(i32::try_from(self.program.id()).unwrap())
         }
 
@@ -836,10 +889,10 @@ mod tests {
     }
 
     /// An empty directory that goes away with this.
-    struct Directory(PathBuf);
+    pub struct Directory(pub PathBuf);
 
     impl Directory {
-        fn new(name: &str) -> Directory {
+        pub fn new(name: &str) -> Directory {
             let name = format!("tensortop-files-{}-{name}", std::process::id());
             let path = std::env::temp_dir().join(name);
             fs::create_dir(&path).unwrap();

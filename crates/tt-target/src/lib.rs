@@ -19,6 +19,7 @@ mod image;
 mod list;
 mod memory;
 mod place;
+mod presence;
 mod ram;
 mod story;
 mod system;

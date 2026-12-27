@@ -8,7 +8,10 @@ use std::{
 use tt_probe::{InFile, Pages, Taken};
 use tt_session::{Alive, Time};
 
-use crate::{memory::Process, system};
+use crate::{
+    memory::{Mappings, Process},
+    system,
+};
 
 /// The counters of the process. None when it has just ended.
 pub fn alive(process: Process, at: Time) -> Option<Alive> {
@@ -27,6 +30,25 @@ pub fn alive(process: Process, at: Time) -> Option<Alive> {
         read_bytes: field("io", "read_bytes").unwrap_or(0),
         swap_bytes: field("status", "VmSwap").unwrap_or(0).saturating_mul(1024),
     })
+}
+
+/// How much memory of its own a process has, in RAM or swapped out. What a GPU holds for it is not
+/// counted anywhere, so with one this is the largest number.
+/// KERNEL(7.0, 7.4): fs/proc/task_mmu.c task_mem, mm/hugetlb.c hugetlb_report_usage
+pub fn own_bytes(process: Process, maps: &Mappings) -> u64 {
+    let of_gpu = ["/dev/dri/", "/dev/kfd", "/dev/nvidia"];
+    if maps
+        .iter()
+        .any(|mapping| of_gpu.iter().any(|gpu| mapping.path.starts_with(gpu)))
+    {
+        return u64::MAX;
+    }
+    let status = fs::read_to_string(process.file("status")).unwrap_or_default();
+    let kib = |name| field(&status, name).unwrap_or(0);
+    let all = ["RssAnon", "RssShmem", "VmSwap", "HugetlbPages"].map(kib);
+    all.into_iter()
+        .fold(0, u64::saturating_add)
+        .saturating_mul(1024)
 }
 
 /// How much the engine reads that does not end up in the pages of its model files: what comes back

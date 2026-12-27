@@ -260,9 +260,11 @@ impl Engine {
 
             let mut returns: Vec<Attached> = Vec::new();
             let mut next = Instant::now();
+            let mut next_look = next;
             let ended = 'following: loop {
                 let files = [end.as_fd(), stop.0.as_fd(), news.as_fd()];
-                let longest = next.saturating_duration_since(Instant::now());
+                let first = next.min(next_look);
+                let longest = first.saturating_duration_since(Instant::now());
                 let [ended, stopped, rung] = wait(files, Some(longest))
                     .map_err(|why| Error::System(format!("waiting: {why}")))?;
                 // Whatever waits then is told after the probes are out.
@@ -284,6 +286,11 @@ impl Engine {
                         }
                         let _ = system::go_first(false);
                     }
+                }
+                // A look can take long when it finds a model, so what came before it is told already.
+                if Instant::now() >= next_look {
+                    let pause = story.look(now_ns);
+                    next_look = Instant::now() + pause;
                 }
                 if Instant::now() >= next {
                     next += SECOND;

@@ -79,6 +79,22 @@ impl Server {
         Ok(answer.starts_with("HTTP/1.1 200 "))
     }
 
+    /// Waits until it has given its model back, because nobody asks it anything. It does so only when it
+    /// was started with `--sleep-idle-seconds`. The next request wakes it, but this one does not.
+    pub fn falls_asleep(&self) -> Result<()> {
+        let started = Instant::now();
+        while !self
+            .ask("GET /props", "")?
+            .contains(r#""is_sleeping":true"#)
+        {
+            if started.elapsed() > Duration::from_secs(20) {
+                return Err(Error::other("the engine does not fall asleep"));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    }
+
     /// Lets it write all the time while this is done, and to its end also when this fails.
     pub fn busy_during<T>(&self, work: impl FnOnce() -> T) -> T {
         let over = AtomicBool::new(false);

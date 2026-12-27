@@ -85,8 +85,9 @@ pub struct List {
 /// What came to light when a list was read.
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub struct News {
-    /// The model that was known is gone, and all its weights with it. Their numbers begin again.
-    pub forgotten: bool,
+    /// The engine has given back the memory that these weights were described in. There is one for each
+    /// buffer. When there is any, nothing holds that was known, and the numbers begin again.
+    pub gone: Vec<WeightNo>,
     /// Weights that no list has named before, in the order of their numbers.
     pub weights: Vec<Weight>,
     /// The size of the engine's memory of the text, when it was seen.
@@ -177,6 +178,13 @@ impl Hasher for AddressHasher {
     }
 }
 
+/// The record of a weight, as it was.
+struct Sample {
+    weight: WeightNo,
+    at: Address,
+    record: Vec<u8>,
+}
+
 /// What is known about records outside of the lists.
 #[derive(Default)]
 struct Known {
@@ -184,8 +192,8 @@ struct Known {
     records: HashMap<Address, Option<WeightNo>, BuildHasherDefault<AddressHasher>>,
     /// How many experts each weight holds.
     experts: Vec<u32>,
-    /// One record of a weight for each buffer, as it was. While they are unchanged, so is the model.
-    samples: Vec<(Address, Vec<u8>)>,
+    /// One weight of each buffer. While their records are unchanged, so are the models.
+    samples: Vec<Sample>,
     /// The buffers that hold the cache, and their sizes.
     cache: HashMap<Address, u64>,
     /// The buffers that hold inputs.
@@ -272,7 +280,7 @@ impl Lists {
             if !whole() {
                 return Err("the engine has begun a new one".into());
             }
-            news.forgotten = self.forget_what_is_gone();
+            news.gone = self.forget_what_is_gone();
             let block = Block {
                 low,
                 bytes: &room[..size],
@@ -548,10 +556,13 @@ impl Lists {
         let number = WeightNo(self.known.experts.len());
         let experts = small(record.sizes()[2]);
         self.known.experts.push(experts);
-        let is_new =
-            |(_, sample): &(Address, Vec<u8>)| Record(sample).address(tensor::BUFFER) != buffer;
+        let is_new = |known: &Sample| Record(&known.record).address(tensor::BUFFER) != buffer;
         if self.known.samples.iter().all(is_new) {
-            self.known.samples.push((at, bytes.to_vec()));
+            self.known.samples.push(Sample {
+                weight: number,
+                at,
+                record: bytes.to_vec(),
+            });
         }
         news.weights.push(Weight {
             name: String::from_utf8_lossy(name).into_owned(),
@@ -564,26 +575,34 @@ impl Lists {
         Some(number)
     }
 
-    /// An engine can throw its model away and load another one at the same addresses. Then nothing
-    /// that is known about them holds any more.
-    fn forget_what_is_gone(&mut self) -> bool {
+    /// An engine can throw a model away and load another one at the same addresses. Then nothing that
+    /// is known about addresses holds any more. The answer names the weights that show it.
+    fn forget_what_is_gone(&mut self) -> Vec<WeightNo> {
         let samples = &self.known.samples;
         if samples.is_empty() {
-            return false;
+            return Vec::new();
         }
-        let pieces: Vec<Piece> = samples
-            .iter()
-            .map(|(at, bytes)| (*at, bytes.len()))
-            .collect();
+        let piece = |sample: &Sample| (sample.at, sample.record.len());
+        let pieces: Vec<Piece> = samples.iter().map(piece).collect();
         let mut now = vec![0; pieces.iter().map(|p| p.1).sum()];
-        let read = self.process.read_pieces(&pieces, &mut now);
-        let mut now = now.chunks_exact(self.layout.tensor_bytes);
-        let same = |(_, before): &(Address, Vec<u8>)| now.next() == Some(before);
-        if read.is_ok() && samples.iter().all(same) {
-            return false;
+        let whole = self.process.read_pieces(&pieces, &mut now);
+        let bytes = self.layout.tensor_bytes;
+        if whole.is_err() {
+            // One of them lies in memory that is not there any more, and the others may be as they were.
+            for (piece, now) in pieces.iter().zip(now.chunks_exact_mut(bytes)) {
+                if self.process.read_pieces(&[*piece], now).is_err() {
+                    now.fill(0);
+                }
+            }
         }
-        self.known = Known::default();
-        true
+        let samples = samples.iter().zip(now.chunks_exact(bytes));
+        let is_gone =
+            |(sample, now): (&Sample, &[u8])| (sample.record != now).then_some(sample.weight);
+        let gone: Vec<WeightNo> = samples.filter_map(is_gone).collect();
+        if !gone.is_empty() {
+            self.known = Known::default();
+        }
+        gone
     }
 
     /// Reads whole records, one behind the other. The addresses are in ascending order.
@@ -893,7 +912,7 @@ mod tests {
 
         let no = |name: &str| WeightNo(news.weights.iter().position(|w| w.name == name).unwrap());
         assert_eq!(news.weights.len(), 4);
-        assert!(!news.forgotten && news.cache_bytes == Some(4096));
+        assert!(news.gone.is_empty() && news.cache_bytes == Some(4096));
         let expected = List {
             reads: vec![
                 (no("table"), How::Rows),
@@ -1049,7 +1068,36 @@ mod tests {
         let name = small.memory.place(small.weight) + tensor::NAME;
         small.memory.write(name, b"b");
         let second = lists.read(small.list, || true).1;
-        assert!(second.forgotten);
+        assert_eq!(second.gone, [WeightNo(0)]);
         assert_eq!(second.weights[0].name, "b.weight");
+    }
+
+    /// An engine with two models gives one of them back. The memory of that one can be gone altogether.
+    #[test]
+    fn of_two_models_the_one_that_is_gone_is_named() {
+        let mut m = Memory::new();
+        let buffers = [m.buffer(64, HOLDS_WEIGHTS), m.buffer(64, HOLDS_WEIGHTS)];
+        let weight = |buffer| New {
+            name: "a.weight",
+            sizes: [2, 2, 1, 1],
+            buffer,
+            ..New::default()
+        };
+        let stays = m.record(&weight(buffers[0]));
+        let mut other = Memory::new();
+        let goes = other.record(&weight(buffers[1]));
+        let both = [stays, goes];
+        let node = m.record(&New {
+            operation: MULTIPLY,
+            sizes: [2, 1, 1, 1],
+            sources: &both,
+            ..New::default()
+        });
+        let list = m.list(&[node], &[node]);
+        let mut lists = lists();
+        assert_eq!(lists.read(list, || true).1.weights.len(), 2);
+        lists.known.samples[1].at = Address(0x1000);
+        let news = lists.read(list, || true).1;
+        assert_eq!((news.gone, news.weights.len()), (vec![WeightNo(1)], 2));
     }
 }

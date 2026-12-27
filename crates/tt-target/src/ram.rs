@@ -303,14 +303,18 @@ impl Ram {
         }
     }
 
-    /// The engine has thrown its models away. The pages of the files stay as they are.
-    pub fn forget(&mut self) {
-        for of in &mut self.models {
+    /// The engine has given back the memory of this model. The pages of its files stay as they are.
+    pub fn forget(&mut self, model: usize) {
+        if let Some(of) = self.models.get_mut(model) {
             of.tensors
                 .iter_mut()
                 .for_each(|tensor| tensor.named = false);
             of.copies.clear();
             (of.due, of.quiet) = (true, false);
+        }
+        // An answer that is on its way still counts its copies.
+        if let Some(since_ns) = self.looking_ns {
+            self.look(since_ns);
         }
     }
 
@@ -464,6 +468,24 @@ mod tests {
         pages.collect()
     }
 
+    /// An answer counts all copies that there were when it was asked for.
+    #[test]
+    fn an_answer_about_a_model_that_is_gone_is_given_to_no_other() {
+        let (mut ram, questions) = known(0);
+        ram.add(&model());
+        for (no, at) in [(0, 1 << 32), (1, 2 << 32)] {
+            let copy = Some((Address(at), PAGE));
+            ram.named(no, iter_of(MATRIX, How::Whole, copy), 0);
+        }
+        ram.forget(0);
+        let pieces = vec![(Address(2 << 32), PAGE)];
+        let last = questions.try_iter().last();
+        assert_eq!(last, Some(Question::Copies { round: 3, pieces }));
+        let in_ram = Some(vec![vec![(0, 100)], Vec::new()]);
+        ram.answered(Answer::Copies { round: 2, in_ram }, 0);
+        assert_eq!(ram.models[1].copies[0].in_ram, None);
+    }
+
     #[test]
     fn it_is_told_when_the_pages_and_all_copies_are_known() {
         let (mut ram, questions) = known(0);
@@ -514,7 +536,7 @@ mod tests {
         assert_eq!(copied.collect::<Vec<_>>(), expected);
 
         // The engine throws the model away. Nothing is known about its tensors then.
-        ram.forget();
+        ram.forget(0);
         let told = ram.due(0).unwrap();
         assert_eq!((pages(&told), told.1), (vec![(0, 1)], vec![]));
     }

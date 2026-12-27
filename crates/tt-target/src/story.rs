@@ -2,29 +2,36 @@
 //! reads, where each of them is, and which experts it uses.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     mem,
     sync::Arc,
+    time::Duration,
 };
 
 use tt_model::{Model, SetNo, TensorNo, TensorType};
 use tt_probe::Taken;
 use tt_session::{
-    CallNo, ChosenExperts, DiskPeriod, ExpertProduct, Home, How, InRam, ListNo, ModelNo,
-    Observation, PassBegan, PassEnded, Read, Reason, SchedulerNo, Source, SourceState, Start,
-    TableRows, Time, WorkList,
+    CallNo, ChosenExperts, DiskPeriod, ExpertProduct, Home, How, InRam, ListNo, MOST_GONE, ModelNo,
+    Observation, PassBegan, PassEnded, Presence, Read, Reason, SchedulerNo, Source, SourceState,
+    Start, TableRows, Time, WorkList,
 };
 
 use crate::{
     calls::Message,
+    counters::own_bytes,
     files::{Files, OnDisk},
     list::{List, News, Weight, WeightNo},
     memory::{Address, Mappings, Process},
+    presence::{Sight, Stay},
     ram::Ram,
 };
 
 /// A period names so many passes at most. No engine computes more while a period is taken.
 const MOST_PASSES: usize = 1000;
+/// So often somebody looks which files the engine has open, while it has no model or loads one.
+const SOON: Duration = Duration::from_millis(50);
+/// So often somebody looks at everything that shows which models it has.
+const SECOND: Duration = Duration::from_secs(1);
 
 /// Notes from now on which pages of further models come and leave, and gives the time since when.
 pub type Follow<'a> = dyn Fn(&mut [OnDisk]) -> Result<u64, Reason> + 'a;
@@ -33,6 +40,8 @@ pub type Follow<'a> = dyn Fn(&mut [OnDisk]) -> Result<u64, Reason> + 'a;
 #[derive(Clone)]
 struct Told {
     list: ListNo,
+    /// The place of the model among the files.
+    on_disk: usize,
     /// The weights that are read by row, with their names in the file.
     tables: Vec<(WeightNo, TensorNo)>,
     /// For each product of the engine's list, its place in the list that was told.
@@ -43,9 +52,45 @@ struct Told {
 /// What is known about one scheduler.
 struct Scheduler {
     no: SchedulerNo,
-    model: ModelNo,
     /// The place of the model among the files.
     on_disk: usize,
+    /// The beginning of a letter with which its words ended. The next word goes on with it.
+    unfinished: Vec<u8>,
+}
+
+/// A model of which the session knows.
+struct Of {
+    no: ModelNo,
+    /// What the engine has of it now.
+    stay: Stay,
+    /// When the engine last began to load it or gave it back.
+    left_ns: u64,
+    /// How often it had done so with any model by then.
+    left: u64,
+    /// All that holds only until it does so again.
+    named: Named,
+}
+
+/// What the work lists have said about a model since it was loaded.
+#[derive(Default)]
+struct Named {
+    lists: HashSet<ListNo>,
+    weights: HashSet<WeightNo>,
+    /// One weight in each piece of memory where some lie, by where the piece begins.
+    places: BTreeMap<Address, (Address, Home)>,
+}
+
+impl Named {
+    /// Whether the weights still lie where they did. None when no place is known.
+    fn are_in_place(&self, on_disk: &OnDisk, maps: &Mappings) -> Option<bool> {
+        let is_there = |(at, home): &(Address, Home)| {
+            maps.at(*at).is_some_and(|mapping| match home {
+                Home::File => on_disk.file_at(mapping).is_some(),
+                _ => mapping.file.is_none(),
+            })
+        };
+        (!self.places.is_empty()).then(|| self.places.values().all(is_there))
+    }
 }
 
 /// A call that was told and has not ended.
@@ -58,9 +103,6 @@ struct Running {
 pub struct Story<'a, T> {
     process: Process,
     files: Files,
-    /// The beginning of a letter with which the words of a scheduler ended. The next word goes on
-    /// with it.
-    unfinished: HashMap<Address, Vec<u8>>,
     tell: T,
     /// When the session began, on the clock of the events.
     began_ns: u64,
@@ -69,8 +111,15 @@ pub struct Story<'a, T> {
     maps: Mappings,
     cache_bytes: Option<u64>,
     schedulers: HashMap<Address, Scheduler>,
-    /// The models that the engine has loaded, by their place among the files.
-    models: BTreeMap<usize, ModelNo>,
+    /// The models that the session knows, by their place among the files. It forgets those that went
+    /// away long ago.
+    models: BTreeMap<usize, Of>,
+    /// How often the engine has begun to load a model or given one back.
+    left: u64,
+    /// So many of the models in the files were there at the last look.
+    looked_at: usize,
+    /// When everything is looked at again.
+    look_ns: u64,
     next_scheduler: u32,
     next_model: u32,
     lists: Vec<WorkList>,
@@ -108,7 +157,6 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         Story {
             process,
             files,
-            unfinished: HashMap::new(),
             tell,
             began_ns,
             weights: Vec::new(),
@@ -116,6 +164,9 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
             cache_bytes: None,
             schedulers: HashMap::new(),
             models: BTreeMap::new(),
+            left: 0,
+            looked_at: 0,
+            look_ns: 0,
             next_scheduler: 1,
             next_model: 1,
             lists: Vec::new(),
@@ -150,6 +201,110 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         }
         if let Some(ram) = &mut self.ram {
             ram.ask_all(true, now_ns);
+        }
+    }
+
+    /// Looks which models the engine loads, which ones it has, and which ones it has given back. The
+    /// answer says after which time to look again. `clock` is that of the events.
+    pub fn look(&mut self, clock: impl Fn() -> u64) -> Duration {
+        let now_ns = clock();
+        let known = self.files.found.len();
+        // Which files are open is seen in no time.
+        let is_due = now_ns >= self.look_ns
+            || self.models.values().any(|of| of.stay.is_closed())
+            || self.files.have_changed();
+        if is_due {
+            self.look_ns = now_ns.saturating_add(nanoseconds(SECOND));
+            let maps = self.process.mappings().unwrap_or_default();
+            // A process that ends gives its memory back first. That is no news about its models.
+            if maps.is_empty() {
+                return SECOND;
+            }
+            self.maps = maps;
+            self.files.look(&self.maps);
+            self.follow_new(now_ns);
+            self.tell_presence(now_ns);
+            self.tell_ram(now_ns);
+        }
+        let is_any = |presence| {
+            let mut models = self.models.values();
+            models.any(|of| of.stay.presence() == presence)
+        };
+        let pause = match is_any(Presence::Loading) || !is_any(Presence::Loaded) {
+            true => SOON,
+            false => SECOND,
+        };
+        // A new model takes long only once. But an engine can have so many files that every look does.
+        let took = Duration::from_nanos(clock().saturating_sub(now_ns));
+        match self.files.found.len() > known {
+            true => pause,
+            false => pause.max(took * 20),
+        }
+    }
+
+    /// Tells what has become of each model by the last look.
+    fn tell_presence(&mut self, at_ns: u64) {
+        let own_bytes = own_bytes(self.process, &self.maps);
+        for on_disk in 0..self.files.found.len() {
+            let found = &self.files.found[on_disk];
+            let known = self.models.get(&on_disk);
+            let sight = Sight {
+                open: found.is_among(&self.files.open),
+                mapped: found.is_mapped(&self.maps),
+                room: own_bytes >= found.least_copied_bytes(),
+                in_place: known.and_then(|of| of.named.are_in_place(found, &self.maps)),
+            };
+            // The session has forgotten it, and it is still gone.
+            if known.is_none() && on_disk < self.looked_at && !(sight.open || sight.mapped) {
+                continue;
+            }
+            self.model(on_disk, self.time(at_ns));
+            let of = self.models.get_mut(&on_disk);
+            for presence in of.map_or(&[][..], |of| of.stay.look(sight, at_ns)) {
+                self.tell_new_presence(on_disk, *presence, at_ns);
+            }
+        }
+        self.looked_at = self.files.found.len();
+    }
+
+    fn tell_new_presence(&mut self, on_disk: usize, presence: Presence, at_ns: u64) {
+        let at = self.time(at_ns);
+        let Some(of) = self.models.get_mut(&on_disk) else {
+            return;
+        };
+        let model = of.no;
+        if presence != Presence::Loaded {
+            self.left += 1;
+            (of.left, of.left_ns) = (self.left, at_ns);
+            self.forget(on_disk);
+        }
+        self.tell(match presence {
+            Presence::Loading => Observation::ModelLoading { model, at },
+            Presence::Loaded => Observation::ModelLoaded { model, at },
+            Presence::Gone => Observation::ModelGone { model, at },
+        });
+        // The session forgets the same one.
+        let models = self.models.iter();
+        let gone = models.filter(|(_, of)| of.stay.presence() == Presence::Gone);
+        let gone: BTreeMap<u64, usize> = gone.map(|(on_disk, of)| (of.left, *on_disk)).collect();
+        if gone.len() > MOST_GONE
+            && let Some((_, first)) = gone.first_key_value()
+        {
+            self.models.remove(first);
+        }
+    }
+
+    /// A model has other memory from now on, so nothing holds that was known about its places.
+    fn forget(&mut self, on_disk: usize) {
+        if let Some(of) = self.models.get_mut(&on_disk) {
+            of.named = Named::default();
+        }
+        let own = |_: &Address, of: &mut Scheduler| of.on_disk == on_disk;
+        for (scheduler, _) in self.schedulers.extract_if(own) {
+            self.last.remove(&scheduler);
+        }
+        if let Some(ram) = &mut self.ram {
+            ram.forget(on_disk);
         }
     }
 
@@ -194,7 +349,7 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         match message {
             // Whoever sets the probes sees to this one.
             Message::ReturnsTo(_) => {}
-            Message::News(news) => self.news(news, now_ns),
+            Message::News { news, at_ns } => self.news(news, at_ns, now_ns),
             Message::Began {
                 call,
                 at_ns,
@@ -247,10 +402,10 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
             return;
         };
         let at = Time(now_ns.saturating_sub(self.began_ns));
-        for (on_disk, model) in &self.models {
+        for (on_disk, of) in &self.models {
             if let Some((pages, copies, tables)) = ram.due(*on_disk) {
                 (self.tell)(Observation::InRam(InRam {
-                    model: *model,
+                    model: of.no,
                     at,
                     pages,
                     copies,
@@ -289,15 +444,15 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
             if followed_ns.is_none_or(|since_ns| taken.ended_ns < since_ns) {
                 continue;
             }
-            let own = |model: &&ModelNo| ran.iter().any(|(_, of)| of == *model);
-            let model = self.models.get(&on_disk);
+            let own = |model: &ModelNo| ran.iter().any(|(_, of)| of == model);
+            let model = self.models.get(&on_disk).map(|of| of.no);
             let Some(model) = model.filter(|m| ram.is_news(on_disk, &moved, own(m))) else {
                 continue;
             };
             let has_read =
                 !moved.read.is_empty() || moved.tables.iter().any(|table| table.read_bytes > 0);
             (self.tell)(Observation::Disk(DiskPeriod {
-                model: *model,
+                model,
                 calls: ran.iter().map(|(call, _)| CallNo(*call)).collect(),
                 at,
                 read: moved.read,
@@ -314,19 +469,27 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         }
     }
 
-    fn news(&mut self, news: News, now_ns: u64) {
-        if news.forgotten {
-            // The engine has thrown a model away, and what it has loaded since is not known yet.
-            let at = self.time(now_ns);
-            for (_, model) in mem::take(&mut self.models) {
-                self.tell(Observation::ModelGone { model, at });
+    /// Takes what a call has brought that began at `at_ns`.
+    fn news(&mut self, news: News, at_ns: u64, now_ns: u64) {
+        if !news.gone.is_empty() {
+            let models = self.models.iter_mut();
+            let gone = models.filter(|(_, of)| {
+                // While it is loaded again, everybody knows already that it was away.
+                let is_gone = news.gone.iter().any(|no| of.named.weights.contains(no));
+                is_gone && of.stay.presence() == Presence::Loaded
+            });
+            let gone = gone.map(|(on_disk, of)| {
+                of.stay.becomes(Presence::Gone);
+                *on_disk
+            });
+            for on_disk in gone.collect::<Vec<usize>>() {
+                self.tell_new_presence(on_disk, Presence::Gone, at_ns);
             }
+            // The numbers of the weights begin again, also for the models that are still there.
             self.weights.clear();
-            self.schedulers.clear();
-            self.unfinished.clear();
             self.last.clear();
-            if let Some(ram) = &mut self.ram {
-                ram.forget();
+            for of in self.models.values_mut() {
+                of.named = Named::default();
             }
         }
         self.cache_bytes = news.cache_bytes.or(self.cache_bytes);
@@ -383,7 +546,7 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         let told = match known {
             Some((_, told)) => told.clone(),
             None => {
-                let told = self.translate(scheduler, &list, at, now_ns);
+                let told = self.translate(scheduler, &list, at_ns, now_ns);
                 self.last.insert(scheduler, (list.clone(), told.clone()));
                 told
             }
@@ -397,7 +560,8 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
             });
             return;
         };
-        self.keep(call, at_ns, Some(scheduler));
+        let on_disk = told.on_disk;
+        self.keep(call, at_ns, Some(on_disk));
         let outputs = list.outputs.unwrap_or(tokens).min(tokens);
         let (call_no, list_no) = (CallNo(call), told.list);
         self.tell(Observation::PassBegan(PassBegan {
@@ -413,35 +577,45 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
             scheduler,
         };
         self.running.insert(call, running);
+        // This one is told late, and what it has shown does not hold any more.
+        if self
+            .models
+            .get(&on_disk)
+            .is_some_and(|of| at_ns < of.left_ns)
+        {
+            self.forget(on_disk);
+        }
     }
 
     /// Remembers which model a pass computes, for the periods that name it. When nobody takes periods,
     /// nothing would ever be forgotten.
-    fn keep(&mut self, call: u64, at_ns: u64, scheduler: Option<Address>) {
+    fn keep(&mut self, call: u64, at_ns: u64, on_disk: Option<usize>) {
         if self.ram.is_none() {
             return;
         }
-        let of = scheduler.and_then(|at| self.schedulers.get(&at));
-        let is_seen = |of: &&Scheduler| {
-            let followed_ns = self.files.found[of.on_disk].followed_ns;
+        let is_seen = |on_disk: &usize| {
+            let followed_ns = self.files.found[*on_disk].followed_ns;
             followed_ns.is_some_and(|since_ns| since_ns <= at_ns)
         };
-        let model = of.filter(is_seen).map(|of| of.model);
-        self.passes.insert(call, model);
+        let of = on_disk
+            .filter(is_seen)
+            .and_then(|on_disk| self.models.get(&on_disk));
+        self.passes.insert(call, of.map(|of| of.no));
     }
 
     /// The text of the words that went into a pass, by their numbers.
-    fn text(&mut self, scheduler: Address, words: Option<&[u32]>) -> Option<String> {
+    fn text(&mut self, run: &Running, words: Option<&[u32]>) -> Option<String> {
+        let mut scheduler = self.schedulers.get_mut(&run.scheduler);
         // Without the words of this pass, nobody knows how the letter goes on.
-        let mut bytes = self.unfinished.remove(&scheduler).unwrap_or_default();
-        let on_disk = self.schedulers.get(&scheduler)?.on_disk;
-        let of = self.files.found.get(on_disk)?.words.as_ref()?;
+        let unfinished = scheduler.as_mut().map(|of| mem::take(&mut of.unfinished));
+        let mut bytes = unfinished.unwrap_or_default();
+        let of = self.files.found.get(run.told.on_disk)?.words.as_ref()?;
         for word in words? {
             bytes.extend(of.get(*word).unwrap_or("\u{fffd}".as_bytes()));
         }
         let (text, rest) = letters(&bytes);
-        if !rest.is_empty() {
-            self.unfinished.insert(scheduler, rest.to_vec());
+        if let Some(scheduler) = scheduler {
+            scheduler.unfinished = rest.to_vec();
         }
         Some(text)
     }
@@ -481,7 +655,7 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
             }
         }
         let call = CallNo(call);
-        let text = self.text(run.scheduler, words);
+        let text = self.text(&run, words);
         self.tell(Observation::PassEnded(PassEnded {
             call,
             took_ns,
@@ -497,10 +671,17 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         &mut self,
         scheduler: Address,
         list: &List,
-        at: Time,
+        at_ns: u64,
         now_ns: u64,
     ) -> Option<Told> {
-        let (scheduler, model_no, on_disk) = self.scheduler(scheduler, list, at)?;
+        let on_disk = self.best_model(list)?;
+        let at = self.time(at_ns);
+        let model_no = self.model(on_disk, at);
+        let of = self.models.get_mut(&on_disk)?;
+        // One that is told late says nothing about the time since the model went away.
+        if at_ns >= of.left_ns {
+            of.stay.becomes(Presence::Loaded);
+        }
         if let Some(name) = self.misplaced(list, &self.files.found[on_disk]) {
             self.failed = true;
             let why = Reason::UnknownLayout(format!("the place of {name}"));
@@ -571,53 +752,81 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         let mut new = WorkList {
             list: ListNo(0),
             model: model_no,
-            scheduler,
+            scheduler: self.scheduler(scheduler, on_disk, model_no, &reads),
             reads,
             experts,
             matched: u32::try_from(matched.len()).unwrap_or(u32::MAX),
             cache_bytes: self.cache_bytes,
         };
         // A list that comes again keeps its number.
-        let same = |old: &&WorkList| {
-            WorkList {
-                list: old.list,
-                ..new.clone()
-            } == **old
-        };
-        let known = self.lists.iter().find(same).map(|old| old.list);
-        let list = known.unwrap_or_else(|| {
+        let is_known = self.lists.iter().any(|old| {
+            new.list = old.list;
+            new == *old
+        });
+        if !is_known {
             new.list = ListNo(u32::try_from(self.lists.len()).unwrap_or(u32::MAX - 1) + 1);
             self.lists.push(new.clone());
             (self.tell)(Observation::List(new.clone()));
-            if let Some(ram) = &mut self.ram {
-                let copy = |weight: &Weight, home| {
-                    matches!(home, Home::Converted | Home::Copied)
-                        .then_some((weight.data, weight.size_bytes))
-                };
-                let named = list.reads.iter().filter_map(|(no, how)| {
-                    let (weight, home) = self.weights.get(no.0)?;
-                    Some((model.find(&weight.name)?, *how, copy(weight, *home)))
-                });
-                ram.named(on_disk, named, now_ns);
-            }
-            new.list
-        });
+        }
+        self.name(on_disk, new.list, list, now_ns);
         Some(Told {
-            list,
+            list: new.list,
+            on_disk,
             tables,
             products,
             n_products,
         })
     }
 
+    /// Remembers where the weights of this list lie, when it is the first time since the model was
+    /// loaded.
+    fn name(&mut self, on_disk: usize, no: ListNo, list: &List, now_ns: u64) {
+        let found = &self.files.found[on_disk];
+        let Some(of) = self.models.get_mut(&on_disk) else {
+            return;
+        };
+        if !of.named.lists.insert(no) {
+            return;
+        }
+        let of_model = |(no, how): &(WeightNo, How)| {
+            let (weight, home) = self.weights.get(no.0)?;
+            Some((*no, found.model.find(&weight.name)?, *how, weight, *home))
+        };
+        let copied = |home| matches!(home, Home::Converted | Home::Copied);
+        for (no, _, _, weight, home) in list.reads.iter().filter_map(of_model) {
+            of.named.weights.insert(no);
+            let mapping = self.maps.at(weight.data);
+            let is_in_file = |mapping| home == Home::File && found.file_at(mapping).is_some();
+            if let Some(mapping) = mapping.filter(|mapping| copied(home) || is_in_file(mapping)) {
+                let places = of.named.places.entry(mapping.start);
+                places.or_insert((weight.data, home));
+            }
+        }
+        if let Some(ram) = &mut self.ram {
+            let named = list.reads.iter().filter_map(of_model);
+            let named = named.map(|(_, tensor, how, weight, home)| {
+                let copy = copied(home).then_some((weight.data, weight.size_bytes));
+                (tensor, how, copy)
+            });
+            ram.named(on_disk, named, now_ns);
+        }
+    }
+
     /// The number of a model. It is told when it is new.
     fn model(&mut self, on_disk: usize, at: Time) -> ModelNo {
         if let Some(known) = self.models.get(&on_disk) {
-            return *known;
+            return known.no;
         }
         let model = ModelNo(self.next_model);
         self.next_model += 1;
-        self.models.insert(on_disk, model);
+        let of = Of {
+            no: model,
+            stay: Stay::default(),
+            left_ns: 0,
+            left: 0,
+            named: Named::default(),
+        };
+        self.models.insert(on_disk, of);
         let found = &self.files.found[on_disk];
         let (table, read_ahead_bytes) = (found.model.table().clone(), found.read_ahead_bytes);
         self.tell(Observation::ModelFound {
@@ -629,35 +838,49 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         model
     }
 
-    /// The model that a scheduler computes.
+    /// The number of the scheduler that lies here, computes this model, and reads this of it.
     fn scheduler(
         &mut self,
         at: Address,
-        list: &List,
-        time: Time,
-    ) -> Option<(SchedulerNo, ModelNo, usize)> {
+        on_disk: usize,
+        model: ModelNo,
+        reads: &[Read],
+    ) -> SchedulerNo {
         // Where one was thrown away, another can come to lie that computes another model.
-        let on_disk = self.best_model(list)?;
         let known = self.schedulers.get(&at);
         if let Some(known) = known.filter(|known| known.on_disk == on_disk) {
-            return Some((known.no, known.model, known.on_disk));
+            return known.no;
         }
-        let model = self.model(on_disk, time);
-        let no = SchedulerNo(self.next_scheduler);
-        self.next_scheduler += 1;
-        self.schedulers.insert(at, Scheduler { no, model, on_disk });
-        Some((no, model, on_disk))
+        // An engine that loads a model again makes a new scheduler for it. That one goes on with the
+        // passes of the one before, which has read the same.
+        let used: HashSet<SchedulerNo> = self.schedulers.values().map(|of| of.no).collect();
+        let is_it = |old: &&WorkList| {
+            old.model == model && old.reads == reads && !used.contains(&old.scheduler)
+        };
+        let before = self.lists.iter().find(is_it).map(|old| old.scheduler);
+        let no = before.unwrap_or_else(|| {
+            self.next_scheduler += 1;
+            SchedulerNo(self.next_scheduler - 1)
+        });
+        let new = Scheduler {
+            no,
+            on_disk,
+            unfinished: Vec::new(),
+        };
+        self.schedulers.insert(at, new);
+        no
     }
 
     /// The model in whose files most of these weights lie, and among equals the one that names most
-    /// of them with the same type and size. A helper model has the same names as the main one.
+    /// of them with the same type and size. A helper model has the same names as the main one. A file
+    /// that was replaced can be the same in all of that, but the engine has given it back.
     fn best_model(&self, list: &List) -> Option<usize> {
         let weights = || {
             list.reads
                 .iter()
                 .filter_map(|(no, _)| Some(&self.weights.get(no.0)?.0))
         };
-        let score = |on_disk: &OnDisk| {
+        let score = |(no, on_disk): (usize, &OnDisk)| {
             let inside = |w: &&Weight| {
                 self.maps
                     .at(w.data)
@@ -665,13 +888,17 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
             };
             let model = &on_disk.model;
             let same = |w: &&Weight| model.find(&w.name).is_some_and(|t| is_same(w, model, t));
+            let of = self.models.get(&no);
             (
                 weights().filter(inside).count(),
                 weights().filter(same).count(),
+                of.is_none_or(|of| of.stay.presence() != Presence::Gone),
             )
         };
-        let scores: Vec<(usize, usize)> = self.files.found.iter().map(score).collect();
-        let best = scores.iter().max().filter(|best| **best != (0, 0))?;
+        let found = self.files.found.iter().enumerate();
+        let scores: Vec<(usize, usize, bool)> = found.map(score).collect();
+        let best = scores.iter().max();
+        let best = best.filter(|(inside, same, _)| (*inside, *same) != (0, 0))?;
         // The first of the best: the files stand in the order in which they were found.
         scores.iter().position(|score| score == best)
     }
@@ -734,6 +961,10 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
     }
 }
 
+fn nanoseconds(time: Duration) -> u64 {
+    u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
+}
+
 /// Makes text of bytes. The beginning of a letter at the end is left over.
 fn letters(bytes: &[u8]) -> (String, &[u8]) {
     let (mut text, mut rest) = (String::new(), bytes);
@@ -770,21 +1001,22 @@ fn home(weight: &Weight, maps: &Mappings, files: &Files) -> Home {
 #[cfg(test)]
 mod tests {
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         fs::{self, File},
-        path::PathBuf,
+        path::{Path, PathBuf},
         sync::mpsc::channel,
     };
 
     use tt_fixtures::Made;
     use tt_model::{PageSize, Piece};
     use tt_probe::{InFile, Word};
-    use tt_session::{Session, TableTraffic};
+    use tt_session::{PassNo, Session, TableTraffic};
 
     use super::*;
     use crate::{
         ask::{Answer, Question},
         cache::Seen,
+        files::tests::{Directory, Shell},
         list::Product,
         system::Mapped,
     };
@@ -861,6 +1093,14 @@ mod tests {
             all
         }
 
+        /// The same, when the engine has copied it to this place.
+        fn copy(&self, name: &str, place: &u8) -> Weight {
+            Weight {
+                data: Address(u64::try_from((&raw const *place).addr()).unwrap()),
+                ..self.weight(name)
+            }
+        }
+
         /// This tensor as the engine describes it when it computes with the bytes in the file.
         fn weight(&self, name: &str) -> Weight {
             let tensor = self.made.tensors.iter().find(|t| t.name == name).unwrap();
@@ -898,10 +1138,11 @@ mod tests {
     }
 
     fn news(weights: Vec<Weight>) -> Message {
-        Message::News(News {
+        let news = News {
             weights,
             ..News::default()
-        })
+        };
+        Message::News { news, at_ns: 1000 }
     }
 
     /// A list that reads these weights whole, for one token.
@@ -1175,27 +1416,370 @@ mod tests {
         assert_eq!(lists(&told).len(), 0);
     }
 
-    #[test]
-    fn a_model_that_the_engine_has_thrown_away_is_gone() {
-        let loaded = Loaded::new("dense", "gone");
-        let weights = vec![loaded.weight("blk.0.attn_q.weight")];
-        let again = News {
-            forgotten: true,
-            weights: weights.clone(),
+    /// The list of a call has shown that the engine has given back the first of these weights. These are
+    /// the ones that it names.
+    fn gone(gone: &[usize], weights: Vec<Weight>, call: u64) -> Message {
+        let news = News {
+            gone: gone.iter().copied().map(WeightNo).collect(),
+            weights,
             cache_bytes: None,
         };
+        let at_ns = 1000 + call;
+        Message::News { news, at_ns }
+    }
+
+    /// What was told about the presence of the models, and when.
+    fn presence(told: &[Observation]) -> Vec<(u32, &'static str, u64)> {
+        let news = |o: &Observation| match o {
+            Observation::ModelFound { model, at, .. } => Some((model.0, "found", at.0)),
+            Observation::ModelLoading { model, at } => Some((model.0, "loading", at.0)),
+            Observation::ModelLoaded { model, at } => Some((model.0, "loaded", at.0)),
+            Observation::ModelGone { model, at } => Some((model.0, "gone", at.0)),
+            _ => None,
+        };
+        told.iter().filter_map(news).collect()
+    }
+
+    /// The session believes all of it.
+    fn session(told: &[Observation]) -> Session {
+        let mut session = Session::new(1 << 20);
+        let working = start(&[Source::Tensors]);
+        for observation in [Observation::Start(working)].iter().chain(told) {
+            session.observe(observation.clone()).unwrap();
+        }
+        session
+    }
+
+    /// The engine makes a new scheduler then, and usually somewhere else.
+    #[test]
+    fn a_model_that_is_loaded_again_goes_on_with_its_passes() {
+        let loaded = Loaded::new("dense", "again");
+        let [query, key] =
+            ["attn_q", "attn_k"].map(|name| loaded.weight(&format!("blk.0.{name}.weight")));
         let told = told(vec![
-            news(weights),
-            began(1, 1, &whole(&[0])),
-            Message::News(again),
-            began(2, 1, &whole(&[0])),
+            news(vec![query.clone(), key.clone()]),
+            began(1, 1, &whole(&[0, 1])),
+            gone(&[1], vec![key, query], 5),
+            // This one reads something else, so it is another one.
+            began(5, 2, &whole(&[0])),
+            began(6, 3, &whole(&[1, 0])),
         ]);
-        let numbers: Vec<ModelNo> = models(&told).iter().map(|model| model.0).collect();
-        assert_eq!(numbers, [ModelNo(1), ModelNo(2)]);
-        assert!(told.contains(&Observation::ModelGone {
-            model: ModelNo(1),
-            at: Time(0)
-        }));
+        assert_eq!(presence(&told), [(1, "found", 1), (1, "gone", 5)]);
+        let lists: Vec<_> = lists(&told).iter().map(|l| (l.list, l.scheduler)).collect();
+        let expected = [(ListNo(1), SchedulerNo(1)), (ListNo(2), SchedulerNo(2))];
+        assert_eq!(lists, expected);
+        let session = session(&told);
+        let passes = session.passes(ModelNo(1)).map(|pass| (pass.no, pass.call));
+        let expected = [(PassNo(1), CallNo(1)), (PassNo(2), CallNo(6))];
+        assert_eq!(passes.collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn a_model_beside_the_one_that_is_gone_is_still_there() {
+        let (small, large) = (
+            Loaded::new("dense", "beside"),
+            Loaded::new("many-layers", "beside"),
+        );
+        let name = "blk.1.attn_q.weight";
+        let told = told(vec![
+            news(vec![small.weight(name), large.weight(name)]),
+            began(1, 1, &whole(&[1])),
+            began(2, 2, &whole(&[0])),
+            gone(&[0], vec![large.weight(name)], 3),
+            // Its weights have other numbers now.
+            began(3, 1, &whole(&[0])),
+            gone(&[0], Vec::new(), 4),
+        ]);
+        let expected = [
+            (1, "found", 1),
+            (2, "found", 2),
+            (2, "gone", 3),
+            (1, "gone", 4),
+        ];
+        assert_eq!(presence(&told), expected);
+        assert_eq!(lists(&told).len(), 2);
+    }
+
+    /// Two contexts over the same model compute the same lists.
+    #[test]
+    fn two_schedulers_that_read_the_same_are_two() {
+        let loaded = Loaded::new("dense", "contexts");
+        let weights = || vec![loaded.weight("blk.0.attn_q.weight")];
+        let both = |first| {
+            [
+                began(first, first, &whole(&[0])),
+                began(first + 1, first + 1, &whole(&[0])),
+            ]
+        };
+        let mut messages = vec![news(weights())];
+        messages.extend(both(1));
+        messages.push(gone(&[0], weights(), 3));
+        messages.extend(both(3));
+        let told = told(messages);
+        let lists: Vec<_> = lists(&told).iter().map(|l| (l.list, l.scheduler)).collect();
+        let expected = [(ListNo(1), SchedulerNo(1)), (ListNo(2), SchedulerNo(2))];
+        assert_eq!(lists, expected);
+    }
+
+    /// They lie elsewhere afterwards, and until the next pass nobody knows where.
+    #[test]
+    fn the_copies_of_a_model_come_and_go_with_it() {
+        // The models of other tests have no tensor of this name and size.
+        let (loaded, name) = (Loaded::new("padded", "copies"), "blk.0.ffn_down.weight");
+        let files = Files::new(Process::own(), &loaded.made.files).unwrap();
+        let (ask, questions) = channel();
+        let ram = Ram::new(PageSize::new(4096).unwrap(), ask);
+        let mut told = Vec::new();
+        let story = Story::new(Process::own(), files, 1000, |o| told.push(o));
+        let mut story = story.watching(ram, &|_| Ok(1000));
+        story.begin(start(&[Source::Tensors, Source::Ram]), 1000);
+        let Ok(Question::Pages { blocks, .. }) = questions.try_recv() else {
+            panic!("everything has to be asked at the start");
+        };
+        let nothing = blocks.into_iter().map(|at| (at, [Seen::default(); 64]));
+        story.take(Message::Answer(Answer::Pages(nothing.collect())), 1000);
+        story.take(Message::Settled, 1000);
+
+        let memory = [Box::new(0_u8), Box::new(0_u8)];
+        for (place, call) in [(0, 1), (1, 2), (1, 3)] {
+            let copy = loaded.copy(name, &memory[place]);
+            let piece = (copy.data, copy.size_bytes);
+            match call {
+                1 => story.take(news(vec![copy]), 1000),
+                2 => story.take(gone(&[0], vec![copy], call), 1000),
+                // Somebody has seen it load again, and everything lies where it was.
+                _ => story.tell_new_presence(0, Presence::Loading, 1000),
+            }
+            story.take(began(call, call, &whole(&[0])), 1000);
+            let of_copies = |question| match question {
+                Question::Copies { round, pieces } => Some((round, pieces)),
+                // Another test can have a model in this process as well.
+                Question::Pages { .. } => None,
+            };
+            let (round, pieces) = questions.try_iter().find_map(of_copies).unwrap();
+            assert_eq!(pieces, [piece]);
+            let in_ram = Some(vec![vec![(0, piece.1)]]);
+            story.take(Message::Answer(Answer::Copies { round, in_ram }), 1000);
+        }
+        drop(story);
+        let copies = told.iter().filter_map(|o| match o {
+            Observation::InRam(ram) => Some(ram.copies.len()),
+            _ => None,
+        });
+        assert_eq!(copies.collect::<Vec<_>>(), [0, 1, 0, 1, 1]);
+    }
+
+    /// Both files say the same, and the engine has copied the weights, so nothing but this tells them
+    /// apart.
+    #[test]
+    fn a_file_that_was_replaced_is_not_what_the_engine_reads() {
+        let (old, new) = (Loaded::new("dense", "old"), Loaded::new("dense", "new"));
+        let name = "blk.0.attn_q.weight";
+        let memory = Box::new(0_u8);
+        let named = [&old, &new].map(|loaded| loaded.made.files[0].clone());
+        let files = Files::new(Process::own(), &named).unwrap();
+        let mut told = Vec::new();
+        let mut story = Story::new(Process::own(), files, 1000, |o| told.push(o));
+        for message in [
+            news(vec![old.weight(name)]),
+            began(1, 1, &whole(&[0])),
+            gone(&[0], vec![old.copy(name, &memory)], 2),
+            began(2, 2, &whole(&[0])),
+        ] {
+            story.take(message, 1000);
+        }
+        drop(story);
+        let expected = [(1, "found", 1), (1, "gone", 2), (2, "found", 2)];
+        assert_eq!(presence(&told), expected);
+    }
+
+    /// The session forgets the one that went away first, and refuses its old number from then on.
+    #[test]
+    fn a_model_that_went_away_long_ago_gets_a_new_number() {
+        let name = "blk.0.attn_q.weight";
+        let most = MOST_GONE + 1;
+        let loaded: Vec<Loaded> = (0..most)
+            .map(|no| Loaded::new("dense", &format!("many-{no}")))
+            .collect();
+        let mut messages = vec![news(vec![loaded[0].weight(name)])];
+        for no in 0..most {
+            let call = u64::try_from(no).unwrap() + 1;
+            messages.push(began(call, call, &whole(&[0])));
+            let next = loaded[(no + 1) % most].weight(name);
+            messages.push(gone(&[0], vec![next], call + 1));
+        }
+        let last = u64::try_from(most).unwrap() + 1;
+        messages.push(began(last, last, &whole(&[0])));
+        let told = told(messages);
+        let found = models(&told).iter().map(|model| model.0.0).max();
+        assert_eq!(found, u32::try_from(most + 1).ok());
+        let session = session(&told);
+        assert_eq!(
+            session.models(),
+            [ModelNo(u32::try_from(most + 1).unwrap())]
+        );
+    }
+
+    /// Writes a model with one tensor of so many bytes, which take no room on the disk.
+    fn hollow(path: &Path, tensor_bytes: u64) {
+        let name = b"a.weight";
+        let header = [
+            &b"GGUF"[..],
+            &3_u32.to_le_bytes(),
+            // One tensor and no setting.
+            &[1, 0, u64::try_from(name.len()).unwrap()]
+                .map(u64::to_le_bytes)
+                .concat(),
+            name,
+            // One dimension, as numbers of four bytes, at the beginning.
+            &1_u32.to_le_bytes(),
+            &(tensor_bytes / 4).to_le_bytes(),
+            &[0; 12],
+        ];
+        let mut bytes = header.concat();
+        bytes.resize(bytes.len().next_multiple_of(32), 0);
+        fs::write(path, &bytes).unwrap();
+        let all = u64::try_from(bytes.len()).unwrap() + tensor_bytes;
+        let file = File::options().write(true).open(path).unwrap();
+        file.set_len(all).unwrap();
+    }
+
+    /// What an engine does until somebody looks at it, 50 ms after the last time.
+    enum Step {
+        Opens,
+        Closes,
+        /// Computes a pass, which began so many milliseconds after the first look.
+        Computes(u64),
+        Ends,
+    }
+
+    /// What is told of a model of this size, with the times in milliseconds, while a shell in the place
+    /// of an engine does this. The answer also has the time until the next look.
+    fn looks(
+        name: &str,
+        tensor_bytes: u64,
+        steps: &[Step],
+    ) -> (Vec<(u32, &'static str, u64)>, Duration) {
+        let dir = Directory::new(name);
+        let path = dir.0.join("model.gguf");
+        hollow(&path, tensor_bytes);
+        let mut shell = Shell::new(&["-m", path.to_str().unwrap()]);
+        let files = Files::new(shell.process(), &[]).unwrap();
+        // Nobody knows where the engine has it.
+        let weight = Weight {
+            name: "a.weight".to_owned(),
+            ty: 0,
+            size_bytes: tensor_bytes,
+            data: Address(0),
+            converted: false,
+            experts: 1,
+        };
+        let list = Arc::new(whole(&[0]));
+        let (mut told, now_ns, mut pause) = (Vec::new(), Cell::new(0), Duration::ZERO);
+        let mut story = Story::new(shell.process(), files, 0, |o| told.push(o));
+        story.take(news(vec![weight]), 0);
+        for (step, call) in steps.iter().zip(1..) {
+            match step {
+                Step::Opens => shell.open(&[&path]),
+                Step::Closes => shell.open(&[]),
+                Step::Computes(at_ms) => {
+                    let began = Message::Began {
+                        call,
+                        at_ns: at_ms * 1_000_000,
+                        scheduler: Address(1),
+                        list: list.clone(),
+                    };
+                    story.take(began, now_ns.get());
+                }
+                Step::Ends => shell.end(),
+            }
+            pause = story.look(|| now_ns.get());
+            now_ns.set(now_ns.get() + 50_000_000);
+        }
+        drop(story);
+        let in_ms = presence(&told).into_iter();
+        let in_ms = in_ms.map(|(no, what, at)| (no, what, at / 1_000_000));
+        (in_ms.collect(), pause)
+    }
+
+    #[test]
+    fn a_look_tells_that_a_model_is_loaded() {
+        use Step::{Closes, Opens};
+        let (told, pause) = looks(
+            "load",
+            64,
+            &[Closes, Opens, Closes, Opens, Opens, Closes, Closes],
+        );
+        let expected = [(1, "found", 0), (1, "loading", 50), (1, "loaded", 300)];
+        assert_eq!((told, pause), (expected.to_vec(), SECOND));
+    }
+
+    /// The shell has far less memory than this model needs, so it cannot have a copy of it.
+    #[test]
+    fn a_look_tells_that_an_engine_has_no_model() {
+        let mut steps = vec![Step::Closes, Step::Opens];
+        steps.extend((0..21).map(|_| Step::Closes));
+        let (told, pause) = looks("no-load", 1 << 30, &steps);
+        let expected = [
+            (1, "found", 0),
+            (1, "gone", 0),
+            (1, "loading", 50),
+            (1, "gone", 1100),
+        ];
+        assert_eq!((told, pause), (expected.to_vec(), SOON));
+    }
+
+    /// The kernel takes its memory back first, and then nobody can ask any more what was in it.
+    #[test]
+    fn an_engine_that_ends_gives_nothing_back() {
+        let mut steps = vec![Step::Closes, Step::Computes(40)];
+        steps.extend((0..21).map(|_| Step::Ends));
+        let (told, _) = looks("ends", 64, &steps);
+        assert_eq!(told, [(1, "found", 0)]);
+    }
+
+    /// An engine can offer many models and load none of them.
+    #[test]
+    fn a_model_that_is_forgotten_is_no_news_until_it_comes_back() {
+        let dir = Directory::new("offered");
+        let path = |no: usize| dir.0.join(no.to_string());
+        let paths: Vec<PathBuf> = (0..MOST_GONE + 2).map(path).collect();
+        paths.iter().for_each(|path| hollow(path, 1 << 30));
+        let arguments = paths.iter().map(|path| path.to_str().unwrap());
+        let mut shell = Shell::new(&arguments.collect::<Vec<_>>());
+        let files = Files::new(shell.process(), &[]).unwrap();
+        let mut told = Vec::new();
+        let mut story = Story::new(shell.process(), files, 0, |o| told.push(o));
+        story.look(|| 0);
+        story.look(|| 1_000_000_000);
+        shell.open(&[&paths[0]]);
+        story.look(|| 2_000_000_000);
+        drop(story);
+        let last = u32::try_from(paths.len()).unwrap() + 1;
+        let news = presence(&told);
+        assert_eq!(news.len(), 2 * paths.len() + 2);
+        let expected = [
+            (last, "found", 2_000_000_000),
+            (last, "loading", 2_000_000_000),
+        ];
+        assert_eq!(news[2 * paths.len()..], expected);
+    }
+
+    /// The engine began it before it loaded the model again. The next one says that the load is over,
+    /// also when it computes the same list.
+    #[test]
+    fn a_pass_that_is_told_late_ends_no_load() {
+        use Step::{Closes, Computes, Opens};
+        let late = [Closes, Opens, Computes(40), Closes, Closes];
+        let expected = [(1, "found", 0), (1, "loading", 50)];
+        let (told, pause) = looks("late", 64, &late[..3]);
+        assert_eq!((told, pause), (expected.to_vec(), SOON));
+        let (told, _) = looks("late", 64, &late);
+        assert_eq!(told.last(), Some(&(1, "loaded", 200)));
+
+        let after_it = [Closes, Opens, Computes(40), Computes(120), Closes, Closes];
+        let (told, pause) = looks("late", 64, &after_it);
+        assert_eq!((told, pause), (expected.to_vec(), SECOND));
     }
 
     /// These sources work.

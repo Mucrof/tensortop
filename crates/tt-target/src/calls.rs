@@ -51,7 +51,11 @@ pub trait Lists {
 pub enum Message {
     /// Compute calls return to this address, and their ends are not seen yet.
     ReturnsTo(Address),
-    News(News),
+    /// The list of a call that began at this time has brought it.
+    News {
+        news: News,
+        at_ns: u64,
+    },
     Began {
         call: u64,
         at_ns: u64,
@@ -317,7 +321,7 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
             .get(&scheduler)
             .filter(|(known, _)| *known == at);
         let known = known.map(|(_, list)| list.clone());
-        let Some(list) = known.or_else(|| self.read(scheduler, at, resets)) else {
+        let Some(list) = known.or_else(|| self.read(event.at_ns, scheduler, at, resets)) else {
             (self.tell)(Message::Lost {
                 count: 1,
                 at_ns: event.at_ns,
@@ -345,13 +349,19 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
         true
     }
 
-    fn read(&mut self, scheduler: Address, at: Address, resets: u32) -> Option<Arc<List>> {
+    fn read(
+        &mut self,
+        at_ns: u64,
+        scheduler: Address,
+        at: Address,
+        resets: u32,
+    ) -> Option<Arc<List>> {
         let (list, news) = self.lists.read(at, resets);
-        if news.forgotten {
+        if !news.gone.is_empty() {
             self.current.clear();
         }
         if news != News::default() {
-            (self.tell)(Message::News(news));
+            (self.tell)(Message::News { news, at_ns });
         }
         let list = Arc::new(list?);
         self.current.insert(scheduler, (at, list.clone()));
@@ -608,7 +618,7 @@ mod tests {
         let mut told = Vec::new();
         let mut calls = Calls::new(Answers(lists), None, |message| match message {
             Message::ReturnsTo(at) => assert_eq!(at, Address(BACK)),
-            Message::News(_) => {}
+            Message::News { .. } => {}
             Message::Began { call, list, .. } => {
                 told.push(format!("{call}: {:?} tokens", list.tokens))
             }
