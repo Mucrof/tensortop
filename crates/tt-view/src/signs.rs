@@ -350,7 +350,7 @@ mod tests {
         Facts {
             size_bytes: 100,
             homes,
-            beside_copy_bytes: 0,
+            beside_copy: Amount::Exactly(0),
             used: Use::No,
             disk: Some(FromDisk::default()),
             last_use: None,

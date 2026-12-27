@@ -786,7 +786,7 @@ impl<'a> After<'a> {
     /// About these pieces, taken together. A byte that belongs to two of them counts once.
     pub fn facts(&self, pieces: &[Piece]) -> Facts {
         let asked = self.asked(pieces);
-        let (homes, beside_copy_bytes) = self.of.homes(&asked, self.ram, self.ways);
+        let (homes, beside_copy) = self.of.homes(&asked, self.ram, self.ways);
         let used = |pass| self.of.used(pass, &asked);
         Facts {
             size_bytes: asked
@@ -794,7 +794,7 @@ impl<'a> After<'a> {
                 .map(|tensor| tensor.bytes)
                 .sum(),
             homes,
-            beside_copy_bytes,
+            beside_copy,
             used: self.record().map_or(Use::No, used),
             disk: self.pass.and_then(|pass| self.of.disk(&[pass], &asked)),
             last_use: self.pass.and_then(|pass| self.of.last_use(pass, &asked)),

@@ -1173,7 +1173,8 @@ impl Slow {
         let asked = self.asked(model, pieces);
         let memory = self.memory(moment.model, moment.ram_line);
         let mut homes = Homes::default();
-        let mut beside_copy_bytes = 0;
+        // The bytes of the file that are in RAM for nothing, and those of which nobody can say it.
+        let (mut beside, mut perhaps_beside) = (0, 0);
         for (tensor, ranges) in &asked {
             let all = length(ranges);
             let known = |in_ram_bytes, unknown_bytes| AtHome {
@@ -1207,8 +1208,13 @@ impl Slow {
                 sum.not_in_ram_bytes += part.not_in_ram_bytes;
                 sum.unknown_bytes += part.unknown_bytes;
             }
-            if !at.contains(&Home::File) && !at.contains(&Home::Unknown) {
-                beside_copy_bytes += in_ram;
+            if at.contains(&Home::File) {
+                // The engine reads them there.
+            } else if at.contains(&Home::Unknown) {
+                perhaps_beside += in_ram + unknown;
+            } else {
+                beside += in_ram;
+                perhaps_beside += unknown;
             }
         }
         let used = moment
@@ -1225,7 +1231,10 @@ impl Slow {
         Facts {
             size_bytes: asked.values().map(|ranges| length(ranges)).sum(),
             homes,
-            beside_copy_bytes,
+            beside_copy: match perhaps_beside {
+                0 => Amount::Exactly(beside),
+                _ => Amount::AtLeast(beside),
+            },
             used,
             disk: moment.pass.and_then(|pass| {
                 let periods: Vec<&DiskPeriod> = self.periods_of(pass).iter().map(|p| p.1).collect();

@@ -178,8 +178,9 @@ pub struct OfNoPiece {
 pub struct Facts {
     pub size_bytes: u64,
     pub homes: Homes,
-    /// Bytes of the file that are in RAM although the engine reads a copy instead.
-    pub beside_copy_bytes: u64,
+    /// Bytes of the file that are in RAM although the engine reads a copy instead. A lower bound when
+    /// nobody knows it of some of them, or from where the engine reads them.
+    pub beside_copy: Amount,
     /// Whether this pass used any of the pieces. No when there was no pass yet.
     pub used: Use,
     /// What this pass read from the disk, in all of its periods together that were reported. None

@@ -43,6 +43,7 @@ fn every_byte_counts_at_its_home() {
             ],
             // Half of page 8, page 10, and pages 25 to 30.
             beside_copy_bytes: 2048 + 4096 + 6 * 4096,
+            beside_at_least: false,
             used: exactly(used_bytes),
             traffic,
             last_use: Some(3),
@@ -89,6 +90,7 @@ fn an_expert_can_lie_at_two_homes() {
             homes: [in_ram(6144, 0), in_ram(0, 6144), NOWHERE, NOWHERE, NOWHERE],
             // Page 14 is in RAM, the first half of page 15 is not.
             beside_copy_bytes: 4096,
+            beside_at_least: false,
             used: Used::No,
             traffic: moved(2048, 0, 0),
             last_use: None,
@@ -119,6 +121,22 @@ fn a_home_can_be_found_later_than_the_tensor() {
         homes(3),
         [none[0], none[1], in_ram(12288, 4096), none[3], none[4]]
     );
+}
+
+/// Page 26 of the file is in RAM, and it belongs to the last attention matrix. As long as nobody has
+/// found where the engine reads that one, the page can be in use.
+#[test]
+fn what_lies_unused_beside_a_copy_can_be_unknown() {
+    let beside = |pass, part: &Part| {
+        let answer = after("homes", 1, pass, part);
+        (answer.beside_copy_bytes, answer.beside_at_least)
+    };
+    let attention = tensor("blk.1.attn_output.weight");
+    assert_eq!(beside(1, &attention), (0, true));
+    assert_eq!(beside(2, &attention), (4096, false));
+    // Pages 9, 10, 13 and 14 and the halves of pages 8 and 18 belong to matrices that are known to be
+    // read elsewhere.
+    assert_eq!(beside(1, &Part::Everything), (5 * 4096, true));
 }
 
 /// The list of pass 4 names only the table and not the output matrix that is made from it.

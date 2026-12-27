@@ -514,7 +514,7 @@ impl Scene {
             } else {
                 without_ram(sum.homes)
             },
-            beside_copy_bytes: sum.beside_copy_bytes,
+            beside_copy: Amount::Exactly(sum.beside_copy_bytes),
             used,
             disk: (works(Source::Disk) && !self.done.is_empty()).then_some(FromDisk {
                 uncertain: self.disk_uncertain,

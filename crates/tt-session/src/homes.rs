@@ -4,14 +4,15 @@ use crate::list::{WHOLE, at};
 use crate::loaded::{InCopy, Loaded};
 use crate::past::Line;
 use crate::places::{Asked, OfTensor};
-use crate::{AtHome, Home, Homes};
+use crate::{Amount, AtHome, Home, Homes};
 
 impl Loaded {
     /// The bytes at every home, and those of the file that are in RAM beside a copy. `ways` says for
     /// every tensor from where the engine reads it. Without a line nothing is known about RAM.
-    pub(crate) fn homes(&self, asked: &Asked, ram: Option<Line>, ways: &[u16]) -> (Homes, u64) {
+    pub(crate) fn homes(&self, asked: &Asked, ram: Option<Line>, ways: &[u16]) -> (Homes, Amount) {
         let ram = ram.filter(|line| self.told_ram.is_some_and(|told| told <= *line));
         let (mut homes, mut beside_copy_bytes) = (Homes::default(), 0);
+        let mut may_be_more = false;
         for tensor in asked.tensors(&self.places) {
             let ways = match ways.get(tensor.no).copied() {
                 None | Some(0) => at(Home::File) & WHOLE,
@@ -26,8 +27,12 @@ impl Loaded {
             let (in_ram, unknown) = self.in_file(&tensor, ram);
             if is_at(Home::File) {
                 add(&mut homes.file, split(in_ram, unknown));
-            } else if !is_at(Home::Unknown) {
+            } else if is_at(Home::Unknown) {
+                // The engine may read them at the file after all.
+                may_be_more |= in_ram + unknown > 0;
+            } else {
                 beside_copy_bytes += in_ram;
+                may_be_more |= unknown > 0;
             }
             if is_at(Home::Converted) || is_at(Home::Copied) {
                 let (in_ram, unknown) = self.in_copy(&tensor, ram);
@@ -46,7 +51,7 @@ impl Loaded {
                 add(&mut homes.unknown, split(0, tensor.bytes));
             }
         }
-        (homes, beside_copy_bytes)
+        (homes, Amount::known(beside_copy_bytes, may_be_more))
     }
 
     /// The bytes of the file that are in RAM, and those of which nobody knows it.

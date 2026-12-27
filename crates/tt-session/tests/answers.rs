@@ -117,7 +117,8 @@ fn answer(after: &After<'_>, wanted: &Answer) -> Answer {
             not_in_ram_bytes: home.not_in_ram_bytes,
             unknown_bytes: home.unknown_bytes,
         }),
-        beside_copy_bytes: facts.beside_copy_bytes,
+        beside_copy_bytes: facts.beside_copy.bytes(),
+        beside_at_least: matches!(facts.beside_copy, Amount::AtLeast(_)),
         used: match &facts.used {
             Use::No => Used::No,
             Use::Yes(Amount::Exactly(bytes)) => Used::Yes {

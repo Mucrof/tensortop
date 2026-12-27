@@ -85,7 +85,7 @@ pub(super) fn homes() -> Story {
     // Nobody finds out where the last attention matrix is.
     tell.list(without_output(1, Home::Unknown));
     // Half of a copy is swapped out, and so is expert 1 of the other one. Pages 9, 10, 13 and 14
-    // are in RAM although nobody reads them there.
+    // are in RAM although nobody reads them there. Page 26 belongs to the last attention matrix.
     tell.ram(Ram {
         model: 1,
         at: 0,
@@ -95,6 +95,7 @@ pub(super) fn homes() -> Story {
             pages(13, 2),
             pages(18, 3),
             pages(22, 1),
+            pages(26, 1),
             pages(32, 1),
         ],
         copies: vec![(1, 0, 8192), (2, 0, 6144), (2, 12288, 24576)],

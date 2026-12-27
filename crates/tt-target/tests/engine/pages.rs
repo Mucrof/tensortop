@@ -157,7 +157,7 @@ pub fn assert_same_as_kernel(session: &Session, files: &[File]) {
             .sum();
         let facts = now.facts(&[Piece::Tensor(tensor)]);
         assert_eq!(
-            facts.homes.file.in_ram_bytes + facts.beside_copy_bytes,
+            facts.homes.file.in_ram_bytes + facts.beside_copy.bytes(),
             there,
             "{}",
             about.name

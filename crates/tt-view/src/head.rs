@@ -140,7 +140,7 @@ impl Head<'_> {
             Part::at(1, [Line::styled("from disk", self.word(Place::Disk))]),
             Part::at(VALUES, [Line::from(text)]),
         ];
-        let beside = self.whole.beside_copy_bytes;
+        let beside = self.whole.beside_copy.bytes();
         if read.iter().all(Option::is_none) {
             // Nobody knows, or there is no room for a single bar.
         } else if beside > 0 && read.iter().all(|read| *read == Some(0)) {

@@ -207,6 +207,9 @@ pub struct Answer {
     pub homes: [InMemory; 5],
     /// Bytes of the file that are in RAM although the engine reads a copy instead.
     pub beside_copy_bytes: u64,
+    /// There can be more of them: nobody knows whether some pages are in RAM, or whether the engine
+    /// reads a copy instead of some that are.
+    pub beside_at_least: bool,
     pub used: Used,
     /// What the pass read from the disk. None when that is not known.
     pub traffic: Option<Traffic>,

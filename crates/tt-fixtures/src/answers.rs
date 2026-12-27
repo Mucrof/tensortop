@@ -112,6 +112,7 @@ impl<'a> Past<'a> {
 
     fn answer(&self, part: &Part) -> Answer {
         let question = asked(self.model, part);
+        let (beside_copy_bytes, beside_at_least) = self.beside_copies(&question);
         // None of them when there was no pass yet.
         let this = &self.passes[self.passes.len().saturating_sub(1)..];
         Answer {
@@ -120,7 +121,8 @@ impl<'a> Past<'a> {
             part: part.clone(),
             size_bytes: question.iter().map(Asked::bytes).sum(),
             homes: self.homes(&question),
-            beside_copy_bytes: self.beside_copies(&question),
+            beside_copy_bytes,
+            beside_at_least,
             used: used::used(&question, this),
             traffic: this.last().and_then(|_| self.traffic(&question, this)),
             last_use: self.last_use(&question),
@@ -148,17 +150,28 @@ impl<'a> Past<'a> {
         homes
     }
 
-    /// The bytes in RAM at the file, of the tensors that the engine reads elsewhere.
-    fn beside_copies(&self, question: &[Asked]) -> u64 {
-        let Some(memory) = &self.memory else {
-            return 0;
-        };
-        let elsewhere = question.iter().filter(|asked| {
-            !homes_of(self.lists, self.model.number, asked.number).contains(&Home::File)
-        });
-        elsewhere
-            .map(|asked| memory.in_file(asked).in_ram_bytes)
-            .sum()
+    /// The bytes in RAM at the file, of the tensors that the engine reads elsewhere, and whether there
+    /// can be more of them.
+    fn beside_copies(&self, question: &[Asked]) -> (u64, bool) {
+        let (mut bytes, mut at_least) = (0, false);
+        for asked in question {
+            let homes = homes_of(self.lists, self.model.number, asked.number);
+            if homes.contains(&Home::File) {
+                continue;
+            }
+            let at_the_file = match &self.memory {
+                Some(memory) => memory.in_file(asked),
+                None => memory::unknown(asked),
+            };
+            // When nobody has found the place where the engine reads it, that can be the file.
+            let is_elsewhere = !homes.contains(&Home::Unknown);
+            if is_elsewhere {
+                bytes += at_the_file.in_ram_bytes;
+            }
+            at_least |= at_the_file.unknown_bytes > 0;
+            at_least |= !is_elsewhere && at_the_file.in_ram_bytes > 0;
+        }
+        (bytes, at_least)
     }
 
     fn last_use(&self, question: &[Asked]) -> Option<u64> {

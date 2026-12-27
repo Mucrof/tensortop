@@ -85,6 +85,43 @@ fn what_a_long_pass_read_is_not_complete_before_its_last_period() {
     assert_eq!(both, Some(wanted));
 }
 
+/// The engine reads the rows of the table in a copy. What of the table is in RAM at the file nobody
+/// knows at first, and then only how much of it.
+#[test]
+fn what_lies_unused_beside_a_copy_can_be_unknown() {
+    let list = LIST.replace(r#"[0,"rows","file"]"#, r#"[0,"rows","copied"]"#);
+    assert_ne!(list, LIST);
+    let mut session = after(&[
+        START,
+        MODEL,
+        &list,
+        r#"{"begin":1,"at":1000,"list":7,"tokens":1,"outputs":1}"#,
+        r#"{"pass":1,"ns":500,"experts":[[0,2]],"rows":[[0,1]]}"#,
+    ]);
+    let beside = |session: &Session| {
+        let half = Piece::Rows {
+            tensor: TensorNo(0),
+            first: 0,
+            count: 64,
+        };
+        [Piece::Tensor(TensorNo(0)), half]
+            .map(|piece| session.now(THIS).unwrap().facts(&[piece]))
+            .map(|facts| facts.beside_copy)
+    };
+    assert_eq!(beside(&session), [Amount::AtLeast(0), Amount::AtLeast(0)]);
+    for (bytes, half) in [
+        (0, Amount::Exactly(0)),
+        (12288, Amount::AtLeast(0)),
+        (32768, Amount::Exactly(16384)),
+    ] {
+        let ram = format!(
+            r#"{{"ram":1,"at":2000,"pages":[],"copies":[[0,0,32768]],"tables":[[0,{bytes}]]}}"#
+        );
+        play(&mut session, &ram);
+        assert_eq!(beside(&session), [Amount::Exactly(bytes), half]);
+    }
+}
+
 /// Contexts A and B read the whole model, C leaves one tensor out. Beside the passes stands whose
 /// passes count once each of them has begun.
 #[test]
