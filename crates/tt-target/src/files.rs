@@ -246,6 +246,11 @@ impl Files {
         for path in named {
             let file = open_file(path).map_err(|why| reason(&why));
             let loose = file.and_then(|file| Loose::read(path, &file, true));
+            let is_model = |loose: Loose| match loose.header.is_adapter() {
+                true => Err("it is an adapter, and no model".to_owned()),
+                false => Ok(loose),
+            };
+            let loose = loose.and_then(is_model);
             let loose = loose.map_err(|why| format!("{}: {why}", path.display()))?;
             // Somebody can name a file twice, also under two names.
             if !files.has(&loose.part.id) {
@@ -346,6 +351,7 @@ impl Files {
             return;
         }
         match Loose::read(path, file, false) {
+            Ok(one) if one.header.is_adapter() => {}
             Ok(one) => self.add(Loose { deleted, ..one }),
             Err(why) => self
                 .broken
@@ -683,6 +689,21 @@ mod tests {
         let files = shell.files(&[&parts[1], &parts[0], &parts[2]]);
         assert_eq!(paths(&files), [&parts[0]]);
         assert_eq!(files.found[0].model.table().entries, entries);
+    }
+
+    #[test]
+    fn an_adapter_is_no_model_of_its_own() {
+        let dir = Directory::new("adapter");
+        let [model, adapter] = ["dense", "adapter"]
+            .map(|label| tt_fixtures::model(&dir.0, label).unwrap().files[0].clone());
+        let [first, second] = [&model, &adapter].map(|path| path.to_str().unwrap());
+        let shell = Shell::new(&["-m", first, "--lora", second]);
+        assert_eq!(names(&shell.files(&[])), [["dense.gguf"]]);
+        let refused = Files::new(shell.process(), std::slice::from_ref(&adapter)).err();
+        assert_eq!(
+            refused.unwrap(),
+            format!("{second}: it is an adapter, and no model")
+        );
     }
 
     #[test]

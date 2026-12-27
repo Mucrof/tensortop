@@ -91,6 +91,15 @@ impl Part {
         self.size_bytes
     }
 
+    /// Whether it is an adapter, or a vector that steers a model. Such a file changes how a model
+    /// computes, and is none itself.
+    // ENGINE(llama.cpp b13710): src/llama-adapter.cpp llama_adapter_lora_init_impl,
+    // tools/cvector-generator/cvector-generator.cpp export_gguf
+    pub fn is_adapter(&self) -> bool {
+        let says = |key, what| self.header.settings.text(key) == Ok(Some(what));
+        says("general.type", "adapter") || says("general.architecture", "controlvector")
+    }
+
     /// What the part with this number is called. None when this one does not have the usual name, from
     /// which that of the others follows.
     pub fn name_of(&self, no: u64) -> Option<OsString> {

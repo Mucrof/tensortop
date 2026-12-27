@@ -164,6 +164,24 @@ fn open_parts_are_joined_by_their_numbers_whatever_their_names() {
 }
 
 #[test]
+fn an_adapter_says_that_it_is_one() {
+    let path = common::directory("adapter").join("some.gguf");
+    let architecture = |name| text_setting("general.architecture", name);
+    let kind = |name| text_setting("general.type", name);
+    let table = [
+        (vec![architecture("llama"), kind("adapter")], true),
+        (vec![architecture("controlvector")], true),
+        (vec![architecture("llama"), kind("model")], false),
+        (vec![architecture("llama")], false),
+        (vec![number_setting("general.type", 1)], false),
+    ];
+    for (settings, expected) in table {
+        write(&path, &settings, &ONE, 256);
+        assert_eq!(part(&path).is_adapter(), expected);
+    }
+}
+
+#[test]
 fn a_model_without_all_of_its_tensors_is_refused() {
     let directory = common::directory("fewer");
     let first = write_part(&directory, "tiny-00001-of-00002.gguf", 0, 2, "one");

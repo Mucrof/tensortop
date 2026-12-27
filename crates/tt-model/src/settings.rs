@@ -57,11 +57,12 @@ pub(crate) const LEAST_SETTING_BYTES: u64 = 8 + 4 + 1;
 
 /// Whether anybody asks for this setting. A new question has to be added here.
 fn wanted(key: &str) -> bool {
-    const KEYS: [&str; 7] = [
+    const KEYS: [&str; 8] = [
         "general.alignment",
         "general.architecture",
         "general.file_type",
         "general.name",
+        "general.type",
         "split.no",
         "split.count",
         "split.tensors.count",
