@@ -142,19 +142,20 @@ impl Engine {
         let mapped: Vec<MappedFile> = mapped.collect();
         let pages = programs.follow_pages(self.process.0, &mapped);
         // The number of lost events belongs to it: without it, nobody knows whether to believe them.
-        let pages = pages.and_then(|pages| pages.missed().map(|_| pages)).ok();
-        let lacks = |what: &str| SourceState::Missing(Reason::KernelLacks(what.to_owned()));
+        let pages = pages.and_then(|pages| pages.missed().map(|_| pages));
         let (ram, disk) = match &pages {
-            None => {
-                let what = "events of the page cache that can be read here";
-                (lacks(what), lacks(what))
+            Err(why) => {
+                let missing = SourceState::Missing(why_not(why));
+                (missing.clone(), missing)
             }
-            Some(_) if models().all(OnDisk::lies_in_memory) => {
-                let disk = lacks("events for the pages of a file that lies in memory");
+            Ok(_) if models().all(OnDisk::lies_in_memory) => {
+                let what = "events for the pages of a file that lies in memory";
+                let disk = SourceState::Missing(Reason::KernelLacks(what.to_owned()));
                 (SourceState::Working, disk)
             }
-            Some(_) => (SourceState::Working, SourceState::Working),
+            Ok(_) => (SourceState::Working, SourceState::Working),
         };
+        let pages = pages.ok();
         start.sources = vec![
             (Source::Tensors, SourceState::Working),
             (Source::Experts, experts),
@@ -352,6 +353,19 @@ fn is_over(process: Process, end: &File) -> bool {
     told || process.mappings().map_or(true, |maps| maps.is_empty())
 }
 
+/// Why a source is missing that the kernel has not given us.
+fn why_not(why: &tt_probe::Error) -> Reason {
+    match why {
+        tt_probe::Error::NotAllowed => Reason::NeedsRoot,
+        tt_probe::Error::Refused { what, why, .. } => {
+            Reason::KernelRefused(format!("{what}: {why}"))
+        }
+        late @ tt_probe::Error::NotFinished(_) => {
+            Reason::KernelRefused(format!("a look at the page cache: {late}"))
+        }
+    }
+}
+
 /// What the kernel has told the program when it started. In it are addresses that are chosen anew
 /// for every start.
 /// KERNEL(7.0, 7.4): fs/binfmt_elf.c create_elf_tables
@@ -438,6 +452,18 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn a_missing_source_says_what_the_kernel_has_said() {
+        let refused = tt_probe::Error::Refused {
+            what: "the programs for the page cache",
+            why: "Permission denied (os error 13)".to_owned(),
+            log: "many lines".to_owned(),
+        };
+        let whole = "the programs for the page cache: Permission denied (os error 13)";
+        assert_eq!(why_not(&refused), Reason::KernelRefused(whole.to_owned()));
+        assert_eq!(why_not(&tt_probe::Error::NotAllowed), Reason::NeedsRoot);
+    }
 
     #[test]
     fn a_process_that_becomes_another_program_is_noticed() {
