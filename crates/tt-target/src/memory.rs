@@ -1,6 +1,9 @@
 //! The memory of the engine: what is mapped where, and reading it.
 
-use std::{fs, io, path::PathBuf};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 use crate::system;
 
@@ -73,6 +76,11 @@ impl Mapping {
 pub struct Mappings(Vec<Mapping>);
 
 impl Mappings {
+    /// Reads such a list. The path of a file is a row of bytes, so what is no text in it is replaced.
+    pub fn read(list: &Path) -> io::Result<Mappings> {
+        fs::read(list).map(|bytes| Mappings::parse(&String::from_utf8_lossy(&bytes)))
+    }
+
     pub fn parse(text: &str) -> Mappings {
         let hex = |text: &str| u64::from_str_radix(text, 16).ok();
         let line = |line: &str| {
@@ -140,7 +148,7 @@ impl Process {
     }
 
     pub fn mappings(self) -> io::Result<Mappings> {
-        fs::read_to_string(self.file("maps")).map(|text| Mappings::parse(&text))
+        Mappings::read(&self.file("maps"))
     }
 
     pub fn read_pieces(self, pieces: &[Piece], into: &mut [u8]) -> io::Result<()> {

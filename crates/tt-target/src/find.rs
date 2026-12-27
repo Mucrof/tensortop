@@ -21,7 +21,8 @@ struct Entry {
 
 fn entry(pid: u32) -> Option<Entry> {
     let process = Process(i32::try_from(pid).ok()?);
-    let stat = fs::read_to_string(process.file("stat")).ok()?;
+    let stat = fs::read(process.file("stat")).ok()?;
+    let stat = String::from_utf8_lossy(&stat);
     // The name of the program stands in brackets and can hold anything, brackets too.
     let (front, behind) = stat.rsplit_once(')')?;
     let parent = behind.split_whitespace().nth(1)?.parse().ok()?;
@@ -69,4 +70,27 @@ pub fn find(which: Option<&str>, models: &[PathBuf]) -> Vec<Found> {
     let mut found: Vec<Found> = all.into_iter().map(look).collect();
     found.sort_by_key(|f| (f.engine.is_err(), f.pid));
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, os::unix::fs::symlink, process::Command};
+
+    use super::*;
+
+    #[test]
+    fn a_program_whose_name_is_no_text_is_found() {
+        let dir = format!("tensortop-find-{}", std::process::id());
+        let dir = std::env::temp_dir().join(dir);
+        fs::create_dir(&dir).unwrap();
+        let program = dir.join(OsStr::from_bytes(b"\xff"));
+        symlink("/bin/sleep", &program).unwrap();
+        let mut sleeper = Command::new(&program).arg("60").spawn().unwrap();
+        let found = find(Some(&sleeper.id().to_string()), &[]);
+        sleeper.kill().unwrap();
+        sleeper.wait().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        let pids: Vec<u32> = found.iter().map(|found| found.pid).collect();
+        assert_eq!(pids, [sleeper.id()]);
+    }
 }

@@ -236,6 +236,12 @@ fn own_path(path: &Path) -> (PathBuf, bool) {
     (path.into(), own.is_some())
 }
 
+/// A path as the lists of mappings have it. The kernel writes a line break in it as a number.
+/// KERNEL(7.0, 7.4): fs/proc/task_mmu.c show_map_vma
+fn as_listed(path: &Path) -> String {
+    path.to_string_lossy().replace('\n', "\\012")
+}
+
 /// The path that an open file had, in the words that the kernel has for those of the engine.
 fn path_of(file: &File) -> io::Result<PathBuf> {
     Ok(own_path(&fs::read_link(link_to(file))?).0)
@@ -257,7 +263,7 @@ fn id_of(file: &File) -> io::Result<FileId> {
 }
 
 fn id_at(mapped: &Mapped) -> io::Result<FileId> {
-    let maps = fs::read_to_string("/proc/self/maps").map(|text| Mappings::parse(&text))?;
+    let maps = Mappings::read(Path::new("/proc/self/maps"))?;
     let mapping = maps.at(mapped.address()).and_then(|m| m.file.clone());
     mapping.ok_or_else(|| io::ErrorKind::NotFound.into())
 }
@@ -283,7 +289,7 @@ pub struct Files {
     seen: HashSet<(PathBuf, FileId)>,
     /// The paths of all files that the engine has mapped or open. When one was replaced since, the file
     /// that lies there now is not the one that the engine has.
-    held: HashSet<PathBuf>,
+    held: HashSet<String>,
     /// The parts of split models that still lack others.
     loose: Vec<Loose>,
     /// Why files that look like models are none, with true for those that the user has named.
@@ -418,7 +424,7 @@ impl Files {
     /// calls it, and `link` leads to it also when the path does not.
     fn consider(&mut self, path: &Path, id: &FileId, link: &Path) {
         let (path, deleted) = own_path(path);
-        self.held.insert(path.clone());
+        self.held.insert(as_listed(&path));
         if !self.seen.insert((path.clone(), id.clone())) {
             return;
         }
@@ -448,7 +454,7 @@ impl Files {
     /// Opens what lies at this path of the engine now, unless the engine has an older file from there.
     fn open_there(&self, path: &Path) -> Result<File, String> {
         let file = self.open_by_path(path).map_err(|why| reason(&why))?;
-        let is_held = path_of(&file).is_ok_and(|path| self.held.contains(&path));
+        let is_held = path_of(&file).is_ok_and(|path| self.held.contains(&as_listed(&path)));
         if is_held && !id_of(&file).is_ok_and(|id| self.knows(&id)) {
             return Err("the engine has loaded the file that was there before".to_owned());
         }
@@ -876,6 +882,37 @@ mod tests {
             why.starts_with(&format!("{first} is part 1 of 3, and part 2 of 3")),
             "{why}"
         );
+    }
+
+    /// For the kernel a name is a row of bytes, and need not be text.
+    #[test]
+    fn a_name_that_is_no_text_hides_no_model() {
+        let dir = Directory::new("bytes");
+        let file = tt_fixtures::model(&dir.0, "dense").unwrap().files[0].clone();
+        let strange = dir.0.join(OsStr::from_bytes(b"\xff.gguf"));
+        fs::copy(&file, &strange).unwrap();
+        let shell = Shell::new(&["-m", file.to_str().unwrap()]);
+        assert_eq!(paths(&shell.files(&[&strange])), [&file, &strange]);
+    }
+
+    /// The list of mappings writes some names in another way than the command line. The older file under
+    /// such a name is still the one that the engine has.
+    #[test]
+    fn a_newer_file_with_a_strange_name_is_not_the_one_that_is_loaded() {
+        let dir = Directory::new("strange");
+        let file = tt_fixtures::model(&dir.0, "dense").unwrap().files[0].clone();
+        let strange = dir.0.join("two\nlines.gguf");
+        fs::rename(&file, &strange).unwrap();
+        let shell = Shell::new(&["-m", strange.to_str().unwrap()]);
+        let mut files = Files::new(shell.process(), &[]).unwrap();
+        files.look(&Mappings::parse(&format!(
+            "7f0000000000-7f0000001000 r--s 00000000 08:01 1 {}/two\\012lines.gguf (deleted)\n",
+            dir.0.display()
+        )));
+        assert!(files.found.is_empty());
+        let mut files = Files::new(shell.process(), &[]).unwrap();
+        files.look(&Mappings::default());
+        assert_eq!(paths(&files), [&strange]);
     }
 
     #[test]
