@@ -47,6 +47,17 @@ pub enum Command {
         #[arg(long, value_name = "FILE")]
         record: Option<PathBuf>,
     },
+    /// Print where every tensor is and how much of it is in RAM, and end
+    ///
+    /// Needs root. One line for each tensor, for scripts and for reading, and below
+    /// them their sums. All amounts are in bytes. A pass of the engine tells where it
+    /// reads its tensors, so an idle one needs a request meanwhile. Without a pass, the
+    /// bytes in RAM are those of the file. What the GPU holds counts as in RAM.
+    #[command(verbatim_doc_comment)]
+    Show {
+        #[command(flatten)]
+        engine: Which,
+    },
     /// Record a running engine, until it ends or you press Ctrl+C
     ///
     /// Needs root. The file belongs to whoever has called sudo.
@@ -82,20 +93,11 @@ pub enum Command {
     Doctor,
 }
 
-/// The engine that is wanted.
+/// The engine that is wanted, and what is wanted of it.
 #[derive(Args, Debug)]
 pub struct Wanted {
-    /// The process, by number or name. Without it: the only engine
-    ///
-    /// It can also be the process that has started the engine.
-    #[arg(value_name = "PID or NAME", verbatim_doc_comment)]
-    pub which: Option<String>,
-
-    /// The model file, when the engine does not show it
-    ///
-    /// Can be given once for every model that the engine has loaded.
-    #[arg(long, value_name = "FILE", verbatim_doc_comment)]
-    pub model: Vec<PathBuf>,
+    #[command(flatten)]
+    pub engine: Which,
 
     /// Leave out the experts, so that the engine waits less
     ///
@@ -103,6 +105,22 @@ pub struct Wanted {
     /// everything else together.
     #[arg(long, verbatim_doc_comment)]
     pub no_experts: bool,
+}
+
+/// One of the engines that run.
+#[derive(Args, Debug)]
+pub struct Which {
+    /// The process, by number or name. Without it: the only engine
+    ///
+    /// It can also be the process that has started the engine.
+    #[arg(value_name = "PID or NAME", verbatim_doc_comment)]
+    pub process: Option<String>,
+
+    /// The model file, when the engine does not show it
+    ///
+    /// Can be given once for every model that the engine has loaded.
+    #[arg(long, value_name = "FILE", verbatim_doc_comment)]
+    pub model: Vec<PathBuf>,
 }
 
 fn pass_number(text: &str) -> Result<u64, &'static str> {

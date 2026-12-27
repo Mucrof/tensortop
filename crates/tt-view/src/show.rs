@@ -1,0 +1,205 @@
+//! What `tensortop show` prints: a line for every tensor that an engine has loaded, with its size,
+//! how much of it is in RAM and where the engine reads it, and a line of sums. It is made for
+//! scripts and for reading, so every value is one word, every amount is in bytes, and the columns
+//! line up.
+
+use tt_model::{Piece, TensorNo};
+use tt_session::{
+    After, Amount, EngineState, Facts, Home, Homes, Session, Source, SourceState, Use,
+};
+
+use crate::beside::{home_word, in_ram};
+use crate::state::{name, why};
+use crate::words::plain;
+
+/// Stands for what nobody knows. It is no number, because nothing is a number too.
+const UNKNOWN: &str = "unknown";
+/// A name that is longer moves the rest of its own line to the right, and no other line.
+const LONGEST_NAME: usize = 64;
+
+type Row = [String; 5];
+
+/// Every tensor of these models, in the order of their files. More than one model get their names
+/// as titles.
+pub fn table(models: &[After<'_>]) -> String {
+    let tables = models.iter().map(|model| {
+        let title = match models.len() {
+            1 => String::new(),
+            _ => format!("{}\n", name(model.model())),
+        };
+        title + &in_columns(&rows(model))
+    });
+    tables.collect::<Vec<String>>().join("\n")
+}
+
+fn rows(model: &After) -> Vec<Row> {
+    let mut rows = vec![["name", "type", "bytes", "in RAM", "read from"].map(str::to_owned)];
+    let mut at_homes: Vec<(&str, u64)> = Vec::new();
+    let mut all = Vec::new();
+    for (no, tensor) in model.model().tensors() {
+        let facts = of(model, no);
+        let homes = homes(&facts);
+        for (home, bytes) in &homes {
+            match at_homes.iter_mut().find(|(known, _)| known == home) {
+                Some((_, sum)) => *sum += bytes,
+                None => at_homes.push((home, *bytes)),
+            }
+        }
+        let homes: Vec<&str> = homes.into_iter().map(|(home, _)| home).collect();
+        rows.push([
+            one_word(&plain(&tensor.name)),
+            one_word(&tensor.ty.to_string()),
+            facts.size_bytes.to_string(),
+            bytes_in_ram(&facts),
+            homes.join("+"),
+        ]);
+        all.push(Piece::Tensor(no));
+    }
+    let facts = model.facts(&all);
+    let at_homes = at_homes
+        .iter()
+        .map(|(home, bytes)| format!("{home} {bytes}"));
+    rows.push([
+        format!("{} tensors", all.len()),
+        String::new(),
+        facts.size_bytes.to_string(),
+        bytes_in_ram(&facts),
+        at_homes.collect::<Vec<String>>().join(", "),
+    ]);
+    rows
+}
+
+fn of(model: &After, tensor: TensorNo) -> Facts {
+    model.facts(&[Piece::Tensor(tensor)])
+}
+
+/// Where the engine reads a tensor, and how many bytes it has there. One that it reads in two places
+/// has them twice.
+fn homes(facts: &Facts) -> Vec<(&'static str, u64)> {
+    if !was_named(facts) {
+        return vec![(UNKNOWN, facts.size_bytes)];
+    }
+    let homes = facts.homes.all().into_iter();
+    let homes = homes.filter(|(_, at)| at.bytes() > 0);
+    homes
+        .map(|(home, at)| match home {
+            Home::Unknown => (UNKNOWN, at.bytes()),
+            home => (home_word(home), at.bytes()),
+        })
+        .collect()
+}
+
+/// Whether a pass said where the engine reads this. Until then it counts at the file.
+fn was_named(facts: &Facts) -> bool {
+    facts.used != Use::No || facts.last_use.is_some()
+}
+
+fn bytes_in_ram(facts: &Facts) -> String {
+    match in_ram(&facts.homes) {
+        Some(Amount::Exactly(bytes)) => bytes.to_string(),
+        Some(Amount::AtLeast(bytes)) => format!(">={bytes}"),
+        None => UNKNOWN.to_owned(),
+    }
+}
+
+fn one_word(text: &str) -> String {
+    text.replace(' ', "_")
+}
+
+/// Numbers end below each other, and words begin there.
+fn in_columns(rows: &[Row]) -> String {
+    let mut widths = [0; 5];
+    for row in rows {
+        for (width, text) in widths.iter_mut().zip(row) {
+            *width = (*width).max(text.chars().count());
+        }
+    }
+    let [names, types, sizes, in_ram, _] = widths;
+    let names = names.min(LONGEST_NAME);
+    let lines = rows.iter().map(|[name, ty, size, ram, from]| {
+        format!("{name:names$}  {ty:types$}  {size:>sizes$}  {ram:>in_ram$}  {from}\n")
+    });
+    lines.collect()
+}
+
+/// Whether a line of every tensor would be complete.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Known {
+    /// A pass has named every tensor, or none ever will.
+    pub homes: bool,
+    /// The same for what is in RAM at these places.
+    pub in_ram: bool,
+}
+
+pub fn known(session: &Session) -> Known {
+    let mut known = Known {
+        homes: true,
+        in_ram: true,
+    };
+    for model in models(session) {
+        for (no, _) in model.model().tensors() {
+            let facts = of(&model, no);
+            known.homes &= was_named(&facts);
+            let Homes {
+                file,
+                converted,
+                copied,
+                ..
+            } = facts.homes;
+            let there = [file, converted, copied];
+            known.in_ram &= there.iter().all(|at| at.unknown_bytes == 0);
+        }
+    }
+    known.homes |= why_not(session, Source::Tensors).is_some();
+    known.in_ram |= why_not(session, Source::Ram).is_some();
+    known
+}
+
+/// All that are loaded, as they are now.
+pub fn models(session: &Session) -> Vec<After<'_>> {
+    let models = session.models().into_iter();
+    models.filter_map(|no| session.now(no)).collect()
+}
+
+fn why_not(session: &Session, source: Source) -> Option<String> {
+    match session.sources().get(&source) {
+        Some(SourceState::Missing(reason)) => Some(why(reason)),
+        _ => None,
+    }
+}
+
+/// What the table leaves open, and why: one sentence for each reason.
+pub fn left_open(session: &Session) -> Vec<String> {
+    const OF_THE_FILE: &str = "the bytes in RAM are those of the file";
+    let known = known(session);
+    let models = models(session);
+    let mut said = Vec::new();
+    if let Some(why) = why_not(session, Source::Tensors) {
+        said.push(format!(
+            "Where the engine reads its tensors is not known: {why}."
+        ));
+    } else if models.iter().all(|model| model.pass().is_none()) {
+        said.push(match session.engine().state {
+            EngineState::NoPasses => format!(
+                "The engine computes, but no pass has begun meanwhile. So it is not known where it \
+                 reads its tensors, and {OF_THE_FILE}. A pass over a long text takes a while: try \
+                 it again."
+            ),
+            _ => format!(
+                "The engine is idle, so it is not known where it reads its tensors, and \
+                 {OF_THE_FILE}. A request while \"tensortop show\" runs tells the rest."
+            ),
+        });
+    } else if !known.homes {
+        said.push(format!(
+            "What stands here as {UNKNOWN} was used by no pass meanwhile. So it is not known where \
+             the engine reads it, and {OF_THE_FILE}."
+        ));
+    }
+    if let Some(why) = why_not(session, Source::Ram) {
+        said.push(format!("What is in RAM is not known: {why}."));
+    } else if !known.in_ram {
+        said.push("What is in RAM is not known, because the answer took too long.".to_owned());
+    }
+    said
+}

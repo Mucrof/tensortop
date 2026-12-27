@@ -1,0 +1,126 @@
+//! What `tensortop show` prints, compared with the right answers of the made recordings.
+
+// The setting that lets tests unwrap does not reach the functions beside them.
+#![allow(clippy::unwrap_used)]
+
+use tt_fixtures::{Answer, InMemory, MadeRecording, Part, Used, recordings};
+use tt_session::recording::Reader;
+use tt_session::{ModelNo, PassNo, Session};
+use tt_view::show;
+
+fn played(recording: &MadeRecording) -> Session {
+    let mut session = Session::new(64 << 20);
+    for observation in Reader::new(recording.text.as_bytes()).unwrap() {
+        session.observe(observation.unwrap()).unwrap();
+    }
+    session
+}
+
+const HOMES: [&str; 5] = ["file", "converted", "copied", "GPU", "unknown"];
+
+/// The places that the answer names. Nobody knows where a tensor is read that no pass has used.
+fn homes(answer: &Answer) -> String {
+    if answer.last_use.is_none() && answer.used == Used::No {
+        return "unknown".to_owned();
+    }
+    let bytes = |at: &InMemory| at.in_ram_bytes + at.not_in_ram_bytes + at.unknown_bytes;
+    let homes = HOMES.into_iter().zip(&answer.homes);
+    let homes = homes.filter(|(_, at)| bytes(at) > 0).map(|(home, _)| home);
+    homes.collect::<Vec<&str>>().join("+")
+}
+
+fn in_ram(answer: &Answer) -> String {
+    let sum = |bytes: fn(&InMemory) -> u64| answer.homes.iter().map(bytes).sum::<u64>();
+    match (sum(|at| at.in_ram_bytes), sum(|at| at.unknown_bytes)) {
+        (in_ram, 0) => in_ram.to_string(),
+        (0, _) => "unknown".to_owned(),
+        (in_ram, _) => format!(">={in_ram}"),
+    }
+}
+
+fn number(word: &str) -> u64 {
+    word.parse().unwrap()
+}
+
+/// The answers are about single tensors, but not about those that hold experts, and about all
+/// tensors together.
+#[test]
+fn every_line_says_what_is_known_from_the_recording() {
+    let (mut tables, mut compared) = (0, 0);
+    for made in recordings() {
+        let session = played(&made);
+        let of_pass = |answer: &&Answer| answer.pass > 0 && answer.part == Part::Everything;
+        for whole in made.answers.iter().filter(of_pass) {
+            let model = ModelNo(whole.model);
+            let after = session.after(model, PassNo(whole.pass)).unwrap();
+            let table = show::table(&[after]);
+            let what = format!("{}, pass {}:\n{table}", made.label, whole.pass);
+            let lines = table.lines().map(|line| line.split_whitespace().collect());
+            let lines: Vec<Vec<&str>> = lines.collect();
+            let [titles, tensors @ .., last] = &lines[..] else {
+                panic!("{what}");
+            };
+            assert_eq!(
+                titles.join(" "),
+                "name type bytes in RAM read from",
+                "{what}"
+            );
+
+            assert_eq!(tensors.len(), after.model().tensors().count(), "{what}");
+            let mut sums = [0; 5];
+            for ((_, tensor), line) in after.model().tensors().zip(tensors) {
+                let [name, ty, bytes, ram, from] = line[..] else {
+                    panic!("{line:?} in {what}");
+                };
+                assert_eq!(
+                    (name, ty),
+                    (&*tensor.name, &*tensor.ty.to_string()),
+                    "{what}"
+                );
+                assert_eq!(number(bytes), tensor.range.len_bytes(), "{what}");
+                for home in from.split('+') {
+                    let place = HOMES.iter().position(|known| *known == home);
+                    sums[place.unwrap()] += number(bytes);
+                }
+                let part = Part::Tensor(tensor.name.clone());
+                let is_it =
+                    |a: &&Answer| (a.model, a.pass, &a.part) == (whole.model, whole.pass, &part);
+                if let Some(answer) = made.answers.iter().find(is_it) {
+                    assert_eq!((ram, from), (&*in_ram(answer), &*homes(answer)), "{what}");
+                    compared += 1;
+                }
+            }
+
+            let expected = [
+                tensors.len().to_string(),
+                "tensors".to_owned(),
+                whole.size_bytes.to_string(),
+                in_ram(whole),
+            ];
+            assert_eq!(last[..4], expected, "{what}");
+            let at_homes = last[4..].join(" ");
+            let mut said = [0; 5];
+            for of_home in at_homes.split(", ") {
+                let (home, bytes) = of_home.split_once(' ').unwrap();
+                said[HOMES.iter().position(|known| *known == home).unwrap()] = number(bytes);
+            }
+            assert_eq!(said, sums, "{what}");
+            // What no pass has used counts at the file in the answers.
+            let [file, converted, copied, gpu, unknown] = said;
+            let [in_file, in_converted, in_copied, in_gpu, elsewhere] = whole
+                .homes
+                .map(|at| at.in_ram_bytes + at.not_in_ram_bytes + at.unknown_bytes);
+            assert_eq!(
+                [converted, copied, gpu],
+                [in_converted, in_copied, in_gpu],
+                "{what}"
+            );
+            assert_eq!(file + unknown, in_file + elsewhere, "{what}");
+            tables += 1;
+        }
+    }
+    assert!(
+        tables > 20 && compared > 100,
+        "{tables} tables, {compared} lines"
+    );
+}

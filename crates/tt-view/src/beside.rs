@@ -155,14 +155,23 @@ fn largest_first(homes: &Homes) -> Vec<(Home, AtHome)> {
 }
 
 fn home_name(home: Home, colours: Colours) -> Span<'static> {
-    let (name, place) = match home {
-        Home::File => ("file", Place::File),
-        Home::Converted => ("converted", Place::Copy),
-        Home::Copied => ("copied", Place::Copy),
-        Home::Gpu => ("GPU", Place::Gpu),
-        Home::Unknown => ("not known", Place::Unknown),
+    let place = match home {
+        Home::File => Place::File,
+        Home::Converted | Home::Copied => Place::Copy,
+        Home::Gpu => Place::Gpu,
+        Home::Unknown => Place::Unknown,
     };
-    Span::styled(name, of_word(place, colours, PLAIN))
+    Span::styled(home_word(home), of_word(place, colours, PLAIN))
+}
+
+pub(crate) fn home_word(home: Home) -> &'static str {
+    match home {
+        Home::File => "file",
+        Home::Converted => "converted",
+        Home::Copied => "copied",
+        Home::Gpu => "GPU",
+        Home::Unknown => "not known",
+    }
 }
 
 /// How many rows of a table the engine looked up. It does not tell which, so some of them can be the

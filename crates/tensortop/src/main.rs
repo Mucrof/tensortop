@@ -9,6 +9,7 @@ mod options;
 mod record;
 mod replay;
 mod say;
+mod show;
 
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
@@ -47,6 +48,7 @@ fn run(options: &Options) -> anyhow::Result<End> {
             let colours = options.color.colours(on_terminal);
             attach::attach(engine, record.as_deref(), colours)
         }
+        Some(Command::Show { engine }) => show::show(engine),
         Some(Command::Record {
             out,
             passes,

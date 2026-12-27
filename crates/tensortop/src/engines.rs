@@ -4,7 +4,7 @@ use anyhow::{anyhow, bail};
 use tt_target::{Engine, Error, Found, Running, engines, find, is_root};
 use tt_view::engines as view;
 
-use crate::options::Wanted;
+use crate::options::{Wanted, Which};
 use crate::say;
 
 /// All of them, and what can be done with them. On a machine that lacks something for it, no engine
@@ -56,8 +56,7 @@ pub fn cannot_follow(pid: u32, why: &Error) -> anyhow::Error {
 
 /// The only engine that fits.
 pub fn choose(wanted: &Wanted) -> anyhow::Result<(u32, Engine)> {
-    let which = wanted.which.as_deref();
-    let (pid, engine) = only_one(which, find(which, &wanted.model))?;
+    let (pid, engine) = the_one(&wanted.engine)?;
     Ok((
         pid,
         if wanted.no_experts {
@@ -66,6 +65,12 @@ pub fn choose(wanted: &Wanted) -> anyhow::Result<(u32, Engine)> {
             engine
         },
     ))
+}
+
+/// The same, with its experts.
+pub fn the_one(which: &Which) -> anyhow::Result<(u32, Engine)> {
+    let process = which.process.as_deref();
+    only_one(process, find(process, &which.model))
 }
 
 /// The only one among these processes that can be followed.

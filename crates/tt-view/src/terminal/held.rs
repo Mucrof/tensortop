@@ -66,6 +66,12 @@ impl Before {
         lock(&WAITING).first = Some(Arc::new(work));
         Ok(Before(()))
     }
+
+    /// The signal that has come. It ends the program as soon as the work is done, so nothing else
+    /// has to be begun.
+    pub fn signal(&self) -> Option<Signal> {
+        lock(&WAITING).signal
+    }
 }
 
 impl Drop for Before {

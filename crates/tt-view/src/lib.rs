@@ -30,6 +30,7 @@ mod paper;
 mod passes;
 mod screen;
 mod seen;
+pub mod show;
 mod signs;
 mod sources;
 mod state;

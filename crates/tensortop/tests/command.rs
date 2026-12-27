@@ -53,7 +53,8 @@ fn the_help_names_only_commands_that_exist() {
         .take_while(|line| !line.is_empty())
         .filter_map(|line| line.split_whitespace().next())
         .collect();
-    assert_eq!(commands, ["model", "attach", "record", "replay", "doctor"]);
+    let known = ["model", "attach", "show", "record", "replay", "doctor"];
+    assert_eq!(commands, known);
     for command in commands {
         succeeds(&tensortop(&place, &[command, "--help"]).output().unwrap());
     }
@@ -77,7 +78,7 @@ fn the_doctor_says_what_it_could_not_try() {
 fn a_mistake_is_answered_in_one_line() {
     let place = place("mistakes");
     fs::write(place.join("text"), "once upon a time").unwrap();
-    let table: [(&[&str], i32, &str); 12] = [
+    let table: [(&[&str], i32, &str); 13] = [
         (
             &["model", "none.gguf"],
             1,
@@ -108,6 +109,11 @@ fn a_mistake_is_answered_in_one_line() {
             &["attach"],
             1,
             "The map of a running engine is drawn on a terminal, and the output does not go to one.",
+        ),
+        (
+            &["show", "no such program"],
+            1,
+            "No process has the number or name no such program.",
         ),
         (
             &["record", "--out", "none", "no such program"],
