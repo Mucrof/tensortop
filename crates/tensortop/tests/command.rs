@@ -53,7 +53,9 @@ fn help_lists_all_commands() {
         .take_while(|line| !line.is_empty())
         .filter_map(|line| line.split_whitespace().next())
         .collect();
-    let known = ["model", "attach", "show", "record", "replay", "doctor"];
+    let known = [
+        "model", "attach", "run", "show", "record", "replay", "doctor",
+    ];
     assert_eq!(commands, known);
     for command in commands {
         succeeds(&tensortop(&dir, &[command, "--help"]).output().unwrap());
@@ -79,7 +81,7 @@ fn doctor_reports_untested_sources() {
 fn errors_are_printed_on_one_line() {
     let dir = test_dir("mistakes");
     fs::write(dir.join("text"), "once upon a time").unwrap();
-    let table: [(&[&str], i32, &str); 16] = [
+    let table: [(&[&str], i32, &str); 19] = [
         (
             &["model", "none.gguf"],
             1,
@@ -106,6 +108,25 @@ fn errors_are_printed_on_one_line() {
             &["attach"],
             1,
             "\"tensortop attach\" needs a terminal, but the output is redirected.",
+        ),
+        (
+            &["run", "llama-server"],
+            1,
+            "\"tensortop run\" needs a terminal, but the output is redirected.",
+        ),
+        (
+            &["run"],
+            2,
+            "Invalid command: \
+             the following required arguments were not provided: <COMMAND>.... \
+             Run \"tensortop --help\" for usage.",
+        ),
+        (
+            &["run", "--no-expert", "llama-server"],
+            2,
+            "Invalid command: unexpected argument '--no-expert' found; \
+             tip: a similar argument exists: '--no-experts'. \
+             Run \"tensortop --help\" for usage.",
         ),
         (
             &["show", "no such program"],

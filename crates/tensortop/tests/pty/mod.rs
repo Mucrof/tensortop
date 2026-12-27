@@ -1,6 +1,11 @@
 //! A pseudo-terminal for tests. The standard library can't create one, so this uses `script` from
 //! util-linux, which runs a shell with a single command.
 
+#![allow(
+    dead_code,
+    reason = "each test program only uses a part of this module"
+)]
+
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -280,6 +285,8 @@ fn interpret(output: &[u8]) -> TerminalContents {
     let text = String::from_utf8_lossy(output);
     let mut shown = TerminalContents::default();
     let (mut row, mut column) = (0, 0);
+    // The cursor position on the normal screen.
+    let mut saved = (0, 0);
     let mut rest = text.as_ref();
     while let Some(c) = rest.chars().next() {
         rest = &rest[c.len_utf8()..];
@@ -292,8 +299,14 @@ fn interpret(output: &[u8]) -> TerminalContents {
                 let sequence = &rest[..=end];
                 rest = &rest[end + 1..];
                 match sequence {
-                    "[?1049h" => (shown.active, shown.screens[1]) = (1, Vec::new()),
-                    "[?1049l" => shown.active = 0,
+                    "[?1049h" => {
+                        saved = (row, column);
+                        (shown.active, shown.screens[1]) = (1, Vec::new());
+                    }
+                    "[?1049l" => {
+                        shown.active = 0;
+                        (row, column) = saved;
+                    }
                     "[?25l" => shown.cursor_hidden = true,
                     "[?25h" => shown.cursor_hidden = false,
                     "[2J" => shown.screens[shown.active].clear(),

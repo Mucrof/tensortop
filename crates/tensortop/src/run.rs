@@ -1,0 +1,368 @@
+//! Starts an engine and shows the live map from the beginning.
+
+use std::collections::VecDeque;
+use std::io::{self, ErrorKind, IsTerminal, Read, Write};
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, anyhow, bail};
+use tt_target::{EngineSearch, Error, LaunchedEngine, StopSignal, engines, find_engines, is_root};
+use tt_view::ColorSupport;
+use tt_view::terminal::ExitReason;
+
+use crate::attach::{finish_before_exit, show_live};
+use crate::engines::{Until, apply_options, tracing_error, wait_for};
+use crate::message::{self, print_message};
+use crate::options::{EngineArgs, RunArgs, TraceArgs};
+use crate::record::Recording;
+use crate::user_file::{self, sudo_user};
+
+/// Most engines load their model within a fraction of a second. If it takes longer than this, we
+/// show what the engine prints, because it may be downloading a model or waiting for a request.
+const QUIET_TIME: Duration = Duration::from_secs(2);
+
+pub fn run(args: &RunArgs, colors: ColorSupport) -> anyhow::Result<ExitReason> {
+    if !io::stdout().is_terminal() {
+        bail!("\"tensortop run\" needs a terminal, but the output is redirected");
+    }
+    if !is_root() {
+        bail!("Tracing an engine requires root. Run tensortop with sudo");
+    }
+    for file in &args.model {
+        crate::open_model(file)?;
+    }
+    let recording = args.record.as_deref().map(Recording::create);
+    let recording = recording.transpose()?;
+    let stop = Arc::new(StopSignal::new().map_err(|error| anyhow!("{error}"))?);
+    // Variables are dropped in reverse order, so the engine is stopped before a signal can end the
+    // program.
+    let (cancelled, finished) = finish_before_exit(&stop)?;
+    let (engine, output) = start(args)?;
+    let (program, pid) = (program_name(args), engine.pid().to_string());
+    print_message(&format!(
+        "Started {program} as process {pid}. The map appears when it loads a model."
+    ));
+
+    let mut search = EngineSearch::new(Some(&pid), &args.model);
+    let mut wait = Wait::new(&pid);
+    let found = wait_for(&mut search, Until::UserQuits, &stop, || wait.check(&output));
+    output.hide();
+    let has_loaded = found.is_some();
+    let shown = match (found, cancelled.signal()) {
+        (_, Some(signal)) => Ok(ExitReason::Signal(signal)),
+        // The engine has exited.
+        (None, None) => Ok(ExitReason::Quit),
+        (Some((found_pid, engine)), None) => {
+            // `show_live` handles signals itself.
+            drop((cancelled, finished));
+            let which = TraceArgs {
+                engine: EngineArgs {
+                    process: Some(pid),
+                    model: args.model.clone(),
+                },
+                options: args.options,
+            };
+            let (engine, text) = apply_options(args.options, engine);
+            text.map_err(|error| tracing_error(found_pid, &error))
+                .and_then(|()| show_live(&which, (found_pid, engine), recording, colors))
+        }
+    };
+    // If the engine has failed, that is probably the reason for all other errors.
+    finish(engine, &output, &program, has_loaded)?;
+    shown
+}
+
+fn program_name(args: &RunArgs) -> String {
+    let path = args.command.first().map(Path::new);
+    let name = path.and_then(Path::file_name).unwrap_or_default();
+    message::escape(&name.to_string_lossy())
+}
+
+/// Starts the engine as the user who ran `sudo`.
+fn start(args: &RunArgs) -> anyhow::Result<(LaunchedEngine, Output)> {
+    let (program, options) = args.command.split_first().context("No command was given")?;
+    let mut command = Command::new(program);
+    command.args(options).stdin(Stdio::null());
+    let (output, delete) = match &args.engine_output {
+        Some(path) => {
+            let (file, delete) = user_file::create(path)?;
+            command.stdout(file.try_clone()?).stderr(file);
+            (Output::File(message::file_name(path)), Some(delete))
+        }
+        None => {
+            let (reader, writer) = io::pipe()?;
+            command.stdout(writer.try_clone()?).stderr(writer);
+            (Output::Buffer(OutputBuffer::fill_from(reader)), None)
+        }
+    };
+    let user = sudo_user();
+    let engine = LaunchedEngine::start(&mut command, user).map_err(|error| {
+        let is_name = Path::new(program).components().count() == 1;
+        let reason = match error.kind() {
+            ErrorKind::NotFound if is_name => {
+                "not found in the PATH that sudo sets. Specify the full path".to_owned()
+            }
+            _ => message::file_error(&error),
+        };
+        anyhow!(
+            "Cannot start {}: {reason}",
+            message::file_name(Path::new(program))
+        )
+    })?;
+    if let Some(mut delete) = delete {
+        delete.keep();
+    }
+    if user.is_none() {
+        print_message("The engine runs as root, because tensortop was not started with sudo.");
+    }
+    Ok((engine, output))
+}
+
+/// Stops the engine if it is still running. Otherwise prints its last output, and returns an error
+/// if it has failed.
+fn finish(
+    engine: LaunchedEngine,
+    output: &Output,
+    program: &str,
+    has_loaded: bool,
+) -> anyhow::Result<()> {
+    let has_exited = engine.has_exited();
+    if !has_exited {
+        print_message(&format!("Stopping {program}."));
+    }
+    let status = engine.stop();
+    let status = status.with_context(|| format!("Cannot stop {program}"))?;
+    if has_exited {
+        output.print_last_lines(program);
+        if let Some(problem) = exit_problem(status, has_loaded) {
+            bail!("{program} {problem}");
+        }
+    }
+    Ok(())
+}
+
+/// Describes how an engine that has exited by itself has failed.
+fn exit_problem(status: ExitStatus, has_loaded: bool) -> Option<String> {
+    let how = match (status.code(), status.signal()) {
+        (Some(0), _) if has_loaded => return None,
+        (Some(0), _) => "exited".to_owned(),
+        (Some(code), _) => format!("exited with status {code}"),
+        (None, signal) => format!("was killed by signal {}", signal.unwrap_or(0)),
+    };
+    let when = if has_loaded {
+        ""
+    } else {
+        " before it loaded a model"
+    };
+    Some(how + when)
+}
+
+/// The time until the engine loads a model.
+struct Wait<'a> {
+    pid: &'a str,
+    started: Instant,
+    last_check: Instant,
+    /// Why the engine can't be traced, according to the last check, and whether that was printed.
+    problem: Option<(Error, bool)>,
+}
+
+impl Wait<'_> {
+    fn new(pid: &str) -> Wait<'_> {
+        let now = Instant::now();
+        Wait {
+            pid,
+            started: now,
+            last_check: now,
+            problem: None,
+        }
+    }
+
+    /// Shows the output of the engine if it takes long to load a model, and tells the user if the
+    /// engine can't be traced.
+    fn check(&mut self, output: &Output) {
+        if self.started.elapsed() < QUIET_TIME {
+            return;
+        }
+        output.show();
+        if self.last_check.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_check = Instant::now();
+        let mut found = engines(&find_engines(Some(self.pid), &[])).into_iter();
+        // A model file can't be read while it's being downloaded. If it is broken, the engine
+        // reports that itself.
+        let is_final = |error: &Error| !matches!(error, Error::BadModel(_));
+        let found = found.find_map(|engine| Some((engine.pid, engine.error.filter(is_final)?)));
+        self.problem = found.map(|(pid, error)| {
+            // An engine can look unsupported while it's still loading its libraries, so the
+            // message is only printed if two checks have the same result.
+            let last = self.problem.take().filter(|(last, _)| *last == error);
+            if last.as_ref().is_some_and(|(_, was_printed)| !was_printed) {
+                print_message(&format!("{}.", tracing_error(pid, &error)));
+            }
+            (error, last.is_some())
+        });
+    }
+}
+
+/// What the engine prints. It would disturb the map.
+enum Output {
+    /// It's written to the file with this name.
+    File(String),
+    Buffer(OutputBuffer),
+}
+
+impl Output {
+    /// Shows everything that the engine has printed and will print, until `hide` is called.
+    fn show(&self) {
+        if let Output::Buffer(buffer) = self {
+            let mut state = buffer.lock();
+            let _ = io::stderr().write_all(state.tail.0.make_contiguous());
+            (state.tail, state.is_shown) = (Tail::default(), true);
+        }
+    }
+
+    fn hide(&self) {
+        if let Output::Buffer(buffer) = self {
+            buffer.lock().is_shown = false;
+        }
+    }
+
+    /// Prints the last lines that were not shown yet. The engine must have exited.
+    fn print_last_lines(&self, program: &str) {
+        match self {
+            Output::File(name) => print_message(&format!("The output of {program} is in {name}.")),
+            Output::Buffer(buffer) => {
+                // The pipe stays open if the engine has left another process behind.
+                let _ = buffer.end.recv_timeout(Duration::from_millis(500));
+                let lines = buffer.lock().tail.lines();
+                if !lines.is_empty() {
+                    print_message(&format!("Last output of {program}:"));
+                }
+                for line in lines {
+                    print_message(&format!("  {line}"));
+                }
+            }
+        }
+    }
+}
+
+/// Reads the output of the engine from a pipe.
+struct OutputBuffer {
+    state: Arc<Mutex<BufferState>>,
+    /// Disconnected at the end of the output.
+    end: Receiver<()>,
+}
+
+#[derive(Default)]
+struct BufferState {
+    /// Output that was not shown yet.
+    tail: Tail,
+    /// Whether new output is shown immediately.
+    is_shown: bool,
+}
+
+impl OutputBuffer {
+    fn fill_from(mut reader: impl Read + Send + 'static) -> OutputBuffer {
+        let (at_end, end) = channel();
+        let buffer = OutputBuffer {
+            state: Arc::default(),
+            end,
+        };
+        let state = Arc::clone(&buffer.state);
+        thread::spawn(move || {
+            let _disconnect_on_drop: Sender<()> = at_end;
+            let mut bytes = [0; 4096];
+            while let Ok(count @ 1..) = reader.read(&mut bytes) {
+                let mut state = lock(&state);
+                match state.is_shown {
+                    true => drop(io::stderr().write_all(&bytes[..count])),
+                    false => state.tail.push(&bytes[..count]),
+                }
+            }
+        });
+        buffer
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BufferState> {
+        lock(&self.state)
+    }
+}
+
+fn lock(state: &Mutex<BufferState>) -> MutexGuard<'_, BufferState> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The last part of a text.
+#[derive(Default)]
+struct Tail(VecDeque<u8>);
+
+impl Tail {
+    const MAX_BYTES: usize = 16 << 10;
+    const MAX_LINES: usize = 20;
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.0.extend(bytes);
+        let excess = self.0.len().saturating_sub(Tail::MAX_BYTES);
+        self.0.drain(..excess);
+    }
+
+    /// Returns the last lines. If a line was overwritten with carriage returns, as progress bars
+    /// do, only its last version is returned.
+    fn lines(&self) -> Vec<String> {
+        let bytes: Vec<u8> = self.0.iter().copied().collect();
+        let text = String::from_utf8_lossy(&bytes);
+        let last_version = |line: &str| {
+            let line = line.trim_end().rsplit('\r').next()?;
+            Some(line.replace('\t', "    "))
+        };
+        let mut lines: Vec<String> = text.trim_end().lines().filter_map(last_version).collect();
+        lines.drain(..lines.len().saturating_sub(Tail::MAX_LINES));
+        lines
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_keeps_the_last_lines() {
+        let mut tail = Tail::default();
+        assert!(tail.lines().is_empty());
+        tail.push(b"first\n\n 10%\r 20%\r100%\r\n\tla");
+        tail.push(b"st\n\n");
+        assert_eq!(tail.lines(), ["first", "", "100%", "    last"]);
+        for number in 0..10_000 {
+            tail.push(format!("line {number}\n").as_bytes());
+        }
+        let lines = tail.lines();
+        assert_eq!(lines.len(), Tail::MAX_LINES);
+        assert_eq!((&*lines[0], &*lines[19]), ("line 9980", "line 9999"));
+        assert_eq!(tail.0.len(), Tail::MAX_BYTES);
+    }
+
+    #[test]
+    fn failed_engine_is_described() {
+        // The first byte of a wait status is the signal, the second one the exit status.
+        for (status, has_loaded, expected) in [
+            (0, true, None),
+            (0, false, Some("exited before it loaded a model")),
+            (0x100, true, Some("exited with status 1")),
+            (
+                0x100,
+                false,
+                Some("exited with status 1 before it loaded a model"),
+            ),
+            (9, true, Some("was killed by signal 9")),
+        ] {
+            let problem = exit_problem(ExitStatus::from_raw(status), has_loaded);
+            assert_eq!(problem.as_deref(), expected);
+        }
+    }
+}

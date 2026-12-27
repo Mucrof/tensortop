@@ -9,7 +9,9 @@ mod message;
 mod options;
 mod record;
 mod replay;
+mod run;
 mod show;
+mod user_file;
 
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
@@ -17,6 +19,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, anyhow};
 use clap::{CommandFactory, Parser};
+use tt_model::Model;
 use tt_view::terminal::{self, ExitReason};
 use tt_view::{ColorSupport, FileScreen};
 
@@ -48,6 +51,7 @@ fn run(options: &Options) -> anyhow::Result<ExitReason> {
             let colors = options.color.resolve(on_terminal);
             attach::attach(engine, record.as_deref(), colors)
         }
+        Some(Command::Run(args)) => run::run(args, options.color.resolve(on_terminal)),
         Some(Command::Show { engine }) => show::show(engine),
         Some(Command::Record {
             out,
@@ -91,19 +95,25 @@ fn print(text: &str) -> anyhow::Result<ExitReason> {
 /// options are dropped, because no argument of tensortop starts with a dash.
 fn usage_error(message: &str) -> String {
     let skipped_prefixes = ["Usage:", "For more information", "tip: to pass "];
-    let what: Vec<String> = message
-        .split("\n\n")
-        .map(|part| part.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|part| !skipped_prefixes.iter().any(|start| part.starts_with(start)))
-        .collect();
+    let is_skipped = |line: &&str| skipped_prefixes.iter().any(|start| line.starts_with(start));
+    let paragraph = |text: &str| {
+        let lines = text.lines().map(str::trim).filter(|line| !is_skipped(line));
+        lines.collect::<Vec<_>>().join(" ").trim().to_owned()
+    };
+    let parts = message.split("\n\n").map(paragraph);
+    let what: Vec<String> = parts.filter(|part| !part.is_empty()).collect();
     let what = what.join("; ");
     let what = what.strip_prefix("error: ").unwrap_or(&what);
     format!("Invalid command: {what}. Run \"tensortop --help\" for usage.")
 }
 
+fn open_model(file: &Path) -> anyhow::Result<Model> {
+    let model = tt_model::open(file);
+    model.map_err(|error| anyhow!("Cannot read {}: {error}", message::file_name(file)))
+}
+
 fn model(file: &Path, colors: ColorSupport) -> anyhow::Result<ExitReason> {
-    let model = tt_model::open(file)
-        .map_err(|error| anyhow!("Cannot read {}: {error}", message::file_name(file)))?;
+    let model = open_model(file)?;
     let screen = FileScreen::new(colors);
     if io::stdout().is_terminal() {
         return terminal::show_file(&model, screen).context("Cannot use the terminal");

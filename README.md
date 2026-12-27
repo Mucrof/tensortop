@@ -117,18 +117,23 @@ Start an engine, attach to it from a second terminal, and send it a prompt:
     llama-server -m FILE.gguf --no-repack
     sudo ./tensortop attach       # add --text to see the text as well
 
+To see how the engine loads the model, let tensortop start it:
+
+    sudo ./tensortop run /path/to/llama-server -m FILE.gguf --no-repack
+
 | Command | Description |
 |---|---|
 | `tensortop` | List the running engines |
 | `tensortop model FILE` | Show the map of a model file |
 | `tensortop attach [ENGINE]` | Trace a running engine. `ENGINE` is a PID or a process name, and can be omitted if only one engine is running |
+| `tensortop run COMMAND` | Start an engine and trace it from the beginning. The engine runs as your user, gets no input from the terminal, and is stopped when you press `q` |
 | `tensortop show [ENGINE]` | Print one line per tensor: its size, how much of it is in RAM, and whether the engine reads it from the mapped file or from a copy |
 | `tensortop record -o FILE [ENGINE]` | Record without a screen. `attach` can record too, with `--record FILE` |
 | `tensortop replay FILE` | Play a recording. `--pass N --print` prints one pass, as above |
 | `tensortop doctor` | Check what works on this machine |
 
-`attach`, `show` and `record` need root. `model` and `replay` need neither root
-nor an engine.
+`attach`, `run`, `show` and `record` need root. `model` and `replay` need neither
+root nor an engine.
 
 The llama.cpp router starts one engine per model. Attach to the router, and
 tensortop switches to the engine that is working. If a server unloads its model
@@ -200,9 +205,9 @@ tensortop needs Linux on x86-64, and is tested with Linux 6.12, 7.0 and 7.4. It
 needs root because it loads eBPF programs and reads the memory of another
 process.
 
-It never modifies the engine's data and never stops the engine. While it is
-attached, the kernel keeps breakpoints in a few code pages of the engine. They
-are removed when tensortop exits. A small page that the kernel maps for them
+It never modifies the engine's data, and only stops an engine that was started
+with `tensortop run`. While it is attached, the kernel keeps breakpoints in a
+few code pages of the engine. They are removed when tensortop exits. A small page that the kernel maps for them
 remains until the engine exits.
 
 The overhead is small. On a virtual machine with 7 CPUs, one pass of the model
@@ -214,8 +219,7 @@ layers it was 0.46 ms per pass, most of it for tracing the experts.
 
 ## Next steps
 
-1. **Observe**: start an engine from tensortop and watch it load. Test with real
-   GPUs and with Ollama.
+1. **Observe**: test with real GPUs and with Ollama.
 2. **Measure**: how much of a model is used over time, and how fast it runs with
    less RAM than it needs.
 3. **Act**: share the results with the developers of the engines.

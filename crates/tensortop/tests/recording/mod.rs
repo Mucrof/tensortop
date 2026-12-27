@@ -1,8 +1,16 @@
-//! A minimal recording for tests, written by hand: a small dense model, and passes at regular
-//! intervals.
+//! Recordings in tests. Those that are written here are minimal: a small dense model, and passes at
+//! regular intervals.
 
-use std::fs;
+#![allow(
+    dead_code,
+    reason = "each test program only uses a part of this module"
+)]
+
+use std::fs::{self, File};
 use std::path::Path;
+
+use tt_session::Observation;
+use tt_session::recording::Reader;
 
 /// A line that starts with a space continues the previous line.
 const HEADER: &str = r#"
@@ -34,4 +42,12 @@ pub fn text(passes: u64, pace_ms: u64) -> String {
 /// Writes the text to the file `recording`.
 pub fn write(dir: &Path, text: &str) {
     fs::write(dir.join("recording"), text).unwrap();
+}
+
+/// Reads all observations from the file `recording`.
+pub fn read(dir: &Path) -> Vec<Observation> {
+    let mut lines = Reader::new(File::open(dir.join("recording")).unwrap()).unwrap();
+    let all = lines.by_ref().map(Result::unwrap).collect();
+    assert!(!lines.is_truncated(), "the recording is truncated");
+    all
 }

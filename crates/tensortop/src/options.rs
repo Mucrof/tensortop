@@ -1,6 +1,6 @@
 //! Command line options.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -50,6 +50,16 @@ pub enum Command {
         #[arg(long, value_name = "FILE")]
         record: Option<PathBuf>,
     },
+    /// Start an engine and show a live map from the beginning
+    ///
+    /// Needs root. Put the engine's command line after the options of tensortop:
+    ///
+    ///     sudo tensortop run --text llama-server -m FILE.gguf
+    ///
+    /// The engine runs as the user who ran sudo and gets no input. It is stopped
+    /// when you press q.
+    #[command(verbatim_doc_comment)]
+    Run(RunArgs),
     /// Print the location of each tensor and how much of it is in RAM
     ///
     /// Needs root. Prints one line per tensor and a total, with all sizes in bytes.
@@ -108,6 +118,40 @@ pub struct TraceArgs {
     #[command(flatten)]
     pub engine: EngineArgs,
 
+    #[command(flatten)]
+    pub options: TraceOptions,
+}
+
+#[derive(Args, Debug)]
+pub struct RunArgs {
+    /// The command that starts the engine, with its options.
+    #[arg(required = true, trailing_var_arg = true, value_name = "COMMAND")]
+    pub command: Vec<OsString>,
+
+    /// The model file, if tensortop doesn't detect it
+    ///
+    /// Can be repeated if the engine loads several models.
+    #[arg(long, value_name = "FILE", verbatim_doc_comment)]
+    pub model: Vec<PathBuf>,
+
+    #[command(flatten)]
+    pub options: TraceOptions,
+
+    /// Also record to this file.
+    #[arg(long, value_name = "FILE")]
+    pub record: Option<PathBuf>,
+
+    /// Write the engine's output to this file
+    ///
+    /// It must not exist yet. By default, only the last lines are kept, and
+    /// they are printed at the end if the engine has exited by itself.
+    #[arg(long, value_name = "FILE", verbatim_doc_comment)]
+    pub engine_output: Option<PathBuf>,
+}
+
+/// What to trace.
+#[derive(Args, Clone, Copy, Debug)]
+pub struct TraceOptions {
     /// Don't trace the experts, to reduce the overhead
     ///
     /// Tracing the experts costs more than everything else together.

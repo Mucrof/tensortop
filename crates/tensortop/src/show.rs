@@ -12,7 +12,7 @@ use tt_view::show::{
 };
 use tt_view::terminal::ExitReason;
 
-use crate::attach::detach_before_exit;
+use crate::attach::finish_before_exit;
 use crate::engines::{select_engine, tracing_error};
 use crate::message;
 use crate::options::EngineArgs;
@@ -26,7 +26,7 @@ const RAM_TIMEOUT: Duration = Duration::from_secs(10);
 pub fn show(which: &EngineArgs) -> anyhow::Result<ExitReason> {
     let (pid, engine) = select_engine(which)?;
     let stop = Arc::new(StopSignal::new().map_err(|error| anyhow!("{error}"))?);
-    let (cancelled, detached) = detach_before_exit(&stop)?;
+    let (cancelled, detached) = finish_before_exit(&stop)?;
     let mut session = Session::new(MAX_HISTORY_BYTES);
     let (mut since, mut wrong, mut has_ended) = (Instant::now(), None, false);
     // The table has no expert usage, and tracing the experts slows down the engine.

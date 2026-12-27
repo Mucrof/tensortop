@@ -8,7 +8,7 @@ use std::thread;
 
 use anyhow::{Context, anyhow, bail};
 use tt_session::Observation;
-use tt_target::StopSignal;
+use tt_target::{Engine, StopSignal};
 use tt_view::terminal::{self, CleanupGuard, ExitReason};
 use tt_view::{ColorSupport, Origin, Screen, Sessions};
 
@@ -27,12 +27,22 @@ pub fn attach(
         bail!("\"tensortop attach\" needs a terminal, but the output is redirected");
     }
     let first = select_for_tracing(args)?;
-    let mut recording = record.map(Recording::create).transpose()?;
+    let recording = record.map(Recording::create).transpose()?;
+    show_live(args, first, recording, colors)
+}
+
+/// Traces the engine and shows the map until the user quits.
+pub fn show_live(
+    args: &TraceArgs,
+    first: (u32, Engine),
+    mut recording: Option<Recording>,
+    colors: ColorSupport,
+) -> anyhow::Result<ExitReason> {
     let sessions = Arc::new(Sessions::new(MAX_HISTORY_BYTES));
     let stop = Arc::new(StopSignal::new().map_err(|error| anyhow!("{error}"))?);
     let screen = Screen::new(colors, Origin::Live);
-    let (_cancelled, detached) = detach_before_exit(&stop)?;
-    let (started, starts) = mpsc::channel();
+    let (_cancelled, detached) = finish_before_exit(&stop)?;
+    let (ready, is_ready) = mpsc::sync_channel(1);
     let following = thread::spawn({
         let (sessions, stop, notes) = (Arc::clone(&sessions), Arc::clone(&stop), screen.notes());
         let args = args.clone();
@@ -58,12 +68,17 @@ pub fn attach(
                         ));
                         lost = Some(error);
                     }
-                    let is_start = matches!(observation, Observation::Start(_));
+                    // The first counters follow the first check of the engine. Before that, a model
+                    // that is still being loaded would be shown as loaded.
+                    let is_checked = matches!(
+                        observation,
+                        Observation::Counters(_) | Observation::TargetExited { .. }
+                    );
                     let result = sessions.observe(observation);
                     wrong = wrong.take().or(result.err());
-                    if is_start {
-                        // Sending only fails during shutdown, when the receiver is gone.
-                        let _ = started.send(());
+                    if is_checked {
+                        // Fails if the message was already sent.
+                        let _ = ready.try_send(());
                     }
                     ControlFlow::Continue(())
                 },
@@ -83,7 +98,7 @@ pub fn attach(
         }
     });
     // If tracing did not start, there is nothing to show. The thread returns the reason.
-    let shown = starts
+    let shown = is_ready
         .recv()
         .is_ok()
         .then(|| terminal::show_sessions(&sessions, screen).context("Cannot use the terminal"));
@@ -101,25 +116,25 @@ pub fn attach(
     shown.unwrap_or(Ok(ExitReason::Quit))
 }
 
-/// If the program exits while a probe is being detached, the kernel leaves the probe in the engine.
-/// So before a signal or the end of the screen ends the program, the tracing is stopped and
-/// `DetachedOnDrop` has to be dropped.
-pub fn detach_before_exit(stop: &Arc<StopSignal>) -> io::Result<(CleanupGuard, DetachedOnDrop)> {
-    let detached = Arc::new(OnceLock::new());
-    let before = CleanupGuard::before_exit({
-        let (stop, detached) = (Arc::clone(stop), Arc::clone(&detached));
+/// Before a signal or the end of the screen ends the program, this triggers `stop` and waits until
+/// the returned `FinishedOnDrop` is dropped. This is needed for tracing, because the kernel leaves
+/// a probe in the engine if the program exits while the probe is being detached.
+pub fn finish_before_exit(stop: &Arc<StopSignal>) -> io::Result<(CleanupGuard, FinishedOnDrop)> {
+    let finished = Arc::new(OnceLock::new());
+    let guard = CleanupGuard::before_exit({
+        let (stop, finished) = (Arc::clone(stop), Arc::clone(&finished));
         move || {
             stop.trigger();
-            detached.wait();
+            finished.wait();
         }
     })?;
-    Ok((before, DetachedOnDrop(detached)))
+    Ok((guard, FinishedOnDrop(finished)))
 }
 
-/// Signals on drop that the probes are detached, no matter how the tracing thread ends.
-pub struct DetachedOnDrop(Arc<OnceLock<()>>);
+/// Signals on drop that the work is finished, no matter how its thread ends.
+pub struct FinishedOnDrop(Arc<OnceLock<()>>);
 
-impl Drop for DetachedOnDrop {
+impl Drop for FinishedOnDrop {
     fn drop(&mut self) {
         let _ = self.0.set(());
     }

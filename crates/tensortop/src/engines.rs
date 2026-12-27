@@ -12,7 +12,7 @@ use tt_target::{
 use tt_view::engines as view;
 
 use crate::message;
-use crate::options::{EngineArgs, TraceArgs};
+use crate::options::{EngineArgs, TraceArgs, TraceOptions};
 
 /// Returns the list of running engines as text. If the machine lacks a required feature, no engine
 /// can be traced and the list says so.
@@ -84,24 +84,24 @@ pub fn select_for_tracing(args: &TraceArgs) -> anyhow::Result<(u32, Engine)> {
             ));
             let mut next = EngineSearch::new(Some(name), model);
             let stop = StopSignal::new().map_err(|error| anyhow!("{error}"))?;
-            let engine = wait_for(&mut next, Until::UserQuits, &stop);
+            let engine = wait_for(&mut next, Until::UserQuits, &stop, || {});
             engine.ok_or_else(|| anyhow!("Process {name} has exited"))?
         }
         _ => single_engine(process.as_deref(), processes)?,
     };
-    let (engine, text) = apply_options(args, engine);
+    let (engine, text) = apply_options(args.options, engine);
     text.map_err(|error| tracing_error(pid, &error))?;
     Ok((pid, engine))
 }
 
 /// Applies `--no-experts` and `--text`. The error says why the text can't be read. The engine can
 /// still be traced without it.
-fn apply_options(args: &TraceArgs, engine: Engine) -> (Engine, Result<(), Error>) {
-    let mut engine = match args.no_experts {
+pub fn apply_options(options: TraceOptions, engine: Engine) -> (Engine, Result<(), Error>) {
+    let mut engine = match options.no_experts {
         true => engine.without_experts(),
         false => engine,
     };
-    let text = match args.text {
+    let text = match options.text {
         true => engine.enable_text(),
         false => Ok(()),
     };
@@ -118,7 +118,13 @@ pub enum Until {
 }
 
 /// Waits for the next engine. Returns `None` if no other engine can appear or the user quits.
-fn wait_for(next: &mut EngineSearch, span: Until, stop: &StopSignal) -> Option<(u32, Engine)> {
+/// `on_miss` is called after every search that found nothing, which is several times per second.
+pub fn wait_for(
+    next: &mut EngineSearch,
+    span: Until,
+    stop: &StopSignal,
+    mut on_miss: impl FnMut(),
+) -> Option<(u32, Engine)> {
     let mut pause = Duration::ZERO;
     while !stop.wait(pause) {
         pause = match next.poll(None) {
@@ -132,6 +138,7 @@ fn wait_for(next: &mut EngineSearch, span: Until, stop: &StopSignal) -> Option<(
         if is_over {
             break;
         }
+        on_miss();
     }
     None
 }
@@ -182,14 +189,14 @@ pub fn trace(
             Err(error) => return Err((pid, error)),
         };
         if has_ended {
-            found = wait_for(&mut next, span, stop);
+            found = wait_for(&mut next, span, stop, || {});
         }
         let Some((found, new)) = found else {
             awaits_next(false);
             return Ok(has_ended && !stop.wait(Duration::ZERO));
         };
         // The text of the new model may be unreadable. Trace the engine anyway.
-        (pid, engine) = (found, apply_options(args, new).0);
+        (pid, engine) = (found, apply_options(args.options, new).0);
         is_first = false;
     }
 }

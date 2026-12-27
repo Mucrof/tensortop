@@ -4,11 +4,10 @@
 // helpers in this file.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-// Each test program only uses a part of this module.
-#[allow(dead_code)]
 mod pty;
+mod recording;
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -21,7 +20,6 @@ use pty::{TIMEOUT, Terminal, test_dir, wait_until};
 use rustix::pipe::fcntl_setpipe_size;
 use tt_fixtures::{Routed, Server, routed};
 use tt_model::Tensor;
-use tt_session::recording::Reader;
 use tt_session::{CallId, Observation, PassEnded};
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_tensortop");
@@ -105,14 +103,6 @@ impl Recording {
     }
 }
 
-/// Reads all observations from the recording in this directory.
-fn read_recording(dir: &Path) -> Vec<Observation> {
-    let mut lines = Reader::new(File::open(dir.join("recording")).unwrap()).unwrap();
-    let all = lines.by_ref().map(Result::unwrap).collect();
-    assert!(!lines.is_truncated(), "the recording is truncated");
-    all
-}
-
 /// Number of passes to run, and how many of them must have a recorded end. The end of the first
 /// passes is missing, because the address for that probe is only known after the first call. With
 /// this tiny model a dozen passes are over by then, or more on a busy machine.
@@ -154,7 +144,7 @@ fn root_recording_contains_the_experts_of_each_pass() {
     assert_eq!(output_text, "Recorded 60 passes to recording.\n");
     assert_eq!(status.code(), Some(0));
 
-    let recorded = read_recording(&dir);
+    let recorded = recording::read(&dir);
     let pass_ends = pass_ends(&recorded);
     assert_eq!(pass_ends.len(), 60);
     // The prompt is the first pass. Each later pass processes the token that the previous one
@@ -211,7 +201,7 @@ fn root_recording_is_complete_after_a_signal_or_engine_exit() {
         recording.signal(signal);
         let (status, output_text) = recording.wait_for_exit();
         assert_eq!(status.code(), Some(0));
-        let pass_ends = pass_ends(&read_recording(&dir)).len();
+        let pass_ends = pass_ends(&recording::read(&dir)).len();
         assert_eq!(
             output_text,
             format!("Recorded {pass_ends} passes to recording.\n")
@@ -234,7 +224,7 @@ fn root_recording_is_complete_after_a_signal_or_engine_exit() {
         drop(server);
         let (ended, output_text) = recording.wait_for_exit();
         assert_eq!(ended.code(), Some(status), "{output_text}");
-        let all = read_recording(&dir);
+        let all = recording::read(&dir);
         let pass_ends = pass_ends(&all).len();
         assert_eq!(
             output_text,
@@ -279,7 +269,7 @@ fn root_recording_starts_if_chown_fails() {
         (status.code(), &*output_text),
         (Some(0), "Recorded 1 pass to recording.\n")
     );
-    assert_eq!(pass_ends(&read_recording(&dir)).len(), 1);
+    assert_eq!(pass_ends(&recording::read(&dir)).len(), 1);
     let file = fs::metadata(dir.join("recording")).unwrap();
     assert_eq!((file.uid(), file.mode() & 0o777), (0, 0o600));
 }
@@ -324,7 +314,7 @@ fn root_live_map_runs_until_q_is_pressed() {
     let left = terminal.final_contents();
     assert!(!left.is_alternate_screen() && !left.cursor_hidden);
     assert_eq!(left.text().trim(), "the end", "unexpected output");
-    assert!(pass_ends(&read_recording(&dir)).len() >= MIN_PASS_ENDS);
+    assert!(pass_ends(&recording::read(&dir)).len() >= MIN_PASS_ENDS);
     assert!(print_recording(&dir).contains(&last));
     // The engine still works after tensortop has detached.
     assert!(server.complete(&[1, 2, 3], 5).unwrap());
@@ -388,7 +378,7 @@ fn root_map_continues_with_the_next_engine_of_a_router() {
     terminal.press("q");
     assert_eq!(terminal.wait_for_exit().status, "0");
 
-    let starts = read_recording(&dir)
+    let starts = recording::read(&dir)
         .into_iter()
         .filter_map(|observation| match observation {
             Observation::Start(start) => start.target,
@@ -444,7 +434,7 @@ fn root_recording_contains_all_engines_of_a_router() {
 
     // For each engine: PID, number of passes, and number of passes with text.
     let mut engines: Vec<(u32, usize, usize)> = Vec::new();
-    for observation in read_recording(&dir) {
+    for observation in recording::read(&dir) {
         match observation {
             Observation::Start(start) => engines.push((start.target.unwrap().pid, 0, 0)),
             Observation::PassEnded(pass) => {

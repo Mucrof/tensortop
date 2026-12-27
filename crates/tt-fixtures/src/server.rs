@@ -2,8 +2,9 @@ use std::{
     fs::{self, File},
     io::{Error, Read, Result, Write},
     net::{TcpListener, TcpStream},
+    ops::Deref,
     os::unix::{fs::FileExt, process::CommandExt},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
@@ -15,7 +16,27 @@ use std::{
 #[derive(Debug)]
 pub struct Server {
     program: Child,
+    client: Client,
+}
+
+/// Sends requests to a llama-server.
+#[derive(Clone, Copy, Debug)]
+pub struct Client {
     port: u16,
+}
+
+/// Returns the program and the options of a llama-server that isn't running yet, and a client for
+/// it. The program is in the directory `TENSORTOP_ENGINE_DIR`.
+pub fn server_command() -> Result<(PathBuf, Vec<String>, Client)> {
+    let engine = std::env::var_os("TENSORTOP_ENGINE_DIR")
+        .ok_or_else(|| Error::other("TENSORTOP_ENGINE_DIR is not set"))?;
+    // Binding port 0 and closing the socket again gives us a port that is currently free.
+    let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let options = ["-t", "2", "-c", "4096", "-np", "1", "--port"];
+    let mut options: Vec<String> = options.map(str::to_owned).to_vec();
+    options.push(port.to_string());
+    let program = PathBuf::from(engine).join("llama-server");
+    Ok((program, options, Client { port }))
 }
 
 impl Server {
@@ -50,31 +71,81 @@ impl Server {
     }
 
     fn run(with: impl FnOnce(&mut Command) -> &mut Command) -> Result<Server> {
-        let engine = std::env::var_os("TENSORTOP_ENGINE_DIR")
-            .ok_or_else(|| Error::other("TENSORTOP_ENGINE_DIR is not set"))?;
-        // Binding port 0 and closing the socket again gives us a port that is currently free.
-        let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
-        let mut program = Command::new(Path::new(&engine).join("llama-server"));
+        let (program, options, client) = server_command()?;
+        let mut program = Command::new(program);
         program
-            .args(["-t", "2", "-c", "4096", "-np", "1"])
-            .args(["--port", &port.to_string()])
+            .args(options)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let program = with(&mut program).spawn()?;
-        let server = Server { program, port };
-        let started = Instant::now();
-        while !server.is_ready() {
-            if started.elapsed() > Duration::from_secs(20) {
-                return Err(Error::other("llama-server did not start within 20 seconds"));
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
+        let server = Server { program, client };
+        server.wait_until_ready()?;
         Ok(server)
     }
 
     pub fn pid(&self) -> u32 {
         self.program.id()
+    }
+
+    /// Returns the bytes of the engine's code that differ between memory and file, for example the
+    /// breakpoint of a uprobe. Needs root, because it reads `/proc/PID/mem`.
+    pub fn modified_code(&self) -> Result<Vec<String>> {
+        let own = |name: &str| format!("/proc/{}/{name}", self.pid());
+        let program = fs::read_link(own("exe"))?;
+        let memory = File::open(own("mem"))?;
+        let number = |text: &str| u64::from_str_radix(text, 16).map_err(Error::other);
+        let (mut changed, mut compared) = (Vec::new(), 0);
+        for line in fs::read_to_string(own("maps"))?.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            let [range, mode, offset, _, _, path] = parts[..] else {
+                continue;
+            };
+            // llama.cpp's shared libraries are in the same directory as the program. A static build
+            // has none.
+            if !mode.contains('x') || Path::new(path).parent() != program.parent() {
+                continue;
+            }
+            let (start, end) = range.split_once('-').unwrap_or_default();
+            let (start, end) = (number(start)?, number(end)?);
+            let mut in_memory = vec![0; usize::try_from(end - start).unwrap_or(0)];
+            memory.read_exact_at(&mut in_memory, start)?;
+            // The last page of a mapping can extend past the end of the file.
+            let mut in_file = vec![0; in_memory.len()];
+            let bytes = File::open(path)?.read_at(&mut in_file, number(offset)?)?;
+            let differs = |at: &usize| in_memory[*at] != in_file[*at];
+            let describe = |at| format!("{path} at {at:#x}: {:#x}", in_memory[at]);
+            changed.extend((0..bytes).filter(differs).map(describe));
+            compared += 1;
+        }
+        if compared == 0 {
+            return Err(Error::other(
+                "found no code of the engine in its memory map",
+            ));
+        }
+        Ok(changed)
+    }
+}
+
+impl Deref for Server {
+    type Target = Client;
+
+    fn deref(&self) -> &Client {
+        &self.client
+    }
+}
+
+impl Client {
+    /// Waits until the server accepts requests.
+    pub fn wait_until_ready(&self) -> Result<()> {
+        let started = Instant::now();
+        while !self.is_ready() {
+            if started.elapsed() > Duration::from_secs(20) {
+                return Err(Error::other("llama-server did not start within 20 seconds"));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
     }
 
     fn is_ready(&self) -> bool {
@@ -153,44 +224,6 @@ impl Server {
             let _stop_on_drop = SetOnDrop(&over);
             callback()
         })
-    }
-
-    /// Returns the bytes of the engine's code that differ between memory and file, for example the
-    /// breakpoint of a uprobe. Needs root, because it reads `/proc/PID/mem`.
-    pub fn modified_code(&self) -> Result<Vec<String>> {
-        let own = |name: &str| format!("/proc/{}/{name}", self.pid());
-        let program = fs::read_link(own("exe"))?;
-        let memory = File::open(own("mem"))?;
-        let number = |text: &str| u64::from_str_radix(text, 16).map_err(Error::other);
-        let (mut changed, mut compared) = (Vec::new(), 0);
-        for line in fs::read_to_string(own("maps"))?.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            let [range, mode, offset, _, _, path] = parts[..] else {
-                continue;
-            };
-            // llama.cpp's shared libraries are in the same directory as the program. A static build
-            // has none.
-            if !mode.contains('x') || Path::new(path).parent() != program.parent() {
-                continue;
-            }
-            let (start, end) = range.split_once('-').unwrap_or_default();
-            let (start, end) = (number(start)?, number(end)?);
-            let mut in_memory = vec![0; usize::try_from(end - start).unwrap_or(0)];
-            memory.read_exact_at(&mut in_memory, start)?;
-            // The last page of a mapping can extend past the end of the file.
-            let mut in_file = vec![0; in_memory.len()];
-            let bytes = File::open(path)?.read_at(&mut in_file, number(offset)?)?;
-            let differs = |at: &usize| in_memory[*at] != in_file[*at];
-            let describe = |at| format!("{path} at {at:#x}: {:#x}", in_memory[at]);
-            changed.extend((0..bytes).filter(differs).map(describe));
-            compared += 1;
-        }
-        if compared == 0 {
-            return Err(Error::other(
-                "found no code of the engine in its memory map",
-            ));
-        }
-        Ok(changed)
     }
 }
 
