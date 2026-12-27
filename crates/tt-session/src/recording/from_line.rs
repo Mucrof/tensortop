@@ -24,7 +24,7 @@ pub fn from_line(line: &str) -> Result<Option<Observation>> {
     let observation = match &*kind {
         "tensortop" => read_start(&mut json).map(Observation::Start),
         "model" => read_model(&mut json),
-        "model_gone" => read_model_gone(&mut json),
+        "model_loading" | "model_loaded" | "model_gone" => read_presence(&mut json, &kind),
         "list" => read_list(&mut json).map(Observation::List),
         "ram" => read_ram(&mut json).map(Observation::InRam),
         "begin" => read_begin(&mut json).map(Observation::PassBegan),
@@ -193,7 +193,7 @@ fn read_model(json: &mut Json) -> Result<Observation> {
         }
         Ok(())
     })?;
-    Ok(Observation::ModelLoaded {
+    Ok(Observation::ModelFound {
         model: need(model, "model")?,
         at: need(at, "at")?,
         table: Table {
@@ -241,19 +241,22 @@ fn read_tensor(json: &mut Json) -> Result<TableEntry> {
     })
 }
 
-fn read_model_gone(json: &mut Json) -> Result<Observation> {
+/// A known model is loaded, or goes away. The first key of the line says which of these.
+fn read_presence(json: &mut Json, kind: &str) -> Result<Observation> {
     let (mut model, mut at) = (None, None);
     json.object(|json, key| {
         match key {
-            "model_gone" => model = Some(ModelNo(json.small()?)),
             "at" => at = Some(Time(json.number()?)),
+            _ if key == kind => model = Some(ModelNo(json.small()?)),
             _ => json.skip()?,
         }
         Ok(())
     })?;
-    Ok(Observation::ModelGone {
-        model: need(model, "model_gone")?,
-        at: need(at, "at")?,
+    let (model, at) = (need(model, kind)?, need(at, "at")?);
+    Ok(match kind {
+        "model_loading" => Observation::ModelLoading { model, at },
+        "model_loaded" => Observation::ModelLoaded { model, at },
+        _ => Observation::ModelGone { model, at },
     })
 }
 

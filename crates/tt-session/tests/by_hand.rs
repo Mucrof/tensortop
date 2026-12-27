@@ -4,7 +4,9 @@
 
 use tt_model::{Piece, SetNo, TensorNo};
 use tt_session::recording::from_line;
-use tt_session::{Amount, FromDisk, ModelNo, PassNo, Session, Time};
+use tt_session::{
+    Amount, EngineState, FromDisk, ModelNo, PassEnd, PassNo, Presence, Session, Time,
+};
 
 const START: &str = r#"{"tensortop":1,"version":"0.1.0","page":4096,"sources":{"tensors":"working","experts":"working","ram":"working","disk":"working"}}"#;
 
@@ -414,7 +416,124 @@ fn the_past_reaches_back_to_the_oldest_pass_of_any_context() {
     assert_eq!(in_ram(2).not_in_ram_bytes, 1024);
 }
 
-/// A server can load and free models for months. Of those that went away the last 16 are known.
+/// While one model answers, the engine loads another one. That is what the engine does as soon as no
+/// pass runs.
+#[test]
+fn passes_say_more_than_the_load_of_another_model() {
+    let mut session = after(&[START, MODEL, LIST]);
+    let other = MODEL.replace(r#""model":1"#, r#""model":2"#);
+    for (line, state, since) in [
+        (
+            r#"{"begin":1,"at":1000,"list":7,"tokens":1,"outputs":1}"#,
+            EngineState::Live,
+            1000,
+        ),
+        (&*other, EngineState::Live, 1000),
+        (r#"{"model_loading":2,"at":2000}"#, EngineState::Live, 1000),
+        (
+            r#"{"pass":1,"ns":5000,"experts":[[0,2]],"rows":[[0,1]]}"#,
+            EngineState::Live,
+            1000,
+        ),
+        (
+            r#"{"alive":3000006000,"cpu":9000000000,"read":0,"swap":0}"#,
+            EngineState::Loading,
+            2000,
+        ),
+        (
+            r#"{"begin":2,"at":3000007000,"list":7,"tokens":1,"outputs":1}"#,
+            EngineState::Live,
+            3_000_007_000,
+        ),
+        (
+            r#"{"alive":7000000000,"cpu":18000000000,"read":0,"swap":0}"#,
+            EngineState::Working,
+            3_000_007_000,
+        ),
+        (
+            r#"{"pass":2,"ns":4000000000,"experts":[[0,2]],"rows":[[0,1]]}"#,
+            EngineState::Live,
+            3_000_007_000,
+        ),
+        (
+            r#"{"model_loaded":2,"at":8000000000}"#,
+            EngineState::Live,
+            3_000_007_000,
+        ),
+        (
+            r#"{"alive":10000007000,"cpu":18000000000,"read":0,"swap":0}"#,
+            EngineState::Idle,
+            7_000_007_000,
+        ),
+    ] {
+        play(&mut session, line);
+        let engine = session.engine();
+        assert_eq!((engine.state, engine.since), (state, Time(since)), "{line}");
+    }
+    assert_eq!(session.models(), [THIS, ModelNo(2)]);
+}
+
+/// The record of a pass can arrive when its model has gone already, and then it brings nothing back. A
+/// pass that begins later shows that the model is there again.
+#[test]
+fn a_pass_that_is_told_late_does_not_bring_its_model_back() {
+    let mut session = after(&[START, MODEL, LIST, r#"{"model_gone":1,"at":5000}"#]);
+    let begin = |call: u64, at: u64| {
+        format!(r#"{{"begin":{call},"at":{at},"list":7,"tokens":1,"outputs":1}}"#)
+    };
+    let now = |session: &Session| {
+        let engine = session.engine();
+        let ends: Vec<PassEnd> = session.passes(THIS).map(|pass| pass.end).collect();
+        let presence = session.presence(THIS).unwrap();
+        (presence, engine.state, engine.since.0, ends)
+    };
+    play(&mut session, &begin(1, 4000));
+    let late = vec![PassEnd::BrokenOff];
+    let gone = (Presence::Gone, EngineState::NoModel, 5000, late);
+    assert_eq!(now(&session), gone);
+    play(&mut session, &begin(2, 6000));
+    let both = vec![PassEnd::BrokenOff, PassEnd::Running];
+    let back = (Presence::Loaded, EngineState::Live, 6000, both);
+    assert_eq!(now(&session), back);
+}
+
+/// A pass without an end is over when its model is loaded again, also when it was told late. So the
+/// engine waits, whatever it computes.
+#[test]
+fn a_pass_from_before_a_load_does_not_run_any_more() {
+    let other_list = LIST.replace(r#""list":7"#, r#""list":8"#);
+    let other_list = other_list.replace(r#""scheduler":1"#, r#""scheduler":2"#);
+    let begin = r#"{"begin":1,"at":4000,"list":7,"tokens":1,"outputs":1}"#;
+    let gone = r#"{"model_gone":1,"at":5000}"#;
+    for told in [[begin, gone], [gone, begin]] {
+        let mut session = after(&[START, MODEL, LIST, &other_list]);
+        told.iter().for_each(|line| play(&mut session, line));
+        play(&mut session, r#"{"model_loaded":1,"at":6000}"#);
+        let engine = session.engine();
+        assert_eq!((engine.state, engine.since.0), (EngineState::Waiting, 6000));
+        let end = |session: &Session| session.passes(THIS).next().unwrap().end;
+        assert_eq!(end(&session), PassEnd::BrokenOff);
+        // A context that does not break it off has a pass. After that the engine computes for more than
+        // three seconds.
+        for line in [
+            r#"{"begin":2,"at":7000,"list":8,"tokens":1,"outputs":1}"#,
+            r#"{"pass":2,"ns":1000,"experts":[[0,2]],"rows":[[0,1]]}"#,
+            r#"{"alive":1000000000,"cpu":0,"read":0,"swap":0}"#,
+            r#"{"alive":5000000000,"cpu":4000000000,"read":0,"swap":0}"#,
+        ] {
+            play(&mut session, line);
+        }
+        let engine = session.engine();
+        let since = 1_000_000_000;
+        assert_eq!(
+            (engine.state, engine.since.0),
+            (EngineState::NoPasses, since)
+        );
+    }
+}
+
+/// A server can load and free models for months. Of those that went away the last 16 are known, and
+/// only these can come back.
 #[test]
 fn models_that_went_away_long_ago_are_forgotten() {
     let of = |line: &str, number: u32| {
@@ -461,7 +580,20 @@ fn models_that_went_away_long_ago_are_forgotten() {
         assert!(session.observe(told).is_err(), "{line}");
     };
     is_refused(&mut session, &of(MODEL, 1));
-    is_refused(&mut session, r#"{"model_gone":1,"at":23000}"#);
+    for kind in ["model_gone", "model_loading", "model_loaded"] {
+        is_refused(&mut session, &format!(r#"{{"{kind}":1,"at":23000}}"#));
+    }
+    // The fifth is the oldest that is known. When it has come back, another one can go first.
+    play(&mut session, r#"{"model_loading":5,"at":23000}"#);
+    is_refused(&mut session, r#"{"model_loading":5,"at":23000}"#);
+    play(&mut session, r#"{"model_loaded":5,"at":23000}"#);
+    assert_eq!(session.models(), [ModelNo(5)]);
+    play(&mut session, r#"{"model_gone":5,"at":23000}"#);
+    assert_eq!(session.passes(ModelNo(5)).count(), 1);
+    for (number, is_known) in [(5, true), (6, true), (4, false)] {
+        let presence = session.presence(ModelNo(number));
+        assert_eq!(presence.is_some(), is_known, "model {number}");
+    }
     // Those that are loaded are never forgotten, so there is an end to it.
     for number in 101..=164 {
         play(&mut session, &of(MODEL, number));

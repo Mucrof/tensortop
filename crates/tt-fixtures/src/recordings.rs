@@ -111,7 +111,7 @@ impl Head {
 /// Puts the lines together with what has to be known from them.
 fn told(story: &Story) -> MadeRecording {
     let events = &story.events;
-    let loaded = loaded_at_the_end(events);
+    let there = there_at_the_end(events);
     let mut answers = Vec::new();
     let mut now = Vec::new();
     for event in events {
@@ -124,7 +124,7 @@ fn told(story: &Story) -> MadeRecording {
             .filter(|(number, _)| *number == model.number)
         {
             answers.extend(after_each_pass(events, model, parts, &story.after));
-            if loaded.contains(&model.number) {
+            if there.contains(&model.number) {
                 now.extend(at_the_end(events, model, parts));
             }
         }
@@ -135,7 +135,7 @@ fn told(story: &Story) -> MadeRecording {
         passes: made_passes(events),
         answers,
         now,
-        models: loaded,
+        models: there,
         sources: sources_at_the_end(&story.head, events),
         lost: lost(events),
         engine: story.engine.clone(),
@@ -159,18 +159,38 @@ fn written(story: &Story) -> String {
     text
 }
 
-/// The helpers come last.
-fn loaded_at_the_end(events: &[Event]) -> Vec<u32> {
-    let mut loaded: Vec<&Model> = Vec::new();
+/// The models that the engine has at the end, helpers last. When it has none, the one that went away
+/// last. No story ends with two that went away at the same time.
+fn there_at_the_end(events: &[Event]) -> Vec<u32> {
+    let (mut there, mut last_gone) = (Vec::new(), None);
     for event in events {
         match event {
-            Event::Model(model) => loaded.push(model),
-            Event::ModelGone { model, .. } => loaded.retain(|other| other.number != *model),
+            Event::Model(Model { number: model, .. })
+            | Event::ModelLoading { model, .. }
+            | Event::ModelLoaded { model, .. }
+                if !there.contains(model) =>
+            {
+                there.push(*model);
+            }
+            Event::ModelGone { model, .. } => {
+                there.retain(|other| other != model);
+                last_gone = Some(*model);
+            }
             _ => {}
         }
     }
-    loaded.sort_by_key(|model| model.helps);
-    loaded.iter().map(|model| model.number).collect()
+    if there.is_empty() {
+        return last_gone.into_iter().collect();
+    }
+    let helps = |number: &u32| {
+        let mut models = events.iter().filter_map(|event| match event {
+            Event::Model(model) if model.number == *number => Some(model.helps),
+            _ => None,
+        });
+        models.next()
+    };
+    there.sort_by_key(helps);
+    there
 }
 
 fn sources_at_the_end(head: &Head, events: &[Event]) -> Vec<(String, MadeState)> {

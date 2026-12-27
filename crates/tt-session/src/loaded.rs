@@ -1,8 +1,9 @@
 //! One model: its work lists, its passes, and what is in RAM of it. All of it can be asked for as it
-//! was after an earlier line, back to a line before which the past is forgotten.
+//! was after an earlier line, back to a line before which the past is forgotten. It stays when the
+//! engine gives the model back and loads it again.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use tt_model::Model;
@@ -14,7 +15,7 @@ use crate::past::{Line, Past};
 use crate::periods::{Moved, PassOf, Period, Periods};
 use crate::places::Places;
 use crate::ram::{Pages, Ram, in_order};
-use crate::{DiskPeriod, Home, InRam, PageRun, PassNo, SchedulerNo, Time};
+use crate::{DiskPeriod, Home, InRam, ModelNo, PageRun, PassNo, Presence, SchedulerNo, Time};
 
 /// What is in RAM of a copy.
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
@@ -32,9 +33,10 @@ pub(crate) enum InCopy {
 pub(crate) struct Known {
     pub own: Past<Own>,
     pub copy: Past<InCopy>,
-    /// What a list has named: the tensor, rows of it, and a copy.
+    /// What a list has named: the tensor, and rows of it.
     is_named: bool,
     by_row: bool,
+    /// A list has named a copy of it since the model came.
     has_copy: bool,
 }
 
@@ -82,9 +84,15 @@ pub(crate) struct Loaded {
     pub places: Places,
     pub read_ahead_bytes: Option<u64>,
     pub line: Line,
-    pub at: Time,
-    pub gone: Option<(Line, Time)>,
-    /// So many passes of other models had begun when it was loaded.
+    pub presence: Presence,
+    /// Since when that is so.
+    pub since: Time,
+    /// The line and the time at which it last went away or was loaded again. A pass that began before
+    /// cannot run any more, and no list from before says where the engine reads it now.
+    pub left: (Line, Time),
+    /// The models that the engine had at the same time at some moment.
+    pub met: BTreeSet<ModelNo>,
+    /// So many passes of all schedulers had begun when `presence` changed last.
     pub begun: u64,
     pub lists: Vec<List>,
     pub streams: Vec<Stream>,
@@ -98,7 +106,7 @@ pub(crate) struct Loaded {
     /// For every tensor how the engine reads it now, and from where. For each way, the latest list that
     /// names it counts. A pass keeps the one of its time.
     pub ways: Arc<[u16]>,
-    /// The list that was told or used last.
+    /// The list that was told or used last. None before the first one since the model came.
     named: Option<usize>,
     pub ram: Ram,
     /// The pages that the last look only counted, in ascending order.
@@ -116,7 +124,7 @@ pub(crate) struct Loaded {
     /// Nothing is known any more about how it was before this line.
     pub forgotten: Line,
     /// The last time at which a pass began or ended, and since when no pause was longer than some
-    /// seconds.
+    /// seconds. None before the first pass since the model came.
     pub sign: Option<Sign>,
 }
 
@@ -165,8 +173,10 @@ impl Loaded {
             places,
             read_ahead_bytes: None,
             line,
-            at,
-            gone: None,
+            presence: Presence::Loaded,
+            since: at,
+            left: (0, Time(0)),
+            met: BTreeSet::new(),
             begun,
             lists: Vec::new(),
             streams: Vec::new(),
@@ -226,10 +236,12 @@ impl Loaded {
     }
 
     /// How many passes of all schedulers had begun when the last one did that is no helper of this
-    /// scheduler: one of its own, or one of the main scheduler.
+    /// scheduler: one of its own, or one of the main scheduler. What ran before the model came did not
+    /// help it.
     pub(crate) fn begun_before(&self, stream: usize) -> u64 {
         let begun = |stream: usize| self.streams.get(stream)?.begun;
-        begun(stream).max(begun(self.main)).unwrap_or(self.begun)
+        let last = begun(stream).max(begun(self.main));
+        last.map_or(self.begun, |last| last.max(self.begun))
     }
 
     /// Decides whose passes count, when one of this scheduler begins.
@@ -261,10 +273,28 @@ impl Loaded {
         self.main = stream;
     }
 
-    /// Whether both were loaded at some moment.
-    pub(crate) fn overlaps(&self, other: (Line, Option<Line>)) -> bool {
-        let gone = self.gone.map_or(Line::MAX, |(line, _)| line);
-        self.line < other.1.unwrap_or(Line::MAX) && other.0 < gone
+    /// The engine loads the model, has loaded it, or gives it back. `begun` passes of all schedulers
+    /// have begun so far.
+    pub(crate) fn becomes(&mut self, line: Line, presence: Presence, at: Time, begun: u64) {
+        (self.presence, self.since, self.begun) = (presence, at, begun);
+        if presence == Presence::Loaded {
+            return;
+        }
+        // Its memory is given back, and the next load can put everything elsewhere.
+        self.left = (line, at);
+        self.sign = None;
+        self.named = None;
+        self.ways = self.ways.iter().map(|_| 0).collect();
+        for tensor in 0..self.tensors.len() {
+            self.tensors[tensor].has_copy = false;
+            self.tell_copy(line, tensor, InCopy::NotKnown);
+        }
+    }
+
+    /// Whether a pass that began at this time did so after the model last went away or was loaded
+    /// again.
+    pub(crate) fn is_of_now(&self, began: Time) -> bool {
+        began >= self.left.1
     }
 
     // Work lists.
@@ -273,7 +303,6 @@ impl Loaded {
         for (known, ways) in self.tensors.iter_mut().zip(&list.ways) {
             known.is_named |= *ways != 0;
             known.by_row |= ways & ROWS != 0;
-            known.has_copy |= ways & (at(Home::Converted) | at(Home::Copied)) != 0;
         }
         self.lists.push(list);
         self.name(self.lists.len() - 1);
@@ -287,6 +316,9 @@ impl Loaded {
         // Most passes use the list of the one before.
         if self.named.replace(list) == Some(list) {
             return;
+        }
+        for (known, ways) in self.tensors.iter_mut().zip(&named.ways) {
+            known.has_copy |= ways & (at(Home::Converted) | at(Home::Copied)) != 0;
         }
         let after = |(before, named): (&u16, &u16)| {
             let of = |way: u16| match named & way {
@@ -378,6 +410,7 @@ impl Loaded {
         let over = |block| old.push_back((line, Old::Block(block)));
         self.ram.look(line, &look.pages, over);
         self.counted.clear();
+        let mut copies = Vec::with_capacity(self.tensors.len());
         let tensors = self.tensors.iter_mut().zip(&self.places.tensors);
         for (no, (known, of)) in tensors.enumerate() {
             let is_table = of.has_rows || known.by_row;
@@ -392,7 +425,7 @@ impl Loaded {
             if known.own.now().copied().unwrap_or_default() != own && known.own.set(line, own) {
                 self.old.push_back((line, Old::Own(no)));
             }
-            let copy = match look.copies.remove(&no) {
+            copies.push(match look.copies.remove(&no) {
                 // Where no copy was named, nobody has looked for one.
                 None if !known.has_copy => InCopy::NotKnown,
                 ranges if is_table => {
@@ -400,13 +433,22 @@ impl Loaded {
                     InCopy::SoMany(ranges.iter().map(|(start, end)| end - start).sum())
                 }
                 ranges => InCopy::These(ranges.unwrap_or_default().into()),
-            };
-            if known.copy.now().unwrap_or(&InCopy::NotKnown) != &copy {
-                self.old_bytes += copy_bytes(&copy);
-                if known.copy.set(line, copy) {
-                    self.old.push_back((line, Old::Copy(no)));
-                }
-            }
+            });
+        }
+        for (tensor, copy) in copies.into_iter().enumerate() {
+            self.tell_copy(line, tensor, copy);
+        }
+    }
+
+    /// What is in RAM of the copy of a tensor from this line on.
+    fn tell_copy(&mut self, line: Line, tensor: usize, copy: InCopy) {
+        let told = &mut self.tensors[tensor].copy;
+        if told.now().unwrap_or(&InCopy::NotKnown) == &copy {
+            return;
+        }
+        self.old_bytes += copy_bytes(&copy);
+        if told.set(line, copy) {
+            self.old.push_back((line, Old::Copy(tensor)));
         }
     }
 

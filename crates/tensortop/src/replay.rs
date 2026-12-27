@@ -159,7 +159,9 @@ impl<R: Read> Player<R> {
     fn time_of(&self, observation: &Observation) -> Time {
         match observation {
             Observation::Start(_) | Observation::List(_) => self.now,
-            Observation::ModelLoaded { at, .. }
+            Observation::ModelFound { at, .. }
+            | Observation::ModelLoading { at, .. }
+            | Observation::ModelLoaded { at, .. }
             | Observation::ModelGone { at, .. }
             | Observation::Lost { at, .. }
             | Observation::SourceChanged { at, .. }
@@ -218,7 +220,7 @@ impl<R: Read> Player<R> {
             if is_over || begins || gone.is_some() {
                 let shown = latest(&locked(session));
                 if let Some((model, latest)) = shown.filter(|(_, latest)| *latest >= pass) {
-                    // With the next line this model and its passes would be gone from the screen.
+                    // With the next line another model can take the place of this one on the screen.
                     let goes = is_over || gone == Some(model);
                     if goes || latest >= pass.saturating_add(BEYOND) {
                         return Ok(model);

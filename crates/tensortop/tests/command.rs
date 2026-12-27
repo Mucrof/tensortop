@@ -236,7 +236,7 @@ fn one_pass_of_a_recording_is_printed() {
     }
 }
 
-/// Every model counts its own passes, and takes them along when the engine gives it back.
+/// Every model counts its own passes, and keeps them when the engine gives it back and loads it again.
 #[test]
 fn a_pass_is_that_of_the_first_model_that_has_so_many() {
     let place = place("several_models");
@@ -253,8 +253,9 @@ fn a_pass_is_that_of_the_first_model_that_has_so_many() {
         ("models", 1, " 3 tokens of a prompt "),
         ("models", 2, " 3 tokens, some only proposed "),
         ("models", 3, " 1,111 passes/s, 1 token "),
-        // The first model has four passes, and the one after it none.
+        // Four passes, and a fifth one when the model has come back.
         ("states", 2, " 0.33 passes/s, 2 tokens "),
+        ("states", 5, " 1,111 tokens/s "),
     ] {
         let output = print(label, pass);
         let picture = succeeds(&output);
@@ -262,10 +263,10 @@ fn a_pass_is_that_of_the_first_model_that_has_so_many() {
         assert!(line.starts_with(&format!(" pass {pass} ")), "{picture}");
         assert!(line.contains(worked_on), "{picture}");
     }
-    let said = print("states", 5);
+    let said = print("states", 6);
     assert_eq!(
         text(&said.stderr),
-        "tensortop cannot play recording: it has no pass 5, the last one is 4.\n"
+        "tensortop cannot play recording: it has no pass 6, the last one is 5.\n"
     );
 }
 

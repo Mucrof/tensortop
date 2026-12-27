@@ -9,7 +9,7 @@ use tt_model::{Model, Piece, TensorNo};
 use tt_session::{
     Alive, Amount, AtHome, CallNo, ChosenExperts, DiskPeriod, Engine, EngineState, Facts, FromDisk,
     Home, Homes, How, InRam, ListNo, Matched, ModelNo, Observation, OfNoPiece, PageRun, Pass,
-    PassBegan, PassEnd, PassEnded, PassKind, PassNo, Read, Reason, SchedulerNo, Start,
+    PassBegan, PassEnd, PassEnded, PassKind, PassNo, Presence, Read, Reason, SchedulerNo, Start,
     TableTraffic, Time, Use, Uses, WorkList, WorkingSet,
 };
 
@@ -26,8 +26,9 @@ type Stream = (ModelNo, SchedulerNo);
 pub struct Slow {
     start: Option<Start>,
     /// With each: the number of its line, counted from 1.
-    models: BTreeMap<ModelNo, (usize, Time, Model)>,
-    gone: BTreeMap<ModelNo, (usize, Time)>,
+    models: BTreeMap<ModelNo, (usize, Model)>,
+    /// Every change of whether a model was there, with its line and its time.
+    presences: Vec<(usize, ModelNo, Presence, Time)>,
     lists: BTreeMap<ListNo, (usize, WorkList)>,
     rams: Vec<(usize, InRam)>,
     begins: Vec<(usize, PassBegan)>,
@@ -106,15 +107,24 @@ impl Slow {
         let mut time = Time(0);
         match observation {
             Observation::Start(start) => self.start = Some(start),
-            Observation::ModelLoaded {
+            Observation::ModelFound {
                 model, at, table, ..
             } => {
                 let made = Model::new(table).map_err(|error| error.to_string())?;
-                self.models.insert(model, (line, at, made));
+                self.models.insert(model, (line, made));
+                self.becomes(model, Presence::Loaded, at);
+                time = at;
+            }
+            Observation::ModelLoading { model, at } => {
+                self.becomes(model, Presence::Loading, at);
+                time = at;
+            }
+            Observation::ModelLoaded { model, at } => {
+                self.becomes(model, Presence::Loaded, at);
                 time = at;
             }
             Observation::ModelGone { model, at } => {
-                self.gone.insert(model, (line, at));
+                self.becomes(model, Presence::Gone, at);
                 time = at;
             }
             Observation::List(list) => {
@@ -126,6 +136,11 @@ impl Slow {
             }
             Observation::PassBegan(pass) => {
                 time = pass.at;
+                let model = self.lists[&pass.list].1.model;
+                // It uses its model, unless it began before that went away and is told late.
+                if self.is_of_now(model, &pass) {
+                    self.becomes(model, Presence::Loaded, pass.at);
+                }
                 self.begins.push((line, pass));
                 self.choose_main();
             }
@@ -167,7 +182,7 @@ impl Slow {
             | Observation::Alive(_)
             | Observation::Lost { .. }
             | Observation::SourceChanged { .. } => Ok(()),
-            Observation::ModelLoaded { model, table, .. } => {
+            Observation::ModelFound { model, table, .. } => {
                 if self.models.contains_key(model) {
                     return Err("two models have the same number".to_owned());
                 }
@@ -177,12 +192,20 @@ impl Slow {
                 }
                 Ok(())
             }
-            Observation::ModelGone { model, .. } => {
-                if !self.models.contains_key(model) || self.gone.contains_key(model) {
-                    return Err("a model went away that was not there".to_owned());
+            Observation::ModelLoading { model, .. } => {
+                self.known(*model)?;
+                match self.presence(*model) {
+                    Some(Presence::Loading) => Err("it loads already".to_owned()),
+                    _ => Ok(()),
                 }
-                Ok(())
             }
+            Observation::ModelLoaded { model, .. } => self.known(*model).map(|_| ()),
+            Observation::ModelGone { model, .. } => match self.presence(*model) {
+                None | Some(Presence::Gone) => {
+                    Err("a model went away that was not there".to_owned())
+                }
+                _ => Ok(()),
+            },
             Observation::List(list) => self.check_list(list),
             Observation::InRam(ram) => self.check_ram(ram),
             Observation::PassBegan(pass) => self.check_begin(pass),
@@ -196,10 +219,7 @@ impl Slow {
     }
 
     fn known(&self, model: ModelNo) -> Result<&Model, String> {
-        let known = self.models.get(&model);
-        known
-            .map(|(_, _, model)| model)
-            .ok_or("nobody knows the model".to_owned())
+        self.model(model).ok_or("nobody knows the model".to_owned())
     }
 
     fn check_list(&self, list: &WorkList) -> Result<(), String> {
@@ -382,7 +402,7 @@ impl Slow {
     }
 
     pub fn model(&self, model: ModelNo) -> Option<&Model> {
-        self.models.get(&model).map(|(_, _, model)| model)
+        self.models.get(&model).map(|(_, model)| model)
     }
 
     /// Of every model that was ever loaded.
@@ -399,25 +419,66 @@ impl Slow {
         })
     }
 
-    fn loaded(&self) -> Vec<ModelNo> {
-        let all = self.models.keys().copied();
-        all.filter(|model| !self.gone.contains_key(model)).collect()
+    /// From this line on it is so, unless it was before.
+    fn becomes(&mut self, model: ModelNo, presence: Presence, at: Time) {
+        if self.presence(model) != Some(presence) {
+            self.presences.push((self.lines, model, presence, at));
+        }
+    }
+
+    fn presences_of(
+        &self,
+        model: ModelNo,
+    ) -> impl DoubleEndedIterator<Item = (usize, Presence, Time)> {
+        let of_it = self
+            .presences
+            .iter()
+            .filter(move |(_, of, ..)| *of == model);
+        of_it.map(|(line, _, presence, at)| (*line, *presence, *at))
+    }
+
+    pub fn presence(&self, model: ModelNo) -> Option<Presence> {
+        self.presences_of(model).last().map(|(_, now, _)| now)
+    }
+
+    /// The line and the time at which the model went away or was loaded again for the last time before
+    /// some line.
+    fn left(&self, model: ModelNo, line: usize) -> (usize, Time) {
+        let mut before = self.presences_of(model).rev();
+        let left = before.find(|(at, presence, _)| *at < line && *presence != Presence::Loaded);
+        left.map_or((0, Time(0)), |(line, _, at)| (line, at))
+    }
+
+    /// Whether a pass began since then.
+    fn is_of_now(&self, model: ModelNo, begin: &PassBegan) -> bool {
+        begin.at >= self.left(model, usize::MAX).1
+    }
+
+    /// The models of which it is so now, each with the time since which it is.
+    fn that_are(&self, presence: Presence) -> BTreeMap<ModelNo, Time> {
+        let last = |model: &ModelNo| Some((*model, self.presences_of(*model).last()?));
+        let now = self.models.keys().filter_map(last);
+        let are = now.filter(|(_, (_, now, _))| *now == presence);
+        are.map(|(model, (.., since))| (model, since)).collect()
     }
 
     pub fn models(&self) -> Vec<ModelNo> {
-        let mut shown = self.loaded();
-        if shown.is_empty() && self.target_gone.is_some() {
-            let last = self.gone.values().map(|(_, at)| at.0).max().unwrap_or(0);
-            let late = |at: Time| at.0 >= last.saturating_sub(SOME_SECONDS);
-            shown = self
-                .gone
-                .iter()
-                .filter(|(_, (_, at))| late(*at))
-                .map(|(no, _)| *no)
-                .collect();
+        let there = [Presence::Loading, Presence::Loaded].map(|presence| self.that_are(presence));
+        let mut shown: Vec<ModelNo> = there
+            .into_iter()
+            .flatten()
+            .map(|(model, _)| model)
+            .collect();
+        if shown.is_empty() {
+            let gone = self.that_are(Presence::Gone);
+            let last = gone.values().max().map_or(0, |last| last.0);
+            let late = gone
+                .into_iter()
+                .filter(|(_, at)| at.0 + SOME_SECONDS >= last);
+            shown = late.map(|(model, _)| model).collect();
         }
         shown.sort_by_key(|no| {
-            let (line, _, model) = &self.models[no];
+            let (line, model) = &self.models[no];
             let read = self.lists.values().filter(|(_, list)| list.model == *no);
             let read = read
                 .map(|(_, list)| self.read_bytes(list))
@@ -523,10 +584,16 @@ impl Slow {
         kept.map(|(_, place)| place).collect()
     }
 
-    fn were_loaded_together(&self, one: ModelNo, other: ModelNo) -> bool {
-        let from = |no| self.models.get(&no).map_or(0, |(line, _, _)| *line);
-        let to = |no| self.gone.get(&no).map_or(usize::MAX, |(line, _)| *line);
-        from(one) < to(other) && from(other) < to(one)
+    /// Whether the engine had both after some line.
+    fn were_there_together(&self, one: ModelNo, other: ModelNo) -> bool {
+        let mut there = BTreeSet::new();
+        self.presences.iter().any(|(_, model, presence, _)| {
+            match presence {
+                Presence::Gone => there.remove(model),
+                _ => there.insert(*model),
+            };
+            there.contains(&one) && there.contains(&other)
+        })
     }
 
     pub fn passes(&self, model: ModelNo) -> Vec<Pass> {
@@ -543,7 +610,7 @@ impl Slow {
         let helps = self.models.keys().any(|other| {
             let ranks = self.rank(*other).zip(self.rank(list.model));
             ranks.is_some_and(|(other, this)| other < this)
-                && self.were_loaded_together(*other, list.model)
+                && self.were_there_together(*other, list.model)
         });
         // Back to the last one that is no helper of this pass.
         let counted = [
@@ -552,11 +619,14 @@ impl Slow {
         ];
         let mut before = self.begins[..places[nth]].iter().rev();
         let before = before.find(|(_, begin)| counted.contains(&Some(self.stream_of(begin))));
-        let since = before.map_or(self.models[&list.model].0, |(line, _)| *line);
+        // But not to one before the model came.
+        let presences = self.presences_of(list.model).filter(|(at, ..)| at <= line);
+        let came = presences.map(|(line, ..)| line).max().unwrap_or(0);
+        let first = before.map_or(came, |(line, _)| came.max(line + 1));
         let others = self
             .begins
             .iter()
-            .filter(|(other, _)| (since + 1..*line).contains(other));
+            .filter(|(other, _)| (first..*line).contains(other));
         let end = self.ends.get(&begin.call);
         let mut shared = BTreeSet::new();
         for (_, period) in self.periods_of(places[nth]) {
@@ -716,7 +786,16 @@ impl Slow {
         let mut lines: BTreeMap<usize, (Option<&InRam>, Option<&DiskPeriod>)> = BTreeMap::new();
         rams.for_each(|(at, ram)| _ = lines.insert(*at, (Some(ram), None)));
         periods.for_each(|(at, period)| _ = lines.insert(*at, (None, Some(period))));
+        // The copies are given back with the model.
+        let left = self
+            .presences_of(model)
+            .filter(|(_, presence, _)| *presence != Presence::Loaded);
+        let left = left.map(|(at, ..)| at).filter(|at| *at <= line);
+        left.for_each(|at| _ = lines.entry(at).or_default());
         for (at, (ram, period)) in lines {
+            if ram.is_none() && period.is_none() {
+                memory.copies.clear();
+            }
             if let Some(ram) = ram {
                 memory.known = true;
                 memory.pages.values_mut().for_each(|page| page.0 = false);
@@ -825,11 +904,25 @@ impl Slow {
         (shared(asked, &there), 0)
     }
 
+    /// The lists of a model that were told or used before some line, each time with the line of it.
+    /// Those from before the model came say nothing about where the engine reads it.
+    fn named_before(&self, model: ModelNo, line: usize) -> Vec<(usize, &WorkList)> {
+        let told = self.lists.values().map(|(at, list)| (*at, list));
+        let used = self
+            .begins
+            .iter()
+            .map(|(at, begin)| (*at, self.list_of(begin)));
+        let left = self.left(model, line).0;
+        let of_it = told
+            .chain(used)
+            .filter(|(at, list)| list.model == model && left < *at && *at < line);
+        let mut named: Vec<(usize, &WorkList)> = of_it.collect();
+        named.sort_by_key(|(at, _)| *at);
+        named
+    }
+
     fn copies_named_before(&self, model: ModelNo, line: usize) -> BTreeSet<TensorNo> {
-        let lists = self
-            .lists
-            .values()
-            .filter(|(at, list)| *at < line && list.model == model);
+        let lists = self.named_before(model, line).into_iter();
         let reads = lists.flat_map(|(_, list)| &list.reads);
         reads
             .filter(|read| is_copy(read.home))
@@ -840,18 +933,7 @@ impl Slow {
     /// Where the engine reads a tensor: for each way of reading it, as the latest list says that
     /// was used or came up to this line. None as long as no list names it.
     fn homes(&self, model: ModelNo, tensor: TensorNo, line: usize) -> Option<BTreeSet<Home>> {
-        let lists = self
-            .lists
-            .values()
-            .filter(|(at, list)| *at <= line && list.model == model);
-        let mut named: Vec<(usize, &WorkList)> = lists.map(|(at, list)| (*at, list)).collect();
-        for (at, begin) in self.begins.iter().filter(|(at, _)| *at <= line) {
-            let list = self.list_of(begin);
-            if list.model == model {
-                named.push((*at, list));
-            }
-        }
-        named.sort_by_key(|(at, _)| *at);
+        let named = self.named_before(model, line + 1);
         let mut homes = BTreeSet::new();
         for how in [How::Whole, How::Rows, How::Experts] {
             let of = |read: &&Read| read.tensor == tensor && read.how == how;
@@ -1552,7 +1634,8 @@ impl Slow {
     /// Whether a pass without an end, and without one behind it, cannot be running any more.
     fn is_quiet(&self, begin: &PassBegan) -> bool {
         let list = self.list_of(begin);
-        if self.target_gone.is_some() || self.gone.contains_key(&list.model) {
+        let is_gone = self.presence(list.model) == Some(Presence::Gone);
+        if self.target_gone.is_some() || is_gone || !self.is_of_now(list.model, begin) {
             return true;
         }
         let on_gpu = list.reads.iter().any(|read| read.home == Home::Gpu);
@@ -1574,43 +1657,16 @@ impl Slow {
         if let Some(at) = self.target_gone {
             return (EngineState::Ended, at.0);
         }
-        let loaded = self.loaded();
-        let active = self.since(|(_, _, computes, reads)| *computes || *reads);
-        let computing = self.since(|(_, _, computes, _)| *computes);
-        if loaded.is_empty() {
-            let Some(gone) = self.gone.values().map(|(_, at)| at.0).max() else {
-                return (EngineState::NoModel, 0);
-            };
-            let after = self
-                .stretches()
-                .last()
-                .is_some_and(|(from, ..)| *from >= gone);
-            return match active {
-                Some(active) if after => (EngineState::Loading, active.max(gone)),
-                _ => (EngineState::NoModel, gone),
-            };
-        }
-        let busy_since = |sign: u64| {
-            let from = computing?.max(sign);
-            (self.last_look().saturating_sub(from) >= SOME_SECONDS).then_some(from)
-        };
-        let of_loaded = |begin: &PassBegan| loaded.contains(&self.list_of(begin).model);
+        let loaded = self.that_are(Presence::Loaded);
+        // The passes since each of these was loaded.
         let begins: Vec<&(usize, PassBegan)> = self
             .begins
             .iter()
-            .filter(|(_, begin)| of_loaded(begin))
+            .filter(|(_, begin)| {
+                let model = self.list_of(begin).model;
+                loaded.contains_key(&model) && self.is_of_now(model, begin)
+            })
             .collect();
-        if begins.is_empty() {
-            let load = loaded
-                .iter()
-                .map(|model| self.models[model].1.0)
-                .min()
-                .unwrap_or(0);
-            return match busy_since(load) {
-                Some(from) => (EngineState::NoPasses, from),
-                None => (EngineState::Waiting, load),
-            };
-        }
         // The last time at which a pass of this model began or ended, as it was known at some line.
         let sign_at = |model: ModelNo, line: usize| {
             let known = begins.iter().filter(|(at, _)| *at <= line);
@@ -1621,10 +1677,6 @@ impl Slow {
             });
             sign.max()
         };
-        let signs = loaded
-            .iter()
-            .filter_map(|model| sign_at(*model, self.lines));
-        let sign = signs.max().unwrap_or(0);
         // Since when its passes have followed each other without a long pause.
         let since = |model: &ModelNo| {
             let last = sign_at(*model, self.lines)?;
@@ -1638,34 +1690,52 @@ impl Slow {
             });
             first.filter(|_| is_late).map(|(_, begin)| begin.at.0)
         };
-        if let Some(since) = loaded.iter().filter_map(since).min() {
+        if let Some(since) = loaded.keys().filter_map(since).min() {
             return (EngineState::Live, since);
         }
-        let open = |begin: &PassBegan| {
+        let is_open = |begin: &PassBegan| {
             let list = self.list_of(begin);
             let last = self.stream((list.model, list.scheduler)).last().copied();
             let is_last = last.is_some_and(|last| self.begins[last].1.call == begin.call);
             is_last && !self.ends.contains_key(&begin.call)
         };
-        let open: Vec<&PassBegan> = begins
+        let open: Vec<&(usize, PassBegan)> = begins
             .iter()
-            .map(|(_, begin)| begin)
-            .filter(|begin| open(begin))
+            .filter(|(_, begin)| is_open(begin))
+            .copied()
             .collect();
-        let running = open
-            .iter()
-            .filter(|begin| !self.is_quiet(begin))
-            .map(|begin| begin.at.0)
-            .max();
-        if let Some(began) = running {
+        let running = open.iter().filter(|(_, begin)| !self.is_quiet(begin));
+        if let Some(began) = running.map(|(_, begin)| begin.at.0).max() {
             return (EngineState::Working, began);
         }
+        if let Some(since) = self.that_are(Presence::Loading).values().min() {
+            return (EngineState::Loading, since.0);
+        }
+        let sign = loaded
+            .keys()
+            .filter_map(|model| sign_at(*model, self.lines))
+            .max();
         if !open.is_empty() {
+            let sign = sign.expect("a pass has begun");
             return (EngineState::Idle, sign.max(self.last_active()));
         }
-        match busy_since(sign) {
+        // What it does, unless it computes.
+        let (state, since) = if let Some(sign) = sign {
+            (EngineState::Idle, sign)
+        } else if let Some(first) = loaded.values().min() {
+            (EngineState::Waiting, first.0)
+        } else {
+            let gone = self.that_are(Presence::Gone);
+            (
+                EngineState::NoModel,
+                gone.values().max().map_or(0, |last| last.0),
+            )
+        };
+        let computing = self.since(|(_, _, computes, _)| *computes);
+        let busy = computing.map(|from| from.max(since));
+        match busy.filter(|from| self.last_look().saturating_sub(*from) >= SOME_SECONDS) {
             Some(from) => (EngineState::NoPasses, from),
-            None => (EngineState::Idle, sign),
+            None => (state, since),
         }
     }
 }

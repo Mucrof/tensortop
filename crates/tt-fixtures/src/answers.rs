@@ -22,8 +22,8 @@ const WINDOW: usize = 64;
 /// A model as it was after one of its passes.
 struct Past<'a> {
     model: &'a Model,
-    /// The recording up to the start of the pass. A list that stands behind it belongs to a later
-    /// one.
+    /// The recording with the start of the pass as its last line. A list that stands behind it belongs
+    /// to a later one.
     lists: &'a [Event],
     /// The recording as far as it says something about these passes.
     told: &'a [Event],
@@ -102,7 +102,7 @@ impl<'a> Past<'a> {
         let lines = up_to(story, model, &passes);
         Past {
             model,
-            lists: &story[..start.unwrap_or(story.len())],
+            lists: &story[..start.map_or(story.len(), |start| start + 1)],
             told: all_about(story, model, &passes),
             passes,
             memory: Memory::after(lines, model),

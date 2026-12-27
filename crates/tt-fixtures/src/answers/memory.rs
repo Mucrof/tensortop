@@ -36,10 +36,23 @@ impl Memory {
                         memory.change(disk);
                     }
                 }
+                Event::ModelLoading { model: of, .. } | Event::ModelGone { model: of, .. }
+                    if *of == model.number =>
+                {
+                    if let Some(memory) = &mut memory {
+                        memory.give_copies_back();
+                    }
+                }
                 _ => {}
             }
         }
         memory
+    }
+
+    /// Until the next look nobody knows anything about copies.
+    fn give_copies_back(&mut self) {
+        self.copies.clear();
+        self.looked_for.clear();
     }
 
     fn told_by(ram: &Ram, before: &[Event], model: &Model) -> Memory {
@@ -56,7 +69,9 @@ impl Memory {
             pages: ram.pages.iter().flat_map(pages_in).collect(),
             unlisted: ram.tables.iter().copied().collect(),
             copies: ram.copies.clone(),
-            looked_for: reads
+            looked_for: since_it_came(before, ram.model)
+                .into_iter()
+                .flat_map(|list| &list.reads)
                 .filter(|read| matches!(read.home, Home::Converted | Home::Copied))
                 .map(|read| read.tensor)
                 .collect(),
@@ -163,6 +178,7 @@ pub(super) fn all_in_ram(asked: &Asked) -> InMemory {
 /// names it says where. A pass without an output does not read the output matrix, so its list says
 /// nothing about it. No place at all as long as no list names the tensor.
 pub(super) fn homes_of(lines: &[Event], model: u32, tensor: usize) -> Vec<Home> {
+    let since = since_it_came(lines, model);
     let mut homes = Vec::new();
     for how in [How::Whole, How::Rows, How::Experts] {
         let named = |list: &List| -> Vec<Home> {
@@ -172,10 +188,8 @@ pub(super) fn homes_of(lines: &[Event], model: u32, tensor: usize) -> Vec<Home> 
                 .map(|read| read.home)
                 .collect()
         };
-        let latest = lists(lines, model)
-            .map(named)
-            .filter(|homes| !homes.is_empty())
-            .last();
+        let mut latest = since.iter().rev().map(|list| named(list));
+        let latest = latest.find(|homes| !homes.is_empty());
         for home in latest.unwrap_or_default() {
             if !homes.contains(&home) {
                 homes.push(home);
@@ -183,6 +197,32 @@ pub(super) fn homes_of(lines: &[Event], model: u32, tensor: usize) -> Vec<Home> 
         }
     }
     homes
+}
+
+/// The lists of a model that were told or used since it was loaded last, in this order. Those from
+/// before say nothing about its places now.
+fn since_it_came(lines: &[Event], model: u32) -> Vec<&List> {
+    let mut told = BTreeMap::new();
+    let mut since: Vec<&List> = Vec::new();
+    for event in lines {
+        let list = match event {
+            Event::List(list) if list.model == model => {
+                told.insert(list.number, list);
+                Some(list)
+            }
+            Event::Begin(begin) => told.get(&begin.list).copied(),
+            Event::ModelLoading { model: of, .. } | Event::ModelGone { model: of, .. }
+                if *of == model =>
+            {
+                since.clear();
+                None
+            }
+            _ => None,
+        };
+        let is_new = |list: &&List| since.last().is_none_or(|last| last.number != list.number);
+        since.extend(list.filter(is_new));
+    }
+    since
 }
 
 fn lists(lines: &[Event], model: u32) -> impl Iterator<Item = &List> + Clone {

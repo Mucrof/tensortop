@@ -26,7 +26,7 @@ mod used;
 
 pub use facts::{
     Amount, AtHome, Engine, EngineState, Facts, FromDisk, Homes, Matched, OfNoPiece, Pass, PassEnd,
-    PassKind, PassNo, Use, Uses, WorkingSet,
+    PassKind, PassNo, Presence, Use, Uses, WorkingSet,
 };
 pub use observation::{
     About, Alive, CallNo, ChosenExperts, Copied, DiskPeriod, ExpertProduct, Home, How, InRam,
@@ -34,4 +34,4 @@ pub use observation::{
     SchedulerNo, Source, SourceState, Start, TableBytes, TableRows, TableTraffic, Target, Time,
     WorkList,
 };
-pub use session::{After, Contradiction, Run, Session};
+pub use session::{After, Contradiction, MOST_GONE, Run, Session};

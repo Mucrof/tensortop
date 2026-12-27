@@ -566,7 +566,7 @@ impl<T: FnMut(Observation)> Story<T> {
         self.models.insert(on_disk, model);
         let found = &self.files.found[on_disk];
         let (table, read_ahead_bytes) = (found.model.table().clone(), found.read_ahead_bytes);
-        self.tell(Observation::ModelLoaded {
+        self.tell(Observation::ModelFound {
             model,
             at,
             table,
@@ -866,7 +866,7 @@ mod tests {
     /// The names of the models that were told, by the number of their tensors.
     fn models(told: &[Observation]) -> Vec<(ModelNo, usize)> {
         let model = |o: &Observation| match o {
-            Observation::ModelLoaded { model, table, .. } => Some((*model, table.entries.len())),
+            Observation::ModelFound { model, table, .. } => Some((*model, table.entries.len())),
             _ => None,
         };
         told.iter().filter_map(model).collect()
@@ -952,7 +952,7 @@ mod tests {
             home,
         };
         let expected = vec![
-            Observation::ModelLoaded {
+            Observation::ModelFound {
                 model: ModelNo(1),
                 at: Time(7),
                 table: model.table().clone(),

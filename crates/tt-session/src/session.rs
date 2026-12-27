@@ -20,8 +20,8 @@ use crate::periods::PassOf;
 use crate::places::{Asked, Places, all_ones};
 use crate::{
     CallNo, DiskPeriod, Engine, EngineState, Facts, FromDisk, InRam, ListNo, Matched, ModelNo,
-    Observation, OfNoPiece, Pass, PassBegan, PassEnd, PassEnded, PassKind, PassNo, SchedulerNo,
-    Source, SourceState, Start, Time, Use, Uses, WorkList, WorkingSet,
+    Observation, OfNoPiece, Pass, PassBegan, PassEnd, PassEnded, PassKind, PassNo, Presence,
+    SchedulerNo, Source, SourceState, Start, Time, Use, Uses, WorkList, WorkingSet,
 };
 
 /// An observation that does not fit what came before, such as the end of a pass that never began: a
@@ -65,8 +65,9 @@ const MOST_LISTED: usize = 1 << 25;
 /// engine comes near these numbers, and a damaged recording could fill the memory with more.
 const MOST_MODELS: usize = 64;
 const MOST_TENSORS: usize = 1 << 18;
-/// Of the models that went away, so many of the last ones are kept.
-const MOST_GONE: usize = 16;
+/// Of the models that went away, so many of the last ones are kept. Only one of these can be loaded
+/// again under its number. A recording rests on that, so the number never gets smaller.
+pub const MOST_GONE: usize = 16;
 
 /// What is known about one target, now and after earlier passes.
 #[derive(Debug)]
@@ -147,24 +148,38 @@ impl Session {
                 self.start = Some(start);
                 Time(0)
             }
-            Observation::ModelLoaded {
+            Observation::ModelFound {
                 model,
                 at,
                 table,
                 read_ahead_bytes,
             } => {
-                self.load(line, model, at, table, read_ahead_bytes)?;
+                self.found(line, model, at, table, read_ahead_bytes)?;
+                at
+            }
+            Observation::ModelLoading { model, at } => {
+                let presence = self.presence(model).ok_or("nobody knows the model")?;
+                if presence == Presence::Loading {
+                    return Err("a model is loaded that loads already".into());
+                }
+                self.becomes(line, model, Presence::Loading, at);
+                at
+            }
+            Observation::ModelLoaded { model, at } => {
+                let presence = self.presence(model).ok_or("nobody knows the model")?;
+                // A pass can have said it before.
+                if presence != Presence::Loaded {
+                    self.becomes(line, model, Presence::Loaded, at);
+                }
                 at
             }
             Observation::ModelGone { model, at } => {
-                let known = self
-                    .models
-                    .get_mut(&model)
-                    .filter(|model| model.gone.is_none());
-                let known = known.ok_or("a model went away that was not there")?;
-                known.gone = Some((line, at));
+                let presence = self.presence(model);
+                if presence.is_none_or(|presence| presence == Presence::Gone) {
+                    return Err("a model went away that was not there".into());
+                }
+                self.becomes(line, model, Presence::Gone, at);
                 self.forget_a_model();
-                self.look_at_open_passes();
                 at
             }
             Observation::List(list) => {
@@ -205,7 +220,7 @@ impl Session {
         Ok(())
     }
 
-    fn load(
+    fn found(
         &mut self,
         line: Line,
         model: ModelNo,
@@ -217,9 +232,12 @@ impl Session {
             return Err("two models have the same number".into());
         }
         let made = Model::new(table).map_err(|error| Contradiction(error.to_string()))?;
-        let loaded = || self.models.values().filter(|model| model.gone.is_none());
-        let tensors: usize = loaded().map(|model| model.tensors.len()).sum();
-        if loaded().count() >= MOST_MODELS || tensors + made.tensors().count() > MOST_TENSORS {
+        let there = || {
+            let models = self.models.values();
+            models.filter(|model| model.presence != Presence::Gone)
+        };
+        let tensors: usize = there().map(|model| model.tensors.len()).sum();
+        if there().count() >= MOST_MODELS || tensors + made.tensors().count() > MOST_TENSORS {
             return Err("too many models".into());
         }
         let page = self.page.ok_or("nobody knows the size of a page")?;
@@ -227,7 +245,36 @@ impl Session {
         let mut loaded = Loaded::new(made, places, line, at, self.begun);
         loaded.read_ahead_bytes = read_ahead_bytes;
         self.models.insert(model, loaded);
+        self.meet(model);
         Ok(())
+    }
+
+    /// The engine loads a known model, has loaded it, or gives it back.
+    fn becomes(&mut self, line: Line, no: ModelNo, presence: Presence, at: Time) {
+        let Some(model) = self.models.get_mut(&no) else {
+            return;
+        };
+        let was_gone = model.presence == Presence::Gone;
+        model.becomes(line, presence, at, self.begun);
+        if was_gone {
+            self.meet(no);
+            self.rank_again(no);
+        }
+        self.look_at_open_passes();
+    }
+
+    /// A model has come, so the engine has it together with all others that are there.
+    fn meet(&mut self, no: ModelNo) {
+        let mut there = BTreeSet::new();
+        for (other, model) in &mut self.models {
+            if *other != no && model.presence != Presence::Gone {
+                model.met.insert(no);
+                there.insert(*other);
+            }
+        }
+        if let Some(model) = self.models.get_mut(&no) {
+            model.met.append(&mut there);
+        }
     }
 
     fn list(&mut self, line: Line, told: &WorkList) -> Result<(), Contradiction> {
@@ -267,25 +314,30 @@ impl Session {
         Ok(())
     }
 
-    /// Finds out which model helps which, after more of one is read than before. A model helps when
-    /// more is read of another one that was loaded at the same time.
+    /// Finds out which model helps which, after more of one is read than before, or after it came
+    /// back. A model helps when more is read of another one that was there at the same time.
     fn rank_again(&mut self, model: ModelNo) {
-        let Some(of) = self.models.get(&model) else {
+        let Some(of) = self.models.get_mut(&model) else {
             return;
         };
-        let (rank, loaded) = (of.rank(), (of.line, of.gone.map(|(line, _)| line)));
+        // Nobody knows yet how much is read of one without a work list.
+        let Some(rank) = of.rank() else {
+            return;
+        };
+        let met = std::mem::take(&mut of.met);
         let mut helps = false;
-        for (no, other) in &mut self.models {
-            if *no == model || other.rank().is_none() || !other.overlaps(loaded) {
+        for no in &met {
+            let Some(other) = self.models.get_mut(no) else {
                 continue;
-            }
-            if other.rank() < rank {
-                helps = true;
-            } else {
-                other.say_helps(true);
+            };
+            match other.rank() {
+                Some(others) if others < rank => helps = true,
+                Some(_) => other.say_helps(true),
+                None => {}
             }
         }
         if let Some(of) = self.models.get_mut(&model) {
+            of.met = met;
             of.say_helps(helps);
         }
     }
@@ -305,16 +357,23 @@ impl Session {
         if self.find(told.call).is_some() {
             return Err("a call began twice".into());
         }
+        let model = self.models.get(&at.model).ok_or("nobody knows the model")?;
+        let stream = model.streams.get(at.stream).ok_or("an unknown list")?;
+        let goes_back = |(call, began)| call >= told.call || began > told.at;
+        if stream.passes.last_start().is_some_and(goes_back) {
+            return Err("a call that goes back".into());
+        }
+        // One that is told late says nothing about the time since the model went away.
+        let is_of_now = model.is_of_now(told.at);
+        if is_of_now && model.presence != Presence::Loaded {
+            self.becomes(line, at.model, Presence::Loaded, told.at);
+        }
         let model = self
             .models
             .get_mut(&at.model)
             .ok_or("nobody knows the model")?;
         let begun_before = model.begun_before(at.stream);
         let stream = model.streams.get(at.stream).ok_or("an unknown list")?;
-        let goes_back = |(call, began)| call >= told.call || began > told.at;
-        if stream.passes.last_start().is_some_and(goes_back) {
-            return Err("a call that goes back".into());
-        }
         let is_open = stream.passes.last().is_some_and(|last| last.end.is_none());
         model.name(at.list);
         let ways = Arc::clone(&model.ways);
@@ -360,7 +419,9 @@ impl Session {
             periods: None,
             last_period: None,
         });
-        model.sign = Some(Sign::began(model.sign, told.at));
+        if is_of_now {
+            model.sign = Some(Sign::began(model.sign, told.at));
+        }
         model.choose_main(at.stream);
         self.look_at_open_passes();
         Ok(told.at)
@@ -389,7 +450,8 @@ impl Session {
         }
         let end = end_of(line, &told, pass, list, &model.places)?;
         let ended = pass.pass.began.0.saturating_add(told.took_ns);
-        if let Some(sign) = &mut model.sign {
+        let is_of_now = model.is_of_now(pass.pass.began);
+        if let Some(sign) = model.sign.as_mut().filter(|_| is_of_now) {
             sign.last = sign.last.max(ended);
         }
         if let Some(stream) = model.streams.get_mut(of.stream) {
@@ -467,9 +529,8 @@ impl Session {
     /// those of its lists stay.
     fn forget_a_model(&mut self) {
         let models = self.models.iter();
-        let gone: BTreeSet<(Line, ModelNo)> = models
-            .filter_map(|(no, model)| Some((model.gone?.0, *no)))
-            .collect();
+        let gone = models.filter(|(_, model)| model.presence == Presence::Gone);
+        let gone: BTreeSet<(Line, ModelNo)> = gone.map(|(no, model)| (model.left.0, *no)).collect();
         let first = gone.first().filter(|_| gone.len() > MOST_GONE);
         let Some((no, of)) = first.and_then(|(_, no)| self.models.remove_entry(no)) else {
             return;
@@ -478,6 +539,9 @@ impl Session {
         self.listed = self.listed.saturating_sub(listed);
         let starts = of.streams.iter().filter_map(|of| of.passes.last_start());
         self.old_call = starts.map(|(call, _)| call).chain(self.old_call).max();
+        for other in self.models.values_mut() {
+            other.met.remove(&no);
+        }
         self.old.insert(no);
     }
 
@@ -557,20 +621,17 @@ impl Session {
         self.start.as_ref()
     }
 
-    /// The models that are loaded, the one that most of the work reads first. After the end of the
-    /// target, those that were loaded last.
+    /// The models that the engine has or loads, the one that most of the work reads first. When there
+    /// is none, those that went away last.
     pub fn models(&self) -> Vec<ModelNo> {
         let mut shown: Vec<(&ModelNo, &Loaded)> = self.models.iter().collect();
-        if self.target_gone.is_some() && shown.iter().all(|(_, model)| model.gone.is_some()) {
-            let gone = |model: &Loaded| model.gone.map_or(0, |(_, at)| at.0);
-            let last = shown
-                .iter()
-                .map(|(_, model)| gone(model))
-                .max()
-                .unwrap_or(0);
-            shown.retain(|(_, model)| gone(model) >= last.saturating_sub(SOME_SECONDS));
+        let is_gone = |model: &Loaded| model.presence == Presence::Gone;
+        if shown.iter().all(|(_, model)| is_gone(model)) {
+            let last = shown.iter().map(|(_, model)| model.since.0).max();
+            let since = last.unwrap_or(0).saturating_sub(SOME_SECONDS);
+            shown.retain(|(_, model)| model.since.0 >= since);
         } else {
-            shown.retain(|(_, model)| model.gone.is_none());
+            shown.retain(|(_, model)| !is_gone(model));
         }
         shown.sort_by_key(|(_, model)| {
             let bytes = (model.most_bytes(), model.model.size_bytes());
@@ -583,6 +644,11 @@ impl Session {
     /// after it, and then its number still belongs to it.
     pub fn model(&self, no: ModelNo) -> Option<&Model> {
         self.models.get(&no).map(|model| &model.model)
+    }
+
+    /// Whether the engine has a model. None when nobody knows the model.
+    pub fn presence(&self, no: ModelNo) -> Option<Presence> {
+        self.models.get(&no).map(|model| model.presence)
     }
 
     pub fn engine(&self) -> Engine {

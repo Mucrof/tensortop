@@ -61,6 +61,17 @@ impl Teller {
         self.story.push(Event::Ram(Ram { at, ..ram }));
     }
 
+    /// The engine reads the model in, for the first time or again.
+    pub(super) fn loading(&mut self, model: u32) {
+        let at = self.now();
+        self.story.push(Event::ModelLoading { model, at });
+    }
+
+    pub(super) fn loaded(&mut self, model: u32) {
+        let at = self.now();
+        self.story.push(Event::ModelLoaded { model, at });
+    }
+
     pub(super) fn gone(&mut self, model: u32) {
         let at = self.now();
         self.story.push(Event::ModelGone { model, at });

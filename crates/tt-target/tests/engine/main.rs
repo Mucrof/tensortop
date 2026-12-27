@@ -205,7 +205,7 @@ fn follow_a_known_model(options: &[&str], prompt: usize, written: usize) {
         session.observe(observation.clone()).unwrap();
     }
     let table = seen.all.iter().find_map(|o| match o {
-        Observation::ModelLoaded { table, .. } => Some(table.clone()),
+        Observation::ModelFound { table, .. } => Some(table.clone()),
         _ => None,
     });
     let model = Model::new(table.unwrap()).unwrap();

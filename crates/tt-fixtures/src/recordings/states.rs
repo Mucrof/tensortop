@@ -7,13 +7,13 @@ use crate::story::{Home, How, List, Model, Ram};
 /// Everything that can be said about an engine, one after the other. Somebody looks at its counters
 /// from time to time, and what they say is about the time since the look before.
 pub(super) fn states() -> Story {
-    let parts = all_parts(&model(1), &[]);
+    let parts = all_parts(&model(), &[]);
     let mut tell = Teller::new();
     tell.alive(1_000_000, 0, 0);
     tell.does(Doing::NoModel, 0);
     tell.wait();
     let loaded = tell.now();
-    load(&mut tell, 1);
+    load(&mut tell);
     tell.does(Doing::Waiting, loaded);
 
     // It computes something that is no pass, and stops again.
@@ -75,7 +75,7 @@ pub(super) fn states() -> Story {
     tell.disk(quiet(1, &[next]));
     tell.alive(9_001_000_000, 0, 0);
 
-    // The engine gives the memory back. For the next question it reads the model again.
+    // The engine gives the memory back. Then it computes something else.
     tell.wait();
     tell.gone(1);
     let gone = tell.now();
@@ -83,15 +83,26 @@ pub(super) fn states() -> Story {
     tell.wait();
     tell.alive(9_001_000_000, 0, 0);
     tell.does(Doing::NoModel, gone);
+    let busy = tell.now();
+    (0..3).for_each(|_| tell.wait());
+    tell.alive(12_000_000_000, 0, 0);
+    tell.does(Doing::NoPasses, busy);
+
+    // For the next question it reads the model again.
+    tell.loading(1);
     let asked = tell.now();
-    tell.wait();
-    tell.alive(9_010_000_000, 36864, 0);
     tell.does(Doing::Loading, asked);
-    tell.wait();
+    (0..4).for_each(|_| tell.wait());
+    tell.alive(16_000_000_000, 36864, 0);
+    tell.does(Doing::Loading, asked);
+    tell.loaded(1);
     let loaded = tell.now();
-    load(&mut tell, 2);
     tell.does(Doing::Waiting, loaded);
     tell.wait();
+    // The same list comes again.
+    let woken = tell.begin(1, 1, 1);
+    tell.does(Doing::Live, tell.at);
+    tell.end(woken, Vec::new(), vec![(0, 1)]);
     tell.ended();
     tell.does(Doing::Ended, tell.now());
     Story {
@@ -99,25 +110,25 @@ pub(super) fn states() -> Story {
         head: Head::plain(),
         events: tell.story,
         engine: tell.engine,
-        parts: vec![(1, parts.clone()), (2, parts)],
+        parts: vec![(1, parts)],
         after: Vec::new(),
         odd_keys: false,
     }
 }
 
-/// All of the file is in RAM afterwards.
-fn load(tell: &mut Teller, number: u32) {
-    tell.model(model(number));
+/// All of the file is in RAM.
+fn load(tell: &mut Teller) {
+    tell.model(model());
     tell.list(List {
-        number,
-        model: number,
-        scheduler: number,
+        number: 1,
+        model: 1,
+        scheduler: 1,
         reads: reads(&[(0, How::Rows, Home::File), (1, How::Whole, Home::File)]),
         sets: Vec::new(),
         cache_bytes: None,
     });
     tell.ram(Ram {
-        model: number,
+        model: 1,
         at: 0,
         pages: vec![pages(0, 1), pages(5, 4)],
         copies: Vec::new(),
@@ -125,9 +136,9 @@ fn load(tell: &mut Teller, number: u32) {
     });
 }
 
-fn model(number: u32) -> Model {
+fn model() -> Model {
     Model {
-        number,
+        number: 1,
         at: 0,
         name: "States",
         architecture: "llama",
@@ -140,7 +151,7 @@ fn model(number: u32) -> Model {
             tensor("token_embd.weight", &[64, 64], 4096),
             tensor("output.weight", &[64, 64], 20480),
         ],
-        scheduler: number,
+        scheduler: 1,
         later: Vec::new(),
         helps: false,
     }

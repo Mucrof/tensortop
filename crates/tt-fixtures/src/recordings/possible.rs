@@ -52,7 +52,8 @@ struct SoFar<'a> {
     /// Processor time, and bytes read from the disk.
     counters: [u64; 2],
     models: BTreeMap<u32, &'a Model>,
-    /// The models that went away.
+    /// The models that are loading now, and those that went away.
+    loading: BTreeSet<u32>,
     gone: BTreeSet<u32>,
     lists: BTreeMap<u32, &'a List>,
     /// What is in RAM of each model: listed pages, and for a tensor whose pages are hidden, bytes.
@@ -88,9 +89,21 @@ impl<'a> SoFar<'a> {
                 in_order(model)?;
                 self.models.insert(model.number, model);
             }
+            Event::ModelLoading { model, at } => {
+                self.clock(*at)?;
+                self.known(*model)?;
+                self.gone.remove(model);
+                must(self.loading.insert(*model), "it loads already")?;
+            }
+            Event::ModelLoaded { model, at } => {
+                self.clock(*at)?;
+                self.there(*model)?;
+                self.loading.remove(model);
+            }
             Event::ModelGone { model, at } => {
                 self.clock(*at)?;
-                self.loaded(*model)?;
+                self.there(*model)?;
+                self.loading.remove(model);
                 self.gone.insert(*model);
             }
             Event::List(list) => {
@@ -103,7 +116,9 @@ impl<'a> SoFar<'a> {
             Event::Begin(begin) => {
                 self.clock(begin.at)?;
                 let list = self.lists.get(&begin.list).ok_or("no such list")?;
-                self.loaded(list.model)?;
+                self.there(list.model)?;
+                // It shows that the load is over.
+                self.loading.remove(&list.model);
                 must(
                     0 < begin.tokens && begin.outputs <= begin.tokens,
                     "too many outputs",
@@ -157,13 +172,18 @@ impl<'a> SoFar<'a> {
         Ok(())
     }
 
-    fn loaded(&self, model: u32) -> Result<&'a Model, String> {
-        must(!self.gone.contains(&model), "this model is gone")?;
+    fn known(&self, model: u32) -> Result<&'a Model, String> {
         Ok(self.models.get(&model).copied().ok_or("no such model")?)
     }
 
+    /// The engine has the model, or reads it in.
+    fn there(&self, model: u32) -> Result<&'a Model, String> {
+        must(!self.gone.contains(&model), "this model is gone")?;
+        self.known(model)
+    }
+
     fn sound_list(&self, list: &List) -> Result<(), String> {
-        let model = self.loaded(list.model)?;
+        let model = self.there(list.model)?;
         for read in &list.reads {
             let is_stack = model.tensors[read.tensor].experts.is_some();
             must(
@@ -269,7 +289,12 @@ impl<'a> SoFar<'a> {
     }
 
     fn look(&mut self, ram: &Ram) -> Result<(), String> {
-        let model = self.loaded(ram.model)?;
+        // The pages of the files are looked at also when the engine has given the model back.
+        let model = self.known(ram.model)?;
+        must(
+            ram.copies.is_empty() || !self.gone.contains(&ram.model),
+            "a copy of a model that is gone",
+        )?;
         self.counted.insert(ram.model, self.to_count(model));
         let pages = self.told(model, &ram.pages)?;
         for (tensor, start, end) in &ram.copies {
@@ -308,7 +333,7 @@ impl<'a> SoFar<'a> {
     }
 
     fn period(&mut self, disk: &Disk) -> Result<(), String> {
-        let model = self.loaded(disk.model)?;
+        let model = self.known(disk.model)?;
         let read = self.told(model, &disk.read)?;
         let gone = self.told(model, &disk.gone)?;
         for call in &disk.calls {

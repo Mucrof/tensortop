@@ -57,6 +57,8 @@ impl Both {
         assert_eq!(self.fast.engine(), self.slow.engine(), "{label}");
         assert_eq!(self.fast.models(), self.slow.models(), "{label}");
         for model in self.slow.model_numbers() {
+            let presence = self.fast.presence(model);
+            assert_eq!(presence, self.slow.presence(model), "{label}");
             let passes: Vec<Pass> = self.fast.passes(model).cloned().collect();
             assert_eq!(passes, self.slow.passes(model), "{label}");
             let backwards: Vec<PassNo> =

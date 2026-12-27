@@ -215,7 +215,7 @@ impl Engine<'_> {
         pages.sort_unstable_by_key(|run| run.pages.start);
         vec![
             Observation::Start(self.start.clone()),
-            Observation::ModelLoaded {
+            Observation::ModelFound {
                 model: MODEL,
                 at: Time(0),
                 table: self.model.table().clone(),

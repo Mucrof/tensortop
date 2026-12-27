@@ -174,7 +174,7 @@ fn root_a_newer_file_that_is_loaded_later_is_not_taken_for_the_older_one() {
         read = read_for_an_answer(&server, &newer, &[1, 2, 3], 5);
     });
     let seen = seen.remove(0);
-    let is_model = |o: &&Observation| matches!(o, Observation::ModelLoaded { .. });
+    let is_model = |o: &&Observation| matches!(o, Observation::ModelFound { .. });
     assert_eq!(seen.all.iter().filter(is_model).count(), 2);
     let session = session(&seen);
     let [no] = session.models()[..] else {

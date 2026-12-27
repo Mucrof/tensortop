@@ -6,7 +6,8 @@ use tt_model::{FileNo, PageRange, PageSize, Table, TensorNo};
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Debug)]
 pub struct Time(pub u64);
 
-/// A model in this session. One that is loaded again gets a new number.
+/// A model in this session. One that is loaded again keeps its number, as long as it is one of the
+/// last [`MOST_GONE`](crate::MOST_GONE) that went away.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct ModelNo(pub u32);
 
@@ -28,7 +29,9 @@ pub struct CallNo(pub u64);
 pub enum Observation {
     /// Always the first one.
     Start(Start),
-    ModelLoaded {
+    /// The engine has this model, and nothing before has named it. It is loaded, unless
+    /// `ModelLoading` follows.
+    ModelFound {
         model: ModelNo,
         at: Time,
         table: Table,
@@ -37,6 +40,17 @@ pub enum Observation {
         /// knows it.
         read_ahead_bytes: Option<u64>,
     },
+    /// The engine reads the model in, for the first time or again.
+    ModelLoading {
+        model: ModelNo,
+        at: Time,
+    },
+    /// It has read it in. A pass that begins says so as well, and then this is no news.
+    ModelLoaded {
+        model: ModelNo,
+        at: Time,
+    },
+    /// The engine has given back the memory of the model.
     ModelGone {
         model: ModelNo,
         at: Time,

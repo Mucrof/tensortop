@@ -5,7 +5,17 @@ use crate::{MadeState, Why};
 /// One line of a recording.
 #[derive(Clone, Debug)]
 pub(crate) enum Event {
+    /// The engine has this model.
     Model(Model),
+    /// It reads the model in.
+    ModelLoading {
+        model: u32,
+        at: u64,
+    },
+    ModelLoaded {
+        model: u32,
+        at: u64,
+    },
     ModelGone {
         model: u32,
         at: u64,
@@ -198,6 +208,12 @@ impl Event {
     pub(crate) fn line(&self) -> String {
         match self {
             Event::Model(model) => model.line(),
+            Event::ModelLoading { model, at } => {
+                format!(r#"{{"model_loading":{model},"at":{at}}}"#)
+            }
+            Event::ModelLoaded { model, at } => {
+                format!(r#"{{"model_loaded":{model},"at":{at}}}"#)
+            }
             Event::ModelGone { model, at } => format!(r#"{{"model_gone":{model},"at":{at}}}"#),
             Event::List(list) => list.line(),
             Event::Begin(begin) => format!(

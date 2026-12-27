@@ -61,16 +61,25 @@
 //! {"list":7,"model":1,"scheduler":1,
 //!  "reads":[[0,"rows","file"],[1,"whole","file"],[2,"experts","file"],[3,"whole","file"],[0,"whole","converted"]],
 //!  "experts":[[2,2]],"matched":4,"cache":1048576}
-//! {"model_gone":1,"at":99000000000}
+//! {"model_gone":1,"at":20000000000}
+//! {"model_loading":1,"at":48000000000}
+//! {"model_loaded":1,"at":49500000000}
 //! ```
 //!
-//! A `model` line stands wherever a model is loaded, before anything else names it. A tensor is
-//! `[name, number of its type, shape, file, offset in that file, size]`. The shape is written as
-//! the file has it, the length of a row first. The tensors stand in the order of their place in the
-//! files. `experts_used` says how many experts of a layer one token uses: one number for all
-//! layers, one for each, or none when the file does not say it. `read_ahead` can be missing. It says
-//! how many bytes the kernel reads at once where a page of these files is missing, as their disk is
-//! set.
+//! A `model` line stands before everything else that names the model, and says that the engine has
+//! it. A tensor is `[name, number of its type, shape, file, offset in that file, size]`. The shape is
+//! written as the file has it, the length of a row first. The tensors stand in the order of their
+//! place in the files. `experts_used` says how many experts of a layer one token uses: one number
+//! for all layers, one for each, or none when the file does not say it. `read_ahead` can be missing.
+//! It says how many bytes the kernel reads at once where a page of these files is missing, as their
+//! disk is set.
+//!
+//! The model is loaded then, unless a `model_loading` line follows. That one says that the engine
+//! reads the model in, and `model_loaded` that this is done. A `begin` line says the same about the
+//! model of its pass, so `model_loaded` can come late or be missing. `model_gone` says that the
+//! engine has given back the memory of the model. A server does that when nobody has asked for some
+//! time. When it loads the model again, that keeps its number, its lists and its passes. This holds
+//! for the 16 models that went away last. Any other gets a new number and a `model` line.
 //!
 //! A `list` line stands before the first pass that uses this work list. `reads` has one entry
 //! `[tensor, how, home]` for each tensor and each way in which a pass reads it, so a tensor can
@@ -83,7 +92,9 @@
 //! text, and can be missing.
 //!
 //! No number stands for two models or for two different lists. A list that comes again keeps its
-//! number and needs no new line.
+//! number and needs no new line, also when the model was loaded again meanwhile. After each
+//! `model_gone` and `model_loading`, nobody knows where the engine reads the model. The next lists
+//! say it, new ones or those of the passes that begin.
 //!
 //! ## Passes
 //!
@@ -119,9 +130,11 @@
 //! bytes `[tensor, start, end]` of copies in ordinary memory, counted from the start of the tensor,
 //! and bytes of tables. What is not listed is not in RAM. Until the first `ram` line of a model,
 //! nobody knows what is, and a `disk` line does not change that. Copies are found through the work
-//! lists. So when a `ram` line does not list a copy, it is not in RAM if a `list` line had named it
-//! before. Otherwise nobody knows it until the next `ram` line. Before a recorder looks, it ends the
-//! period. So all periods that led to this state have their `disk` lines before the `ram` line.
+//! lists. So when a `ram` line does not list a copy, it is not in RAM if a list had named it before.
+//! Otherwise nobody knows it until the next `ram` line. After a `model_gone` or `model_loading` line
+//! nobody knows anything about copies, and the lists from before it do not count here. Before a
+//! recorder looks, it ends the period. So all periods that led to this state have their `disk` lines
+//! before the `ram` line.
 //!
 //! Which rows of a table were read is the text itself, and so is which of its bytes are in RAM. A
 //! **table** is a tensor that a `list` line before reads by row, or whose name says that engines do,

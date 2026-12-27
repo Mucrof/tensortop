@@ -114,9 +114,10 @@ pub struct MadeRecording {
     /// What has to be known about parts of a model as it was after these passes. A long recording has
     /// answers about some of them only.
     pub answers: Vec<Answer>,
-    /// The same after the last line, for the latest pass of every model that is loaded then.
+    /// The same after the last line, for the latest pass of each of these models.
     pub now: Vec<Answer>,
-    /// The models that are loaded at the end, a helper behind the model that it helps.
+    /// The models that are loaded at the end, a helper behind the model that it helps. When there is
+    /// none, those that went away last.
     pub models: Vec<u32>,
     /// The state of every source at the end. A source has the word that the recording has for it.
     pub sources: Vec<(String, MadeState)>,
@@ -141,7 +142,7 @@ pub struct MadeEngine {
 pub enum Doing {
     /// It has no model.
     NoModel,
-    /// It has one, and no pass has begun yet.
+    /// It has one, and no pass has begun since that was loaded.
     Waiting,
     /// Passes follow each other without a long pause.
     Live,
@@ -151,7 +152,7 @@ pub enum Doing {
     Idle,
     /// It computes, and that is no pass.
     NoPasses,
-    /// Its model went away, and it reads the next one.
+    /// It reads a model in.
     Loading,
     Ended,
 }

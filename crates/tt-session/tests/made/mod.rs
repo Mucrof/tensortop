@@ -43,7 +43,6 @@ impl Numbers {
 struct Loaded {
     no: ModelNo,
     model: Model,
-    is_gone: bool,
     /// The scheduler of the first list, which reads all of the model.
     scheduler: SchedulerNo,
     /// The pages that the last look only counted.
@@ -143,9 +142,9 @@ impl Maker {
             56..=77 => self.period(),
             78..=83 => self.look(),
             84..=88 => self.list(),
-            89 if self.numbers.once_in(4) => self.gone(),
-            90 if self.numbers.once_in(30) => Observation::TargetGone { at: Time(self.now) },
-            91 => Observation::Lost {
+            89 | 90 => self.presence(),
+            91 if self.numbers.once_in(30) => Observation::TargetGone { at: Time(self.now) },
+            92 => Observation::Lost {
                 source: Source::Disk,
                 count: 3,
                 at: Time(self.now),
@@ -162,10 +161,9 @@ impl Maker {
     /// What was accepted is known from now on.
     pub fn took(&mut self, observation: &Observation) {
         match observation {
-            Observation::ModelLoaded { model, table, .. } => self.models.push(Loaded {
+            Observation::ModelFound { model, table, .. } => self.models.push(Loaded {
                 no: *model,
                 model: Model::new(table.clone()).unwrap(),
-                is_gone: false,
                 scheduler: SchedulerNo(model.0 * 10),
                 counted: Vec::new(),
             }),
@@ -173,11 +171,6 @@ impl Maker {
                 let place = self.models.iter().position(|of| of.no == ram.model);
                 let place = place.unwrap();
                 self.models[place].counted = self.to_count(place);
-            }
-            Observation::ModelGone { model, .. } => {
-                for loaded in &mut self.models {
-                    loaded.is_gone |= loaded.no == *model;
-                }
             }
             Observation::List(list) if !self.lists.iter().any(|known| known.list == list.list) => {
                 self.lists.push(list.clone());
@@ -209,7 +202,7 @@ impl Maker {
 
     fn load(&mut self) -> Observation {
         let model = ModelNo(u32::try_from(self.models.len()).unwrap() + 1);
-        Observation::ModelLoaded {
+        Observation::ModelFound {
             model,
             at: Time(self.now),
             table: self.table(),
@@ -359,9 +352,14 @@ impl Maker {
             false => self.numbers.pick(&self.lists[first..]).list,
         };
         let tokens = *self.numbers.pick(&[1, 1, 1, 2, 4]);
+        // Now and then it is told late.
+        let late = match self.numbers.once_in(8) {
+            true => self.numbers.below(1_000_000_000),
+            false => 0,
+        };
         Observation::PassBegan(PassBegan {
             call: CallNo(self.calls + 1 + self.numbers.below(2)),
-            at: Time(self.now),
+            at: Time(self.now.saturating_sub(late)),
             list,
             tokens,
             outputs: *self.numbers.pick(&[tokens, tokens, tokens, 1, 0]),
@@ -562,11 +560,14 @@ impl Maker {
         })
     }
 
-    fn gone(&mut self) -> Observation {
+    /// A model goes away or comes back, or is loaded once more.
+    fn presence(&mut self) -> Observation {
         let place = self.any_model();
-        Observation::ModelGone {
-            model: self.models[place].no,
-            at: Time(self.now),
+        let (model, at) = (self.models[place].no, Time(self.now));
+        match self.numbers.below(3) {
+            0 => Observation::ModelLoading { model, at },
+            1 => Observation::ModelLoaded { model, at },
+            _ => Observation::ModelGone { model, at },
         }
     }
 
@@ -585,9 +586,10 @@ impl Maker {
     fn damaged(&mut self, mut observation: Observation) -> Observation {
         let numbers = &mut self.numbers;
         match &mut observation {
-            Observation::ModelLoaded { model, .. } | Observation::ModelGone { model, .. } => {
-                model.0 = numbers.small(5);
-            }
+            Observation::ModelFound { model, .. }
+            | Observation::ModelLoading { model, .. }
+            | Observation::ModelLoaded { model, .. }
+            | Observation::ModelGone { model, .. } => model.0 = numbers.small(5),
             Observation::List(list) => match numbers.below(5) {
                 0 => list.model.0 += 1,
                 1 => list.list.0 = 1,

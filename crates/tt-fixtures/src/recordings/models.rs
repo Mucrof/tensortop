@@ -5,8 +5,8 @@ use crate::story::{Disk, Event, Home, How, List, Model, Ram, Run, Tensor};
 use crate::{MadeState, Part, Why};
 
 /// First a model from two files, with a small one that proposes tokens for it. Both go away. Then
-/// the first one comes back under a new number. Now a head of its own proposes the tokens: a second
-/// scheduler that reads the same files.
+/// the engine loads a copy of the first one, which is a model of its own. Now a head proposes the
+/// tokens: a second scheduler that reads the same files.
 pub(super) fn models() -> Story {
     let mut tell = Teller::new();
     tell.alive(1_000_000, 0, 0);

@@ -265,7 +265,7 @@ fn loaded(model: &Model) -> Session {
         engine: None,
         sources: Vec::new(),
     };
-    let loaded = Observation::ModelLoaded {
+    let loaded = Observation::ModelFound {
         model: ModelNo(1),
         at: Time(0),
         table: model.table().clone(),

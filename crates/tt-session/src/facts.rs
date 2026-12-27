@@ -30,9 +30,9 @@ pub enum PassEnd {
     Took {
         ns: u64,
     },
-    /// Nobody saw its end, but it is over: the next pass began, its model went away, or the engine
-    /// ended or has done nothing for some seconds. An error can have ended the pass, or the record
-    /// of its end was lost.
+    /// Nobody saw its end, but it is over: the next pass began, its model went away or was loaded
+    /// again, or the engine ended or has done nothing for some seconds. An error can have ended the
+    /// pass, or the record of its end was lost.
     BrokenOff,
 }
 
@@ -225,10 +225,20 @@ pub struct WorkingSet {
     pub need_bytes: Option<u64>,
 }
 
+/// Whether the engine has a model.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Presence {
+    /// It reads the model in.
+    Loading,
+    Loaded,
+    /// It has given back the memory of the model. What was seen of it is still known.
+    Gone,
+}
+
 /// What the engine is doing.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum EngineState {
-    /// No pass was seen yet.
+    /// No pass was seen since the model was loaded.
     Waiting,
     /// Passes arrive.
     Live,
@@ -240,9 +250,9 @@ pub enum EngineState {
     Idle,
     /// The target has used the processor for some seconds, and no pass has begun.
     NoPasses,
-    /// The target has no model loaded.
+    /// The target has no model, as far as anybody knows, and does nothing.
     NoModel,
-    /// The model went away and another one is on its way.
+    /// It reads a model in, and no pass of another one runs.
     Loading,
     Ended,
 }

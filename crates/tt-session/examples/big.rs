@@ -207,7 +207,7 @@ impl Engine {
                 engine: None,
                 sources: Vec::new(),
             }),
-            Observation::ModelLoaded {
+            Observation::ModelFound {
                 model: MODEL,
                 at: Time(0),
                 table: self.model.table().clone(),
@@ -367,7 +367,7 @@ fn kind(observation: &Observation) -> &'static str {
         Observation::Disk(period) if period.calls.is_empty() => "a period between passes",
         Observation::Disk(_) => "the period of a pass",
         Observation::Alive(_) => "the counters",
-        Observation::ModelLoaded { .. } => "a model is loaded",
+        Observation::ModelFound { .. } => "a model is loaded",
         Observation::List(_) => "a list",
         Observation::InRam(_) => "everything in RAM",
         _ => "the rest",
