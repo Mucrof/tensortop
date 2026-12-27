@@ -53,6 +53,9 @@ use crate::{
 /// events, but the reader empties the buffer during the pass.
 const BUFFER_BYTES: u32 = 4 << 20;
 const SECOND: Duration = Duration::from_secs(1);
+/// Interval between two reports of the page events while a model is being loaded. Otherwise it's
+/// one second, unless a pass runs.
+const LOADING_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Stops [`Engine::trace`] from another thread or from a signal handler.
 pub struct StopSignal(EventFd);
@@ -210,7 +213,7 @@ impl Engine {
         let (message_sender, messages) = mpsc::channel();
         let (queries, query_receiver) = mpsc::channel();
         let (search, searches) = mpsc::channel();
-        let cancelled = AtomicBool::new(false);
+        let (cancelled, is_loading) = (AtomicBool::new(false), AtomicBool::new(false));
         let (events, resets) = (programs.events()?, programs.resets());
         let trace_later = pages.as_ref().map(|pages| {
             move |models: &mut [ModelOnDisk]| {
@@ -278,12 +281,12 @@ impl Engine {
             });
             let reader = scope.spawn({
                 let (wakeup, eventfds, pages) = (&wakeup, [&stop_event, &answered], pages.as_ref());
-                let expert_status = &expert_status;
+                let (expert_status, is_loading) = (&expert_status, &is_loading);
                 let other_reads = OtherReads::new(process, page_bytes);
                 move || {
                     let _signal_on_drop = SignalOnDrop(wakeup);
                     let calls = Calls::new(live, expert_status, send);
-                    read_events(&events, pages, eventfds, calls, other_reads)
+                    read_events(&events, pages, eventfds, is_loading, calls, other_reads)
                 }
             });
             let drop_signals = (SignalOnDrop(&stop_event), SetOnDrop(&cancelled));
@@ -360,6 +363,7 @@ impl Engine {
                 // handled first.
                 if Instant::now() >= next_counters {
                     let pause = reporter.poll(now_ns);
+                    is_loading.store(reporter.is_loading(), Ordering::Relaxed);
                     next_counters = Instant::now() + pause;
                     let rows = rows.as_mut();
                     if rows.is_some_and(|rows| rows.update(reporter.maps(), attach_rows)) {
@@ -518,6 +522,7 @@ fn read_events<L: calls::GraphSource>(
     events: &EventBuffer,
     pages: Option<&PageProbes>,
     [stop_event, answered]: [&EventFd; 2],
+    is_loading: &AtomicBool,
     calls: Calls<'_, L, impl FnMut(Message)>,
     mut other_reads: OtherReads,
 ) -> Result<u32, Error> {
@@ -543,16 +548,22 @@ fn read_events<L: calls::GraphSource>(
     };
     let mut last = Instant::now();
     loop {
-        // A new compute call ends the current interval. If there is none for a second, we end it
+        // A new compute call ends the current interval. If there is none for some time, we end it
         // here.
-        let longest = pages.map(|_| SECOND.saturating_sub(last.elapsed()));
+        let limit = match is_loading.load(Ordering::Relaxed) {
+            true => LOADING_INTERVAL,
+            false => SECOND,
+        };
+        let rest = limit.saturating_sub(last.elapsed());
+        // Changes of `is_loading` don't wake this thread, so check it more often.
+        let longest = pages.map(|_| rest.min(LOADING_INTERVAL));
         let files = [events.as_fd(), stop_event.as_fd(), answered.as_fd()];
         let [_, stopped, wanted] = wait(files, longest).unwrap_or([false, true, false]);
         if take_interval()? {
             last = Instant::now();
         }
         if let Some(pages) = pages
-            && (stopped || wanted || last.elapsed() >= SECOND)
+            && (stopped || wanted || last.elapsed() >= limit)
         {
             pages.end_interval(now_ns());
             take_interval()?;

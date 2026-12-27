@@ -284,7 +284,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             self.search_if_due(now_ns);
             self.report_ram(now_ns);
         }
-        let pause = match self.any_model(LoadState::Loading) || !self.any_model(LoadState::Loaded) {
+        let pause = match self.is_loading() || !self.any_model(LoadState::Loaded) {
             true => FAST_CHECK_INTERVAL,
             false => CHECK_INTERVAL,
         };
@@ -454,9 +454,14 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         models.any(|model| model.load.state() == load_state)
     }
 
+    /// Whether the engine was loading a model at the last check.
+    pub fn is_loading(&self) -> bool {
+        self.any_model(LoadState::Loading)
+    }
+
     /// Returns why the engine is idle, or `None` if it is computing or loading a model.
     pub fn idle_reason(&self, now_ns: u64) -> Option<IdleReason> {
-        if self.any_model(LoadState::Loading) {
+        if self.is_loading() {
             return None;
         }
         // If `is_file_missing` is set, the engine has a model, but its file is unknown.
