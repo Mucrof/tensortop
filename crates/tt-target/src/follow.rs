@@ -224,6 +224,7 @@ impl Engine {
             });
             let at_the_end = (RingAtEnd(&done), SetAtEnd(&leaving));
 
+            let started_as = started_as(process);
             let attach = |program, place: &Place| {
                 let attached = programs.attach(program, process.0, &place.file, place.offset);
                 attached.map_err(|why| match is_over(process, &end) {
@@ -272,6 +273,9 @@ impl Engine {
                 }
                 if Instant::now() >= next {
                     next += SECOND;
+                    if is_another(started_as.as_deref(), process) {
+                        break true;
+                    }
                     let now = now_ns();
                     if let Some(alive) = alive(process, story.time(now)) {
                         let swap_bytes = alive.swap_bytes;
@@ -338,6 +342,21 @@ fn is_over(process: Process, end: &File) -> bool {
     let told = wait([end.as_fd()], Some(SECOND)).is_ok_and(|[told]| told);
     // Its memory goes first, and that of a large engine takes a while.
     told || process.mappings().map_or(true, |maps| maps.is_empty())
+}
+
+/// What the kernel has told the program when it started. In it are addresses that are chosen anew
+/// for every start.
+/// KERNEL(7.0, 7.4): fs/binfmt_elf.c create_elf_tables
+fn started_as(process: Process) -> Option<Vec<u8>> {
+    fs::read(process.file("auxv")).ok()
+}
+
+/// Whether the process has become another program since then. It keeps its number, so the kernel
+/// tells no end, but the engine is gone.
+fn is_another(before: Option<&[u8]>, process: Process) -> bool {
+    // A process that is ending has none any more.
+    let now = started_as(process).filter(|now| !now.is_empty());
+    now.is_some_and(|now| before.is_some_and(|before| before != now))
 }
 
 fn place_of_return(process: Process, address: Address) -> Result<Place, Error> {
@@ -425,4 +444,47 @@ fn alive(process: Process, at: tt_session::Time) -> Option<Alive> {
             .unwrap_or(0)
             .saturating_mul(1024),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+
+    use super::*;
+
+    #[test]
+    fn a_process_that_becomes_another_program_is_noticed() {
+        let mut child = Command::new("sh")
+            .args(["-c", "read line; exec sleep 60"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let process = Process(i32::try_from(child.id()).unwrap());
+        let name = || fs::read_to_string(process.file("comm")).unwrap();
+        let until = |wanted: &str| {
+            while name().trim() != wanted {
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        until("sh");
+        let before = started_as(process);
+        assert!(!is_another(before.as_deref(), process));
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        until("sleep");
+        assert!(is_another(before.as_deref(), process));
+        // One that has ended tells it in another way.
+        child.kill().unwrap();
+        while !fs::read(process.file("auxv"))
+            .unwrap_or_default()
+            .is_empty()
+        {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!is_another(before.as_deref(), process));
+        child.wait().unwrap();
+        assert!(!is_another(before.as_deref(), process));
+    }
 }
