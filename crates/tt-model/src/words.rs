@@ -30,6 +30,13 @@ impl Words {
     /// Reads the words from a model file. Of a split model only the first part has them.
     pub fn read(path: &Path) -> Result<Words, Error> {
         let file = File::open(path).map_err(|why| unreadable(&why))?;
+        Words::of_file(&file)
+    }
+
+    /// The same for a file that is open, whatever became of its path.
+    pub fn of_file(mut file: &File) -> Result<Words, Error> {
+        // Its header may have been read before.
+        file.rewind().map_err(|why| unreadable(&why))?;
         let about = file.metadata().map_err(|why| unreadable(&why))?;
         Written::read(file, about.len())?.words()
     }

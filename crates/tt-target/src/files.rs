@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use tt_model::{FileNo, Model, TableEntry};
+use tt_model::{FileNo, Model, TableEntry, Words};
 use tt_probe::MappedFile;
 
 use crate::{
@@ -30,6 +30,8 @@ pub struct OnDisk {
     pub path: PathBuf,
     pub model: Model,
     parts: Vec<Part>,
+    /// Its first file, which has the words. None when too many files were kept open before.
+    first: Option<File>,
 }
 
 /// One file of a model.
@@ -68,18 +70,21 @@ struct Loose {
     deleted: bool,
     header: tt_model::Part,
     part: Part,
+    /// Kept open when it is the first part of its model.
+    file: Option<File>,
 }
 
 impl Loose {
-    fn read(path: &Path, file: &File, named: bool) -> Result<Loose, String> {
+    fn read(path: &Path, file: File, named: bool) -> Result<Loose, String> {
         let name = path.file_name().unwrap_or_default();
-        let header = tt_model::Part::read(name, file).map_err(|why| why.to_string())?;
+        let header = tt_model::Part::read(name, &file).map_err(|why| why.to_string())?;
         Ok(Loose {
             path: path.to_owned(),
             path_is_ours: named,
             named,
             deleted: false,
-            part: Part::new(file, header.size_bytes()).map_err(|why| why.to_string())?,
+            part: Part::new(&file, header.size_bytes()).map_err(|why| why.to_string())?,
+            file: (header.no() == 0).then_some(file),
             header,
         })
     }
@@ -137,12 +142,29 @@ impl OnDisk {
     /// Makes a model of all its files.
     fn new(mut files: Vec<Loose>) -> Result<OnDisk, String> {
         files.sort_by_key(|file| file.header.no());
-        let first = files.first().map(|first| first.path.clone());
-        let path = first.unwrap_or_default();
+        let first = files.first_mut();
+        let first = first.map(|first| (first.path.clone(), first.file.take()));
+        let (path, first) = first.unwrap_or_default();
         let files = files.into_iter().map(|file| (file.header, file.part));
         let (headers, parts) = files.unzip();
         let model = tt_model::join(headers).map_err(|why| format!("{}: {why}", path.display()))?;
-        Ok(OnDisk { path, model, parts })
+        Ok(OnDisk {
+            path,
+            model,
+            parts,
+            first,
+        })
+    }
+
+    /// The words of the model. They are read from the file that was found, whatever lies under its path
+    /// by now.
+    #[cfg_attr(not(test), expect(dead_code, reason = "nobody asks for the text yet"))]
+    pub fn words(&self) -> Result<Words, String> {
+        let words = match &self.first {
+            Some(file) => Words::of_file(file).map_err(|why| why.to_string()),
+            None => Err("too many other files are open".to_owned()),
+        };
+        words.map_err(|why| format!("{}: {why}", self.path.display()))
     }
 
     /// Adds the tensors of a further file to the model. Gives the file back when they do not fit.
@@ -194,6 +216,10 @@ impl OnDisk {
 /// So many paths on a command line are looked at. An engine has far fewer, but anybody can start a
 /// program that looks like one.
 const MOST_PATHS: usize = 1000;
+
+/// So many files are kept open for one engine. It has a few models, and a process may open only a
+/// limited number of files.
+const MOST_KEPT: usize = 32;
 
 /// A table that models for small devices have. It is the largest part of them.
 const PER_LAYER: &str = "per_layer_token_embd.weight";
@@ -262,6 +288,8 @@ pub struct Files {
     loose: Vec<Loose>,
     /// Why files that look like models are none, with true for those that the user has named.
     broken: Vec<(bool, String)>,
+    /// How many files were kept open.
+    kept: usize,
     pub found: Vec<OnDisk>,
 }
 
@@ -274,11 +302,12 @@ impl Files {
             held: HashSet::new(),
             loose: Vec::new(),
             broken: Vec::new(),
+            kept: 0,
             found: Vec::new(),
         };
         for path in named {
             let file = open_file(path).map_err(|why| reason(&why));
-            let loose = file.and_then(|file| Loose::read(path, &file, true));
+            let loose = file.and_then(|file| Loose::read(path, file, true));
             let is_model = |loose: Loose| match loose.header.is_adapter() {
                 true => Err("it is an adapter, and no model".to_owned()),
                 false => Ok(loose),
@@ -400,7 +429,7 @@ impl Files {
             (id_of(&file).ok()? == *id).then_some(file)
         };
         if let Some(file) = open_file(link).ok().or_else(by_path) {
-            self.take(&path, deleted, &file);
+            self.take(&path, deleted, file);
         }
     }
 
@@ -412,7 +441,7 @@ impl Files {
             && let Ok(about) = file.metadata()
             && self.seen.insert((path.to_owned(), by_stat(&about)))
         {
-            self.take(path, false, &file);
+            self.take(path, false, file);
         }
     }
 
@@ -426,8 +455,8 @@ impl Files {
         Ok(file)
     }
 
-    fn take(&mut self, path: &Path, deleted: bool, file: &File) {
-        if !begins_like_a_model(file) || id_of(file).is_ok_and(|id| self.has(&id)) {
+    fn take(&mut self, path: &Path, deleted: bool, file: File) {
+        if !begins_like_a_model(&file) || id_of(&file).is_ok_and(|id| self.has(&id)) {
             return;
         }
         match Loose::read(path, file, false) {
@@ -459,7 +488,9 @@ impl Files {
     }
 
     /// A model in one file is found with it. A part of a split one waits for the others.
-    fn add(&mut self, one: Loose) {
+    fn add(&mut self, mut one: Loose) {
+        one.file = one.file.filter(|_| self.kept < MOST_KEPT);
+        self.kept += usize::from(one.file.is_some());
         if one.header.count() == 1 {
             return self.make(vec![one]);
         }
@@ -557,7 +588,7 @@ impl Files {
         } else {
             self.open_there(&path)
         };
-        let other = file.and_then(|file| Loose::read(&path, &file, one.named));
+        let other = file.and_then(|file| Loose::read(&path, file, one.named));
         let why = match other {
             Ok(other) if other.header.no() == no && other.header.count() == one.header.count() => {
                 let path_is_ours = one.path_is_ours;
@@ -845,6 +876,28 @@ mod tests {
             why.starts_with(&format!("{first} is part 1 of 3, and part 2 of 3")),
             "{why}"
         );
+    }
+
+    #[test]
+    fn the_words_come_from_the_file_that_was_found() {
+        let dir = Directory::new("words");
+        let whole = tt_fixtures::model(&dir.0, "dense").unwrap().files[0].clone();
+        let (parts, _) = dir.split("split", ["c", "a", "b"]);
+        let mut shell = Shell::new(&[]);
+        shell.open(&[&whole, &parts[1], &parts[0], &parts[2]]);
+        let files = shell.files(&[]);
+        assert_eq!(files.found.len(), 2);
+        // Now one of them has no path any more, and that of the other one leads to a file without words.
+        fs::remove_file(&whole).unwrap();
+        write_model(&dir.0.join("newer"), &["output.weight"]);
+        fs::rename(dir.0.join("newer"), &parts[0]).unwrap();
+        for on_disk in &files.found {
+            // They can be read more than once.
+            for _ in 0..2 {
+                let words = on_disk.words().unwrap_or_else(|why| panic!("{why}"));
+                assert_eq!(words.get(20), Some(&b"token 20"[..]));
+            }
+        }
     }
 
     /// Then only one of them lies where its name says, and the engine is told about the others.
