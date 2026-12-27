@@ -32,6 +32,10 @@ pub enum Observation {
         model: ModelNo,
         at: Time,
         table: Table,
+        /// So many bytes the kernel reads at once where a page of its files is missing, as the disk
+        /// is set. The largest number counts when the files lie on different disks. None when nobody
+        /// knows it.
+        read_ahead_bytes: Option<u64>,
     },
     ModelGone {
         model: ModelNo,

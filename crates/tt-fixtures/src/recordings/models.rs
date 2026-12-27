@@ -18,6 +18,7 @@ pub(super) fn models() -> Story {
         architecture: "llama",
         experts_used: Vec::new(),
         value_experts_used: Vec::new(),
+        read_ahead_bytes: None,
         files: vec![("helper.gguf", 16384)],
         tensors: vec![
             // One page each, pages 1 to 3.
@@ -217,6 +218,7 @@ fn main_model(number: u32, scheduler: u32) -> Model {
         architecture: "llama",
         experts_used: Vec::new(),
         value_experts_used: Vec::new(),
+        read_ahead_bytes: None,
         files: vec![
             ("main-00001-of-00002.gguf", 36864),
             ("main-00002-of-00002.gguf", 45056),

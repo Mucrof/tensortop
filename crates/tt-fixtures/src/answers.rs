@@ -310,6 +310,7 @@ pub(crate) fn made_passes(story: &[Event]) -> Vec<MadePass> {
             read_of_no_piece: read_of_no_piece(story, model, pass),
             read_afterwards: read_afterwards(story, model, pass, next),
             cache_bytes: pass.list.cache_bytes,
+            read_ahead_bytes: model.read_ahead_bytes,
             text: pass.end.and_then(|end| end.text).map(str::to_owned),
         });
     }

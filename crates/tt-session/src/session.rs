@@ -147,8 +147,13 @@ impl Session {
                 self.start = Some(start);
                 Time(0)
             }
-            Observation::ModelLoaded { model, at, table } => {
-                self.load(line, model, at, table)?;
+            Observation::ModelLoaded {
+                model,
+                at,
+                table,
+                read_ahead_bytes,
+            } => {
+                self.load(line, model, at, table, read_ahead_bytes)?;
                 at
             }
             Observation::ModelGone { model, at } => {
@@ -206,6 +211,7 @@ impl Session {
         model: ModelNo,
         at: Time,
         table: tt_model::Table,
+        read_ahead_bytes: Option<u64>,
     ) -> Result<(), Contradiction> {
         if self.models.contains_key(&model) || self.old.contains(&model) {
             return Err("two models have the same number".into());
@@ -218,7 +224,8 @@ impl Session {
         }
         let page = self.page.ok_or("nobody knows the size of a page")?;
         let places = Places::new(&made, page).ok_or("the model is too large")?;
-        let loaded = Loaded::new(made, places, line, at, self.begun);
+        let mut loaded = Loaded::new(made, places, line, at, self.begun);
+        loaded.read_ahead_bytes = read_ahead_bytes;
         self.models.insert(model, loaded);
         Ok(())
     }
@@ -759,6 +766,12 @@ impl<'a> After<'a> {
     /// The size of the engine's memory of the text, as the work list of this pass has it.
     pub fn cache_bytes(&self) -> Option<u64> {
         self.list()?.cache_bytes
+    }
+
+    /// So many bytes the kernel reads at once where a page of the model's files is missing. None when
+    /// nobody knows it.
+    pub fn read_ahead_bytes(&self) -> Option<u64> {
+        self.of.read_ahead_bytes
     }
 
     /// How far the work list of this pass agrees with the model file. None when there was no pass.

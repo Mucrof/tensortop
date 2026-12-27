@@ -133,6 +133,7 @@ fn model(number: u32) -> Model {
         architecture: "llama",
         experts_used: Vec::new(),
         value_experts_used: Vec::new(),
+        read_ahead_bytes: None,
         files: vec![("states.gguf", 36864)],
         tensors: vec![
             // Pages 1 to 4, and pages 5 to 8.

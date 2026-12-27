@@ -177,11 +177,12 @@ fn read_sources(json: &mut Json) -> Result<Vec<(Source, SourceState)>> {
 fn read_model(json: &mut Json) -> Result<Observation> {
     let (mut model, mut at, mut name, mut architecture) = (None, None, None, None);
     let (mut experts_used, mut value_experts_used) = (None, None);
-    let (mut files, mut entries) = (None, None);
+    let (mut files, mut entries, mut read_ahead_bytes) = (None, None, None);
     json.object(|json, key| {
         match key {
             "model" => model = Some(ModelNo(json.small()?)),
             "at" => at = Some(Time(json.number()?)),
+            "read_ahead" => read_ahead_bytes = Some(json.number()?),
             "name" => name = Some(json.string()?.into_owned()),
             "architecture" => architecture = Some(json.string()?.into_owned()),
             "experts_used" => experts_used = Some(json.list(Json::small)?),
@@ -203,6 +204,7 @@ fn read_model(json: &mut Json) -> Result<Observation> {
             experts_used: need(experts_used, "experts_used")?,
             value_experts_used: need(value_experts_used, "value_experts_used")?,
         },
+        read_ahead_bytes,
     })
 }
 

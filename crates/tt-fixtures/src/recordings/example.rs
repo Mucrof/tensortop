@@ -71,6 +71,7 @@ fn main_model() -> Model {
         architecture: "llama",
         experts_used: vec![2],
         value_experts_used: Vec::new(),
+        read_ahead_bytes: None,
         files: vec![("example.gguf", end)],
         tensors,
         scheduler: 1,

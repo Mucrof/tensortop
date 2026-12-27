@@ -552,7 +552,12 @@ impl<T: FnMut(Observation)> Story<T> {
         self.next_model += 1;
         self.models.insert(on_disk, model);
         let table = self.files.found[on_disk].model.table().clone();
-        self.tell(Observation::ModelLoaded { model, at, table });
+        self.tell(Observation::ModelLoaded {
+            model,
+            at,
+            table,
+            read_ahead_bytes: None,
+        });
         model
     }
 
@@ -903,6 +908,7 @@ mod tests {
                 model: ModelNo(1),
                 at: Time(7),
                 table: model.table().clone(),
+                read_ahead_bytes: None,
             },
             Observation::List(WorkList {
                 list: ListNo(1),

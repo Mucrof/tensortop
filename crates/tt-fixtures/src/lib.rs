@@ -189,6 +189,8 @@ pub struct MadePass {
     pub read_afterwards: Option<Traffic>,
     /// The size of the engine's memory of the text.
     pub cache_bytes: Option<u64>,
+    /// How much is read at once where a page of the model's files is missing.
+    pub read_ahead_bytes: Option<u64>,
     pub text: Option<String>,
 }
 

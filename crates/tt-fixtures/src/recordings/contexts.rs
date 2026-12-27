@@ -13,6 +13,7 @@ fn model(later: Vec<(u64, u32)>) -> Model {
         architecture: "llama",
         experts_used: Vec::new(),
         value_experts_used: Vec::new(),
+        read_ahead_bytes: None,
         files: vec![("contexts.gguf", 32768)],
         tensors: vec![
             // A row has 128 bytes.

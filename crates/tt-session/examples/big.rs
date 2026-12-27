@@ -211,6 +211,7 @@ impl Engine {
                 model: MODEL,
                 at: Time(0),
                 table: self.model.table().clone(),
+                read_ahead_bytes: None,
             },
             Observation::List(list),
             Observation::InRam(InRam {

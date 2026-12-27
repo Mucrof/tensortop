@@ -106,7 +106,9 @@ impl Slow {
         let mut time = Time(0);
         match observation {
             Observation::Start(start) => self.start = Some(start),
-            Observation::ModelLoaded { model, at, table } => {
+            Observation::ModelLoaded {
+                model, at, table, ..
+            } => {
                 let made = Model::new(table).map_err(|error| error.to_string())?;
                 self.models.insert(model, (line, at, made));
                 time = at;

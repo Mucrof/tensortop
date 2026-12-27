@@ -135,6 +135,7 @@ fn a_pass_is_told_by_its_lines() {
         read_of_no_piece: Some(OfNoPiece::default()),
         read_afterwards: None,
         cache_bytes: Some(65536),
+        read_ahead_bytes: None,
         text: None,
     };
     assert_eq!(first.passes, [pass(1, 3), pass(2, 1), pass(3, 1)]);

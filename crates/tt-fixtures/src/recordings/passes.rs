@@ -14,6 +14,7 @@ pub(super) fn passes() -> Story {
         architecture: "llama",
         experts_used: vec![2],
         value_experts_used: Vec::new(),
+        read_ahead_bytes: None,
         files: vec![("passes.gguf", 119040)],
         tensors: vec![
             // Pages 1 to 4. A row has 256 bytes.

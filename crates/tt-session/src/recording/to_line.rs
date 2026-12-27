@@ -15,9 +15,17 @@ pub fn to_line(observation: &Observation) -> String {
     let mut line = Object::default();
     match observation {
         Observation::Start(start) => write_start(&mut line, start),
-        Observation::ModelLoaded { model, at, table } => {
+        Observation::ModelLoaded {
+            model,
+            at,
+            table,
+            read_ahead_bytes,
+        } => {
             line.number("model", model.0);
             line.number("at", at.0);
+            if let Some(bytes) = read_ahead_bytes {
+                line.number("read_ahead", bytes);
+            }
             write_table(&mut line, table);
         }
         Observation::ModelGone { model, at } => {

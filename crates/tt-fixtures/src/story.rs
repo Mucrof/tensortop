@@ -46,6 +46,7 @@ pub(crate) struct Model {
     pub architecture: &'static str,
     pub experts_used: Vec<u32>,
     pub value_experts_used: Vec<u32>,
+    pub read_ahead_bytes: Option<u64>,
     /// Names and sizes.
     pub files: Vec<(&'static str, u64)>,
     pub tensors: Vec<Tensor>,
@@ -242,10 +243,13 @@ impl Model {
                 tensor.size_bytes,
             )
         });
+        let read_ahead = self.read_ahead_bytes;
+        let read_ahead = read_ahead.map(|bytes| format!(r#""read_ahead":{bytes},"#));
         format!(
-            r#"{{"model":{},"at":{},"name":{},"architecture":{},"experts_used":{},"value_experts_used":{},"files":{},"tensors":{tensors}}}"#,
+            r#"{{"model":{},"at":{},{}"name":{},"architecture":{},"experts_used":{},"value_experts_used":{},"files":{},"tensors":{tensors}}}"#,
             self.number,
             self.at,
+            read_ahead.unwrap_or_default(),
             quoted(self.name),
             quoted(self.architecture),
             list(&self.experts_used, u32::to_string),

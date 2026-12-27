@@ -14,6 +14,7 @@ pub(super) fn homes() -> Story {
         architecture: "llama",
         experts_used: vec![2],
         value_experts_used: Vec::new(),
+        read_ahead_bytes: Some(8 << 20),
         files: vec![("homes.gguf", 147712)],
         tensors: vec![
             // The second half of page 0, pages 1 to 7, and the first half of page 8.

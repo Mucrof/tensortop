@@ -185,6 +185,7 @@ fn pass(session: &Session, wanted: &MadePass) -> MadePass {
         }),
         read_afterwards: after.read_afterwards(&everything).map(traffic),
         cache_bytes: after.cache_bytes(),
+        read_ahead_bytes: after.read_ahead_bytes(),
         text: pass.text.clone(),
     }
 }

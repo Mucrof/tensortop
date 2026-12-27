@@ -16,6 +16,7 @@ pub(super) fn units() -> Story {
         architecture: "llama",
         experts_used: vec![2],
         value_experts_used: Vec::new(),
+        read_ahead_bytes: Some(128 << 10),
         files: vec![("units.gguf", 2199552)],
         tensors: vec![
             // Pages 1 to 8. No line lists them, so the first unit seems to have a hole.

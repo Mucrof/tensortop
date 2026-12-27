@@ -100,6 +100,7 @@ fn first_look(tell: &mut Teller) {
         architecture: "llama",
         experts_used: vec![2],
         value_experts_used: Vec::new(),
+        read_ahead_bytes: None,
         files: vec![("waiting.gguf", 51456)],
         tensors: vec![
             // Pages 1 to 4.

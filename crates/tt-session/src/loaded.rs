@@ -80,6 +80,7 @@ const MOST_OF_A_HELPER: u32 = 64;
 pub(crate) struct Loaded {
     pub model: Model,
     pub places: Places,
+    pub read_ahead_bytes: Option<u64>,
     pub line: Line,
     pub at: Time,
     pub gone: Option<(Line, Time)>,
@@ -162,6 +163,7 @@ impl Loaded {
             ways: places.tensors.iter().map(|_| 0).collect(),
             model,
             places,
+            read_ahead_bytes: None,
             line,
             at,
             gone: None,

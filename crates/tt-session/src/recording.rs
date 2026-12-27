@@ -53,8 +53,8 @@
 //! ## Models and work lists
 //!
 //! ```json
-//! {"model":1,"at":0,"name":"Tiny","architecture":"llama","experts_used":[2],"value_experts_used":[],
-//!  "files":[["tiny.gguf",73728]],
+//! {"model":1,"at":0,"read_ahead":131072,"name":"Tiny","architecture":"llama","experts_used":[2],
+//!  "value_experts_used":[],"files":[["tiny.gguf",73728]],
 //!  "tensors":[["token_embd.weight",0,[64,128],0,4096,32768],["blk.0.ffn_gate_inp.weight",0,[64,4],0,36864,1024],
 //!  ["blk.0.ffn_up_exps.weight",0,[64,32,4],0,37888,32768],["output_norm.weight",0,[64],0,70656,256]]}
 //! {"list":7,"model":1,"scheduler":1,
@@ -67,7 +67,9 @@
 //! `[name, number of its type, shape, file, offset in that file, size]`. The shape is written as
 //! the file has it, the length of a row first. The tensors stand in the order of their place in the
 //! files. `experts_used` says how many experts of a layer one token uses: one number for all
-//! layers, one for each, or none when the file does not say it.
+//! layers, one for each, or none when the file does not say it. `read_ahead` can be missing. It says
+//! how many bytes the kernel reads at once where a page of these files is missing, as their disk is
+//! set.
 //!
 //! A `list` line stands before the first pass that uses this work list. `reads` has one entry
 //! `[tensor, how, home]` for each tensor and each way in which a pass reads it, so a tensor can

@@ -14,6 +14,7 @@ pub(super) fn first() -> Story {
         architecture: "llama",
         experts_used: vec![2],
         value_experts_used: Vec::new(),
+        read_ahead_bytes: None,
         files: vec![("first.gguf", 98560)],
         tensors: vec![
             // Pages 1 to 4.

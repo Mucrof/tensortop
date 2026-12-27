@@ -16,6 +16,7 @@ pub(super) fn long() -> Story {
         architecture: "llama",
         experts_used: vec![2],
         value_experts_used: Vec::new(),
+        read_ahead_bytes: None,
         files: vec![("long.gguf", 53248)],
         tensors: vec![
             // Pages 1 and 2. A row has 128 bytes.

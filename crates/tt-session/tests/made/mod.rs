@@ -213,6 +213,7 @@ impl Maker {
             model,
             at: Time(self.now),
             table: self.table(),
+            read_ahead_bytes: *self.numbers.pick(&[None, Some(0), Some(8 << 20)]),
         }
     }
 
