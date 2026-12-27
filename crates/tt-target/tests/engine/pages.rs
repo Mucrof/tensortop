@@ -45,11 +45,7 @@ fn throw_out(pid: u32, file: &File) {
     let maps = fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
     let inode = file.metadata().unwrap().ino().to_string();
     let is_it = |line: &&str| line.split_whitespace().nth(4) == Some(&inode);
-    let mut mapped = 0;
-    // SAFETY: the kernel checks all numbers.
-    let process = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-    assert!(process >= 0);
-    for line in maps.lines().filter(is_it) {
+    let piece = |line: &str| {
         let (start, end) = line
             .split_whitespace()
             .next()
@@ -58,23 +54,34 @@ fn throw_out(pid: u32, file: &File) {
             .unwrap();
         let number = |text| usize::from_str_radix(text, 16).unwrap();
         let (start, end) = (number(start), number(end));
-        let piece = libc::iovec {
+        libc::iovec {
             iov_base: std::ptr::without_provenance_mut(start),
             iov_len: end - start,
-        };
-        let (call, advice) = (libc::SYS_process_madvise, libc::MADV_PAGEOUT);
-        // SAFETY: the piece lies in the memory of the other process, which does not write there. Its
-        // pages come back from the file when it reads them.
-        let done = unsafe { libc::syscall(call, process, &raw const piece, 1, advice, 0) };
-        assert_eq!(done, i64::try_from(end - start).unwrap());
-        mapped += end - start;
+        }
+    };
+    let pieces: Vec<libc::iovec> = maps.lines().filter(is_it).map(piece).collect();
+    assert!(!pieces.is_empty());
+    // SAFETY: the kernel checks all numbers.
+    let process = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    assert!(process >= 0);
+    // A page that another processor has just added is in a list of that one, and is passed over. When
+    // any page is left, the kernel empties these lists, and the second time all of them can go.
+    // KERNEL(7.0, 7.4): mm/madvise.c madvise_cold_or_pageout_pte_range, mm/fadvise.c generic_fadvise
+    for _ in 0..2 {
+        for piece in &pieces {
+            let (call, advice) = (libc::SYS_process_madvise, libc::MADV_PAGEOUT);
+            // SAFETY: the piece lies in the memory of the other process, which does not write there.
+            // Its pages come back from the file when it reads them.
+            let done = unsafe { libc::syscall(call, process, &raw const *piece, 1, advice, 0) };
+            assert_eq!(done, i64::try_from(piece.iov_len).unwrap());
+        }
+        // Those that the engine has in RAM without having touched them.
+        // SAFETY: the file is open, and the rest are numbers.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
     }
     // SAFETY: the descriptor is ours, and nobody uses it any more.
     unsafe { libc::close(i32::try_from(process).unwrap()) };
-    // Those that the engine has in RAM without having touched them.
-    // SAFETY: the file is open, and the rest are numbers.
-    unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
-    assert!(mapped > 0 && !in_ram(file).contains(&true));
+    assert!(!in_ram(file).contains(&true));
 }
 
 /// What the engine itself caused to be read from any disk since it started.
