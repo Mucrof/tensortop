@@ -251,7 +251,7 @@ fn sentences_come_in_the_order_of_their_weight() {
         [
             "The disk is full, so the recording ended.",
             "13 observations are missing. Press s to see of what.",
-            "Some of these bytes were read for another program.",
+            "Some of what came from the disk may have been read for something else.",
             "Model 1 of 2. Press m to see the other.",
         ]
     );

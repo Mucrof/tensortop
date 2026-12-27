@@ -93,7 +93,10 @@ pub(crate) fn sentences(moment: &Moment, found: Option<Found>) -> Vec<String> {
         lines.push(format!("{lost} missing. Press s to see of what."));
     }
     if found.whole.disk.is_some_and(|disk| disk.uncertain) {
-        lines.push("Some of these bytes were read for another program.".to_owned());
+        // Another program read the file meanwhile, or passes ran of which nobody knows what they
+        // read. The numbers do not say which of the two it was.
+        let sentence = "Some of what came from the disk may have been read for something else.";
+        lines.push(sentence.to_owned());
     }
     lines.extend(found.unknown_use.iter().flat_map(unknown_experts));
     if let Some(SourceState::Missing(why)) = moment.sources.get(&Source::Ram) {
