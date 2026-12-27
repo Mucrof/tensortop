@@ -75,6 +75,8 @@ pub struct List {
     pub products: Vec<Product>,
     /// How many rows of each table are looked up.
     pub rows: Vec<(WeightNo, u64)>,
+    /// The record with the numbers of the words that go in.
+    pub words: Option<Address>,
     /// How many tokens go in, and for how many a score is asked. None when there is no such input.
     pub tokens: Option<u32>,
     pub outputs: Option<u32>,
@@ -310,12 +312,14 @@ impl Lists {
         }
         // ENGINE(llama.cpp b13710): src/llama-graph.cpp build_inp_embd, build_inp_out_ids
         let input = |name: &[u8]| {
-            let own = leafs.iter().filter_map(|leaf| block.record(*leaf));
-            own.into_iter()
-                .find(|r| r.name() == name)
-                .map(|r| small(r.sizes()[0]))
+            let mut own = leafs
+                .iter()
+                .filter_map(|leaf| Some((*leaf, block.record(*leaf)?)));
+            let (at, record) = own.find(|(_, record)| record.name() == name)?;
+            Some((at, small(record.sizes()[0])))
         };
-        (list.tokens, list.outputs) = (input(b"inp_tokens"), input(b"out_ids"));
+        (list.words, list.tokens) = input(b"inp_tokens").unzip();
+        list.outputs = input(b"out_ids").map(|(_, outputs)| outputs);
         Ok(list)
     }
 
@@ -906,6 +910,7 @@ mod tests {
                 tokens: 5,
             }],
             rows: vec![(no("table"), 5)],
+            words: Some(tokens),
             tokens: Some(5),
             outputs: Some(2),
         };

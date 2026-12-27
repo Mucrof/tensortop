@@ -22,7 +22,7 @@ use std::{
     sync::Arc,
 };
 
-use tt_probe::{Event, Experts, Taken, What};
+use tt_probe::{Event, Numbers, Taken, What};
 use tt_session::{ChosenExperts, Reason};
 
 use crate::{
@@ -58,11 +58,13 @@ pub enum Message {
         scheduler: Address,
         list: Arc<List>,
     },
-    /// `experts` has one entry for each product of the list.
+    /// `experts` has one entry for each product of the list. `words` are the numbers of the words
+    /// that went in, when somebody has asked for the text and all of them are here.
     Ended {
         call: u64,
         took_ns: u64,
         experts: Vec<ChosenExperts>,
+        words: Option<Vec<u32>>,
     },
     /// So many calls, or records about calls, are not known.
     Lost {
@@ -104,6 +106,7 @@ struct Running {
     returns_to: u64,
     list: Arc<List>,
     seen: Vec<Seen>,
+    words: Words,
 }
 
 pub struct Calls<L, T> {
@@ -193,7 +196,7 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
                 self.left(event, scheduler);
                 self.are_over(event.thread, scheduler, self.period);
             }
-            What::Experts(experts) => self.experts(event.thread, &experts),
+            What::LookUp(numbers) => self.look_up(event.thread, &numbers),
         }
     }
 
@@ -334,6 +337,7 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
             returns_to,
             list,
             seen,
+            words: Words::default(),
         };
         self.running.insert(event.thread, running);
         true
@@ -385,22 +389,51 @@ impl<L: Lists, T: FnMut(Message)> Calls<L, T> {
                 call: run.call,
                 took_ns,
                 experts,
+                words: run.words.all(&run.list),
             });
         }
     }
 
-    /// The first compute thread looks up the experts, and that is the one that has called the
-    /// compute function. So they belong to the call that runs on this thread.
+    /// The first compute thread looks up the rows, and that is the one that has called the compute
+    /// function. So they belong to the call that runs on this thread.
     /// ENGINE(llama.cpp b13710): ggml/src/ggml-cpu/ggml-cpu.c ggml_graph_compute, workers[0]
-    fn experts(&mut self, thread: u32, experts: &Experts<'_>) {
+    fn look_up(&mut self, thread: u32, numbers: &Numbers<'_>) {
         let Some(run) = self.running.get_mut(&thread) else {
             return;
         };
-        // The function serves more than experts. They are named by the record of the numbers.
-        let is_it = |product: &Product| product.numbers.0 == experts.record;
+        // The function serves many purposes. They are told apart by the record of the numbers.
+        let record = Address(numbers.record);
+        let is_it = |product: &Product| product.numbers == record;
         if let Some(at) = run.list.products.iter().position(is_it) {
-            run.seen[at].take(&run.list.products[at], experts);
+            run.seen[at].take(&run.list.products[at], numbers);
+        } else if run.list.words == Some(record) {
+            run.words.take(numbers);
         }
+    }
+}
+
+/// The numbers of the words that go into a pass, as far as they have arrived.
+#[derive(Default)]
+struct Words {
+    numbers: Vec<u32>,
+    /// An engine can look the same words up in more than one table.
+    look_up: Option<u32>,
+}
+
+impl Words {
+    fn take(&mut self, numbers: &Numbers<'_>) {
+        // The records of one look-up come in order, and no text is made when one is missing.
+        let is_next = usize::try_from(numbers.first) == Ok(self.numbers.len());
+        if is_next && *self.look_up.get_or_insert(numbers.look_up) == numbers.look_up {
+            let words = numbers.of_tokens().flatten().map(i32::cast_unsigned);
+            self.numbers.extend(words);
+        }
+    }
+
+    fn all(self, list: &List) -> Option<Vec<u32>> {
+        self.look_up?;
+        let is_all = u32::try_from(self.numbers.len()).ok() == list.tokens;
+        is_all.then_some(self.numbers)
     }
 }
 
@@ -417,13 +450,13 @@ struct Seen {
 }
 
 impl Seen {
-    fn take(&mut self, product: &Product, experts: &Experts<'_>) {
-        if *self.look_up.get_or_insert(experts.look_up) != experts.look_up {
+    fn take(&mut self, product: &Product, numbers: &Numbers<'_>) {
+        if *self.look_up.get_or_insert(numbers.look_up) != numbers.look_up {
             return;
         }
-        self.wrong |= (experts.used, experts.tokens) != (product.used, product.tokens);
-        for token in experts.numbers() {
-            let mut own = [u32::MAX; Experts::MOST_USED];
+        self.wrong |= (numbers.used, numbers.tokens) != (product.used, product.tokens);
+        for token in numbers.of_tokens() {
+            let mut own = [u32::MAX; Numbers::MOST_USED];
             for (i, number) in token.enumerate() {
                 let number = u32::try_from(number).unwrap_or(u32::MAX);
                 if number >= product.experts || own.contains(&number) {
@@ -561,7 +594,7 @@ mod tests {
     /// The numbers of these tokens, each padded to the size that the kernel sends.
     fn padded(tokens: &[[i32; 2]]) -> Vec<[u8; 4]> {
         let token = |two: &[i32; 2]| {
-            let mut all = [[7; 4]; Experts::MOST_USED];
+            let mut all = [[7; 4]; Numbers::MOST_USED];
             (all[0], all[1]) = (two[0].to_le_bytes(), two[1].to_le_bytes());
             all
         };
@@ -581,9 +614,11 @@ mod tests {
                 call,
                 took_ns,
                 experts,
+                words,
             } => {
                 let experts: Vec<_> = experts.iter().map(|e| (&e.seen, &e.missing)).collect();
-                told.push(format!("{call} took {took_ns}: {experts:?}"));
+                let words = words.map_or(String::new(), |words| format!(" of {words:?}"));
+                told.push(format!("{call} took {took_ns}: {experts:?}{words}"));
             }
             Message::Lost { count, .. } => told.push(format!("lost {count}")),
             other => panic!("{other:?}"),
@@ -623,7 +658,7 @@ mod tests {
             event(
                 1,
                 STACK - 64,
-                What::Experts(Experts::new((5, NUMBERS), (2, 3, first), numbers)),
+                What::LookUp(Numbers::new((5, NUMBERS), (2, 3, first), numbers)),
             )
         };
         let events = [begin(1), numbers(0, &first), numbers(1, &second), back(1)];
@@ -635,19 +670,55 @@ mod tests {
         let again = event(
             1,
             STACK,
-            What::Experts(Experts::new((6, NUMBERS), (2, 3, 0), &second)),
+            What::LookUp(Numbers::new((6, NUMBERS), (2, 3, 0), &second)),
         );
         let events = [begin(1), numbers(0, &first), again, back(1)];
         let lost = "1 took 0: [([3, 70], Some(Lost { records: 1 }))]";
         assert_eq!(told(vec![list(3)], &events)[1], lost);
     }
 
+    /// Each record stands for one or two tokens, and only the first of these numbers counts.
+    #[test]
+    fn the_words_are_those_of_the_first_look_up() {
+        const WORDS: u64 = 77;
+        let list = || {
+            Some(List {
+                words: Some(Address(WORDS)),
+                tokens: Some(3),
+                ..List::default()
+            })
+        };
+        let (one, two) = (padded(&[[5, 0]]), padded(&[[6, 0], [-1, 0]]));
+        let numbers = |look_up, first, numbers| {
+            let record = if look_up == 9 { NUMBERS } else { WORDS };
+            let numbers = Numbers::new((look_up, record), (1, 3, first), numbers);
+            event(1, STACK - 64, What::LookUp(numbers))
+        };
+        let all = [numbers(1, 0, &one), numbers(1, 1, &two)];
+        let words = format!("1 took 0: [] of [5, 6, {}]", u32::MAX);
+        for (numbers, expected) in [
+            (all.to_vec(), words.as_str()),
+            // Another table is looked up with the same words, and one with other numbers.
+            (
+                [&all[..], &[numbers(2, 0, &one), numbers(9, 0, &two)]].concat(),
+                &words,
+            ),
+            // One record was lost, and nothing is made up for it.
+            (vec![all[0]], "1 took 0: []"),
+            (vec![all[1]], "1 took 0: []"),
+            (Vec::new(), "1 took 0: []"),
+        ] {
+            let events = [vec![begin(1)], numbers, vec![back(1)]].concat();
+            assert_eq!(told(vec![list()], &events)[1], expected);
+        }
+    }
+
     #[test]
     fn numbers_that_name_no_expert_are_not_believed() {
         for numbers in [[100, 1], [-1, 1], [1, 1]] {
             let numbers = padded(&[numbers]);
-            let experts = Experts::new((5, NUMBERS), (2, 1, 0), &numbers);
-            let events = [begin(1), event(1, STACK, What::Experts(experts)), back(1)];
+            let experts = Numbers::new((5, NUMBERS), (2, 1, 0), &numbers);
+            let events = [begin(1), event(1, STACK, What::LookUp(experts)), back(1)];
             assert!(told(vec![list(1)], &events)[1].contains("([1], Some(UnknownLayout("));
         }
     }
@@ -737,7 +808,7 @@ mod tests {
             } => (*scheduler, *period, *switched) = (of, now, new),
             What::Reset { scheduler } => *scheduler = of,
             What::Back { period, .. } => *period = now,
-            What::Experts(_) => {}
+            What::LookUp(_) => {}
         }
         Event { thread, ..event }
     }

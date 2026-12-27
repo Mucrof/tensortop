@@ -11,7 +11,7 @@ mod common;
 use std::{cell::RefCell, hint::black_box};
 
 use common::attach;
-use tt_probe::{Counts, Event, Experts, Fields, Program, What, with};
+use tt_probe::{Counts, Event, Fields, Numbers, Program, Text, What, with};
 
 /// Not the engine's places, so that a place that is built in would be noticed.
 const FIELDS: Fields = Fields {
@@ -32,6 +32,12 @@ impl Tensor {
         (words[1], words[2]) = (sizes[0], sizes[1]);
         (words[10], words[13]) = (stride, data);
         Tensor(words)
+    }
+
+    /// The bytes from one number of a row to the next.
+    fn with_stride(mut self, stride: u64) -> Tensor {
+        self.0[9] = stride;
+        self
     }
 
     fn with_sources(mut self, sources: [&Tensor; 2]) -> Tensor {
@@ -82,8 +88,8 @@ fn pass(look_ups: &[(Parameters, &Tensor)]) {
 /// One event in words, with the experts of every token.
 fn told(event: &Event<'_>) -> String {
     match event.what {
-        What::Experts(e) => {
-            let numbers: Vec<Vec<i32>> = e.numbers().map(Iterator::collect).collect();
+        What::LookUp(e) => {
+            let numbers: Vec<Vec<i32>> = e.of_tokens().map(Iterator::collect).collect();
             let shape = (e.used, e.tokens, e.first);
             format!(
                 "call {} look-up {} {shape:?} {numbers:?}",
@@ -140,7 +146,7 @@ fn root_the_programs_report_every_pass_and_its_experts() {
     );
 
     let (seen, back) = (RefCell::new(Vec::new()), RefCell::new(0));
-    let counts = with(FIELDS, ROOM_BYTES, |programs| {
+    let counts = with(FIELDS, Text::Unread, ROOM_BYTES, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|event| {
             if let What::Begin { returns_to, .. } = event.what {
@@ -213,6 +219,37 @@ fn root_the_programs_report_every_pass_and_its_experts() {
     assert_eq!(counts.unwrap(), known);
 }
 
+/// The words stand in one column, and only somebody who asks for the text gets them.
+#[test]
+#[ignore = "needs root"]
+fn root_the_words_come_when_somebody_asks_for_the_text() {
+    let words: Vec<i32> = (1000..1300).collect();
+    let table = Tensor::new([64, 32000], 4, 0);
+    let ids = Tensor::new([300, 1], 1200, words.as_ptr() as u64).with_stride(4);
+    let look_up = Tensor::new([64, 300], 4, 0).with_sources([&table, &ids]);
+    let arrived = |text| {
+        let arrived = RefCell::new(Vec::new());
+        with(FIELDS, text, ROOM_BYTES, |programs| {
+            let events = programs.events().unwrap();
+            let reader = events.reader(|event| {
+                if let What::LookUp(numbers) = event.what {
+                    assert_eq!((numbers.record, numbers.tokens), (ids.address(), 300));
+                    arrived.borrow_mut().extend(numbers.of_tokens().flatten());
+                }
+            });
+            let rows = look_up_rows as *const () as u64;
+            let rows = attach(programs, Program::RowLookUp, rows);
+            pass(&[(SECOND, &look_up), (FIRST, &look_up)]);
+            reader.unwrap().read().unwrap();
+            drop(rows);
+        })
+        .unwrap();
+        arrived.into_inner()
+    };
+    assert_eq!(arrived(Text::Unread), []);
+    assert_eq!(arrived(Text::Read), words);
+}
+
 #[test]
 #[ignore = "needs root"]
 fn root_what_finds_no_room_is_counted() {
@@ -222,12 +259,12 @@ fn root_what_finds_no_room_is_counted() {
     let one = Tensor::new([1, 1], 4, 0).with_sources([&gates, &one]);
     let arrived = RefCell::new((0, 0, 0));
     // The smallest buffer there is: one page.
-    let counts = with(FIELDS, 4096, |programs| {
+    let counts = with(FIELDS, Text::Unread, 4096, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|event| {
             let mut arrived = arrived.borrow_mut();
             match event.what {
-                What::Experts(_) => arrived.0 += 1,
+                What::LookUp(_) => arrived.0 += 1,
                 _ => arrived.1 += 1,
             }
             arrived.2 = event.lost;
@@ -267,12 +304,12 @@ fn root_the_numbers_leave_room_for_the_calls() {
     let layer = Tensor::new([1, 1], 4, 0).with_sources([&gates, &ids]);
     let arrived = RefCell::new((0, 0));
     // The numbers of all these passes do not fit, and nobody reads until the last one is over.
-    let counts = with(FIELDS, 1 << 16, |programs| {
+    let counts = with(FIELDS, Text::Unread, 1 << 16, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|event| {
             let mut arrived = arrived.borrow_mut();
             match event.what {
-                What::Experts(_) => arrived.0 += 1,
+                What::LookUp(_) => arrived.0 += 1,
                 _ => arrived.1 += 1,
             }
         });
@@ -297,8 +334,8 @@ fn root_the_numbers_leave_room_for_the_calls() {
 #[test]
 fn without_root_the_reason_is_named() {
     // As root this loads the programs, and that is right too.
-    if let Err(why) = with(FIELDS, ROOM_BYTES, |_| ()) {
+    if let Err(why) = with(FIELDS, Text::Unread, ROOM_BYTES, |_| ()) {
         assert_eq!(why, tt_probe::Error::NotAllowed);
     }
-    assert_eq!(Experts::MOST_USED, 16);
+    assert_eq!(Numbers::MOST_USED, 16);
 }

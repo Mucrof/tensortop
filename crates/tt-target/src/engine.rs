@@ -6,6 +6,7 @@ use std::{
     path::PathBuf,
 };
 
+use tt_model::Words;
 use tt_session::Start;
 
 use crate::{
@@ -54,6 +55,8 @@ pub struct Engine {
     pub(crate) files: Files,
     /// Whether it is followed which experts are used.
     pub(crate) experts: bool,
+    /// The words of each model, when somebody has asked for the text.
+    pub(crate) words: Vec<Words>,
     library: String,
 }
 
@@ -141,6 +144,7 @@ impl Engine {
             places,
             files,
             experts: true,
+            words: Vec::new(),
             library,
         })
     }

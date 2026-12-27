@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tt_probe::{Attached, Events, Fields, Loaded, MappedFile, Pages, Program, Resets};
+use tt_probe::{Attached, Events, Fields, Loaded, MappedFile, Pages, Program, Resets, Text};
 use tt_session::{Alive, Observation, Reason, Source, SourceState};
 
 use crate::{
@@ -106,7 +106,11 @@ impl Engine {
             strides: offset(tensor::STRIDES)?,
             data: offset(tensor::DATA)?,
         };
-        tt_probe::with(fields, ROOM_BYTES, |programs| {
+        let text = match self.words.is_empty() {
+            true => Text::Unread,
+            false => Text::Read,
+        };
+        tt_probe::with(fields, text, ROOM_BYTES, |programs| {
             self.watch(programs, stop, tell)
         })?
     }
@@ -174,13 +178,14 @@ impl Engine {
             layout,
             places,
             files,
+            words,
             ..
         } = self;
 
         thread::scope(|scope| {
             // It goes away with this closure, whatever happens, and with it the end of the channel
             // on which the asking thread waits.
-            let mut story = Story::new(process, files, ram, now_ns(), tell);
+            let mut story = Story::new(process, (files, words), ram, now_ns(), tell);
             let live = Live {
                 lists: Lists::new(process, layout),
                 resets,

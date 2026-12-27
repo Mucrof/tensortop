@@ -5,7 +5,7 @@ enum tt_kind {
 	TT_BEGIN = 0,   /* a compute call begins */
 	TT_BACK = 1,    /* the engine is where a compute call returns to */
 	TT_RESET = 2,   /* the engine is about to write a new work list */
-	TT_NUMBERS = 3, /* which experts some tokens use: a tt_numbers */
+	TT_NUMBERS = 3, /* which experts some tokens use, or which words they are: a tt_numbers */
 };
 
 enum tt_room {
@@ -30,7 +30,8 @@ struct tt_event {
 	__u32 switched; /* begin: whether this call has ended the period before */
 };
 
-/* The experts that some tokens use, from one row look-up. Behind it stand TT_USED numbers for each token. */
+/* The experts that some tokens use, from one row look-up. Behind it stand TT_USED numbers for each token. The words of the text come
+ * in the same form, with one number for each token. */
 struct tt_numbers {
 	struct tt_event event;
 	__u32 look_up;  /* which look-up of this call it was, from 1 */

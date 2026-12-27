@@ -1,5 +1,6 @@
 /*
- * Small programs that report when the engine computes, and which experts it uses.
+ * Small programs that report when the engine computes, and which experts it uses. When somebody asks for it, they report too which
+ * words go in.
  *
  * They sit on functions of the engine, so each of them, and whatever it calls, uses at most 48 bytes of stack. A deeper one
  * gets one stack per processor on kernels 6.13 to 7.4, and two threads of the engine can be in it at once. A record is
@@ -39,6 +40,8 @@ __u64 look_ups_lost = 0; /* those of which a record found no room */
  * woken, and how many before no numbers are sent any more. */
 const volatile __u32 at_sources = 0, at_ne = 0, at_nb = 0, at_data = 0;
 const volatile __u64 wake_bytes = 0, numbers_bytes = 0;
+/* Whether somebody has asked for the text. Otherwise the kernel's checker throws away what would read it. */
+const volatile bool with_text = false;
 
 /* Make the generator write the Rust types. */
 struct tt_event *event_type_for_rust = 0;
@@ -273,6 +276,22 @@ static long send_many(__u64 piece, struct look_up *l)
 }
 
 /*
+ * What stands in the record of the numbers. For experts it has a column for each token. The words of the text stand in one column,
+ * so there each token has one number.
+ */
+static __always_inline bool read_shape(struct look_up *l, bool experts)
+{
+	__u32 behind = experts ? 8 : 0;
+
+	l->n_used = 1;
+	/* The numbers of experts and tokens are far below 2^32, so the lower halves are enough. */
+	return !(experts && bpf_probe_read_user(&l->n_used, sizeof(l->n_used), (void *)l->ids + at_ne)) &&
+	       !bpf_probe_read_user(&l->n_tokens, sizeof(l->n_tokens), (void *)l->ids + at_ne + behind) &&
+	       !bpf_probe_read_user(&l->stride, sizeof(l->stride), (void *)l->ids + at_nb + behind) &&
+	       !bpf_probe_read_user(&l->data, sizeof(l->data), (void *)l->ids + at_data);
+}
+
+/*
  * ENGINE(llama.cpp b13710): ggml/src/ggml-cpu/ops.cpp ggml_compute_forward_get_rows(params, dst)
  * The engine looks up the weights of the experts that it has chosen for each token, just before it uses them. Two layers
  * later it writes over the numbers.
@@ -282,6 +301,7 @@ int on_rows(struct pt_regs *ctx)
 {
 	void *result = (void *)PT_REGS_PARM2(ctx);
 	struct look_up l;
+	bool experts;
 
 	/* Every compute thread comes here. The first field of `params` is the number of the thread, and the first thread is the
 	 * one that has called the compute function.
@@ -292,18 +312,16 @@ int on_rows(struct pt_regs *ctx)
 	l.number = (__u32)__sync_fetch_and_add(&in_call, 1) + 1;
 	l.lost = 0;
 	/* Experts are chosen from a table whose rows hold one value each. Every other look-up ends here, the one of the words
-	 * of the text among them, so these are never read.
+	 * of the text among them, so these are never read unless somebody has asked for the text.
 	 * ENGINE(llama.cpp b13710): src/llama-graph.cpp build_moe_ffn, "[1, n_expert, n_tokens]" */
-	if (bpf_probe_read_user(&l.table, sizeof(l.table) + sizeof(l.ids), result + at_sources) ||
-	    bpf_probe_read_user(&l.data, sizeof(l.data), (void *)l.table + at_ne) || l.data != 1) {
+	experts = !bpf_probe_read_user(&l.table, sizeof(l.table) + sizeof(l.ids), result + at_sources) &&
+		  !bpf_probe_read_user(&l.data, sizeof(l.data), (void *)l.table + at_ne) && l.data == 1;
+	if (!experts) {
 		__sync_fetch_and_add(&others, 1);
-		return 0;
+		if (!with_text)
+			return 0;
 	}
-	/* The numbers of experts and tokens are far below 2^32, so the lower halves are enough. */
-	if (bpf_probe_read_user(&l.n_used, sizeof(l.n_used), (void *)l.ids + at_ne) ||
-	    bpf_probe_read_user(&l.n_tokens, sizeof(l.n_tokens), (void *)l.ids + at_ne + 8) ||
-	    bpf_probe_read_user(&l.stride, sizeof(l.stride), (void *)l.ids + at_nb + 8) ||
-	    bpf_probe_read_user(&l.data, sizeof(l.data), (void *)l.ids + at_data))
+	if (!read_shape(&l, experts))
 		l.n_tokens = l.stride = 0; /* said in the record, and noticed there */
 	if (l.n_tokens <= TT_FEW)
 		send_few(&l);

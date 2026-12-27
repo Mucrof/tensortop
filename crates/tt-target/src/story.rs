@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use tt_model::{Model, SetNo, TensorNo, TensorType};
+use tt_model::{Model, SetNo, TensorNo, TensorType, Words};
 use tt_probe::Taken;
 use tt_session::{
     CallNo, ChosenExperts, DiskPeriod, ExpertProduct, Home, How, InRam, ListNo, ModelNo,
@@ -48,11 +48,17 @@ struct Scheduler {
 struct Running {
     list: Arc<List>,
     told: Told,
+    scheduler: Address,
 }
 
 pub struct Story<T> {
     process: Process,
     files: Files,
+    /// Those of each model that was found, when somebody has asked for the text.
+    words: Vec<Words>,
+    /// The beginning of a letter with which the words of a scheduler ended. The next word goes on
+    /// with it.
+    unfinished: HashMap<Address, Vec<u8>>,
     tell: T,
     /// When the session began, on the clock of the events.
     began_ns: u64,
@@ -85,7 +91,7 @@ pub struct Story<T> {
 impl<T: FnMut(Observation)> Story<T> {
     pub fn new(
         process: Process,
-        files: Files,
+        (files, words): (Files, Vec<Words>),
         ram: Option<Ram>,
         began_ns: u64,
         tell: T,
@@ -93,6 +99,8 @@ impl<T: FnMut(Observation)> Story<T> {
         Story {
             process,
             files,
+            words,
+            unfinished: HashMap::new(),
             tell,
             began_ns,
             weights: Vec::new(),
@@ -182,7 +190,8 @@ impl<T: FnMut(Observation)> Story<T> {
                 call,
                 took_ns,
                 experts,
-            } => self.ended(call, took_ns, &experts),
+                words,
+            } => self.ended(call, took_ns, &experts, words.as_deref()),
             Message::Lost { count, at_ns } => {
                 let (count, at) = (u64::from(count), self.time(at_ns));
                 self.tell(Observation::Lost {
@@ -286,6 +295,7 @@ impl<T: FnMut(Observation)> Story<T> {
             }
             self.weights.clear();
             self.schedulers.clear();
+            self.unfinished.clear();
             self.last.clear();
             if let Some(ram) = &mut self.ram {
                 ram.forget();
@@ -342,10 +352,30 @@ impl<T: FnMut(Observation)> Story<T> {
             tokens,
             outputs,
         }));
-        self.running.insert(call, Running { list, told });
+        let running = Running {
+            list,
+            told,
+            scheduler,
+        };
+        self.running.insert(call, running);
     }
 
-    fn ended(&mut self, call: u64, took_ns: u64, experts: &[ChosenExperts]) {
+    /// The text of the words that went into a pass, by their numbers.
+    fn text(&mut self, scheduler: Address, words: Option<&[u32]>) -> Option<String> {
+        // Without the words of this pass, nobody knows how the letter goes on.
+        let mut bytes = self.unfinished.remove(&scheduler).unwrap_or_default();
+        let of = self.words.get(self.schedulers.get(&scheduler)?.on_disk)?;
+        for word in words? {
+            bytes.extend(of.get(*word).unwrap_or("\u{fffd}".as_bytes()));
+        }
+        let (text, rest) = letters(&bytes);
+        if !rest.is_empty() {
+            self.unfinished.insert(scheduler, rest.to_vec());
+        }
+        Some(text)
+    }
+
+    fn ended(&mut self, call: u64, took_ns: u64, experts: &[ChosenExperts], words: Option<&[u32]>) {
         let Some(run) = self.running.remove(&call) else {
             return;
         };
@@ -380,12 +410,13 @@ impl<T: FnMut(Observation)> Story<T> {
             }
         }
         let call = CallNo(call);
+        let text = self.text(run.scheduler, words);
         self.tell(Observation::PassEnded(PassEnded {
             call,
             took_ns,
             experts: joined,
             rows,
-            text: None,
+            text,
         }));
     }
 
@@ -589,6 +620,22 @@ impl<T: FnMut(Observation)> Story<T> {
     }
 }
 
+/// Makes text of bytes. The beginning of a letter at the end is left over.
+fn letters(bytes: &[u8]) -> (String, &[u8]) {
+    let (mut text, mut rest) = (String::new(), bytes);
+    while let Err(why) = str::from_utf8(rest) {
+        let (sound, behind) = rest.split_at(why.valid_up_to());
+        text.push_str(str::from_utf8(sound).unwrap_or_default());
+        let Some(wrong) = why.error_len() else {
+            return (text, behind);
+        };
+        text.push(char::REPLACEMENT_CHARACTER);
+        rest = &behind[wrong..];
+    }
+    text.push_str(str::from_utf8(rest).unwrap_or_default());
+    (text, &[])
+}
+
 /// Whether the file has a tensor of the same type and size under this number.
 fn is_same(weight: &Weight, model: &Model, tensor: TensorNo) -> bool {
     model
@@ -705,10 +752,15 @@ mod tests {
 
     /// What is told after these messages. The session begins at 1000 on the clock of the events.
     fn told(messages: Vec<Message>) -> Vec<Observation> {
+        told_with(Vec::new(), messages)
+    }
+
+    /// The same when the text was asked for.
+    fn told_with(words: Vec<Words>, messages: Vec<Message>) -> Vec<Observation> {
         let (process, mut told) = (Process::own(), Vec::new());
         let files = Files::new(process, &[]).unwrap();
         let tell = |observation| told.push(observation);
-        let mut story = Story::new(process, files, None, 1000, tell);
+        let mut story = Story::new(process, (files, words), None, 1000, tell);
         for message in messages {
             story.take(message, 1000);
         }
@@ -812,6 +864,7 @@ mod tests {
             rows: vec![(WeightNo(0), 2)],
             tokens: Some(2),
             outputs: Some(1),
+            ..List::default()
         };
         let chosen = |seen: &[u32]| ChosenExperts {
             seen: seen.to_vec(),
@@ -825,6 +878,7 @@ mod tests {
                 call: 7,
                 took_ns: 300,
                 experts,
+                words: None,
             },
         ]);
 
@@ -883,6 +937,43 @@ mod tests {
             }),
         ];
         assert_eq!(told, expected);
+    }
+
+    /// A word can end in the middle of a letter, and then the next pass of the same scheduler goes on
+    /// with it.
+    #[test]
+    fn a_letter_can_take_two_passes() {
+        let loaded = Loaded::new("dense", "text");
+        let words = [&b"caf\xc3"[..], b"\xa9", b" \xff!", b"\xe2\x82"];
+        let words = words.into_iter().map(<[u8]>::to_vec).collect();
+        let list = whole(&[0]);
+        let mut messages = vec![news(vec![loaded.weight("blk.0.attn_q.weight")])];
+        let passes: [(u64, Option<&[u32]>, _); 7] = [
+            (1, Some(&[0]), Some("caf")),
+            (2, Some(&[2]), Some(" \u{fffd}!")),
+            // No word has the number 9.
+            (1, Some(&[1, 9, 3]), Some("\u{e9}\u{fffd}")),
+            (1, None, None),
+            (1, Some(&[2, 3]), Some(" \u{fffd}!")),
+            (1, Some(&[2]), Some("\u{fffd} \u{fffd}!")),
+            (1, Some(&[]), Some("")),
+        ];
+        for (call, (scheduler, words, _)) in (1..).zip(&passes) {
+            messages.push(began(call, *scheduler, &list));
+            messages.push(Message::Ended {
+                call,
+                took_ns: 1,
+                experts: Vec::new(),
+                words: words.map(<[u32]>::to_vec),
+            });
+        }
+        let told = told_with(vec![words], messages);
+        let text = |o: &Observation| match o {
+            Observation::PassEnded(end) => Some(end.text.clone()),
+            _ => None,
+        };
+        let expected = passes.map(|(_, _, text)| text.map(str::to_owned));
+        assert_eq!(told.iter().filter_map(text).collect::<Vec<_>>(), expected);
     }
 
     /// A helper model has the same names as the model that it helps.
@@ -963,7 +1054,8 @@ mod tests {
         let (table, query) = ("token_embd.weight", "blk.0.attn_q.weight");
         let mut told = Vec::new();
         let tell = |observation| told.push(observation);
-        let mut story = Story::new(Process::own(), files, Some(ram), 1000, tell);
+        let of = (files, Vec::new());
+        let mut story = Story::new(Process::own(), of, Some(ram), 1000, tell);
         let sources = [Source::Tensors, Source::Ram, Source::Disk];
         let start = Start {
             version: "0".to_owned(),

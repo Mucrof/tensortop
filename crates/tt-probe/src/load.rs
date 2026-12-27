@@ -93,6 +93,14 @@ pub struct Fields {
     pub data: u32,
 }
 
+/// Whether the numbers of the words are read that go into a pass. They are the text itself.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Text {
+    /// The kernel then loads no instruction that would read them.
+    Unread,
+    Read,
+}
+
 /// One of the programs, by the place where it belongs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Program {
@@ -110,7 +118,7 @@ pub enum Program {
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct Counts {
     pub compute_calls: u64,
-    /// Records that found no room, without those that hold experts.
+    /// Records that found no room, without those of row look-ups.
     pub lost: u64,
     /// Row look-ups, those of them that choose no experts, and those of which a record found no room.
     pub look_ups: u64,
@@ -130,6 +138,7 @@ pub struct Attached(#[allow(dead_code, reason = "it works by being dropped")] Li
 /// buffer in which their records wait: a power of two, and whole pages.
 pub fn with<R>(
     fields: Fields,
+    text: Text,
     room_bytes: u32,
     work: impl FnOnce(&Loaded<'_>) -> R,
 ) -> Result<R, Error> {
@@ -145,6 +154,7 @@ pub fn with<R>(
     if let Some(known) = open.maps.rodata_data.as_deref_mut() {
         (known.at_sources, known.at_ne) = (fields.sources, fields.sizes);
         (known.at_nb, known.at_data) = (fields.strides, fields.data);
+        known.with_text = text == Text::Read;
         // The rest is room for what arrives until the reader is awake.
         known.wake_bytes = u64::from(room_bytes / 4);
         known.numbers_bytes = u64::from(room_bytes - room_bytes / 16);

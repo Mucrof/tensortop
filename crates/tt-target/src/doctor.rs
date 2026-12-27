@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 
-use tt_probe::{Fields, Loaded, MappedFile, Pages, Program, What};
+use tt_probe::{Fields, Loaded, MappedFile, Pages, Program, Text, What};
 use tt_session::{Reason, Source};
 
 use crate::{
@@ -131,7 +131,7 @@ pub struct Trials {
 /// engine's arguments, and a file in the place of a model. So the right answers are known.
 pub fn trials() -> Trials {
     let results = may_look().and_then(|()| {
-        let tried = tt_probe::with(FIELDS, 1 << 20, |programs| {
+        let tried = tt_probe::with(FIELDS, Text::Unread, 1 << 20, |programs| {
             let both = own_file().and_then(|(file, bytes)| pages(programs, &file, bytes));
             let (ram, disk) = both.unwrap_or_else(|why| (Err(why.clone()), Err(why)));
             [tensors(programs), experts(programs), ram, disk]
@@ -280,9 +280,9 @@ fn reports(programs: &Loaded<'_>, on: &[(Program, *const ())]) -> Result<Vec<Str
             }
             What::Back { status, .. } => format!("back {status}"),
             What::Reset { scheduler } => format!("reset {scheduler}"),
-            What::Experts(experts) => {
-                let numbers: Vec<Vec<i32>> = experts.numbers().map(Iterator::collect).collect();
-                format!("experts {numbers:?}")
+            What::LookUp(numbers) => {
+                let experts: Vec<Vec<i32>> = numbers.of_tokens().map(Iterator::collect).collect();
+                format!("experts {experts:?}")
             }
         });
     })?;
@@ -489,7 +489,7 @@ mod tests {
         fs::remove_file(&path).unwrap();
         let file = file.unwrap();
         file.set_len(PAGES * page_bytes).unwrap();
-        let (ram, disk, calls) = tt_probe::with(FIELDS, 1 << 20, |programs| {
+        let (ram, disk, calls) = tt_probe::with(FIELDS, Text::Unread, 1 << 20, |programs| {
             let (ram, disk) = pages(programs, &file, page_bytes).unwrap();
             let compute = [(Program::Compute, compute as *const ())];
             (ram, disk, reports(programs, &compute).unwrap())

@@ -23,7 +23,7 @@ use std::{
 };
 
 use common::attach;
-use tt_probe::{Fields, InFile, MappedFile, Pages, Program, Reader, Taken, What, Word, with};
+use tt_probe::{Fields, InFile, MappedFile, Pages, Program, Reader, Taken, Text, What, Word, with};
 
 const FIELDS: Fields = Fields {
     sources: 0,
@@ -162,7 +162,7 @@ fn root_every_page_is_noted_in_the_period_of_its_call() {
     small.read(9, 1);
     let calls = RefCell::new(Vec::new());
     let back = RefCell::new(0);
-    let done = with(FIELDS, 1 << 16, |programs| {
+    let done = with(FIELDS, Text::Unread, 1 << 16, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|event| match event.what {
             What::Begin {
@@ -264,7 +264,7 @@ fn root_every_page_is_noted_in_the_period_of_its_call() {
 fn root_units_are_those_of_the_kernel() {
     let file = Holes::new("units", 3000);
     file.advise(0, 3000, libc::POSIX_FADV_SEQUENTIAL);
-    let done = with(FIELDS, 1 << 16, |programs| {
+    let done = with(FIELDS, Text::Unread, 1 << 16, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|_| {}).unwrap();
         // As if somebody else read the file.
@@ -339,7 +339,7 @@ fn root_a_file_with_the_same_number_is_another_file() {
     let number = |of: &Holes| of.file.metadata().unwrap().ino();
     assert_eq!(number(one), number(two));
 
-    let done = with(FIELDS, 1 << 16, |programs| {
+    let done = with(FIELDS, Text::Unread, 1 << 16, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|_| {}).unwrap();
         let pages = programs.follow_pages(1, &[one.mapped]).unwrap();
@@ -380,7 +380,7 @@ fn root_the_target_is_known_among_other_process_numbers() {
 fn root_a_unit_that_was_evicted_is_not_there() {
     let file = Holes::new("evicted", 3000);
     file.advise(0, 3000, libc::POSIX_FADV_SEQUENTIAL);
-    let done = with(FIELDS, 1 << 16, |programs| {
+    let done = with(FIELDS, Text::Unread, 1 << 16, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|_| {}).unwrap();
         let pages = programs.follow_pages(1, &[file.mapped]).unwrap();

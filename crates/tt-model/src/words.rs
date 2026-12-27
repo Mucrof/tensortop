@@ -93,22 +93,28 @@ impl Written {
         // There are two ways to write a word: as it is, with a sign for a blank, or byte by byte, with
         // a letter for each. That sign is none of these letters.
         let as_they_are = self.kind != "gpt2" || ordinary.any(|(_, word)| word.contains(BLANK));
-        let mut words = Words {
-            bytes: Vec::new(),
-            ends: Vec::with_capacity(self.words.len()),
-        };
-        for (no, word) in self.words.iter().enumerate() {
+        let bytes = |(no, word): (usize, &String)| {
             let bytes = match of(no) {
                 ONE_BYTE => one_byte(word).map(|byte| vec![byte]),
                 ORDINARY if as_they_are => Some(word.replace(BLANK, " ").into_bytes()),
                 ORDINARY => letters(word),
                 _ => None,
             };
-            let bytes = bytes.as_deref().unwrap_or(word.as_bytes());
-            words.bytes.extend(bytes);
-            words.ends.push(words.bytes.len());
+            bytes.unwrap_or_else(|| word.clone().into_bytes())
+        };
+        Ok(self.words.iter().enumerate().map(bytes).collect())
+    }
+}
+
+/// The words in the order of their numbers.
+impl FromIterator<Vec<u8>> for Words {
+    fn from_iter<I: IntoIterator<Item = Vec<u8>>>(words: I) -> Words {
+        let (mut bytes, mut ends) = (Vec::new(), Vec::new());
+        for word in words {
+            bytes.extend(word);
+            ends.push(bytes.len());
         }
-        Ok(words)
+        Words { bytes, ends }
     }
 }
 

@@ -10,8 +10,10 @@ mod load;
 mod pages;
 mod shared;
 
-pub use event::{Event, Experts, What};
-pub use load::{Attached, Counts, Error, Events, Fields, Loaded, Program, Reader, Resets, with};
+pub use event::{Event, Numbers, What};
+pub use load::{
+    Attached, Counts, Error, Events, Fields, Loaded, Program, Reader, Resets, Text, with,
+};
 pub use pages::{InFile, MappedFile, Pages, Table, Taken, Word};
 
 /// The Rust side of the programs, written by the build.

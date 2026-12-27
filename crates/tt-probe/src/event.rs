@@ -12,7 +12,7 @@ pub struct Event<'a> {
     pub call: u64,
     /// The stack pointer: on entry to a function, or just after the return from it.
     pub stack: u64,
-    /// How many records had found no room by then. Those with experts are not in it.
+    /// How many records had found no room by then. Those with numbers are not in it.
     pub lost: u32,
     pub what: What<'a>,
 }
@@ -38,18 +38,21 @@ pub enum What<'a> {
     },
     /// It has entered the function that resets a scheduler.
     Reset { scheduler: u64 },
-    /// It is about to look up the weights of experts that it has chosen.
-    Experts(Experts<'a>),
+    /// It is about to look up rows: the weights of experts that it has chosen, or, when somebody has
+    /// asked for the text, anything else. The words of the text are among that.
+    LookUp(Numbers<'a>),
 }
 
-/// The experts of some tokens. A look-up for many tokens comes in several of these.
+/// The numbers of the rows that some tokens need. A look-up for many tokens comes in several of
+/// these.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Experts<'a> {
+pub struct Numbers<'a> {
     /// Which row look-up of its compute call it was, from 1.
     pub look_up: u32,
     /// The tensor record that holds the numbers.
     pub record: u64,
-    /// How many experts one token uses, and for how many tokens the whole look-up has numbers.
+    /// How many one token has, and for how many tokens the whole look-up has numbers. A token has
+    /// one for each of its experts, and in every other look-up one alone.
     pub used: u32,
     pub tokens: u32,
     /// The first token that has its numbers here.
@@ -57,18 +60,18 @@ pub struct Experts<'a> {
     numbers: &'a [[u8; 4]],
 }
 
-impl<'a> Experts<'a> {
+impl<'a> Numbers<'a> {
     /// So many experts for one token can be followed.
     pub const MOST_USED: usize = tt_room::TT_USED.0 as usize;
 
-    /// For tests: `numbers` holds [`Experts::MOST_USED`] of them for each token, of which only the
+    /// For tests: `numbers` holds [`Numbers::MOST_USED`] of them for each token, of which only the
     /// first `used` count.
     pub fn new(
         (look_up, record): (u32, u64),
         (used, tokens, first): (u32, u32, u32),
         numbers: &'a [[u8; 4]],
-    ) -> Experts<'a> {
-        Experts {
+    ) -> Numbers<'a> {
+        Numbers {
             look_up,
             record,
             used,
@@ -78,16 +81,16 @@ impl<'a> Experts<'a> {
         }
     }
 
-    /// The numbers of each token that is here, in the order in which the engine holds them. Nothing
-    /// comes when one token uses more experts than can be followed.
-    pub fn numbers(&self) -> impl Iterator<Item = impl Iterator<Item = i32> + use<'a>> + use<'a> {
+    /// Those of each token that is here, in the order in which the engine holds them. Nothing comes
+    /// when one token uses more experts than can be followed.
+    pub fn of_tokens(&self) -> impl Iterator<Item = impl Iterator<Item = i32> + use<'a>> + use<'a> {
         let used = usize::try_from(self.used).unwrap_or(usize::MAX);
         let tokens = if used <= Self::MOST_USED {
             self.numbers
         } else {
             &[]
         };
-        const EACH: usize = Experts::MOST_USED;
+        const EACH: usize = Numbers::MOST_USED;
         let numbers =
             move |token: &'a [[u8; 4]; EACH]| token[..used].iter().map(|n| i32::from_le_bytes(*n));
         tokens.as_chunks::<EACH>().0.iter().map(numbers)
@@ -142,8 +145,8 @@ pub(crate) fn read(bytes: &[u8]) -> Option<Event<'_>> {
             let (n, rest) = head::<tt_numbers>(bytes)?;
             let numbers = usize::try_from(n.tokens)
                 .ok()?
-                .checked_mul(Experts::MOST_USED)?;
-            What::Experts(Experts {
+                .checked_mul(Numbers::MOST_USED)?;
+            What::LookUp(Numbers {
                 look_up: n.look_up,
                 record: e.record,
                 used: n.n_used,
@@ -170,7 +173,7 @@ mod tests {
 
     fn numbers(record: &[u8]) -> Vec<Vec<i32>> {
         match read(record).unwrap().what {
-            What::Experts(experts) => experts.numbers().map(Iterator::collect).collect(),
+            What::LookUp(numbers) => numbers.of_tokens().map(Iterator::collect).collect(),
             other => panic!("{other:?}"),
         }
     }
@@ -188,9 +191,9 @@ mod tests {
 
     #[test]
     fn only_the_numbers_that_a_token_uses_count() {
-        let mut room = [99; 2 * Experts::MOST_USED];
+        let mut room = [99; 2 * Numbers::MOST_USED];
         (room[0], room[1]) = (5, 3);
-        (room[Experts::MOST_USED], room[Experts::MOST_USED + 1]) = (6, 0);
+        (room[Numbers::MOST_USED], room[Numbers::MOST_USED + 1]) = (6, 0);
         assert_eq!(numbers(&record(2, 2, &room)), [[5, 3], [6, 0]]);
         // The room behind the last token holds what an older record has left there.
         assert_eq!(numbers(&record(2, 1, &room)), [[5, 3]]);
@@ -199,7 +202,7 @@ mod tests {
 
     #[test]
     fn a_record_that_is_too_short_is_none() {
-        let whole = record(2, 1, &[0; Experts::MOST_USED]);
+        let whole = record(2, 1, &[0; Numbers::MOST_USED]);
         assert!(read(&whole).is_some());
         for length in 0..whole.len() {
             assert_eq!(read(&whole[..length]), None, "{length} bytes");
