@@ -25,8 +25,8 @@ had 2.5 GiB of memory for a model of 3.9:
  tensortop   llama-server 1244261   Olmoe Instruct Hf Q4_K_M   3.92 GiB  REPLAY
  pass 40     0.29 s   3.4 tokens/s   used 0.69 GiB 18 %    in RAM 2.32 GiB 59 %
  from disk   79 MiB, 65 MiB of it used   █▇▇▄▆▄▃▅▇▅▄▃▅▃▂▃▂▂▂▃▄▂▄▂▄█▄▄▄▃▄▄▃▃▃▃▃▃
- last 39 passes   used 3.24 GiB 83 %  held 3.26 GiB 83 %      K/V cache 128 MiB
-     n qkvo 0               16              32              48            63
+ last 39 passes   used 3.24 GiB 83 %  need 3.26 GiB 83 %      K/V cache 128 MiB
+     n qkvo 0       8       16      24      32      40      48      56    63
    0 █ ████ -▒-  ▒█●-▒--▒▒-·- -█-▒●--▒-▒▒-●--- -█▒▒ -▒-·●-▒-▒-▒- - ·▒▒--●▒·-
    1 █ ████ -·-▒▒▒·-●▒ -▒-- -▒-▒·-▒█- -█- --▒█-▒▒▒-▒--▒- ·●-▒--▒█▒·●- --·-█·
    2 █ ████ -▒·█-  ▒- -█-●▒▒█  ▒-▒█·-·▒▒-▒··-▒▒●▒▒--▒-●-▒▒- ·-▒-   ---▒▒▒- █
@@ -52,7 +52,9 @@ had 2.5 GiB of memory for a model of 3.9:
        through some of the most beautiful and historic regions of Europe. The
        route covers several countries, each with its unique culture,
 
- █ used  ● used, from disk  ▒ used lately  · in RAM  - partly  blank: not in RAM
+ █ used in this pass                       · not used lately, in RAM
+ ● used, at least partly from the disk     - not used lately, partly in RAM
+ ▒ used one to three passes ago              blank: not used lately, not in RAM
 ```
 
 The model is a map with one row per layer. `n` stands for the small tensors of a
@@ -65,10 +67,12 @@ say:
   within forty.
 - **in RAM**: how much of the model is in memory.
 - **from disk**: how much was read for this pass, and how much of it the pass
-  has used. The rest was read because the kernel reads ahead. Each bar is one
-  pass.
-- **held**: how much memory the kernel has to keep for the bytes that were used,
-  because it keeps memory in pieces.
+  has used. The rest was read because the kernel reads ahead. Each bar is what
+  one pass has read, and the last one is this pass.
+- **need**: how much memory it takes to keep all that the last passes have used.
+  It is a little more than they used, because the kernel keeps a file in pieces.
+  This engine needs 3.26 GiB and has 2.5, so parts of the model leave the memory
+  and have to be read again.
 - **K/V cache**: what the engine remembers of the text so far.
 
 Below the map stands the text that the model has read up to this pass: the end
