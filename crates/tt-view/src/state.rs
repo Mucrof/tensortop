@@ -93,7 +93,7 @@ pub(crate) fn sentences(moment: &Moment, found: Option<Found>) -> Vec<String> {
     match (&moment.model, moment.paused) {
         (Some(loaded), true) => {
             if !moment.printed {
-                lines.push(looking_back(loaded));
+                lines.push(looking_back(moment, loaded));
             }
             if loaded.place.is_none() {
                 lines.push("This model is not loaded any more.".to_owned());
@@ -177,12 +177,18 @@ fn unknown_pages(moment: &Moment) -> Vec<String> {
     ram.into_iter().chain(disk).collect()
 }
 
-fn looking_back(loaded: &Loaded) -> String {
+fn looking_back(moment: &Moment, loaded: &Loaded) -> String {
     let (Some(pass), Some((oldest, latest))) = (loaded.pass, loaded.kept) else {
         return "No pass is kept. Press End to return.".to_owned();
     };
     match latest.0.saturating_sub(pass.no.0) {
-        0 => "This is the latest pass. Press End to follow the engine again.".to_owned(),
+        0 => {
+            let go_on = match moment.origin {
+                Origin::Live => "to follow the engine again",
+                Origin::Recording => "to go on",
+            };
+            format!("This is the latest pass. Press End {go_on}.")
+        }
         back if pass.no == oldest && oldest != PassNo(1) => {
             let back = several(back, "pass", "passes");
             format!("{back} back, and no earlier one is kept. Press End to return.")
@@ -226,7 +232,13 @@ fn about_engine(moment: &Moment) -> Option<String> {
             let target = moment.start.and_then(|start| start.target.as_ref());
             let program = target.map(|target| plain(&target.program));
             let program = program.unwrap_or_else(|| "The engine".to_owned());
-            format!("{program} has no model loaded. Ask it something and the map appears.")
+            // Nobody can ask an engine of which only a recording is left.
+            let ask = if recorded {
+                ""
+            } else {
+                " Ask it something and the map appears."
+            };
+            format!("{program} has no model loaded.{ask}")
         }
         EngineState::Loading => "The engine loads a model. The history starts again.".to_owned(),
         EngineState::Ended => ended(moment),

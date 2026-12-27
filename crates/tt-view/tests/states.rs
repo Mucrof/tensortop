@@ -123,6 +123,34 @@ fn a_recording_and_a_pause_say_so_beside_the_state() {
     assert_eq!(told(&scene).0, "MADE UP REPLAY PAUSED ENDED");
 }
 
+/// The engine of a recording can be gone since long, and nobody can send it a request.
+#[test]
+fn a_recording_gives_no_advice_about_the_engine() {
+    let mut latest = scenes::low_memory();
+    latest.paused = true;
+    for (mut scene, live, recorded) in [
+        (
+            scenes::waiting(),
+            "Attached. Send the engine a request and the map fills.",
+            "No pass has begun yet.",
+        ),
+        (
+            scenes::no_model(),
+            "ollama has no model loaded. Ask it something and the map appears.",
+            "ollama has no model loaded.",
+        ),
+        (
+            latest,
+            "This is the latest pass. Press End to follow the engine again.",
+            "This is the latest pass. Press End to go on.",
+        ),
+    ] {
+        assert_eq!(told(&scene).1, live);
+        scene.origin = Origin::Recording;
+        assert_eq!(told(&scene).1, recorded);
+    }
+}
+
 /// Nobody can press a key on paper, and a pass that was chosen is shown as it was, whatever the
 /// engine did after it.
 #[test]
