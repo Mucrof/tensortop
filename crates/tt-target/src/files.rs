@@ -218,12 +218,15 @@ impl OnDisk {
 /// program that looks like one.
 const MOST_PATHS: usize = 1000;
 
-/// So many bytes are read of the headers of an engine's files, where each file counts for at least the
-/// second number. The largest vocabulary among the examples of llama.cpp takes 16 MB, and beside it
-/// there is room for a model in four hundred parts. But anybody can start a program that looks like an
-/// engine and has thousands of files with endless headers, and nobody should have to wait for that.
+/// So many bytes are read of the headers of an engine's files, where each header counts for at least
+/// the second number, and each file that is opened for the third. The largest vocabulary among the
+/// examples of llama.cpp takes 16 MB, and beside it there is room for a model in four hundred parts.
+/// But anybody can start a program that looks like an engine and has thousands of files or endless
+/// headers, and nobody should have to wait for that.
 const MOST_HEADER_BYTES: u64 = 128 << 20;
 const LEAST_HEADER_BYTES: u64 = 256 << 10;
+const FILE_BYTES: u64 = 16 << 10;
+const TOO_MANY: &str = "the engine has too many files to look at them all";
 
 /// So many files are kept open for one engine. It has a few models, and a process may open only a
 /// limited number of files.
@@ -348,9 +351,14 @@ impl Files {
 
     /// Looks for files that are new since the last time.
     pub fn look(&mut self, maps: &Mappings) {
+        self.look_within(MOST_HEADER_BYTES, maps);
+    }
+
+    /// The same with another bound. What is left out is looked at the next time.
+    fn look_within(&mut self, most_bytes: u64, maps: &Mappings) {
         let is_first = self.seen.is_empty();
         self.held.clear();
-        self.left_bytes.set(MOST_HEADER_BYTES);
+        self.left_bytes.set(most_bytes);
         for mapping in maps.iter() {
             if let Some(id) = &mapping.file {
                 let link = format!("map_files/{:x}-{:x}", mapping.start.0, mapping.end.0);
@@ -363,7 +371,11 @@ impl Files {
             .flatten()
         {
             let link = entry.path();
-            if let (Ok(path), Ok(about)) = (fs::read_link(&link), fs::metadata(&link)) {
+            // Most of them can be connections.
+            if let Ok(about) = fs::metadata(&link)
+                && about.is_file()
+                && let Ok(path) = fs::read_link(&link)
+            {
                 self.consider(&path, &by_stat(&about), &link);
             }
         }
@@ -384,6 +396,14 @@ impl Files {
         if is_first {
             self.add_further_files(&arguments);
         }
+        if self.left_bytes.get() == 0 {
+            self.broken.push((false, TOO_MANY.to_owned()));
+        }
+    }
+
+    fn count(&self, read_bytes: u64) {
+        let left_bytes = self.left_bytes.get().saturating_sub(read_bytes);
+        self.left_bytes.set(left_bytes);
     }
 
     /// The engine can be told to take the tensors of further files for its model. They are no parts of
@@ -443,9 +463,10 @@ impl Files {
     fn consider(&mut self, path: &Path, id: &FileId, link: &Path) {
         let (path, deleted) = own_path(path);
         self.held.insert(as_listed(&path));
-        if !self.seen.insert((path.clone(), id.clone())) {
+        if self.left_bytes.get() == 0 || !self.seen.insert((path.clone(), id.clone())) {
             return;
         }
+        self.count(FILE_BYTES);
         // Only root can follow the link of a mapping. The path can lead to another file by now.
         let by_path = || {
             let file = self.open_by_path(&path).ok();
@@ -481,15 +502,13 @@ impl Files {
 
     /// Reads the header of a file, unless those before it were too long.
     fn read(&self, path: &Path, file: File, named: bool) -> Result<Loose, String> {
-        let left_bytes = self.left_bytes.get();
-        if left_bytes == 0 && !named {
-            return Err("the engine has too many model files with long headers".to_owned());
+        if self.left_bytes.get() == 0 && !named {
+            return Err(TOO_MANY.to_owned());
         }
         let one = Loose::read(path, &file, named);
         // This says how far it was read, also when it is broken.
         let read_bytes = (&file).stream_position().unwrap_or(u64::MAX);
-        let left_bytes = left_bytes.saturating_sub(read_bytes.max(LEAST_HEADER_BYTES));
-        self.left_bytes.set(left_bytes);
+        self.count(read_bytes.max(LEAST_HEADER_BYTES));
         let one = one?;
         let file = (one.header.no() == 0).then_some(file);
         Ok(Loose { file, ..one })
@@ -950,6 +969,27 @@ mod tests {
         assert_eq!(names(&shell.files(&[])), [["1"], ["2"]]);
         // The user can name them all the same.
         assert_eq!(shell.files(&[&paths[3], &paths[2]]).found.len(), 4);
+    }
+
+    /// To open each of a million files takes minutes.
+    #[test]
+    fn a_process_with_endless_files_is_not_looked_at_for_ever() {
+        let dir = Directory::new("files");
+        let model = tt_fixtures::model(&dir.0, "dense").unwrap().files[0].clone();
+        let others = ["1", "2", "3", "4"].map(|name| dir.0.join(name));
+        for path in &others {
+            fs::write(path, "no model").unwrap();
+        }
+        let mut shell = Shell::new(&[]);
+        shell.open(&others.each_ref().map(PathBuf::as_path));
+        shell.open_more(7, &[&model]);
+        let mut files = Files::new(shell.process(), &[]).unwrap();
+        files.look_within(4 * FILE_BYTES, &Mappings::default());
+        assert!(files.found.is_empty());
+        assert_eq!(files.why_not().as_deref(), Some(TOO_MANY));
+        // The next look begins where this one had to end.
+        files.look_within(4 * FILE_BYTES, &Mappings::default());
+        assert_eq!(names(&files), [["dense.gguf"]]);
     }
 
     /// For the kernel a name is a row of bytes, and need not be text.
