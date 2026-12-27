@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     ffi::OsStr,
     fs::{self, File, Metadata},
-    io::{self, Seek},
+    io::{self, BufRead, BufReader, Seek},
     iter, mem,
     os::unix::{
         ffi::OsStrExt,
@@ -271,9 +271,15 @@ fn id_of(file: &File) -> io::Result<FileId> {
 }
 
 fn id_at(mapped: &Mapped) -> io::Result<FileId> {
-    let maps = Mappings::read(Path::new("/proc/self/maps"))?;
-    let mapping = maps.at(mapped.address()).and_then(|m| m.file.clone());
-    mapping.ok_or_else(|| io::ErrorKind::NotFound.into())
+    // The kernel puts a new mapping below the older ones, so it stands near the front of a list that
+    // can be long. KERNEL(7.0, 7.4): mm/vma.c unmapped_area_topdown
+    for line in BufReader::new(File::open("/proc/self/maps")?).split(b'\n') {
+        let line = Mappings::parse(&String::from_utf8_lossy(&line?));
+        if let Some(mapping) = line.at(mapped.address()) {
+            return (mapping.file.clone()).ok_or_else(|| io::ErrorKind::NotFound.into());
+        }
+    }
+    Err(io::ErrorKind::NotFound.into())
 }
 
 /// Why a file could not be opened, in words that go on after its name.
@@ -680,7 +686,7 @@ impl Files {
 #[cfg(test)]
 mod tests {
     use std::{
-        io::{BufRead, BufReader, Write},
+        io::Write,
         process::{Child, ChildStdout, Command, Stdio},
     };
 
