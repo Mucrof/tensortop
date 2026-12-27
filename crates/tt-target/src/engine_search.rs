@@ -85,7 +85,7 @@ impl EngineSearch {
 
     /// Whether the user selected exactly this process by PID, so that it's never replaced by
     /// another.
-    pub fn is_selected_pid(&self, pid: u32) -> bool {
+    fn is_selected_pid(&self, pid: u32) -> bool {
         let numbered = self.selected_process.as_ref();
         numbered.is_some_and(|(process, _)| u32::try_from(process.0) == Ok(pid))
     }

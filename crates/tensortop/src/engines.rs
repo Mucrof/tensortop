@@ -146,9 +146,9 @@ pub fn wait_for(
 /// Traces an engine. When it exits, or is idle while another selected engine is working, this
 /// switches to the other one. The first observation of each engine is its `Start`.
 ///
-/// `awaits_next` is called with whether another engine can take over from the current one. Returns
-/// true if tracing ended because no engine is left, and false if the user stopped it. An error
-/// contains the PID of the process that can't be traced.
+/// `awaits_next` is called with true while this waits for another engine, and with false when no
+/// other one can follow. Returns true if tracing ended because no engine is left, and false if the
+/// user stopped it. An error contains the PID of the process that can't be traced.
 pub fn trace(
     args: &TraceArgs,
     first: (u32, Engine),
@@ -166,7 +166,6 @@ pub fn trace(
     let mut next = EngineSearch::new(which.as_deref(), &args.engine.model);
     let mut is_first = true;
     loop {
-        awaits_next(!next.is_selected_pid(pid));
         let (mut found, mut has_exited) = (None, false);
         let end = engine.trace_or_leave(
             stop,
@@ -189,7 +188,7 @@ pub fn trace(
             Err(error) => return Err((pid, error)),
         };
         if has_ended {
-            found = wait_for(&mut next, span, stop, || {});
+            found = wait_for(&mut next, span, stop, || awaits_next(true));
         }
         let Some((found, new)) = found else {
             awaits_next(false);

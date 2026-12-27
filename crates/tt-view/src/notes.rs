@@ -15,7 +15,7 @@ pub(crate) struct NotesState {
     pub messages: Vec<String>,
     /// No more observations will arrive.
     pub is_finished: bool,
-    /// Another engine may follow after this one has exited.
+    /// The engine has exited, and another one may follow.
     pub awaits_next: bool,
 }
 
@@ -33,7 +33,7 @@ impl Notes {
         notes.is_finished = true;
     }
 
-    /// Sets whether another engine may follow after the current one has exited.
+    /// Sets whether another engine may follow, now that the current one has exited.
     pub fn set_awaits_next(&self, awaits_next: bool) {
         self.lock().awaits_next = awaits_next;
     }
