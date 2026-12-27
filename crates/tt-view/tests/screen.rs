@@ -354,6 +354,36 @@ fn a_tensor_with_a_copy_did_not_come_from_the_disk_when_its_pages_of_the_file_di
     assert_eq!(layer.unwrap(), "   1      █ █", "{rows:#?}");
 }
 
+/// Somebody else can have written a recording, and nobody has to believe its numbers.
+#[test]
+fn numbers_as_large_as_a_recording_can_hold_are_drawn() {
+    for (label, name) in [
+        ("passes", "again"),
+        ("passes", "other"),
+        ("models", "count"),
+    ] {
+        let mut made = recording(label);
+        let key = format!("\"{name}\":");
+        let mut parts = made.text.split(&key);
+        let mut text = parts.next().unwrap().to_owned();
+        for part in parts {
+            let behind = part.trim_start_matches(|digit: char| digit.is_ascii_digit());
+            text += &format!("{key}{}{behind}", u64::MAX);
+        }
+        assert_ne!(text, made.text);
+        made.text = text;
+        let session = played(&made);
+        for pass in &made.passes {
+            for key in [Key::Escape, Key::Character('p'), Key::Character('s')] {
+                let mut screen = live();
+                screen.stay_at(ModelNo(pass.model), PassNo(pass.pass));
+                screen.press(key, &session);
+                drawn(&mut screen, &session);
+            }
+        }
+    }
+}
+
 /// The first line without its left side, and the number of the pass.
 fn state(screen: &mut Screen, session: &Session) -> (String, u64) {
     let rows = drawn(screen, session);

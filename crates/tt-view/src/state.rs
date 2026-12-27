@@ -107,7 +107,8 @@ pub(crate) fn sentences(moment: &Moment, found: Option<Found>) -> Vec<String> {
     if found.window && loaded.window.passes == 0 {
         lines.push("No pass has generated a token yet, so this view is empty.".to_owned());
     }
-    let lost: u64 = moment.losses.values().sum();
+    let lost = moment.losses.values();
+    let lost = lost.fold(0_u64, |sum, lost| sum.saturating_add(*lost));
     if lost > 0 {
         let lost = several(lost, "observation is", "observations are");
         let press = press(moment, "s to see of what");

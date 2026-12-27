@@ -86,7 +86,9 @@ impl ReadByPass {
     /// What was read of the model. A page that came twice counts twice, because it took the time of
     /// two.
     pub fn of_model_bytes(&self) -> u64 {
-        self.of_tensors.read_bytes + self.of_none.again_bytes
+        // A recording can name any number.
+        let again = self.of_none.again_bytes;
+        self.of_tensors.read_bytes.saturating_add(again)
     }
 }
 
