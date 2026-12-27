@@ -13,7 +13,7 @@ use crate::{
     Error, about,
     files::Files,
     ggml::{self, Layout},
-    image::{Image, images},
+    image::{Image, images, look_into_program},
     memory::{Address, Mappings, Process},
     place::{self, Place},
     system,
@@ -102,15 +102,13 @@ impl Engine {
         if is_closed(process) {
             return Err(Error::NeedsRoot);
         }
-        let mut images = images(process, &maps);
+        let (mut images, left_out) = images(process, &maps);
         if engines(process, &images).is_empty() {
-            for image in &mut images {
-                // One that cannot be read has no engine that we could follow.
-                let _ = image.look_into_program(process, "ggml_");
-            }
+            // One that cannot be read has no engine that we could follow.
+            let _ = look_into_program(process, &mut images, "ggml_");
         }
         let (library, compute, reset) = match engines(process, &images).as_slice() {
-            [] => return Err(Error::NoEngine),
+            [] => return Err(left_out.map_or(Error::NoEngine, Error::System)),
             [one] => *one,
             several => return Err(Error::SeveralEngines(several.len())),
         };

@@ -166,19 +166,20 @@ impl Process {
         self.u64(at).map(Address)
     }
 
+    /// The bytes that lie there, up to so many. There are fewer when the memory ends before.
+    pub fn read_up_to(self, at: Address, most: usize) -> io::Result<Vec<u8>> {
+        let mut bytes = vec![0; most];
+        let count = system::read_up_to(self.0, at.0, &mut bytes)?;
+        bytes.truncate(count);
+        Ok(bytes)
+    }
+
     /// A text that ends with a zero, of at most 128 bytes.
     pub fn text(self, at: Address) -> io::Result<String> {
-        let mut text = Vec::new();
-        for place in 0..128 {
-            // One byte at a time, because the memory behind the zero need not be there.
-            match self.read::<1>(at.plus(place))?[0] {
-                0 => {
-                    return String::from_utf8(text).map_err(|_| io::ErrorKind::InvalidData.into());
-                }
-                byte => text.push(byte),
-            }
-        }
-        Err(io::ErrorKind::InvalidData.into())
+        let mut text = self.read_up_to(at, 128)?;
+        let end = text.iter().position(|byte| *byte == 0);
+        text.truncate(end.ok_or(io::ErrorKind::InvalidData)?);
+        String::from_utf8(text).map_err(|_| io::ErrorKind::InvalidData.into())
     }
 }
 

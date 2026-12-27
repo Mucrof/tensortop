@@ -288,32 +288,41 @@ pub fn read_memory(pid: i32, pieces: &[(u64, usize)], into: &mut [u8]) -> io::Re
             .split_at_mut_checked(wanted)
             .ok_or(io::ErrorKind::InvalidInput)?;
         rest = behind;
-        let local = libc::iovec {
-            iov_base: here.as_mut_ptr().cast(),
-            iov_len: wanted,
-        };
-        let there = |(address, bytes): &(u64, usize)| {
-            let address = usize::try_from(*address).map_err(|_| io::ErrorKind::InvalidInput)?;
-            let iov_base = std::ptr::without_provenance_mut(address);
-            Ok(libc::iovec {
-                iov_base,
-                iov_len: *bytes,
-            })
-        };
-        let remote: Vec<libc::iovec> = group.iter().map(there).collect::<io::Result<_>>()?;
-        let count =
-            libc::c_ulong::try_from(remote.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
-        // SAFETY: `local` covers `here`, which nothing else uses. The kernel checks the addresses in
-        // the other process.
-        let got =
-            unsafe { libc::process_vm_readv(pid, &raw const local, 1, remote.as_ptr(), count, 0) };
-        match usize::try_from(got) {
-            Err(_) => return Err(io::Error::last_os_error()),
-            Ok(got) if got != wanted => return Err(io::ErrorKind::UnexpectedEof.into()),
-            Ok(_) => {}
+        if read_from(pid, group, here)? != wanted {
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
     }
     Ok(())
+}
+
+/// Reads what lies at this address of another process, up to the first page that is not there, and says
+/// how many bytes have arrived. It is an error when the first page is not there.
+/// KERNEL(7.0, 7.4): mm/process_vm_access.c process_vm_rw_core
+pub fn read_up_to(pid: i32, address: u64, into: &mut [u8]) -> io::Result<usize> {
+    read_from(pid, &[(address, into.len())], into)
+}
+
+/// One call. The pieces have as many bytes together as `into`.
+fn read_from(pid: i32, pieces: &[(u64, usize)], into: &mut [u8]) -> io::Result<usize> {
+    let local = libc::iovec {
+        iov_base: into.as_mut_ptr().cast(),
+        iov_len: into.len(),
+    };
+    let there = |(address, bytes): &(u64, usize)| {
+        let address = usize::try_from(*address).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let iov_base = std::ptr::without_provenance_mut(address);
+        Ok(libc::iovec {
+            iov_base,
+            iov_len: *bytes,
+        })
+    };
+    let remote: Vec<libc::iovec> = pieces.iter().map(there).collect::<io::Result<_>>()?;
+    let count = libc::c_ulong::try_from(remote.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    // SAFETY: `local` covers `into`, which nothing else uses. The kernel checks the addresses in the
+    // other process.
+    let got =
+        unsafe { libc::process_vm_readv(pid, &raw const local, 1, remote.as_ptr(), count, 0) };
+    usize::try_from(got).map_err(|_| io::Error::last_os_error())
 }
 
 #[cfg(test)]
