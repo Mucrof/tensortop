@@ -5,6 +5,8 @@
 pub enum Error {
     /// There is no such process, or it has ended.
     Gone,
+    /// It has ended while the probes were set.
+    Ended,
     /// Another user's process, or a kernel that lets nobody but root do this.
     NeedsRoot,
     /// Its first thread has ended while others go on. Probes would stay silent.
@@ -30,6 +32,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Gone => f.write_str("there is no such process"),
+            Error::Ended => f.write_str("it has ended just now"),
             Error::NeedsRoot => {
                 f.write_str("only root may look into it, so start tensortop with sudo")
             }

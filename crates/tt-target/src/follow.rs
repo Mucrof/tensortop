@@ -9,7 +9,8 @@
 
 use std::{
     cell::RefCell,
-    fs, iter,
+    fs::{self, File},
+    iter,
     os::fd::AsFd,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -224,7 +225,11 @@ impl Engine {
             let at_the_end = (RingAtEnd(&done), SetAtEnd(&leaving));
 
             let attach = |program, place: &Place| {
-                programs.attach(program, process.0, &place.file, place.offset)
+                let attached = programs.attach(program, process.0, &place.file, place.offset);
+                attached.map_err(|why| match is_over(process, &end) {
+                    true => Error::Ended,
+                    false => why.into(),
+                })
             };
             // The resets come first: from the first call on, none may be missed. Then the experts, so
             // that no call begins whose experts nobody sees.
@@ -240,7 +245,7 @@ impl Engine {
 
             let mut returns: Vec<Attached> = Vec::new();
             let mut next = Instant::now();
-            let ended = loop {
+            let ended = 'following: loop {
                 let files = [end.as_fd(), stop.0.as_fd(), news.as_fd()];
                 let longest = next.saturating_duration_since(Instant::now());
                 let [ended, stopped, rung] = wait(files, Some(longest))
@@ -252,13 +257,17 @@ impl Engine {
                 if rung {
                     news.quiet();
                     for message in messages.try_iter() {
-                        if let Message::ReturnsTo(address) = message {
-                            let place = place_of_return(process, address)?;
-                            returns.push(attach(Program::Return, &place)?);
-                            let _ = system::go_first(false);
-                        } else {
+                        let Message::ReturnsTo(address) = message else {
                             story.take(message, now_ns());
+                            continue;
+                        };
+                        let place = place_of_return(process, address);
+                        match place.and_then(|place| attach(Program::Return, &place)) {
+                            Ok(probe) => returns.push(probe),
+                            Err(_) if is_over(process, &end) => break 'following true,
+                            Err(why) => return Err(why),
                         }
+                        let _ = system::go_first(false);
                     }
                 }
                 if Instant::now() >= next {
@@ -321,6 +330,14 @@ fn take_out(probes: impl Iterator<Item = Attached>) {
             let _ = thread::Builder::new().spawn_scoped(scope, move || drop(probe));
         }
     });
+}
+
+/// Whether the engine has ended or is about to. Then a step here can fail in many ways, a moment
+/// before the kernel tells the end.
+fn is_over(process: Process, end: &File) -> bool {
+    let told = wait([end.as_fd()], Some(SECOND)).is_ok_and(|[told]| told);
+    // Its memory goes first, and that of a large engine takes a while.
+    told || process.mappings().map_or(true, |maps| maps.is_empty())
 }
 
 fn place_of_return(process: Process, address: Address) -> Result<Place, Error> {

@@ -11,7 +11,7 @@ use tt_model::{Kind, Model};
 use tt_session::{
     ChosenExperts, How, Observation, PassBegan, PassEnded, Reason, Session, WorkList,
 };
-use tt_target::{Engine, Stop};
+use tt_target::{Engine, Error, Stop};
 
 fn engine(server: &Server) -> Engine {
     Engine::open(server.pid(), &[]).unwrap()
@@ -256,6 +256,35 @@ fn root_two_who_follow_it_see_the_same_passes() {
 
 /// An error that jumps out of a compute call jumps over the probe at its end. The engine catches it
 /// and goes on.
+/// While the probes are set, a dozen steps fail when the engine is gone. None of them is a fault.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_an_engine_can_end_at_any_moment() {
+    let model = made("ending");
+    for wait in (0..12).map(|step| Duration::from_millis(step * 20)) {
+        let server = Server::start(&model.file, &[], &[]).unwrap();
+        let (engine, stop, mut told) = (engine(&server), Stop::new().unwrap(), Vec::new());
+        let followed = thread::scope(|scope| {
+            // It computes until it is gone.
+            scope.spawn(|| server.complete(&[1, 2, 3], 4000));
+            scope.spawn(|| {
+                thread::sleep(wait);
+                let pid = server.pid().to_string();
+                Command::new("kill").args(["-KILL", &pid]).status().unwrap()
+            });
+            engine.follow(&stop, |observation| told.push(observation))
+        });
+        let last = told.last();
+        match followed {
+            Ok(()) => assert!(
+                matches!(last, Some(Observation::TargetGone { .. })),
+                "after {wait:?}: {last:?}"
+            ),
+            Err(why) => assert_eq!((why, last), (Error::Ended, None), "after {wait:?}"),
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_survives_an_error_while_it_is_followed() {
