@@ -6,8 +6,7 @@ mod keys;
 mod print;
 
 use std::io;
-use std::sync::mpsc;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
 use ratatui::backend::{Backend, CrosstermBackend};
@@ -17,7 +16,7 @@ use ratatui::crossterm::terminal::size;
 use tt_model::Model;
 use tt_session::Session;
 
-use crate::{FileScreen, Key, Screen, Wish};
+use crate::{FileScreen, Key, Screen, Sessions, Wish};
 
 use held::Held;
 
@@ -34,10 +33,14 @@ pub enum End {
     Signal(Signal),
 }
 
-/// Shows a session until the user quits. The session is locked only while a picture is made, never
-/// while it is written: a terminal that takes no output must not hold up what is observed.
-pub fn follow(session: &Mutex<Session>, screen: Screen) -> io::Result<End> {
-    run(Following { session, screen })
+/// Shows what is observed until the user quits. A session is locked only while a picture is made,
+/// never while it is written: a terminal that takes no output must not hold up what is observed.
+pub fn follow(sessions: &Sessions, screen: Screen) -> io::Result<End> {
+    run(Following {
+        sessions,
+        shown: sessions.latest(),
+        screen,
+    })
 }
 
 /// Shows a model file until the user quits.
@@ -68,7 +71,8 @@ trait Sight {
 }
 
 struct Following<'a> {
-    session: &'a Mutex<Session>,
+    sessions: &'a Sessions,
+    shown: Arc<Mutex<Session>>,
     screen: Screen,
 }
 
@@ -76,11 +80,16 @@ impl Sight for Following<'_> {
     const STAYS: Duration = Duration::from_millis(200);
 
     fn press(&mut self, key: Key) -> io::Result<Wish> {
-        Ok(self.screen.press(key, &*locked(self.session)?))
+        Ok(self.screen.press(key, &*locked(&self.shown)?))
     }
 
     fn picture(&mut self, width: u16, height: u16) -> io::Result<Buffer> {
-        Ok(self.screen.picture(&*locked(self.session)?, width, height))
+        // A key is about what the user sees, so only a picture turns to another session.
+        let latest = self.sessions.latest();
+        if !Arc::ptr_eq(&latest, &self.shown) && self.screen.turns_to_next() {
+            self.shown = latest;
+        }
+        Ok(self.screen.picture(&*locked(&self.shown)?, width, height))
     }
 }
 

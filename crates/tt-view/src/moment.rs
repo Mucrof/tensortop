@@ -31,6 +31,10 @@ pub struct Moment<'a> {
     pub notes: Vec<String>,
     /// Nothing more will be observed, so nobody knows what the engine does now.
     pub over: bool,
+    /// Another engine can come when this one has ended.
+    pub awaits_next: bool,
+    /// Another one has come. It is shown as soon as the user no longer looks back.
+    pub has_next: bool,
     /// None as long as nobody has seen a model.
     pub model: Option<Loaded<'a>>,
 }
@@ -230,6 +234,8 @@ impl<'a> Moment<'a> {
             printed: false,
             notes: noted.sentences,
             over: noted.over,
+            awaits_next: noted.awaits_next,
+            has_next: false,
             model,
         }
     }

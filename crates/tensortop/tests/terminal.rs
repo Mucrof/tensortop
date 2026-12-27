@@ -301,6 +301,37 @@ fn a_recording_that_ends_too_early_says_so_on_the_screen() {
     }
 }
 
+/// Whoever looks at a pass of one engine keeps it on the screen when another one comes.
+#[test]
+fn a_recording_goes_on_with_the_next_engine() {
+    let other = recording::text(2000, 50).replace("Small", "Other");
+    // Nobody has asked the first one anything.
+    let mut terminal = play_text("next_engine", &(recording::text(0, 50) + &other), &[]);
+    terminal.wait_for("Small");
+    // What the user has chosen stays from picture to picture.
+    terminal.press("\u{1b}[B");
+    terminal.wait_for(">");
+    terminal.wait_for("Other");
+    terminal.press("q");
+    left_as_it_was(terminal, "0");
+
+    // The passes of the first one lie minutes apart, and the next one has a clock of its own.
+    let both = recording::text(3, 100_000) + &other;
+    let mut terminal = play_text("next_engine", &both, &["--pass", "2"]);
+    terminal.wait_for("Another engine has come. Press End to see it.");
+    let text = terminal.shown().text();
+    assert!(text.contains("Small") && text.contains("pass 2 "), "{text}");
+    terminal.press("\u{1b}[F");
+    terminal.wait_for("Other");
+    // It begins at once, and has 100 seconds to go.
+    terminal.wait_for("tokens/s");
+    thread::sleep(Duration::from_millis(500));
+    let text = terminal.shown().text();
+    assert!(!text.contains("pass 2000 "), "played too fast: {text}");
+    terminal.press("q");
+    left_as_it_was(terminal, "0");
+}
+
 /// Terminals do not agree on what the End key sends.
 #[test]
 fn the_end_key_returns_to_the_latest_pass() {

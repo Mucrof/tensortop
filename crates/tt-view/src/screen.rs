@@ -59,6 +59,8 @@ pub struct Screen {
     look: Look,
     notes: Notes,
     told: Told,
+    /// Another engine has come, and the user still looks back at this one.
+    has_next: bool,
 }
 
 impl Screen {
@@ -71,6 +73,7 @@ impl Screen {
             look: Look::default(),
             notes: Notes::default(),
             told: Told::default(),
+            has_next: false,
         }
     }
 
@@ -84,6 +87,19 @@ impl Screen {
     /// back meanwhile. When it is not kept, the oldest one after it is shown.
     pub fn stay_at(&mut self, model: ModelNo, pass: PassNo) {
         self.choice.pass = Some((model, pass));
+    }
+
+    /// There is a session about another engine. The answer says whether that one is shown from now on.
+    /// What was chosen and counted in the last one means nothing there. As long as the user looks back at
+    /// a pass, the last one stays.
+    pub fn turns_to_next(&mut self) -> bool {
+        self.has_next = self.choice.pass.is_some();
+        if !self.has_next {
+            self.choice = Choice::default();
+            self.model = None;
+            self.told = Told::default();
+        }
+        !self.has_next
     }
 
     pub fn press(&mut self, key: Key, session: &Session) -> Wish {
@@ -120,7 +136,8 @@ impl Screen {
     }
 
     /// The caller holds the session only while this runs, and writes the picture to the terminal
-    /// afterwards. It has to be the same session every time: what an old pass read is asked once.
+    /// afterwards. It has to be the same session every time, until [`Screen::turns_to_next`] says
+    /// otherwise: what an old pass read is asked once.
     pub fn picture(&mut self, session: &Session, width: u16, height: u16) -> Buffer {
         self.draw(session, (width, height), |moment, look, colours| {
             picture(&moment, look, colours, width, height)
@@ -151,7 +168,8 @@ impl Screen {
             _ => Around::for_bars(width),
         };
         let noted = self.notes.noted();
-        let moment = Moment::of(session, self.origin, self.choice, around, noted, &self.told);
+        let mut moment = Moment::of(session, self.origin, self.choice, around, noted, &self.told);
+        moment.has_next = self.has_next;
         draw(moment, &mut self.look, self.colours)
     }
 

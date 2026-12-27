@@ -15,6 +15,8 @@ pub(crate) struct Noted {
     pub sentences: Vec<String>,
     /// Nothing more will be observed.
     pub over: bool,
+    /// Another engine can come when this one has ended.
+    pub awaits_next: bool,
 }
 
 impl Notes {
@@ -29,6 +31,11 @@ impl Notes {
         let mut noted = self.lock();
         noted.add(sentence);
         noted.over = true;
+    }
+
+    /// Whether another engine can come when the one that is followed has ended.
+    pub fn await_next(&self, awaits: bool) {
+        self.lock().awaits_next = awaits;
     }
 
     pub(crate) fn noted(&self) -> Noted {

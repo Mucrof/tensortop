@@ -17,7 +17,7 @@ use crate::moment::{Loaded, Moment, everything};
 use crate::paper::{PLAIN, Paper, in_window, wrap};
 use crate::seen::Seen;
 use crate::signs::Sign;
-use crate::state::{Found, about_the_model, sentences};
+use crate::state::{Found, about_the_model, notes, sentences};
 use crate::{Colours, Key, help, layer, legend, passes, sources, tensor, text};
 
 /// What the screen remembers from one picture to the next.
@@ -255,7 +255,7 @@ fn map_page(
     let mut head = head(moment, loaded, &whole, colours, window);
     // Above the map stand the title and the letters, and the keys stand at the bottom.
     let room = paper.height().saturating_sub(head.rows() + 3);
-    let mut words = in_window(wrap_all(&moment.notes, window).len());
+    let mut words = in_window(wrap_all(&notes(moment), window).len());
     // Before the first pass there is no text, and the row belongs to the words about that.
     let shows_text = loaded.pass.is_some() && text::is_shown(look, moment.sources);
     if words > 0 && shows_text {

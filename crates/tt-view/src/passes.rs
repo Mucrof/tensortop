@@ -11,7 +11,7 @@ use crate::live::Look;
 use crate::map::CHOSEN;
 use crate::moment::{Around, Loaded, Moment, ReadByPass};
 use crate::paper::{FAINT, PLAIN, Paper, STRONG, first_row};
-use crate::state::losses;
+use crate::state::{losses, notes};
 use crate::text;
 use crate::words::{bytes, count, duration, like, percent, several};
 
@@ -57,7 +57,7 @@ pub(crate) fn page(paper: &mut Paper, moment: &Moment, look: &Look) {
     }
     hints.push(hint("s", "sources", 2));
     hints.extend(always());
-    let mut sentences = moment.notes.clone();
+    let mut sentences = notes(moment);
     sentences.extend(losses(moment));
     let model = moment.model.as_ref();
     let Some(loaded) = model.filter(|loaded| !loaded.around.is_empty()) else {

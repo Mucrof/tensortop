@@ -101,13 +101,22 @@ pub(crate) fn read_ahead(ahead: u64) -> String {
     }
 }
 
+/// The sentences that belong on every page, the most important first.
+pub(crate) fn notes(moment: &Moment) -> Vec<String> {
+    let next = "Another engine has come. Press End to see it.";
+    let next = moment.has_next.then(|| next.to_owned());
+    let notes = moment.notes.iter().cloned();
+    next.into_iter().chain(notes).collect()
+}
+
 /// The sentences, the most important first. Each can stand alone and fits the smallest window,
 /// because there can be room for one line only. No two of them are about the same thing.
 pub(crate) fn sentences(moment: &Moment, found: Option<Found>) -> Vec<String> {
-    let mut lines = moment.notes.clone();
+    let mut lines = notes(moment);
     match (&moment.model, moment.paused) {
         (Some(loaded), true) => {
-            if !moment.printed {
+            // One sentence about the End key is enough.
+            if !moment.printed && !moment.has_next {
                 lines.push(looking_back(moment, loaded));
             }
             if loaded.presence == Presence::Gone {
@@ -291,11 +300,19 @@ fn end_not_seen(pass: &Pass) -> Option<String> {
 
 fn ended(moment: &Moment) -> String {
     let kept = moment.model.as_ref().and_then(|loaded| loaded.kept);
-    let Some((oldest, latest)) = kept else {
-        return "The engine ended.".to_owned();
+    let ended = match kept {
+        Some((_, latest)) => {
+            let passes = several(latest.0, "pass", "passes");
+            format!("The engine ended after {passes}.")
+        }
+        None => "The engine ended.".to_owned(),
     };
-    let ended = several(latest.0, "pass", "passes");
-    let ended = format!("The engine ended after {ended}.");
+    if moment.awaits_next {
+        return format!("{ended} The map goes on with the next one.");
+    }
+    let Some((oldest, _)) = kept else {
+        return ended;
+    };
     match oldest {
         _ if moment.printed => ended,
         PassNo(1) => format!("{ended} You can go back to the first one."),

@@ -85,6 +85,11 @@ impl<R: Read> Reader<R> {
         })
     }
 
+    /// The number of the line that was read last, counted from 1.
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+
     /// Whether the file ended in the middle of a line, or before zstd had closed it. Known once
     /// everything was read.
     pub fn cut_off(&self) -> bool {

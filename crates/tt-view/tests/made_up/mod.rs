@@ -81,6 +81,8 @@ pub struct Scene {
     pub printed: bool,
     pub notes: Vec<String>,
     pub over: bool,
+    pub awaits_next: bool,
+    pub has_next: bool,
     /// The place of the model among those that can be shown.
     pub place: (usize, usize),
     /// None as long as nobody has seen a model.
@@ -153,6 +155,8 @@ impl Scene {
             printed: false,
             notes: Vec::new(),
             over: false,
+            awaits_next: false,
+            has_next: false,
             place: (1, 1),
             presence: Some(Presence::Loaded),
             kept: None,
@@ -426,6 +430,8 @@ impl Scene {
             printed: self.printed,
             notes: self.notes.clone(),
             over: self.over,
+            awaits_next: self.awaits_next,
+            has_next: self.has_next,
             model: self.presence.map(|presence| self.seen(presence)),
         }
     }

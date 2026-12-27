@@ -128,6 +128,37 @@ fn every_state_of_the_engine_has_a_word_and_a_sentence_of_its_own() {
     assert!(legend.starts_with("█ used"), "{legend}");
 }
 
+/// Some programs start an engine for every model and end it when nobody has asked for some time.
+#[test]
+fn a_map_that_goes_on_with_another_engine_says_so() {
+    let mut scene = scenes::ended();
+    scene.awaits_next = true;
+    let sentence = "The engine ended after 1,842 passes. The map goes on with the next one.";
+    assert_eq!(told(&scene), ("ENDED".to_owned(), sentence.to_owned()));
+    scene.paused = true;
+    assert_eq!(
+        told(&scene).1,
+        "This is the latest pass. Press End to follow the engine again."
+    );
+    scene.has_next = true;
+    let sentence = "Another engine has come. Press End to see it.";
+    assert_eq!(
+        told(&scene),
+        ("PAUSED ENDED".to_owned(), sentence.to_owned())
+    );
+    // One sentence about the key is enough, however much room there is.
+    let text = shown(&scene, &mut Look::default(), 80, 40).join("\n");
+    assert_eq!(text.matches("Press End").count(), 1, "{text}");
+    // It can end before anybody has asked it anything.
+    let mut scene = scenes::no_model();
+    scene.state(EngineState::Ended, 1);
+    scene.awaits_next = true;
+    assert_eq!(
+        told(&scene).1,
+        "The engine ended. The map goes on with the next one."
+    );
+}
+
 /// The map can show a model that the engine has already, and nobody has to know what is in RAM.
 #[test]
 fn a_load_is_only_told_of_the_model_that_loads() {
@@ -538,15 +569,21 @@ fn how_far_the_kernel_reads_ahead_is_named_when_it_explains_something() {
 
 #[test]
 fn a_note_stands_on_every_page_that_can_hide_the_map() {
-    let scene = scenes::not_followed();
-    for page in [Page::Map, Page::Passes, Page::Sources] {
-        let mut look = Look::default();
-        look.page = page;
-        let text = shown(&scene, &mut look, 80, 24).join("\n");
-        assert!(
-            text.contains("tensortop no longer follows the engine"),
-            "{page:?}: {text}"
-        );
+    let mut next = scenes::paused();
+    next.has_next = true;
+    for (scene, note) in [
+        (
+            scenes::not_followed(),
+            "tensortop no longer follows the engine",
+        ),
+        (next, "Another engine has come. Press End to see it."),
+    ] {
+        for page in [Page::Map, Page::Passes, Page::Sources] {
+            let mut look = Look::default();
+            look.page = page;
+            let text = shown(&scene, &mut look, 80, 24).join("\n");
+            assert!(text.contains(note), "{page:?}: {text}");
+        }
     }
 }
 

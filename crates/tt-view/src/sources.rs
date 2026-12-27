@@ -10,7 +10,7 @@ use crate::beside::read_at_the_file;
 use crate::head::title;
 use crate::moment::{Loaded, Moment, everything};
 use crate::paper::{FAINT, PLAIN, Paper, STRONG, wrap};
-use crate::state::{read_ahead, why};
+use crate::state::{notes, read_ahead, why};
 use crate::words::{bytes, count, like, list, plain};
 
 /// The columns of what is said about each source.
@@ -35,7 +35,7 @@ pub(crate) fn page(paper: &mut Paper, moment: &Moment) {
         rank: 0,
     };
     let hints: Vec<Hint> = [hint].into_iter().chain(always()).collect();
-    let end = end_of_page(paper, &moment.notes, width, &hints);
+    let end = end_of_page(paper, &notes(moment), width, &hints);
     paper.text(1, 2, "What tensortop can see of this engine", STRONG);
     let mut page = Page {
         paper,

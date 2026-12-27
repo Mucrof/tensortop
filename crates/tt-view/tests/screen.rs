@@ -484,6 +484,14 @@ fn the_user_can_stop_at_a_pass_and_go_through_the_others() {
     assert_eq!(state(&mut screen, &session).1, 1);
 }
 
+/// A model with a single tensor.
+fn small_model(no: u32, at: u64) -> Observation {
+    let line = format!(
+        r#"{{"model":{no},"at":{at},"name":"","architecture":"llama","experts_used":[],"value_experts_used":[],"files":[["m",4096]],"tensors":[["output.weight",0,[1024],0,0,4096]]}}"#
+    );
+    from_line(&line).unwrap().unwrap()
+}
+
 /// Every model counts its own passes. So a number alone would mean another pass as soon as the
 /// engine has another model.
 #[test]
@@ -522,15 +530,51 @@ fn a_pause_holds_the_model_as_long_as_anything_is_known_about_it() {
     for no in 10..10 + 16 {
         assert_eq!(state(&mut screen, &session).1, 2, "{no}");
         let at = session.engine().now.0;
-        let model = format!(
-            r#"{{"model":{no},"at":{at},"name":"","architecture":"llama","experts_used":[],"value_experts_used":[],"files":[["m",4096]],"tensors":[["output.weight",0,[1024],0,0,4096]]}}"#
-        );
+        session.observe(small_model(no, at)).unwrap();
         let gone = format!(r#"{{"model_gone":{no},"at":{at}}}"#);
-        for line in [model, gone] {
-            session.observe(from_line(&line).unwrap().unwrap()).unwrap();
-        }
+        session.observe(from_line(&gone).unwrap().unwrap()).unwrap();
     }
     assert_eq!(state(&mut screen, &session), following);
+}
+
+/// Every engine has a session of its own, with another model and other passes under the same numbers.
+#[test]
+fn the_screen_turns_to_the_next_engine_when_the_user_does_not_look_back() {
+    let (mut first, mut next) = (played(&recording("passes")), played(&recording("reasons")));
+    // Both have a second model that nobody uses.
+    for session in [&mut first, &mut next] {
+        let at = session.engine().now.0;
+        session.observe(small_model(9, at)).unwrap();
+    }
+    for page in [&[][..], &[Key::Character('p')], &[Key::Enter]] {
+        let open = |screen: &mut Screen, session| {
+            for key in page {
+                screen.press(*key, session);
+            }
+        };
+        let mut fresh = live();
+        open(&mut fresh, &next);
+        let expected = drawn(&mut fresh, &next);
+
+        let mut screen = live();
+        for key in [Key::Down, Key::Down] {
+            screen.press(key, &first);
+        }
+        open(&mut screen, &first);
+        drawn(&mut screen, &first);
+        // The user looks at a pass, and then follows the engine again.
+        screen.press(Key::Left, &first);
+        assert!(!screen.turns_to_next());
+        let text = drawn(&mut screen, &first).join("\n");
+        let sentence = "Another engine has come. Press End to see it.";
+        assert!(text.contains(sentence), "{text}");
+        // On the map this key also chooses the other model.
+        for key in [Key::End, Key::Character('m')] {
+            screen.press(key, &first);
+        }
+        assert!(screen.turns_to_next());
+        assert_eq!(drawn(&mut screen, &next), expected, "{page:?}");
+    }
 }
 
 /// A server gives its model back and loads it again. After that only the lists of new passes say

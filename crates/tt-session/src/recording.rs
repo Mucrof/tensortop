@@ -33,6 +33,10 @@
 //! option without a value stands alone in its list: the value was left out because it could be
 //! private.
 //!
+//! A recording can go on with another engine. Some programs start one for every model and end it when
+//! nobody has asked for some time. The part of each engine begins with such a line. Behind it all
+//! numbers and times begin anew, and nothing holds any more that was said before.
+//!
 //! A **state of a source** is `"working"`, `"off"`, or a reason why it is missing. A source that is
 //! not listed is off. A **reason** is an object with the key `why`:
 //!

@@ -3,19 +3,19 @@
 use std::io::{self, IsTerminal};
 use std::ops::ControlFlow;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 
 use anyhow::{Context, anyhow, bail};
-use tt_session::{Observation, Session};
+use tt_session::Observation;
 use tt_target::Stop;
 use tt_view::terminal::{self, Before, End};
-use tt_view::{Colours, Origin, Screen};
+use tt_view::{Colours, Origin, Screen, Sessions};
 
 use crate::engines::{cannot_follow, choose};
 use crate::options::Wanted;
 use crate::record::Recording;
-use crate::replay::{KEEP_BYTES, locked};
+use crate::replay::KEEP_BYTES;
 use crate::say;
 
 pub fn attach(wanted: &Wanted, record: Option<&Path>, colours: Colours) -> anyhow::Result<End> {
@@ -26,13 +26,13 @@ pub fn attach(wanted: &Wanted, record: Option<&Path>, colours: Colours) -> anyho
     }
     let (pid, engine) = choose(wanted)?;
     let mut recording = record.map(Recording::create).transpose()?;
-    let session = Arc::new(Mutex::new(Session::new(KEEP_BYTES)));
+    let sessions = Arc::new(Sessions::new(KEEP_BYTES));
     let stop = Arc::new(Stop::new().map_err(|why| anyhow!("{why}"))?);
     let screen = Screen::new(colours, Origin::Live);
     let (_leaving, gone) = leaving(&stop)?;
     let (started, starts) = mpsc::channel();
     let following = thread::spawn({
-        let (session, stop, notes) = (Arc::clone(&session), Arc::clone(&stop), screen.notes());
+        let (sessions, stop, notes) = (Arc::clone(&sessions), Arc::clone(&stop), screen.notes());
         move || {
             // The recording is completed before that as well.
             let _at_the_end = gone;
@@ -49,7 +49,7 @@ pub fn attach(wanted: &Wanted, record: Option<&Path>, colours: Colours) -> anyho
                     lost = Some(why);
                 }
                 let is_start = matches!(observation, Observation::Start(_));
-                let taken = locked(&session).observe(observation);
+                let taken = sessions.observe(observation);
                 wrong = wrong.take().or(taken.err());
                 if is_start {
                     // Nobody waits any more only when everything ends.
@@ -72,7 +72,7 @@ pub fn attach(wanted: &Wanted, record: Option<&Path>, colours: Colours) -> anyho
     let shown = starts
         .recv()
         .is_ok()
-        .then(|| terminal::follow(&session, screen).context("The screen has ended"));
+        .then(|| terminal::follow(&sessions, screen).context("The screen has ended"));
     stop.now();
     let (end, wrong, recorded) = following
         .join()

@@ -270,6 +270,33 @@ fn a_pass_is_that_of_the_first_model_that_has_so_many() {
     );
 }
 
+/// Some programs start an engine for every model. A recording of them goes on with the next one.
+#[test]
+fn a_recording_can_hold_several_engines() {
+    let place = place("several_engines");
+    let other = recording::text(5, 1000).replace("Small", "Other");
+    recording::write(&place, &(recording::text(3, 1000) + &other));
+    let print = |arguments: &[&str]| {
+        let mut command = tensortop(&place, &["replay", "recording", "--print"]);
+        command.args(arguments).output().unwrap()
+    };
+    for (arguments, model, pass) in [
+        (&[][..], "Other", 5),
+        (&["--pass", "3"], "Small", 3),
+        (&["--pass", "4"], "Other", 4),
+    ] {
+        let output = print(arguments);
+        let picture = succeeds(&output);
+        assert!(picture.contains(model), "{picture}");
+        assert!(picture.contains(&format!(" pass {pass} ")), "{picture}");
+    }
+    let said = print(&["--pass", "6"]);
+    assert_eq!(
+        text(&said.stderr),
+        "tensortop cannot play recording: it has no pass 6, the last one is 5.\n"
+    );
+}
+
 /// What can be wrong with a recording that somebody has sent, and what is said about it.
 #[test]
 fn a_damaged_recording_is_refused_with_a_reason() {
@@ -291,7 +318,7 @@ fn a_damaged_recording_is_refused_with_a_reason() {
         (
             passes_ended_twice,
             "9",
-            "4.000 s after its beginning it contradicts itself: ",
+            "line 15: it contradicts what stands before it: ",
         ),
         (String::new(), "1", "there is nothing in it"),
         (
