@@ -646,14 +646,7 @@ fn is_same(weight: &Weight, model: &Model, tensor: TensorNo) -> bool {
 /// Decided by the address alone. The names of the engine's buffers are no guide.
 fn home(weight: &Weight, maps: &Mappings, files: &Files) -> Home {
     match maps.at(weight.data) {
-        Some(m)
-            if files
-                .found
-                .iter()
-                .any(|on_disk| on_disk.file_at(m).is_some()) =>
-        {
-            Home::File
-        }
+        Some(m) if files.model_at(m).is_some() => Home::File,
         Some(m) if m.file.is_none() && weight.converted => Home::Converted,
         Some(m) if m.file.is_none() => Home::Copied,
         _ => Home::Unknown,

@@ -4,7 +4,7 @@
 
 use std::{
     fs::{self, File},
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::Path,
 };
 
@@ -21,8 +21,7 @@ fn size(bytes: u64) -> usize {
 }
 
 /// Which pages of the file are in RAM.
-fn in_ram(file: &Path) -> Vec<bool> {
-    let file = File::open(file).unwrap();
+fn in_ram(file: &File) -> Vec<bool> {
     let bytes = size(file.metadata().unwrap().len());
     let mut pages = vec![0_u8; bytes.div_ceil(size(PAGE))];
     let (none, rights) = (std::ptr::null_mut(), libc::PROT_NONE);
@@ -37,14 +36,19 @@ fn in_ram(file: &Path) -> Vec<bool> {
     pages.iter().map(|page| page & 1 == 1).collect()
 }
 
-/// Throws all pages of this file out of RAM, as the kernel does when it needs the memory.
-fn throw_out(pid: u32, file: &Path) {
+/// Throws all pages of this file out of RAM, as the kernel does when it needs the memory. The engine
+/// can have it under another name, or it was deleted.
+fn throw_out(pid: u32, file: &File) {
+    // The kernel cannot throw out what it still has to write.
+    file.sync_all().unwrap();
     let maps = fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+    let inode = file.metadata().unwrap().ino().to_string();
+    let is_it = |line: &&str| line.split_whitespace().nth(4) == Some(&inode);
     let mut mapped = 0;
     // SAFETY: the kernel checks all numbers.
     let process = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
     assert!(process >= 0);
-    for line in maps.lines().filter(|l| l.ends_with(file.to_str().unwrap())) {
+    for line in maps.lines().filter(is_it) {
         let (start, end) = line
             .split_whitespace()
             .next()
@@ -66,10 +70,9 @@ fn throw_out(pid: u32, file: &Path) {
     }
     // SAFETY: the descriptor is ours, and nobody uses it any more.
     unsafe { libc::close(i32::try_from(process).unwrap()) };
-    let file_itself = File::open(file).unwrap();
     // Those that the engine has in RAM without having touched them.
     // SAFETY: the file is open, and the rest are numbers.
-    unsafe { libc::posix_fadvise(file_itself.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
     assert!(mapped > 0 && !in_ram(file).contains(&true));
 }
 
@@ -84,19 +87,21 @@ fn read_bytes(pid: u32) -> u64 {
 
 /// Every page is thrown out, and then the engine answers. Returns what it read from any disk for
 /// this answer.
-fn read_for_an_answer(server: &Server, file: &Path, tokens: &[u32], written: usize) -> u64 {
+pub fn read_for_an_answer(server: &Server, files: &[File], tokens: &[u32], written: usize) -> u64 {
     // What it does for the first time can need parts of its own code that were never read before.
     for _ in 0..2 {
         assert!(server.complete(tokens, written).unwrap());
     }
-    throw_out(server.pid(), file);
+    for file in files {
+        throw_out(server.pid(), file);
+    }
     let before = read_bytes(server.pid());
     assert!(server.complete(tokens, written).unwrap());
     read_bytes(server.pid()) - before
 }
 
 /// All that the observations of the work say about the disk, counted in bytes of pages.
-fn told_as_read(seen: &Seen) -> u64 {
+pub fn told_as_read(seen: &Seen) -> u64 {
     let of_one = |o: &Observation| match o {
         Observation::Disk(period) => {
             let pages: u64 = period
@@ -112,7 +117,7 @@ fn told_as_read(seen: &Seen) -> u64 {
     seen.work().iter().map(of_one).sum()
 }
 
-fn session(seen: &Seen) -> Session {
+pub fn session(seen: &Seen) -> Session {
     let mut session = Session::new(64 << 20);
     for observation in &seen.all {
         session.observe(observation.clone()).unwrap();
@@ -120,13 +125,15 @@ fn session(seen: &Seen) -> Session {
     session
 }
 
-/// The session and the kernel agree about every tensor of the only model.
-fn assert_same_as_kernel(session: &Session, file: &Path) {
-    let pages = in_ram(file);
+/// The session and the kernel agree about every tensor of the only model, which has these files.
+pub fn assert_same_as_kernel(session: &Session, files: &[File]) {
+    let pages: Vec<Vec<bool>> = files.iter().map(in_ram).collect();
+    assert_eq!(session.models().len(), 1);
     let no = session.models()[0];
     let (now, model) = (session.now(no).unwrap(), session.model(no).unwrap());
     for (tensor, about) in model.tensors() {
         let range = &about.range;
+        let pages = &pages[size(range.file.0.into())];
         let pages_of = range.start..range.end;
         let of_page = |page: u64| {
             let (start, end) = (page * PAGE, (page + 1) * PAGE);
@@ -153,14 +160,12 @@ fn assert_same_as_kernel(session: &Session, file: &Path) {
 fn root_what_a_pass_reads_from_the_disk_is_known() {
     const TOKEN: u32 = 5;
     let made = made("disk");
-    let file = File::open(&made.file).unwrap();
-    // The kernel cannot throw out what it still has to write.
-    file.sync_all().unwrap();
+    let file = [File::open(&made.file).unwrap()];
     // The engine leaves all tensors in the file.
     let server = Server::start(&made.file, &["--no-repack"], &[]).unwrap();
     let mut read = 0;
     let mut seen = follow(&server, vec![engine(&server)], || {
-        read = read_for_an_answer(&server, &made.file, &[TOKEN], 1);
+        read = read_for_an_answer(&server, &file, &[TOKEN], 1);
     });
     let seen = seen.remove(0);
     let lost = seen
@@ -172,7 +177,7 @@ fn root_what_a_pass_reads_from_the_disk_is_known() {
     assert_eq!(told_as_read(&seen), read);
 
     let session = session(&seen);
-    assert_same_as_kernel(&session, &made.file);
+    assert_same_as_kernel(&session, &file);
     let no = session.models()[0];
     let pass = session.passes(no).next_back().unwrap().no;
     let after = session.after(no, pass).unwrap();
@@ -202,16 +207,16 @@ fn root_what_a_pass_reads_from_the_disk_is_known() {
 #[ignore = "needs root and the engine"]
 fn root_a_copy_is_in_ram_while_the_file_is_not() {
     let made = made("copy");
-    File::open(&made.file).unwrap().sync_all().unwrap();
+    let file = [File::open(&made.file).unwrap()];
     let server = Server::start(&made.file, &[], &[]).unwrap();
     let mut read = 0;
     let mut seen = follow(&server, vec![engine(&server)], || {
-        read = read_for_an_answer(&server, &made.file, &[1, 2, 3], 20);
+        read = read_for_an_answer(&server, &file, &[1, 2, 3], 20);
     });
     let seen = seen.remove(0);
     assert_eq!(told_as_read(&seen), read);
     let session = session(&seen);
-    assert_same_as_kernel(&session, &made.file);
+    assert_same_as_kernel(&session, &file);
     let no = session.models()[0];
     let model = session.model(no).unwrap();
     let sets = (0..).map(SetNo).zip(model.expert_sets());
@@ -235,15 +240,16 @@ fn root_a_file_in_memory_is_never_read_from_a_disk() {
     let on_disk = made("memory");
     let dir = Path::new("/dev/shm").join(format!("tensortop-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
-    let file = dir.join("model.gguf");
-    fs::copy(&on_disk.file, &file).unwrap();
-    let server = Server::start(&file, &["--no-repack"], &[]).unwrap();
+    let path = dir.join("model.gguf");
+    fs::copy(&on_disk.file, &path).unwrap();
+    let file = [File::open(&path).unwrap()];
+    let server = Server::start(&path, &["--no-repack"], &[]).unwrap();
     let mut seen = follow(&server, vec![engine(&server)], || {
         assert!(server.complete(&[1, 2, 3], 20).unwrap());
     });
     let seen = seen.remove(0);
     let session = session(&seen);
-    assert!(!in_ram(&file).contains(&false));
+    assert!(!in_ram(&file[0]).contains(&false));
     assert_same_as_kernel(&session, &file);
     let state = |source| session.sources().get(&source).cloned();
     assert_eq!(state(Source::Ram), Some(SourceState::Working));

@@ -6,9 +6,16 @@
 
 use std::{
     collections::{BTreeMap, HashSet},
-    fs::{self, File},
+    ffi::OsStr,
+    fs::{self, File, Metadata},
     io, mem,
-    os::unix::fs::FileExt,
+    os::{
+        fd::AsRawFd,
+        unix::{
+            ffi::OsStrExt,
+            fs::{FileExt, MetadataExt},
+        },
+    },
     path::{Path, PathBuf},
 };
 
@@ -57,6 +64,9 @@ struct Loose {
     path: PathBuf,
     /// The user has named it.
     named: bool,
+    /// It was deleted, or replaced by another file, since the engine has loaded it. So its path and the
+    /// names of the other parts lead nowhere, or to newer files.
+    deleted: bool,
     header: tt_model::Part,
     part: Part,
 }
@@ -68,6 +78,7 @@ impl Loose {
         Ok(Loose {
             path: path.to_owned(),
             named,
+            deleted: false,
             part: Part::new(file, header.size_bytes()).map_err(|why| why.to_string())?,
             header,
         })
@@ -76,7 +87,13 @@ impl Loose {
     /// Parts with the same answer are taken for parts of one model. None when this one lacks the sign.
     fn family(&self, sign: Sign) -> Option<Family> {
         let place = match sign {
-            Sign::Names => self.path.with_file_name(self.header.name_of(0)?),
+            Sign::Version | Sign::Names => {
+                let mut name = self.header.name_of(0)?;
+                if self.deleted && matches!(sign, Sign::Version) {
+                    name.push(OsStr::from_bytes(DELETED));
+                }
+                self.path.with_file_name(name)
+            }
             Sign::Named if !self.named => return None,
             Sign::Directory => self.path.parent()?.to_owned(),
             Sign::Named | Sign::Numbers => PathBuf::new(),
@@ -84,7 +101,7 @@ impl Loose {
         // The engine asks only the first part how many tensors there are, and finds the others by their
         // names. ENGINE(llama.cpp b13710): src/llama-model-loader.cpp llama_model_loader
         let tensors = match sign {
-            Sign::Names => None,
+            Sign::Version | Sign::Names => None,
             _ => self.header.total_tensors(),
         };
         Some((self.header.count(), tensors, place))
@@ -101,6 +118,9 @@ impl Loose {
 /// about what the stronger ones have left over.
 #[derive(Clone, Copy)]
 enum Sign {
+    /// The usual names, in one directory, and all of them were replaced since or none was. An engine
+    /// can have an older and a newer model of the same names.
+    Version,
     /// The usual names, in one directory.
     Names,
     /// The user has named them.
@@ -145,6 +165,33 @@ impl OnDisk {
     }
 }
 
+/// The kernel puts this behind the path of a file that was deleted, or replaced by another one.
+/// KERNEL(7.0, 7.4): fs/d_path.c d_path
+const DELETED: &[u8] = b" (deleted)";
+
+/// The path that a file had, and whether it was deleted since. `path` comes from the kernel.
+fn own_path(path: &Path) -> (PathBuf, bool) {
+    let bytes = path.as_os_str().as_bytes();
+    let own = bytes.strip_suffix(DELETED);
+    let path = OsStr::from_bytes(own.unwrap_or(bytes));
+    (path.into(), own.is_some())
+}
+
+/// The path that an open file had, in the words that the kernel has for those of the engine.
+fn path_of(file: &File) -> io::Result<PathBuf> {
+    let link = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+    Ok(own_path(&link).0)
+}
+
+/// What `stat` says about a file, in the form of the mappings. There, the device can be another one.
+fn by_stat(about: &Metadata) -> FileId {
+    let device = about.dev();
+    FileId {
+        device: format!("{:02x}:{:02x}", libc::major(device), libc::minor(device)),
+        inode: about.ino(),
+    }
+}
+
 /// The name of a file as the kernel writes it into the lists of mappings. `stat` can name another
 /// device for the same file, so the file is mapped here and looked up in our own list.
 fn id_of(file: &File) -> io::Result<FileId> {
@@ -184,8 +231,11 @@ fn begins_like_a_model(file: &File) -> bool {
 /// The model files of one engine.
 pub struct Files {
     process: Process,
-    /// What was looked at, model or not.
-    seen: HashSet<PathBuf>,
+    /// What was looked at, model or not. A newer file can come to lie under a known path.
+    seen: HashSet<(PathBuf, FileId)>,
+    /// The paths of all files that the engine has mapped or open. When one was replaced since, the file
+    /// that lies there now is not the one that the engine has.
+    held: HashSet<PathBuf>,
     /// The parts of split models that still lack others.
     loose: Vec<Loose>,
     /// Why files that look like models are none, with true for those that the user has named.
@@ -199,6 +249,7 @@ impl Files {
         let mut files = Files {
             process,
             seen: HashSet::new(),
+            held: HashSet::new(),
             loose: Vec::new(),
             broken: Vec::new(),
             found: Vec::new(),
@@ -214,25 +265,28 @@ impl Files {
 
     /// Looks for files that are new since the last time.
     pub fn look(&mut self, maps: &Mappings) {
-        for mapping in maps.iter().filter(|m| m.file.is_some()) {
-            let link = format!("map_files/{:x}-{:x}", mapping.start.0, mapping.end.0);
-            self.consider(Path::new(&mapping.path), Some(self.process.file(&link)));
+        self.held.clear();
+        for mapping in maps.iter() {
+            if let Some(id) = &mapping.file {
+                let link = format!("map_files/{:x}-{:x}", mapping.start.0, mapping.end.0);
+                self.consider(Path::new(&mapping.path), id, &self.process.file(&link));
+            }
         }
         for entry in fs::read_dir(self.process.file("fd"))
             .into_iter()
             .flatten()
             .flatten()
         {
-            if let Ok(path) = fs::read_link(entry.path()) {
-                self.consider(&path, Some(entry.path()));
+            let link = entry.path();
+            if let (Ok(path), Ok(about)) = (fs::read_link(&link), fs::metadata(&link)) {
+                self.consider(&path, &by_stat(&about), &link);
             }
         }
-        // An engine that has copied its model keeps it neither mapped nor open.
         for argument in self.process.arguments() {
             let value = argument.split_once('=').map(|(_, value)| value);
             for path in [Some(argument.as_str()), value].into_iter().flatten() {
                 if !path.is_empty() && !path.starts_with('-') {
-                    self.consider(Path::new(path), None);
+                    self.consider_argument(Path::new(path));
                 }
             }
         }
@@ -247,32 +301,76 @@ impl Files {
         }
     }
 
-    /// Takes this file when it is a model. `link` leads to it also when its path does not, but only
-    /// root can follow the link of a mapping.
-    fn consider(&mut self, path: &Path, link: Option<PathBuf>) {
-        if !self.seen.insert(path.to_path_buf()) {
+    /// Takes a file that the engine has mapped or open when it is a model. `path` is what the kernel
+    /// calls it, and `link` leads to it also when the path does not.
+    fn consider(&mut self, path: &Path, id: &FileId, link: &Path) {
+        let (path, deleted) = own_path(path);
+        self.held.insert(path.clone());
+        if !self.seen.insert((path.clone(), id.clone())) {
             return;
         }
-        let by_link = link.and_then(|link| open(&link).ok());
-        let file = by_link.or_else(|| open(&self.path_here(path)).ok());
-        let Some(file) = file.filter(begins_like_a_model) else {
-            return;
+        // Only root can follow the link of a mapping. The path can lead to another file by now.
+        let by_path = || {
+            let file = open(&self.path_here(&path)).ok();
+            let file = file.filter(begins_like_a_model)?;
+            (id_of(&file).ok()? == *id).then_some(file)
         };
-        if id_of(&file).is_ok_and(|id| self.has(&id)) {
+        if let Some(file) = open(link).ok().or_else(by_path) {
+            self.take(&path, deleted, &file);
+        }
+    }
+
+    /// Takes a file that the command line names when it is a model. An engine that has copied its model
+    /// has it neither mapped nor open.
+    fn consider_argument(&mut self, path: &Path) {
+        let file = self.open_there(path);
+        if let Ok(file) = file
+            && let Ok(about) = file.metadata()
+            && self.seen.insert((path.to_owned(), by_stat(&about)))
+        {
+            self.take(path, false, &file);
+        }
+    }
+
+    /// Opens what lies at this path of the engine now, unless the engine has an older file from there.
+    fn open_there(&self, path: &Path) -> Result<File, String> {
+        let file = open(&self.path_here(path)).map_err(|why| reason(&why))?;
+        let is_held = path_of(&file).is_ok_and(|path| self.held.contains(&path));
+        if is_held && !id_of(&file).is_ok_and(|id| self.knows(&id)) {
+            return Err("the engine has loaded the file that was there before".to_owned());
+        }
+        Ok(file)
+    }
+
+    fn take(&mut self, path: &Path, deleted: bool, file: &File) {
+        if !begins_like_a_model(file) || id_of(file).is_ok_and(|id| self.has(&id)) {
             return;
         }
-        match Loose::read(path, &file, false) {
-            Ok(one) => self.add(one),
+        match Loose::read(path, file, false) {
+            Ok(one) => self.add(Loose { deleted, ..one }),
             Err(why) => self
                 .broken
                 .push((false, format!("{}: {why}", path.display()))),
         }
     }
 
+    /// The model to which the file belongs that is mapped here, by its place among those that were
+    /// found. When a file is mapped here and there is None, no model was found for it. Then nobody
+    /// knows what of it is in RAM, nor what is read of it.
+    pub fn model_at(&self, mapping: &Mapping) -> Option<usize> {
+        let mut found = self.found.iter();
+        found.position(|on_disk| on_disk.file_at(mapping).is_some())
+    }
+
     /// Whether this file belongs to a model that was found.
     fn has(&self, id: &FileId) -> bool {
         let mut parts = self.found.iter().flat_map(|on_disk| &on_disk.parts);
         parts.any(|part| part.id == *id)
+    }
+
+    /// Whether this file was read, also when its model was not found.
+    fn knows(&self, id: &FileId) -> bool {
+        self.has(id) || self.loose.iter().any(|one| one.part.id == *id)
     }
 
     /// A model in one file is found with it. A part of a split one waits for the others.
@@ -285,6 +383,7 @@ impl Files {
             // One file with two names. The usual one leads to the other parts.
             Some(known) if known.header.name_of(0).is_none() => {
                 known.path = one.path;
+                known.deleted = one.deleted;
                 known.header = one.header;
             }
             Some(_) => {}
@@ -302,6 +401,7 @@ impl Files {
 
     /// Makes the models whose parts are all here, or lie beside those that are.
     fn join(&mut self) {
+        self.join_by(Sign::Version);
         self.join_by(Sign::Names);
         self.look_beside();
         for sign in [Sign::Names, Sign::Named, Sign::Directory, Sign::Numbers] {
@@ -358,12 +458,19 @@ impl Files {
             return Err(format!("{} was not found", one.nth(no)));
         };
         let path = one.path.with_file_name(name);
-        let path_here = if one.named {
-            path.clone()
+        let was_replaced =
+            |other: &Loose| other.deleted && other.family(Sign::Names) == one.family(Sign::Names);
+        let file = if self.loose.iter().any(was_replaced) {
+            Err(
+                "other parts were replaced after the engine had loaded them, and this one can be \
+                 newer as well"
+                    .to_owned(),
+            )
+        } else if one.named {
+            open(&path).map_err(|why| reason(&why))
         } else {
-            self.path_here(&path)
+            self.open_there(&path)
         };
-        let file = open(&path_here).map_err(|why| reason(&why));
         let other = file.and_then(|file| Loose::read(&path, &file, one.named));
         let why = match other {
             Ok(other) if other.header.no() == no && other.header.count() == one.header.count() => {
@@ -448,12 +555,18 @@ mod tests {
 
         /// Opens these files and closes the ones from before. There is room for seven.
         fn open(&mut self, files: &[&Path]) {
-            let open = |(no, file): (u8, &&Path)| format!("exec {no}<'{}'\n", file.display());
             let close = |no| format!("exec {no}<&-\n");
-            let lines: String = (3..10)
-                .map(close)
-                .chain((3..).zip(files).map(open))
-                .collect();
+            self.run((3..10).map(close).collect());
+            self.open_more(3, files);
+        }
+
+        /// Opens these files as well, under this number and the ones behind it.
+        fn open_more(&mut self, first: u8, files: &[&Path]) {
+            let open = |(no, file): (u8, &&Path)| format!("exec {no}<'{}'\n", file.display());
+            self.run((first..).zip(files).map(open).collect());
+        }
+
+        fn run(&mut self, lines: String) {
             let mut input = self.program.stdin.as_ref().unwrap();
             writeln!(input, "{lines}echo done").unwrap();
             let mut answer = String::new();
@@ -694,5 +807,132 @@ mod tests {
              Name each part with --model"
         );
         assert_eq!((files.found.len(), files.why_not()), (0, Some(why)));
+    }
+
+    #[test]
+    fn a_mapped_file_belongs_to_a_model_that_was_found_or_to_none() {
+        let dir = Directory::new("mapped");
+        let made = |label| tt_fixtures::model(&dir.0, label).unwrap().files[0].clone();
+        let (first, second, unknown) = (made("dense"), made("padded"), made("tied"));
+        let files = Files::new(Process::own(), &[first, second.clone()]).unwrap();
+        let mapped =
+            [&second, &unknown].map(|path| Mapped::new(&File::open(path).unwrap(), 1).unwrap());
+        let maps = Process::own().mappings().unwrap();
+        let model = |mapped: &Mapped| files.model_at(maps.at(mapped.address()).unwrap());
+        assert_eq!(mapped.each_ref().map(model), [Some(1), None]);
+        let memory = maps.iter().find(|m| m.path == "[stack]").unwrap();
+        assert_eq!(files.model_at(memory), None);
+    }
+
+    /// Puts another model under this path, as somebody does who brings a model up to date.
+    fn replace(path: &Path, dir: &Directory, label: &str) {
+        let newer = tt_fixtures::model(&dir.0, label).unwrap();
+        fs::rename(&newer.files[0], path).unwrap();
+    }
+
+    /// The name of each model that was found, in the order in which they were.
+    fn models(files: &Files) -> Vec<&str> {
+        files.found.iter().map(|found| found.model.name()).collect()
+    }
+
+    /// An engine can let its model go while nobody asks it anything, and load the file again later.
+    #[test]
+    fn a_newer_file_under_a_known_path_is_a_model_of_its_own() {
+        let dir = Directory::new("newer");
+        let path = dir.0.join("served.gguf");
+        replace(&path, &dir, "dense");
+        let mut shell = Shell::new(&["-m", path.to_str().unwrap()]);
+        shell.open(&[&path]);
+        let mut files = shell.files(&[]);
+        assert_eq!(models(&files), ["dense"]);
+        replace(&path, &dir, "padded");
+        shell.open(&[&path]);
+        for _ in 0..2 {
+            files.look(&Mappings::default());
+            assert_eq!(models(&files), ["dense", "padded"]);
+        }
+    }
+
+    #[test]
+    fn a_file_that_was_replaced_keeps_its_name_and_the_newer_one_is_not_loaded() {
+        let dir = Directory::new("replaced");
+        let path = dir.0.join("served.gguf");
+        // This model has no name but that of its file.
+        fs::rename(tt_fixtures::routed(&dir.0, 1).unwrap().file, &path).unwrap();
+        // The command line leads there in more than one way.
+        let link = dir.0.join("link.gguf");
+        std::os::unix::fs::symlink("served.gguf", &link).unwrap();
+        let by_link = format!("--model={}", link.display());
+        let mut shell = Shell::new(&["-m", path.to_str().unwrap(), &by_link]);
+        shell.open(&[&path]);
+        replace(&path, &dir, "dense");
+        let files = shell.files(&[]);
+        assert_eq!(
+            (models(&files), paths(&files)),
+            (vec!["served.gguf"], vec![&*path])
+        );
+
+        // When an engine has copied its model, nothing but the path leads to it.
+        shell.open(&[]);
+        assert_eq!(models(&shell.files(&[])), ["dense"]);
+    }
+
+    #[test]
+    fn parts_that_were_replaced_are_not_mixed_with_newer_ones() {
+        let dir = Directory::new("parts-replaced");
+        let (parts, entries) = dir.split("served", USUAL);
+        let all = [&*parts[0], &*parts[1], &*parts[2]];
+        let mut shell = Shell::new(&["-m", parts[0].to_str().unwrap()]);
+        shell.open(&all);
+        let newer = |part: &Path| {
+            let mut bytes = fs::read(part).unwrap();
+            // The model gets another name. Only the first part has it, behind its length.
+            if let Some(at) = bytes.windows(9).position(|w| w == b"\x05\0\0\0\0\0\0\0s") {
+                bytes[at + 8..at + 13].copy_from_slice(b"newer");
+            }
+            let new = dir.0.join("new");
+            fs::write(&new, bytes).unwrap();
+            fs::rename(new, part).unwrap();
+        };
+        newer(all[0]);
+        let files = shell.files(&[]);
+        assert_eq!(
+            (models(&files), names(&files)),
+            (vec!["split"], vec![USUAL.to_vec()])
+        );
+        assert_eq!(files.found[0].model.table().entries, entries);
+
+        newer(all[1]);
+        newer(all[2]);
+        assert_eq!(models(&shell.files(&[])), ["split"]);
+
+        // An engine can have both.
+        shell.open_more(6, &all);
+        let files = shell.files(&[]);
+        let mut models = models(&files);
+        models.sort_unstable();
+        assert_eq!(models, ["newer", "split"]);
+    }
+
+    /// Nobody knows which file lay there when the engine has loaded the model.
+    #[test]
+    fn the_name_of_a_part_that_was_replaced_leads_to_no_other_one() {
+        let dir = Directory::new("part-gone");
+        let (parts, _) = dir.split("served", USUAL);
+        let mut shell = Shell::new(&["-m", parts[0].to_str().unwrap()]);
+        shell.open(&[&parts[0], &parts[1]]);
+        assert_eq!(names(&shell.files(&[])), [USUAL]);
+        fs::copy(&parts[0], dir.0.join("new")).unwrap();
+        fs::rename(dir.0.join("new"), &parts[0]).unwrap();
+        let files = shell.files(&[]);
+        let why = format!(
+            "part 3 of 3 cannot be used: {}: other parts were replaced after the engine had loaded \
+             them, and this one can be newer as well. Name each part with --model",
+            parts[2].display()
+        );
+        let said = files.why_not().unwrap();
+        assert!(files.found.is_empty() && said.ends_with(&why), "{said}");
+        // The user can know it.
+        assert_eq!(names(&shell.files(&[&parts[2]])), [USUAL]);
     }
 }

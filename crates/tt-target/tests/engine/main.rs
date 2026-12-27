@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used, reason = "a test may stop where it stands")]
 
+mod files;
 mod pages;
 
 use std::{fs, path::Path, process::Command, sync::Mutex, thread, time::Duration};
