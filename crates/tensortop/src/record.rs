@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, anyhow};
+use anyhow::{Context, anyhow, bail};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 use signal_hook::iterator::Signals;
 use tt_session::recording::Writer;
@@ -117,17 +117,19 @@ pub fn record(out: &Path, wanted: &Wanted, most_passes: Option<u64>) -> anyhow::
     });
 
     let mut passes = Passes::until(most_passes);
-    let mut failed = None;
+    let (mut failed, mut is_gone) = (None, false);
     let private = if wanted.text {
         "The file will hold the words"
     } else {
         "Which experts were used gives a part of the text away"
     };
     let end = engine.follow(&stop, |observation| {
-        if let Observation::Start(_) = observation {
-            say::say(&format!(
+        match observation {
+            Observation::Start(_) => say::say(&format!(
                 "Recording process {pid}. {private}, so the file is as private as the conversation."
-            ));
+            )),
+            Observation::TargetGone { .. } => is_gone = true,
+            _ => {}
         }
         if !passes.want(&observation) {
             return;
@@ -151,8 +153,18 @@ pub fn record(out: &Path, wanted: &Wanted, most_passes: Option<u64>) -> anyhow::
         return Err(why).with_context(|| format!("{} cannot be written", say::name(out)));
     }
     finished?;
-    let ended = passes.ended;
-    say::say(&format!("{} holds {ended} passes.", say::name(out)));
+    let held = match passes.ended {
+        1 => "1 pass".to_owned(),
+        ended => format!("{ended} passes"),
+    };
+    say::say(&format!("{} holds {held}.", say::name(out)));
+    // Whoever has asked for a number of passes may count on them.
+    if let Some(most) = most_passes
+        && is_gone
+        && !passes.are_enough()
+    {
+        bail!("The engine ended before pass {most}");
+    }
     Ok(End::Quit)
 }
 

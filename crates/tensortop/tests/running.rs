@@ -186,21 +186,31 @@ fn root_a_recording_is_whole_however_it_ends() {
         assert!(ends >= WITH_AN_END, "{ends} of {PASSES} passes");
     }
 
-    // The engine goes first.
-    let place = place("record_engine_ends");
-    let (_, server) = engine(&place);
-    let pid = server.pid().to_string();
-    let recording = Recording::start(&place, &[&pid]);
-    assert!(server.complete(&[1, 2, 3], 40).unwrap());
-    drop(server);
-    let (status, said) = recording.ended();
-    assert_eq!(status.code(), Some(0), "{said}");
-    let all = recorded(&place);
-    assert!(matches!(all.last(), Some(Observation::TargetGone { .. })));
+    // The engine goes first. That is no mistake, unless more passes were asked for.
+    let asked = ["--passes", "1000"];
+    let last = "The engine ended before pass 1000.\n";
+    for (name, options, status, last) in [
+        ("record_engine_ends", &[][..], 0, ""),
+        ("record_engine_ends_early", &asked, 1, last),
+    ] {
+        let place = place(name);
+        let (_, server) = engine(&place);
+        let pid = server.pid().to_string();
+        let recording = Recording::start(&place, &[options, &[&pid]].concat());
+        assert!(server.complete(&[1, 2, 3], 40).unwrap());
+        drop(server);
+        let (ended, said) = recording.ended();
+        assert_eq!(ended.code(), Some(status), "{said}");
+        let all = recorded(&place);
+        let ends = ends(&all).len();
+        assert_eq!(said, format!("recording holds {ends} passes.\n{last}"));
+        assert!(matches!(all.last(), Some(Observation::TargetGone { .. })));
+    }
 
     // An older recording is not written over.
+    let place = place("record_again");
     let (_, server) = engine(&place);
-    let before = fs::read(place.join("recording")).unwrap();
+    fs::write(place.join("recording"), "an older one").unwrap();
     let again = Command::new(PROGRAM)
         .current_dir(&place)
         .args(["record", "-o", "recording", &server.pid().to_string()])
@@ -210,7 +220,8 @@ fn root_a_recording_is_whole_however_it_ends() {
     let said = String::from_utf8(again.stderr).unwrap();
     let why = "there is a file of this name already";
     assert_eq!(said, format!("recording cannot be written: {why}.\n"));
-    assert_eq!(fs::read(place.join("recording")).unwrap(), before);
+    let after = fs::read(place.join("recording")).unwrap();
+    assert_eq!(after, b"an older one");
 }
 
 /// As on a disk that knows no owners. There the kernel refuses it in the same way.
@@ -230,7 +241,7 @@ fn root_a_recording_begins_also_when_it_cannot_be_given_to_the_user() {
     let (status, said) = recording.ended();
     assert_eq!(
         (status.code(), &*said),
-        (Some(0), "recording holds 1 passes.\n")
+        (Some(0), "recording holds 1 pass.\n")
     );
     assert_eq!(ends(&recorded(&place)).len(), 1);
     let file = fs::metadata(place.join("recording")).unwrap();

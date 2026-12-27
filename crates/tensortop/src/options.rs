@@ -67,8 +67,10 @@ pub enum Command {
         #[arg(short, long, value_name = "FILE")]
         out: PathBuf,
 
-        /// End after so many passes.
-        #[arg(long, value_name = "N", value_parser = pass_number)]
+        /// End after so many passes
+        ///
+        /// When the engine ends before, the exit status is 1.
+        #[arg(long, value_name = "N", value_parser = pass_number, verbatim_doc_comment)]
         passes: Option<u64>,
 
         #[command(flatten)]
