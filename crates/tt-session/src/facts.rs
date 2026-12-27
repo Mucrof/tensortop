@@ -215,12 +215,12 @@ pub struct Uses {
 pub struct WorkingSet {
     /// Rows of a table count as if none came twice.
     pub used: Amount,
-    /// The size of the kernel's units in which the used bytes of the file lie, and of the used
-    /// bytes elsewhere: what they really take in RAM. A unit is the one in which its pages were
+    /// So much RAM it takes to keep them all: the size of the kernel's units in which the used bytes
+    /// of the file lie, and of the used bytes elsewhere. A unit is the one in which its pages were
     /// last seen, and no page counts twice. A table counts with the bytes that were used, and so does
     /// a tensor whose pages are not listed yet, because nobody says in which units they lie. None when
     /// no source told the size of the units. When `used` is a lower bound, this is one too.
-    pub held_bytes: Option<u64>,
+    pub need_bytes: Option<u64>,
 }
 
 /// What the engine is doing.

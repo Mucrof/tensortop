@@ -511,7 +511,7 @@ impl Scene {
                 Reading::ByExpert { .. } => 0,
             };
         }
-        let held_bytes = used + slices * 48 * KIB;
+        let need_bytes = used + slices * 48 * KIB;
         let hidden = self.experts_hidden.is_some();
         Total {
             passes: u32::try_from(passes.len()).unwrap(),
@@ -521,7 +521,7 @@ impl Scene {
                 } else {
                     Amount::Exactly(used)
                 },
-                held_bytes: Some(held_bytes),
+                need_bytes: Some(need_bytes),
             },
         }
     }

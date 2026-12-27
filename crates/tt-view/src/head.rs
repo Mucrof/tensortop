@@ -162,7 +162,7 @@ impl Head<'_> {
         [full, short, Line::default()]
     }
 
-    /// `last 64 passes   used 3.16 GiB 81 %  held 3.19 GiB 81 %      K/V cache 128 MiB`
+    /// `last 64 passes   used 3.16 GiB 81 %  need 3.19 GiB 81 %      K/V cache 128 MiB`
     fn last_passes(&self, paper: &mut Paper, row: u16) {
         let cache = self.loaded.cache_bytes.map(bytes);
         let mut parts = Vec::new();
@@ -170,7 +170,7 @@ impl Head<'_> {
             parts = vec![
                 Part::at(1, [Line::styled(name, FAINT)]),
                 Part::at(18, self.used(&Use::Yes(total.used.used))),
-                Part::at(38, held(&total.used, self.whole.size_bytes)),
+                Part::at(38, need(&total.used, self.whole.size_bytes)),
             ];
         } else if self.loaded.pass.is_some() {
             return;
@@ -182,8 +182,8 @@ impl Head<'_> {
                 Line::default(),
             ]));
         }
-        let [used, held, cache] = [1, 2, 3];
-        paper.parts(row, self.width, &parts, &[cache, held, cache, used]);
+        let [used, need, cache] = [1, 2, 3];
+        paper.parts(row, self.width, &parts, &[cache, need, cache, used]);
     }
 
     /// The passes that are added up, with the name of the line.
@@ -396,13 +396,13 @@ fn shared(pass: &Pass) -> String {
     }
 }
 
-fn held(used: &WorkingSet, whole: u64) -> Vec<Line<'static>> {
+fn need(used: &WorkingSet, whole: u64) -> Vec<Line<'static>> {
     let [full, short] = at_least(used.used);
-    match used.held_bytes {
-        None => vec![named("held:", "not known"), Line::default()],
-        Some(held) => vec![
-            named("held", &format!("{full}{}", words::part(held, whole))),
-            named("held", &format!("{short}{}", words::like(held, whole))),
+    match used.need_bytes {
+        None => vec![named("need:", "not known"), Line::default()],
+        Some(need) => vec![
+            named("need", &format!("{full}{}", words::part(need, whole))),
+            named("need", &format!("{short}{}", words::like(need, whole))),
         ],
     }
 }

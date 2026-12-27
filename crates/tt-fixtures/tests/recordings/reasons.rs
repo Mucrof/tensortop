@@ -28,7 +28,7 @@ fn one_token_uses_a_known_number_of_unknown_experts() {
     let stack = after("reasons", 1, 2, &tensor(FIRST[0]));
     assert_eq!(stack.used, exactly(2 * 4096));
     assert_eq!(stack.window.used_bytes, 2 * 4096);
-    assert_eq!(stack.window.held_bytes, Some(2 * 4096));
+    assert_eq!(stack.window.need_bytes, Some(2 * 4096));
     let one = after("reasons", 1, 2, &expert(&FIRST, 1));
     assert_eq!(one.used, Used::Unknown(Why::OnGpu));
     assert_eq!((one.window.used_in, one.window.unknown_in), (0, 1));

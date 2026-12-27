@@ -68,8 +68,8 @@ pub(super) fn units() -> Story {
     let one = tell.begin(1, 1, 1);
     tell.end(one, vec![known(&[0, 6])], vec![(0, 1)]);
     // The large unit is dropped as a whole. What the second pass needs of it comes in units of 16
-    // pages. So the first pass has held 512 pages for expert 6, and three pages of it are held in
-    // a smaller unit from now on.
+    // pages. So the first pass needed 512 pages for expert 6, and three pages of it lie in a
+    // smaller unit from now on.
     let two = tell.begin(1, 1, 1);
     tell.disk(Disk {
         gone: vec![pages_in_units(0, 1, 9), pages_in_units(449, 63, 9)],

@@ -337,10 +337,10 @@ pub struct PassRun {
     pub used_bytes: u64,
     /// More may have been used.
     pub at_least: bool,
-    /// What the used bytes take in RAM: the kernel's units in which those of the file lie, and the
+    /// So much RAM it takes to keep them: the kernel's units in which those of the file lie, and the
     /// used bytes themselves where they lie elsewhere or where nobody knows the units. None when no
     /// line told the size of a unit.
-    pub held_bytes: Option<u64>,
+    pub need_bytes: Option<u64>,
     /// What these passes read from the disk. A period that two of them share counts once. None when
     /// that is not known of one of them.
     pub traffic: Option<Traffic>,

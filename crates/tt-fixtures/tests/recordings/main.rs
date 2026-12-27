@@ -136,7 +136,7 @@ const NO_PASSES: PassRun = PassRun {
     unknown_in: 0,
     used_bytes: 0,
     at_least: false,
-    held_bytes: Some(0),
+    need_bytes: Some(0),
     traffic: Some(Traffic {
         read_bytes: 0,
         used_bytes: 0,

@@ -54,7 +54,7 @@ fn every_byte_counts_at_its_home() {
                 used_bytes,
                 at_least: false,
                 // At the file: a row, pages 20, 21, 23 and 24 of the experts, and page 32.
-                held_bytes: Some(256 + 5 * 4096 + 16384 + 2 * 6144 + 16384 + 12288 + 32768),
+                need_bytes: Some(256 + 5 * 4096 + 16384 + 2 * 6144 + 16384 + 12288 + 32768),
                 traffic,
             },
             prompt: NO_PASSES,

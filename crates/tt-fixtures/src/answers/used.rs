@@ -163,9 +163,10 @@ pub(super) fn used(question: &[Asked], passes: &[Seen]) -> Used {
     }
 }
 
-/// The units of the file that hold a used byte. Of a tensor whose pages are only counted, and outside
-/// of the file, the bytes themselves count. A tensor that is read in two places counts at both.
-pub(super) fn held(
+/// The size of the units of the file that have a used byte in them. Of a tensor whose pages are only
+/// counted, and outside of the file, the bytes themselves count. A tensor that is read in two places
+/// counts at both.
+pub(super) fn need(
     question: &[Asked],
     passes: &[Seen],
     units: &Units,
@@ -181,14 +182,14 @@ pub(super) fn held(
         Home::Gpu,
         Home::Unknown,
     ];
-    let mut held = BTreeSet::new();
+    let mut units_used = BTreeSet::new();
     let mut bytes = 0;
     for asked in question {
         for home in homes {
             let used = use_of(asked, passes, Some(home));
             if home == Home::File && !is_counted(asked.number) {
                 for piece in &used.pieces {
-                    held.extend(
+                    units_used.extend(
                         asked
                             .pages(piece)
                             .iter()
@@ -203,7 +204,7 @@ pub(super) fn held(
         }
     }
     // A page can have changed its unit, and then it lies in two of them.
-    let pages: BTreeSet<Page> = held
+    let pages: BTreeSet<Page> = units_used
         .into_iter()
         .flat_map(|((file, first), pages)| (first..first + pages).map(move |page| (file, page)))
         .collect();

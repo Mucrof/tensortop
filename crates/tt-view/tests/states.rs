@@ -419,7 +419,7 @@ fn what_is_not_known_is_never_drawn_as_nothing() {
     let rows = drawn(&scenes::sources_missing());
     assert!(rows[1].ends_with("in RAM: not known"), "{}", rows[1]);
     assert_eq!(rows[2], " from disk   not known");
-    assert!(rows[3].contains("held ≥ "), "{}", rows[3]);
+    assert!(rows[3].contains("need ≥ "), "{}", rows[3]);
     // The experts of the first layer, and what is read whole.
     assert_eq!(rows[5], format!("   0 █ ████ {}", "?".repeat(64)));
     assert!(

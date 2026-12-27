@@ -126,7 +126,7 @@ impl Loaded {
         let is_told = |line: &Line| self.told_units.is_some_and(|told| told <= *line);
         let line = line.filter(is_told);
         let (mut used_bytes, mut is_more) = (0, false);
-        let (mut held_pages, mut held_bytes) = (Vec::new(), 0);
+        let (mut unit_pages, mut need_bytes) = (Vec::new(), 0);
         for tensor in asked.tensors(&self.places) {
             let all = self.read_by(&shares, &tensor, ALL_HOMES);
             used_bytes += all.bytes(&tensor);
@@ -146,25 +146,25 @@ impl Loaded {
                 let known = self.tensors.get(tensor.no);
                 let own = known.and_then(|known| known.own.at(line));
                 if home != Home::File || own.is_some_and(|own| own.is_counted) {
-                    held_bytes += read.bytes(&tensor);
+                    need_bytes += read.bytes(&tensor);
                     continue;
                 }
-                let mut hold = |start, end| self.units(line, &tensor, start, end, &mut held_pages);
+                let mut add = |start, end| self.units(line, &tensor, start, end, &mut unit_pages);
                 if read.is_whole {
                     tensor
                         .parts
                         .iter()
-                        .for_each(|part| hold(part.start, part.end));
+                        .for_each(|part| add(part.start, part.end));
                 } else {
-                    seen_parts(&tensor, &read.seen, hold);
+                    seen_parts(&tensor, &read.seen, add);
                     // Nobody knows where the other experts lie, and the rows.
-                    held_bytes += read.bytes(&tensor) - seen_bytes(&tensor, &read.seen);
+                    need_bytes += read.bytes(&tensor) - seen_bytes(&tensor, &read.seen);
                 }
             }
         }
         WorkingSet {
             used: Amount::known(used_bytes, is_more),
-            held_bytes: line.map(|_| pages_in(held_pages) * self.places.page_bytes + held_bytes),
+            need_bytes: line.map(|_| pages_in(unit_pages) * self.places.page_bytes + need_bytes),
         }
     }
 
@@ -253,7 +253,7 @@ impl Loaded {
         tensor: &OfTensor,
         start: u64,
         end: u64,
-        held: &mut Vec<(u32, u32)>,
+        pages: &mut Vec<(u32, u32)>,
     ) {
         let (first, last) = tensor.place.file;
         let (from, to) = self.places.touched(tensor.place, start, end);
@@ -263,7 +263,7 @@ impl Loaded {
             let start = u64::from(run.first - first) / size * size;
             let end = u64::from(run.end - first).next_multiple_of(size);
             let page = |page: u64| u32::try_from(u64::from(first) + page).unwrap_or(last);
-            held.push((page(start), page(end).min(last)));
+            pages.push((page(start), page(end).min(last)));
         });
     }
 }

@@ -99,7 +99,7 @@ fn pass_run(run: &Run<'_>, pieces: &[Piece]) -> PassRun {
         unknown_in: uses.unknown,
         used_bytes: set.used.bytes(),
         at_least: matches!(set.used, Amount::AtLeast(_)),
-        held_bytes: set.held_bytes,
+        need_bytes: set.need_bytes,
         traffic: run.disk(pieces).map(traffic),
     }
 }

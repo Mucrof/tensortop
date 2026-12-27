@@ -1,4 +1,4 @@
- last 64 passes   used 2.51 GiB 64 %  held 2.60 GiB 66 %      K/V cache 123 MiB
+ last 64 passes   used 2.51 GiB 64 %  need 2.60 GiB 66 %      K/V cache 123 MiB
  blk.2.ffn_gate_exps.weight                                             layer 2
  stored as   Q4_K, 2048 x 1024 x 64 numbers, 72 MiB
  in the file from byte 614,383,616 on

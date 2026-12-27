@@ -198,7 +198,7 @@ impl<'a> Past<'a> {
     fn run(&self, question: &[Asked], passes: &[Seen]) -> PassRun {
         let mut run = PassRun {
             traffic: self.traffic(question, passes),
-            held_bytes: used::held(question, passes, &self.units, |tensor| {
+            need_bytes: used::need(question, passes, &self.units, |tensor| {
                 let memory = self.memory.as_ref();
                 memory.is_some_and(|memory| memory.counts(tensor))
             }),

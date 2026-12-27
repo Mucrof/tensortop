@@ -1404,11 +1404,11 @@ impl Slow {
             Amount::Exactly(used_bytes)
         };
         let count = u64::try_from(pages.len()).expect("a count");
-        let held = count * self.page() + other_bytes;
+        let need = count * self.page() + other_bytes;
         let told = !memory.pages.is_empty();
         WorkingSet {
             used,
-            held_bytes: told.then_some(held),
+            need_bytes: told.then_some(need),
         }
     }
 

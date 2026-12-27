@@ -1,4 +1,4 @@
- last 64 passes   used 2.51 GiB 64 %  held 2.60 GiB 66 %      K/V cache 123 MiB
+ last 64 passes   used 2.51 GiB 64 %  need 2.60 GiB 66 %      K/V cache 123 MiB
  layer 2             type        size    in RAM     passes  from disk  read from
  attn_norm           F32        8 KiB     8 KiB   64 of 64          0  file
  attn_q              Q4_K     2.3 MiB   2.3 MiB   64 of 64          0  file

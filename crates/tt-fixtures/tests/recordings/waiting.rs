@@ -79,8 +79,8 @@ fn what_the_last_look_counted_is_not_taken_for_listed() {
     };
     assert_eq!(homes(&expert(&[STACK], 0)), first);
     // A row, the attention, two experts and the norm: nobody has said in which units they lie.
-    let held = after("attached", 1, 1, &Part::Everything).window.held_bytes;
-    assert_eq!(held, Some(256 + 6144 + 2 * 6144 + 256));
+    let need = after("attached", 1, 1, &Part::Everything).window.need_bytes;
+    assert_eq!(need, Some(256 + 6144 + 2 * 6144 + 256));
 }
 
 /// The second look has listed the attention. The list of pass 2 reads two of its rows.
@@ -97,7 +97,7 @@ fn what_the_last_look_listed_is_known_page_by_page() {
     assert_eq!(of(&first_rows).homes[0], in_ram(1024, 0));
     // Page 8, which was there, and page 9, which the pass has read.
     assert_eq!(of(&expert(&[STACK], 1)).homes[0], in_ram(6144, 0));
-    assert_eq!(attention.prompt.held_bytes, Some(2 * 128));
+    assert_eq!(attention.prompt.need_bytes, Some(2 * 128));
     // Pass 1 has read all of it, and its units are known by now: pages 5 and 6.
-    assert_eq!(attention.window.held_bytes, Some(2 * 4096));
+    assert_eq!(attention.window.need_bytes, Some(2 * 4096));
 }

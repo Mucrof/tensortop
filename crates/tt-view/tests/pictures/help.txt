@@ -19,7 +19,7 @@
  0-63  experts, by their numbers           m      the other model, if any
 
  used  what the passes read of the model, each byte counted once
- held  what has to stay in RAM for that: the kernel keeps whole units
+ need  the RAM it takes to keep all that: the kernel keeps only whole pieces
  ? back   q quit
 --------------------------------------------------------------------------------
  aa a aaaa                                 aaaaaaa
@@ -43,7 +43,7 @@
  ....  ........ .. ..... .......           .      ... ..... ...... .. ...
 
  ....  .... ... ...... .... .. ... ...... .... .... ....... ....
- ....  .... ... .. .... .. ... ... ..... ... ...... ..... ..... .....
+ ....  ... ... .. ..... .. .... ... ..... ... ...... ..... .... ..... ......
  a gggg   a gggg
 --------------------------------------------------------------------------------
 a: bold

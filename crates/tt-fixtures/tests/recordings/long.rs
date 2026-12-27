@@ -19,7 +19,7 @@ fn the_window_moves_past_a_pass() {
             unknown_in: 0,
             used_bytes: 4096,
             at_least: false,
-            held_bytes: Some(4096),
+            need_bytes: Some(4096),
             traffic: moved(4096, 4096, 4096),
         }
     );
@@ -63,7 +63,7 @@ fn a_window_counts_passes_and_bytes_apart() {
 fn rows_add_up_until_the_table_is_full() {
     let everything = |pass| after("long", 1, pass, &Part::Everything);
     let window = everything(74).window;
-    assert_eq!((window.used_bytes, window.held_bytes), (49152, Some(49152)));
+    assert_eq!((window.used_bytes, window.need_bytes), (49152, Some(49152)));
     assert_eq!(everything(75).window.used_bytes, 64 * 128 + 7 * 4096 + 8192);
     // Pass 2 used experts 0 and 4.
     assert_eq!(everything(2).window.used_bytes, 128 + 2 * 4096 + 8192);

@@ -56,7 +56,7 @@ fn bytes_of_neighbouring_experts_are_counted_apart() {
                 passes: 1,
                 used_in: 1,
                 used_bytes: 12288,
-                held_bytes: Some(4 * 4096),
+                need_bytes: Some(4 * 4096),
                 ..NO_PASSES
             },
             prompt: NO_PASSES,
@@ -74,7 +74,7 @@ fn bytes_of_neighbouring_experts_are_counted_apart() {
             unknown_in: 0,
             used_bytes: 3 * 6144,
             at_least: false,
-            held_bytes: Some(5 * 4096),
+            need_bytes: Some(5 * 4096),
             traffic: moved(12288, 6144, 0),
         }
     );
@@ -108,7 +108,7 @@ fn the_whole_model_adds_up() {
                 used_bytes,
                 at_least: false,
                 // Pages 5 to 10, 14 to 16 and 20 to 24. The last norm and the output share page 20.
-                held_bytes: Some(14 * 4096 + 3 * 256),
+                need_bytes: Some(14 * 4096 + 3 * 256),
                 traffic: moved(read_bytes, read_bytes, 0),
             },
         }

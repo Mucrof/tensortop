@@ -95,8 +95,8 @@ pub(crate) fn page(paper: &mut Paper, moment: &Moment, colours: Colours) {
             "what the passes read of the model, each byte counted once",
         ),
         (
-            "held",
-            "what has to stay in RAM for that: the kernel keeps whole units",
+            "need",
+            "the RAM it takes to keep all that: the kernel keeps only whole pieces",
         ),
     ];
     // Where the lists are long, no blank row is left before these.
