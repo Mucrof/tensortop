@@ -107,8 +107,11 @@ int on_compute(struct pt_regs *ctx)
 
 	/* Counted in the period that this call may end. So its record is there before that period is taken. */
 	counted = p && enter(p, &period);
-	if (counted)
+	if (counted) {
+		/* User space can live among other process numbers, where the engine has another one. This is the kernel's own. */
+		p->target = bpf_get_current_pid_tgid() >> 32;
 		switched = next_period(p, bpf_ktime_get_ns(), &first);
+	}
 	in_call = 0;
 	e = reserve(ctx, TT_BEGIN);
 	if (e) {

@@ -20,7 +20,7 @@ struct tt_periods {
 	 * the switch to the next period. As long as nobody takes, it stays 0 and nobody switches. */
 	__u64 now;
 	__u64 missed; /* events that could not be noted */
-	__u64 target; /* the process that is followed */
+	__u64 target; /* the process that is followed. User space gives the number that it knows, and the first compute call corrects it */
 	__u64 padding[5];
 	struct tt_set sets[2];
 };

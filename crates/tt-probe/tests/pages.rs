@@ -11,6 +11,7 @@ mod common;
 
 use std::{
     cell::RefCell,
+    env,
     fs::File,
     hint::black_box,
     os::{fd::AsRawFd, unix::fs::FileExt},
@@ -303,6 +304,22 @@ fn root_units_are_those_of_the_kernel() {
         assert_eq!(pages.missed().unwrap(), 0);
     });
     done.unwrap();
+}
+
+/// A process that runs among process numbers of its own, as in a container, has another number for
+/// the kernel. What it reads itself must not count as read by others.
+#[test]
+#[ignore = "needs root"]
+fn root_the_target_is_known_among_other_process_numbers() {
+    let again = "root_every_page_is_noted_in_the_period_of_its_call";
+    let output = process::Command::new("unshare")
+        .args(["--pid", "--fork", "--mount-proc"])
+        .arg(env::current_exe().unwrap())
+        .args(["--ignored", "--exact", again])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("1 passed"), "{said}");
 }
 
 /// The kernel's table keeps something of a unit that was evicted. It must not be taken for pages.
