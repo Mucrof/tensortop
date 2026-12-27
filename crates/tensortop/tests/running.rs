@@ -395,8 +395,8 @@ fn root_the_map_goes_where_the_work_is() {
     assert_eq!(terminal.ended().status, "0");
 }
 
-/// So many passes are asked for that both engines are needed for them. The request that starts an engine
-/// is over before anybody follows it.
+/// The recording ends after 100 passes. The first engine runs at most 80 of them, because the request
+/// that starts it finishes before tensortop is attached. The second engine has to run the rest.
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_a_recording_holds_the_engines_of_a_router_one_after_the_other() {
@@ -440,7 +440,7 @@ fn root_a_recording_holds_the_engines_of_a_router_one_after_the_other() {
         unreachable!();
     };
     assert_eq!(of_router.1, 0);
-    assert!(of_children.iter().all(|of| of.2 > 20), "{engines:?}");
+    assert!(of_children.iter().all(|of| of.2 >= 20), "{engines:?}");
 
     // Somebody ends a recording while the router has no engine. That is no failure.
     let again = || {
