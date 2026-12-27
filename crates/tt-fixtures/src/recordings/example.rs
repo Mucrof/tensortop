@@ -461,8 +461,11 @@ pub(super) fn example() -> Story {
     let lists = [reading, answering.clone()];
     show.look(&lists, &[(place(2, 3), 0), (place(2, 7), 32768)]);
 
-    // The next question needs all of it again.
+    // The next question needs all of it again, also what was swapped out.
     show.pass(&answering, (4, 1), 600, " And at sunset?", false);
+    for period in &mut show.waiting {
+        period.other_bytes = show.swap_bytes;
+    }
     show.read_bytes += show.swap_bytes;
     show.swap_bytes = 0;
     show.help(4);
