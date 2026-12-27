@@ -309,6 +309,7 @@ pub(crate) fn made_passes(story: &[Event]) -> Vec<MadePass> {
             disk_shared_with: sharing(story, model, &own, this),
             read_of_no_piece: read_of_no_piece(story, model, pass),
             read_afterwards: read_afterwards(story, model, pass, next),
+            of_no_piece_afterwards: of_no_piece(&periods_behind(story, model, pass, next)),
             cache_bytes: pass.list.cache_bytes,
             read_ahead_bytes: model.read_ahead_bytes,
             text: pass.end.and_then(|end| end.text).map(str::to_owned),
@@ -344,13 +345,20 @@ fn sharing(story: &[Event], model: &Model, passes: &[Seen], this: usize) -> Vec<
 fn read_of_no_piece(story: &[Event], model: &Model, pass: &Seen) -> Option<OfNoPiece> {
     let mut periods = disk::periods(story, model.number);
     periods.retain(|period| period.calls.contains(&pass.begin.call));
+    Some(OfNoPiece {
+        so_far: is_told_so_far(story, model, pass, &periods),
+        ..of_no_piece(&periods)?
+    })
+}
+
+fn of_no_piece(periods: &[&Disk]) -> Option<OfNoPiece> {
     if periods.is_empty() {
         return None;
     }
     Some(OfNoPiece {
         again_bytes: periods.iter().map(|period| period.again_bytes).sum(),
         other_bytes: periods.iter().map(|period| period.other_bytes).sum(),
-        so_far: is_told_so_far(story, model, pass, &periods),
+        so_far: false,
     })
 }
 
@@ -360,7 +368,20 @@ fn read_afterwards(
     pass: &Seen,
     next: Option<&Seen>,
 ) -> Option<crate::Traffic> {
-    // Only a helper can have run in it.
+    let periods = periods_behind(story, model, pass, next);
+    if periods.is_empty() {
+        return None;
+    }
+    disk::traffic(story, &asked(model, &Part::Everything), &periods)
+}
+
+/// The periods between a pass and the next one. Only a helper can have run in one of them.
+fn periods_behind<'a>(
+    story: &'a [Event],
+    model: &Model,
+    pass: &Seen,
+    next: Option<&Seen>,
+) -> Vec<&'a Disk> {
     let own = passes::of(story, model);
     let is_own = |call: &u64| own.iter().any(|pass| pass.begin.call == *call);
     let between = |period: &&Disk| {
@@ -368,14 +389,8 @@ fn read_afterwards(
             && period.at > pass.begin.at
             && next.is_none_or(|next| period.at <= next.begin.at)
     };
-    let periods: Vec<&Disk> = disk::periods(story, model.number)
-        .into_iter()
-        .filter(between)
-        .collect();
-    if periods.is_empty() {
-        return None;
-    }
-    disk::traffic(story, &asked(model, &Part::Everything), &periods)
+    let periods = disk::periods(story, model.number).into_iter();
+    periods.filter(between).collect()
 }
 
 fn model(story: &[Event], number: u32) -> Option<&Model> {

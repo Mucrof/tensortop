@@ -24,6 +24,16 @@ struct Came<'a, 'b> {
     listed: &'a mut Listed<'b>,
 }
 
+/// The bytes of some periods that no line gives to a piece of the model.
+fn of_no_piece<'a>(periods: impl Iterator<Item = &'a Period>) -> OfNoPiece {
+    let mut sum = OfNoPiece::default();
+    for period in periods {
+        sum.again_bytes = sum.again_bytes.saturating_add(period.again_bytes);
+        sum.other_bytes = sum.other_bytes.saturating_add(period.other_bytes);
+    }
+    sum
+}
+
 impl Loaded {
     /// What some passes read. A period that several of them share counts once. None when a period of
     /// one of them is not known.
@@ -46,15 +56,10 @@ impl Loaded {
 
     /// What a pass read that belongs to no piece of the model. None when a period of it is not known.
     pub(crate) fn read_of_no_piece(&self, no: u64) -> Option<OfNoPiece> {
-        let mut sum = OfNoPiece {
+        Some(OfNoPiece {
             so_far: self.is_told_so_far(self.passes()?.get(no)?),
-            ..OfNoPiece::default()
-        };
-        for (_, period) in self.periods_of(no)? {
-            sum.again_bytes = sum.again_bytes.saturating_add(period.again_bytes);
-            sum.other_bytes = sum.other_bytes.saturating_add(period.other_bytes);
-        }
-        Some(sum)
+            ..of_no_piece(self.periods_of(no)?.map(|(_, period)| period))
+        })
     }
 
     /// The periods of a pass, with their numbers. None when it has none or some are forgotten.
@@ -84,6 +89,17 @@ impl Loaded {
 
     /// What was read between a pass and the next one, or before the first one.
     pub(crate) fn read_afterwards(&self, pass: Option<u64>, asked: &Asked) -> Option<FromDisk> {
+        self.moved(self.periods_behind(pass)?, asked)
+    }
+
+    /// What was read in the same time that belongs to no piece of the model.
+    pub(crate) fn read_of_no_piece_afterwards(&self, pass: Option<u64>) -> Option<OfNoPiece> {
+        self.periods_behind(pass).map(of_no_piece)
+    }
+
+    /// The periods between a pass and the next one, or before the first one. None when there are
+    /// none or some are forgotten.
+    fn periods_behind(&self, pass: Option<u64>) -> Option<impl Iterator<Item = &Period>> {
         let passes = self.passes();
         let get = |no: u64| passes.and_then(|passes| passes.get(no));
         let next = match pass {
@@ -97,13 +113,13 @@ impl Loaded {
         }
         let began = |pass: &Record| -> Time { pass.pass.began };
         let between = self.periods.ended(pass.map(began), next.map(began));
-        let is_between = |period: &&Period| {
+        let is_between = move |period: &&Period| {
             let of_main = |of: &PassOf| of.stream == self.main;
             period.line > line && !period.passes.iter().any(of_main)
         };
         let mut periods = between.filter(is_between).peekable();
         periods.peek()?;
-        self.moved(periods, asked)
+        Some(periods)
     }
 
     /// What moved in some periods. None when only bytes of some pages are known, and the question is

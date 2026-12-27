@@ -102,6 +102,11 @@ impl Both {
         );
         let afterwards = fast.read_afterwards(pieces);
         assert_eq!(afterwards, all.read_afterwards(slow, pieces), "{label}");
+        assert_eq!(
+            fast.read_of_no_piece_afterwards(),
+            all.read_of_no_piece_afterwards(slow),
+            "{label}"
+        );
         let runs = [
             (fast.window(4), all.window(slow, 4)),
             (fast.window(64), all.window(slow, 64)),

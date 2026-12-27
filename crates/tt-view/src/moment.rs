@@ -71,10 +71,11 @@ pub struct Loaded<'a> {
     /// What one of these used, read from the disk, and what was read between it and the next one.
     pub used: AskPass<'a, Use>,
     pub disk: AskPass<'a, Option<ReadByPass>>,
-    pub afterwards: AskPass<'a, Option<FromDisk>>,
+    pub afterwards: AskPass<'a, Option<ReadByPass>>,
 }
 
-/// Everything that was read from the disk for a pass, or for all passes that share its numbers.
+/// Everything that was read from the disk for a pass, or for all passes that share its numbers, or
+/// between two passes.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct ReadByPass {
     /// Of the tensors, together.
@@ -277,7 +278,10 @@ impl<'a> Loaded<'a> {
             disk: Box::new(move |pass| told.disk(session.after(no, pass)?)),
             afterwards: Box::new(move |pass| {
                 let after = session.after(no, pass)?;
-                after.read_afterwards(&everything(model))
+                Some(ReadByPass {
+                    of_tensors: after.read_afterwards(&everything(model))?,
+                    of_none: after.read_of_no_piece_afterwards()?,
+                })
             }),
         }
     }

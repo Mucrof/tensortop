@@ -1250,6 +1250,16 @@ impl Slow {
 
     pub fn read_afterwards(&self, moment: Moment, pieces: &[Piece]) -> Option<FromDisk> {
         let model = self.model(moment.model)?;
+        let periods = self.periods_behind(moment);
+        self.disk_in(moment.model, &periods, &self.asked(model, pieces))
+    }
+
+    pub fn read_of_no_piece_afterwards(&self, moment: Moment) -> Option<OfNoPiece> {
+        of_no_piece(&self.periods_behind(moment))
+    }
+
+    /// Those between a pass and the next one, or before the first one.
+    fn periods_behind(&self, moment: Moment) -> Vec<&DiskPeriod> {
         let passes = self.passes_of(moment.model);
         let began = |place: &usize| self.begins[*place].1.at;
         let calls: BTreeSet<CallNo> = passes
@@ -1273,8 +1283,7 @@ impl Slow {
                     && from.is_none_or(|from| period.at > from)
                     && to.is_none_or(|to| period.at <= to)
             });
-        let periods: Vec<&DiskPeriod> = periods.collect();
-        self.disk_in(moment.model, &periods, &self.asked(model, pieces))
+        periods.collect()
     }
 
     /// The last so many generating passes up to this one.
@@ -1347,14 +1356,10 @@ impl Slow {
     pub fn read_of_no_piece(&self, moment: Moment) -> Option<OfNoPiece> {
         let pass = moment.pass?;
         let periods = self.periods_of(pass);
-        let sum = |bytes: fn(&DiskPeriod) -> u64| {
-            let of_each = periods.iter().map(|(_, period)| bytes(period));
-            of_each.fold(0, u64::saturating_add)
-        };
-        (!periods.is_empty()).then(|| OfNoPiece {
-            again_bytes: sum(|period| period.again_bytes),
-            other_bytes: sum(|period| period.other_bytes),
+        let periods: Vec<&DiskPeriod> = periods.iter().map(|(_, period)| *period).collect();
+        Some(OfNoPiece {
             so_far: self.is_told_so_far(pass),
+            ..of_no_piece(&periods)?
         })
     }
 
@@ -1662,6 +1667,19 @@ impl Slow {
             None => (EngineState::Idle, sign),
         }
     }
+}
+
+/// Every line about some passes has two numbers that belong to no piece.
+fn of_no_piece(periods: &[&DiskPeriod]) -> Option<OfNoPiece> {
+    let sum = |bytes: fn(&DiskPeriod) -> u64| {
+        let of_each = periods.iter().map(|period| bytes(period));
+        of_each.fold(0, u64::saturating_add)
+    };
+    (!periods.is_empty()).then(|| OfNoPiece {
+        again_bytes: sum(|period| period.again_bytes),
+        other_bytes: sum(|period| period.other_bytes),
+        so_far: false,
+    })
 }
 
 fn numbered(nth: usize) -> PassNo {

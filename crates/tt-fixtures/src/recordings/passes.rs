@@ -171,8 +171,8 @@ pub(super) fn passes() -> Story {
         gone: vec![pages(28, 1)],
         ..quiet(1, &[seven])
     });
-    // Before the next pass other programs need memory, and one of them reads the model file. What the
-    // engine reads elsewhere meanwhile belongs to no pass.
+    // Before the next pass other programs need memory, and one of them reads page 10 of the model file,
+    // and once more after it was dropped. What the engine reads elsewhere meanwhile belongs to no pass.
     tell.wait();
     tell.disk(Disk {
         gone: vec![pages(10, 2)],
@@ -184,6 +184,7 @@ pub(super) fn passes() -> Story {
     let eight = tell.begin(2, 1, 1);
     tell.disk(Disk {
         read: vec![pages(10, 1)],
+        again_bytes: 4096,
         uncertain: true,
         ..quiet(1, &[])
     });

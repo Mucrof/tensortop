@@ -108,11 +108,10 @@ impl List<'_> {
         let mut listed = Vec::new();
         let mut chosen = 0;
         for pass in loaded.around.iter().rev() {
-            let afterwards = (loaded.afterwards)(pass.no).map_or(0, |disk| disk.read_bytes);
-            if afterwards > 0 {
-                listed.push(Listed::Between {
-                    read_bytes: afterwards,
-                });
+            let afterwards = (loaded.afterwards)(pass.no);
+            let read_bytes = afterwards.map_or(0, |read| read.of_model_bytes());
+            if read_bytes > 0 {
+                listed.push(Listed::Between { read_bytes });
             }
             if Some(pass.no) == loaded.pass.map(|pass| pass.no) {
                 chosen = listed.len();

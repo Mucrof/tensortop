@@ -534,9 +534,8 @@ impl Loaded {
         }
     }
 
-    /// While the engine idles, every second brings a period in which nothing happens to the model. The
-    /// first one after a pass says that nobody read anything of it since then, and the others say it
-    /// again. What the engine read elsewhere is asked for by pass only.
+    /// While the engine idles, every second brings a period in which nothing happens. The first one
+    /// after a pass says that nobody read anything since then, and the others say it again.
     fn says_nothing_new(&self, period: &Period) -> bool {
         let Some(last) = self.periods.last().filter(|last| last.passes.is_empty()) else {
             return false;
@@ -545,7 +544,8 @@ impl Loaded {
             let latest = stream.passes.last();
             latest.is_some_and(|pass| pass.line > last.line || pass.pass.began >= last.at)
         });
-        period.passes.is_empty() && period.is_quiet() && !began_since
+        let read_nothing = (period.again_bytes, period.other_bytes) == (0, 0);
+        period.passes.is_empty() && period.is_quiet() && read_nothing && !began_since
     }
 
     // The past.

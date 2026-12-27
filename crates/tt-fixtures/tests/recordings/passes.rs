@@ -52,7 +52,8 @@ fn a_page_can_be_read_again() {
     assert_eq!(output.traffic, moved(3 * 4096, 3 * 4096, 4096));
 }
 
-/// Pages 10 and 11 left RAM after pass 7. Another program read page 10 before pass 8 began.
+/// Pages 10 and 11 left RAM after pass 7. Another program read page 10 twice before pass 8 began,
+/// and the engine two pages of something else.
 #[test]
 fn time_between_passes_belongs_to_none() {
     let seven = pass("passes", 1, 7);
@@ -65,9 +66,17 @@ fn time_between_passes_belongs_to_none() {
         so_far: false,
     };
     assert_eq!(seven.read_afterwards, Some(between));
+    let of_none = OfNoPiece {
+        again_bytes: 4096,
+        other_bytes: 2 * 4096,
+        so_far: false,
+    };
+    assert_eq!(seven.of_no_piece_afterwards, Some(of_none));
     let stack = after("passes", 1, 7, &tensor("blk.0.ffn_down_exps.weight"));
     assert_eq!(stack.traffic, moved(0, 0, 0));
-    assert_eq!(pass("passes", 1, 3).read_afterwards, None);
+    let three = pass("passes", 1, 3);
+    assert_eq!(three.read_afterwards, None);
+    assert_eq!(three.of_no_piece_afterwards, None);
 }
 
 #[test]

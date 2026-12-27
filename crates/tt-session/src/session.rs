@@ -820,6 +820,11 @@ impl<'a> After<'a> {
         self.of.read_afterwards(self.pass, &self.asked(pieces))
     }
 
+    /// What was read from the disk in the same time that belongs to no piece of the model.
+    pub fn read_of_no_piece_afterwards(&self) -> Option<OfNoPiece> {
+        self.of.read_of_no_piece_afterwards(self.pass)
+    }
+
     /// The last so many generating passes up to this one.
     pub fn window(&self, passes: u32) -> Run<'a> {
         let up_to_this = self.up_to_this();

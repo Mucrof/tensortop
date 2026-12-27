@@ -158,8 +158,8 @@ pub struct FromDisk {
     pub so_far: bool,
 }
 
-/// Bytes that a pass read from the disk, or one of those that share its periods, and that belong to
-/// no piece of the model.
+/// Bytes that came from the disk and belong to no piece of the model: those that a pass read, or one
+/// of those that share its periods, or those that were read between two passes.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct OfNoPiece {
     /// Pages of the model that were dropped and read again within one period. Every time after the

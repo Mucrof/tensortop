@@ -134,6 +134,7 @@ fn a_pass_is_told_by_its_lines() {
         disk_shared_with: Vec::new(),
         read_of_no_piece: Some(OfNoPiece::default()),
         read_afterwards: None,
+        of_no_piece_afterwards: None,
         cache_bytes: Some(65536),
         read_ahead_bytes: None,
         text: None,

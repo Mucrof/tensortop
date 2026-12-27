@@ -224,7 +224,7 @@ fn the_head_says_about_a_pass_what_is_known_from_the_recording() {
 /// also after its end, and nobody may take such a number for the whole of it.
 #[test]
 fn the_list_of_passes_says_what_is_known_from_the_recording() {
-    let (mut compared, mut so_far, mut bounds) = (0, 0, 0);
+    let (mut compared, mut so_far, mut bounds, mut between) = (0, 0, 0, 0);
     for made in recordings() {
         let session = played(&made);
         let answers = made.answers.iter();
@@ -235,12 +235,28 @@ fn the_list_of_passes_says_what_is_known_from_the_recording() {
             screen.press(Key::Character('p'), &session);
             let rows = drawn(&mut screen, &session);
             let what = format!("{}, pass {}: {rows:#?}", made.label, pass.pass);
-            let row = rows.iter().find(|row| row.starts_with('>'));
-            let row: Vec<char> = row.unwrap_or_else(|| panic!("{what}")).chars().collect();
-            let column = |from: usize, to: usize| -> String {
-                let text: String = row.iter().skip(from).take(to - from).collect();
+            let chosen = rows.iter().position(|row| row.starts_with('>'));
+            let chosen = chosen.unwrap_or_else(|| panic!("{what}"));
+            let of_row = |row: &str, from: usize, to: usize| -> String {
+                let text: String = row.chars().skip(from).take(to - from).collect();
                 text.trim().to_owned()
             };
+            let column = |from, to| of_row(&rows[chosen], from, to);
+
+            // The latest pass is the first one, so what was read after a pass stands above it.
+            let traffic = pass.read_afterwards.map_or(0, |read| read.read_bytes);
+            let again = pass.of_no_piece_afterwards.map_or(0, |of| of.again_bytes);
+            let above = &rows[chosen - 1];
+            assert_eq!(
+                above.contains("between passes"),
+                traffic + again > 0,
+                "{what}"
+            );
+            if traffic + again > 0 {
+                let read = of_row(above, 60, 70);
+                assert!(stands_for(&read, Some(traffic + again)), "{what}");
+                between += u32::from(again > 0);
+            }
 
             let whole = answer.size_bytes;
             let (least, used_bytes) = match answer.used {
@@ -286,10 +302,8 @@ fn the_list_of_passes_says_what_is_known_from_the_recording() {
             compared += 1;
         }
     }
-    assert!(
-        compared > 10 && so_far > 0 && bounds > 0,
-        "{compared} passes were compared, {so_far} of them told so far, {bounds} with a bound"
-    );
+    assert!(compared > 10, "only {compared} passes were compared");
+    assert!([so_far, bounds, between].iter().all(|seen| *seen > 0));
 }
 
 /// The text of a recording can hold every character. What stands out in the picture are the words of

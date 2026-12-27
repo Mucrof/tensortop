@@ -187,6 +187,8 @@ pub struct MadePass {
     /// What was read of the whole model between this pass and the next one, also while a helper ran.
     /// None where no line is about this time.
     pub read_afterwards: Option<Traffic>,
+    /// What was read in the same time that belongs to no part of the model.
+    pub of_no_piece_afterwards: Option<OfNoPiece>,
     /// The size of the engine's memory of the text.
     pub cache_bytes: Option<u64>,
     /// How much is read at once where a page of the model's files is missing.

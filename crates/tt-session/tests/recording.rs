@@ -127,6 +127,7 @@ fn ask(session: &Session) {
         for after in after.chain([session.now(no)]).flatten() {
             after.facts(&pieces);
             after.read_afterwards(&pieces);
+            after.read_of_no_piece_afterwards();
             after.read_of_no_piece();
             for piece in &pieces {
                 after.facts(&[*piece]);

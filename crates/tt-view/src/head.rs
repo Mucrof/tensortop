@@ -349,7 +349,14 @@ fn from_disk(pass: &Pass, read: Option<ReadByPass>) -> Vec<String> {
     let so_far = if disk.so_far { " so far" } else { "" };
     let text = format!("{}{so_far}{}", bytes(of_model), shared(pass));
     let of_it = |least: &str, used| format!(", {least}{} of it used", bytes(used));
-    let [full, short] = match disk.used {
+    let used = match disk.used {
+        // Some pages came more than once, and nobody knows whether they are among the used ones.
+        Amount::Exactly(used @ 1..) if read.of_none.again_bytes > 0 && used < disk.read_bytes => {
+            Amount::AtLeast(used)
+        }
+        used => used,
+    };
+    let [full, short] = match used {
         _ if of_model == 0 || disk.so_far => ["", ""].map(str::to_owned),
         Amount::Exactly(0) => [", none of it used", ", none used"].map(str::to_owned),
         Amount::Exactly(used) if used >= disk.read_bytes => {
@@ -506,8 +513,11 @@ mod tests {
             ..read
         };
         let said = |read| from_disk(&ended, Some(read));
-        let twice = with(3, 0, of_tensors(9, all));
-        assert_eq!(said(twice)[0], "12 MiB, all of it used");
+        let twice = |used| said(with(3, 0, of_tensors(9, used)))[0].clone();
+        assert_eq!(twice(all), "12 MiB, all of it used");
+        assert_eq!(twice(nothing), "12 MiB, none of it used");
+        // Which pages those were nobody knows.
+        assert_eq!(twice(some), "12 MiB, at least 8 MiB of it used");
         let from_swap = said(with(0, 7, of_tensors(0, nothing)));
         assert_eq!(from_swap[0], "0, and 7 MiB not of the model");
         assert_eq!(

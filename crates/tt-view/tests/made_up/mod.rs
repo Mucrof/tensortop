@@ -455,7 +455,7 @@ impl Scene {
             around: self.done.iter().map(|done| &done.pass).collect(),
             used: Box::new(|pass| self.find(pass).map_or(Use::No, |done| done.used.clone())),
             disk: Box::new(|pass| self.disk(pass)),
-            afterwards: Box::new(|_| Some(FromDisk::default())),
+            afterwards: Box::new(|_| Some(ReadByPass::default())),
         }
     }
 

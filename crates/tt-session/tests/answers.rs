@@ -91,6 +91,14 @@ fn traffic(disk: FromDisk) -> Traffic {
     }
 }
 
+fn of_no_piece(read: tt_session::OfNoPiece) -> OfNoPiece {
+    OfNoPiece {
+        again_bytes: read.again_bytes,
+        other_bytes: read.other_bytes,
+        so_far: read.so_far,
+    }
+}
+
 fn pass_run(run: &Run<'_>, pieces: &[Piece]) -> PassRun {
     let (uses, set) = (run.uses(pieces), run.working_set(pieces));
     PassRun {
@@ -179,12 +187,9 @@ fn pass(session: &Session, wanted: &MadePass) -> MadePass {
         generates: pass.kind == PassKind::Generating,
         helpers: pass.helpers,
         disk_shared_with: pass.disk_shared_with.iter().map(|pass| pass.0).collect(),
-        read_of_no_piece: after.read_of_no_piece().map(|read| OfNoPiece {
-            again_bytes: read.again_bytes,
-            other_bytes: read.other_bytes,
-            so_far: read.so_far,
-        }),
+        read_of_no_piece: after.read_of_no_piece().map(of_no_piece),
         read_afterwards: after.read_afterwards(&everything).map(traffic),
+        of_no_piece_afterwards: after.read_of_no_piece_afterwards().map(of_no_piece),
         cache_bytes: after.cache_bytes(),
         read_ahead_bytes: after.read_ahead_bytes(),
         text: pass.text.clone(),
