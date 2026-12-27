@@ -14,8 +14,9 @@ use std::{
 use tt_session::How;
 
 use crate::{
-    ggml::{HOLDS_WEIGHTS, Layout, SWITCHED_ON, graph, tensor},
+    ggml::{HOLDS_WEIGHTS, Layout, graph, tensor},
     memory::{Address, Piece, Process},
+    record::{Record, Weight, small},
 };
 
 /// The inputs of a pass are made before its first operation. A record that lies at most so many
@@ -37,20 +38,6 @@ const MOST_VIEWS: usize = 8;
 /// The number of a weight, in the order in which they were first seen.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct WeightNo(pub usize);
-
-/// A weight as the engine describes it.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Weight {
-    pub name: String,
-    /// The number of its type.
-    pub ty: u32,
-    pub size_bytes: u64,
-    pub data: Address,
-    /// The engine has rearranged it for faster computing.
-    pub converted: bool,
-    /// How many experts it holds, when it holds experts.
-    pub experts: u32,
-}
 
 /// The experts that a list multiplies with the numbers in one record. Usually these are the experts
 /// of one layer.
@@ -92,69 +79,6 @@ pub struct News {
     pub weights: Vec<Weight>,
     /// The size of the engine's memory of the text, when it was seen.
     pub cache_bytes: Option<u64>,
-}
-
-/// One record in a copy of the engine's memory.
-#[derive(Clone, Copy)]
-struct Record<'a>(&'a [u8]);
-
-impl<'a> Record<'a> {
-    fn u32(&self, at: usize) -> u32 {
-        u32::from_le_bytes([self.0[at], self.0[at + 1], self.0[at + 2], self.0[at + 3]])
-    }
-
-    fn u64(&self, at: usize) -> u64 {
-        u64::from(self.u32(at)) | u64::from(self.u32(at + 4)) << 32
-    }
-
-    fn address(&self, at: usize) -> Address {
-        Address(self.u64(at))
-    }
-
-    fn operation(&self) -> u32 {
-        self.u32(tensor::OPERATION)
-    }
-
-    fn switched_on(&self) -> bool {
-        self.u32(tensor::FLAGS) & SWITCHED_ON != 0
-    }
-
-    fn sizes(&self) -> [u64; 4] {
-        [0, 1, 2, 3].map(|i| self.u64(tensor::SIZES + 8 * i))
-    }
-
-    /// All its bytes when no gaps lie between its rows, which holds for every weight: the last
-    /// distance times the last size. This needs no table of the types.
-    fn size_bytes(&self) -> u64 {
-        self.u64(tensor::STRIDES + 24)
-            .saturating_mul(self.sizes()[3])
-    }
-
-    fn sources(self) -> impl Iterator<Item = Address> + use<'a> {
-        (0..tensor::MOST_SOURCES).map(move |i| self.address(tensor::SOURCES + 8 * i))
-    }
-
-    fn source(&self, i: usize) -> Address {
-        self.address(tensor::SOURCES + 8 * i)
-    }
-
-    fn view_of(&self) -> Address {
-        self.address(tensor::VIEW_OF)
-    }
-
-    fn converted(&self) -> bool {
-        self.u64(self.0.len() - tensor::EXTRA_FROM_END) != 0
-    }
-
-    fn name(&self) -> &'a [u8] {
-        let field = &self.0[tensor::NAME..self.0.len() - tensor::EXTRA_FROM_END];
-        &field[..field.iter().position(|b| *b == 0).unwrap_or(field.len())]
-    }
-}
-
-/// A size out of a record. What does not fit is no size of anything real.
-fn small(size: u64) -> u32 {
-    u32::try_from(size).unwrap_or(u32::MAX)
 }
 
 /// Addresses are far apart, and well spread after one multiplication.
@@ -554,8 +478,8 @@ impl Lists {
             return None;
         }
         let number = WeightNo(self.known.experts.len());
-        let experts = small(record.sizes()[2]);
-        self.known.experts.push(experts);
+        let weight = record.weight();
+        self.known.experts.push(weight.experts);
         let is_new = |known: &Sample| Record(&known.record).address(tensor::BUFFER) != buffer;
         if self.known.samples.iter().all(is_new) {
             self.known.samples.push(Sample {
@@ -564,14 +488,7 @@ impl Lists {
                 record: bytes.to_vec(),
             });
         }
-        news.weights.push(Weight {
-            name: String::from_utf8_lossy(name).into_owned(),
-            ty: record.u32(tensor::TYPE),
-            size_bytes: record.size_bytes(),
-            data: record.address(tensor::DATA),
-            converted: record.converted(),
-            experts,
-        });
+        news.weights.push(weight);
         Some(number)
     }
 
@@ -673,7 +590,7 @@ fn as_u64(bytes: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ggml::Operations;
+    use crate::ggml::{Operations, SWITCHED_ON};
 
     const NONE: u32 = 0;
     const LOOK_UP: u32 = 1;

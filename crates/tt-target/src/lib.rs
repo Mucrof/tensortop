@@ -22,6 +22,7 @@ mod next;
 mod place;
 mod presence;
 mod ram;
+mod record;
 mod rows;
 mod story;
 mod system;
