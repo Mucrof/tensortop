@@ -231,6 +231,7 @@ fn write_reason(object: &mut Object, reason: &Reason) {
     let word = match reason {
         Reason::NeedsRoot => "needs_root",
         Reason::KernelLacks(_) => "kernel_lacks",
+        Reason::KernelRefused(_) => "kernel_refused",
         Reason::EngineLacks(_) => "engine_lacks",
         Reason::UnknownLayout(_) => "unknown_layout",
         Reason::ComputedOnGpu => "on_gpu",
@@ -242,9 +243,10 @@ fn write_reason(object: &mut Object, reason: &Reason) {
     };
     object.word("why", word);
     match reason {
-        Reason::KernelLacks(what) | Reason::EngineLacks(what) | Reason::UnknownLayout(what) => {
-            object.string("what", what);
-        }
+        Reason::KernelLacks(what)
+        | Reason::KernelRefused(what)
+        | Reason::EngineLacks(what)
+        | Reason::UnknownLayout(what) => object.string("what", what),
         Reason::LongPass { followed } => object.number("followed", followed),
         Reason::Lost { records } => object.number("records", records),
         Reason::NeedsRoot

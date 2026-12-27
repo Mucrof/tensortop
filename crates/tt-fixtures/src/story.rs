@@ -386,6 +386,7 @@ fn reason(why: &Why) -> String {
     match why {
         Why::NeedsRoot => r#""why":"needs_root""#.to_owned(),
         Why::KernelLacks(interface) => what("kernel_lacks", interface),
+        Why::KernelRefused(program) => what("kernel_refused", program),
         Why::EngineLacks(function) => what("engine_lacks", function),
         Why::UnknownLayout(check) => what("unknown_layout", check),
         Why::OnGpu => r#""why":"on_gpu""#.to_owned(),

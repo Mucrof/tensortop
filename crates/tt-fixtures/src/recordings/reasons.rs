@@ -108,6 +108,7 @@ pub(super) fn reasons() -> Story {
     let missing = [
         (1, Why::NeedsRoot),
         (2, Why::KernelLacks("uprobes".to_owned())),
+        (1, Why::KernelRefused("the program on_begin".to_owned())),
         (
             1,
             Why::EngineLacks("ggml_compute_forward_get_rows".to_owned()),

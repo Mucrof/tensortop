@@ -619,6 +619,7 @@ fn read_reason(
     Ok(match &*need(why, "why")? {
         "needs_root" => Reason::NeedsRoot,
         "kernel_lacks" => Reason::KernelLacks(need(what, "what")?),
+        "kernel_refused" => Reason::KernelRefused(need(what, "what")?),
         "engine_lacks" => Reason::EngineLacks(need(what, "what")?),
         "unknown_layout" => Reason::UnknownLayout(need(what, "what")?),
         "on_gpu" => Reason::ComputedOnGpu,

@@ -131,6 +131,8 @@ pub enum Reason {
     NeedsRoot,
     /// The kernel has no such interface.
     KernelLacks(String),
+    /// The kernel has this and refused it.
+    KernelRefused(String),
     /// The engine has no such function.
     EngineLacks(String),
     /// The engine's structures are not the known ones, as this check found.

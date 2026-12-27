@@ -184,6 +184,7 @@ pub enum MadeState {
 pub enum Why {
     NeedsRoot,
     KernelLacks(String),
+    KernelRefused(String),
     EngineLacks(String),
     UnknownLayout(String),
     OnGpu,

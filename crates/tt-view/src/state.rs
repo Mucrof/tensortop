@@ -225,6 +225,7 @@ pub(crate) fn why(reason: &Reason) -> String {
     match reason {
         Reason::NeedsRoot => "that needs root".to_owned(),
         Reason::KernelLacks(what) => format!("this kernel has no {}", plain(what)),
+        Reason::KernelRefused(what) => format!("the kernel refused {}", plain(what)),
         Reason::EngineLacks(what) => format!("this engine has no {}", plain(what)),
         Reason::UnknownLayout(what) => {
             format!(

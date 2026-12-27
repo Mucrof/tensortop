@@ -39,6 +39,7 @@
 //! |---|---|---|
 //! | `needs_root` | | |
 //! | `kernel_lacks` | `what` | the kernel has no such interface |
+//! | `kernel_refused` | `what` | the kernel has this and refused it |
 //! | `engine_lacks` | `what` | the engine has no such function |
 //! | `unknown_layout` | `what` | the engine's structures failed this check |
 //! | `on_gpu` | | the GPU computes it |

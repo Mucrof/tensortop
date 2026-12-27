@@ -65,6 +65,7 @@ fn why(reason: &Reason) -> Why {
     match reason.clone() {
         Reason::NeedsRoot => Why::NeedsRoot,
         Reason::KernelLacks(what) => Why::KernelLacks(what),
+        Reason::KernelRefused(what) => Why::KernelRefused(what),
         Reason::EngineLacks(what) => Why::EngineLacks(what),
         Reason::UnknownLayout(what) => Why::UnknownLayout(what),
         Reason::ComputedOnGpu => Why::OnGpu,
