@@ -1,14 +1,14 @@
  pass 150    0.090 s  11 tokens/s    used 3.34 GiB 6 %     in RAM 59 %  GPU 3 %
  from disk   84 MiB, 76 MiB of it used   ▁▃▃▂▂▆█▇▅▅█▇▄▂▁▃▂▄▃▂▂▂▁▂▂▂▁▁▂▃▄▃▃▃▄▃▃▃
  last 64 passes   used 29.4 GiB 50 %  need 29.7 GiB 50 %      K/V cache 123 MiB
-     n qkvo 0               32              64              96           127
+     n qkvo 0       16      32      48      64      80      96      112  127
    0 █ ████ ▒---------·-··█·· █-▒---█--▒--▒▒----▒-------- -·▒ ·--·█·-·--▒- ·
    1 █ ████ ·- --█--█ ·----- ··-- -··---- -- -▒·-·▒-·-▒ -▒-▒· - ·-█--█- -▒-
 --------------------------------------------------------------------------------
  aaaa ...    ..... .  .. ........    aaaa .... ... . .     bb bbb .. .  ccc . .
  dddd dddd   .. .... .. ... .. .. ....   dddddddddddddddddddddddddddddddddddddd
  aaaa aa aaaaaa   aaaa .... ... .. .  aaaa .... ... .. .      aaa aaaaa ... ...
-     a aaaa a               aa              aa              aa           aaa
+     a aaaa a       aa      aa      aa      aa      aa      aa      aaa  aaa
    . c cccc bbbbbbbbbbbbbbbbb bbbbbbbbbbbbbbbbbebbbbbbbbb bbb bbbbbbbbbbbb b
    . c cccc bb bbbbbb bbbbbb bbbb bbbbbbb bb bbbbbbbbbb bbbbb b bbbbbbb bbb
 --------------------------------------------------------------------------------

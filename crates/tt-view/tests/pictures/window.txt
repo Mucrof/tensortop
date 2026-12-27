@@ -1,10 +1,10 @@
-     n qkvo 0               16              32              48            63
+     n qkvo 0       8       16      24      32      40      48      56    63
    0 █ ████ ▆▂▃▅  ▅ ▁▄▅ ▃▅ ▁▅ ▂▃▅▂▃▄  ▄  ▂▅  ▄ ▂▄▆▁▄▅ ▃▅ ▁▂▆▁▂▅ ▂▃  ▄▆ ▃▅▁▂▄
    1 █ ████ ▄   ▅▁▃▅  ▄▆ ▂▅ ▂▅ ▂▃▅ ▂▅ ▁▄ ▃▂▅ ▃▅ ▂▄  ▃▅ ▂▄  ▄▆ ▁▅ ▂▄  ▃▆ ▂▅ ▁
    2 █ ████ ▂▅  ▃▆▂▂▅ ▂▄  ▂▅ ▃▅  ▃▆▁▃▅ ▂▄ ▁▄▅  ▅  ▃  ▃▆▂▃▅  ▄ ▂▃▅ ▂▄▁▁▅▆ ▃▅
    3 █ ████  ▁▄ ▃▄▅ ▂▅  ▄ ▂▃▅ ▃▅ ▂▄ ▂▂▅  ▅ ▃▃▆ ▃▅ ▂▅ ▂▂▆ ▃▅  ▄  ▃▅▁ ▅  ▄ ▂▃▅
 --------------------------------------------------------------------------------
-     a aaaa a               aa              aa              aa            aa
+     a aaaa a       a       aa      aa      aa      aa      aa      aa    aa
    . b bbbb bbbb  b bbb cb bb bbbbcc  b  bb  b bbbbbc cc bbbbbb bb  cb bbbbb
    . b bbbb c   bbbb  bb cb bb ccb cb bb bcb cb bb  bb bb  cb bb bb  bb cb c
    . b bbbb bb  bbbbb cb  cb bb  cbcbb cc bbb  b  b  bbbbb  b bbb bbbbbb cb

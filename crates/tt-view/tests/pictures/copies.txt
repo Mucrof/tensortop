@@ -1,7 +1,7 @@
  pass 70     0.024 s  42 tokens/s    used 0.69 GiB 18 %  in RAM 3.89 GiB 99.1 %
  from disk   0           2.94 GiB of the file lie unused in RAM beside the copy
  last 64 passes   used 3.22 GiB 82 %  need 3.34 GiB 85 %      K/V cache 123 MiB
-     n qkvo 0               16              32              48            63
+     n qkvo 0       8       16      24      32      40      48      56    63
    0 █ ████ ··▒··▒····▒··▒·█····█·▒·····█···▒···█▒···█·▒···█·█▒······█··▒···
    1 █ ████ ····██····▒▒········█······▒··█▒····█·······▒··▒▒█·▒·····▒█··█··
    2 █ ████ ▒█···▒··█··█···▒·····▒▒··█·····█···▒·····▒▒····▒····█··▒▒·█▒···█
@@ -9,7 +9,7 @@
  aaaa ..     ..... .  .. ........    aaaa .... ... .. .  bb bbb .... ... .... .
  cccc cccc   .           .... ... .. ddd dddd ... ...... .. ... ...... bbb bbbb
  aaaa aa aaaaaa   aaaa .... ... .. .  aaaa .... ... .. .      aaa aaaaa ... ...
-     a aaaa a               aa              aa              aa            aa
+     a aaaa a       a       aa      aa      aa      aa      aa      aa    aa
    . d bbdb bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
    . d bbdb bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
    . d bbbb bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb

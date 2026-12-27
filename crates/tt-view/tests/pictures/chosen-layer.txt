@@ -1,9 +1,9 @@
-     n qkvo 0               16              32              48            63
+     n qkvo 0       8       16      24      32      40      48      56    63
    0 █ ████ ··▒··▒····▒··▒·█····█·▒·····█···▒···█▒···█·▒···█·█▒······█··▒···
 >  1 █ ████ ····██····▒▒········█······▒··█▒····█·······▒··▒▒█·▒·····▒█··█··
    2 █ ████ ▒█···▒··█··█···▒·····▒▒··█·····█···▒·····▒▒····▒····█··▒▒·█▒···█
 --------------------------------------------------------------------------------
-     a aaaa a               aa              aa              aa            aa
+     a aaaa a       a       aa      aa      aa      aa      aa      aa    aa
    . b ccbc cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 d  d b ccbc cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
    . b cccc cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc

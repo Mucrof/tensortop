@@ -9,7 +9,7 @@ use crate::paper::{FAINT, PLAIN, Paper, STRONG, columns, cut};
 use crate::words::plain;
 
 /// Every so many cells of experts have a number above them.
-const NUMBER_EVERY: u16 = 16;
+const NUMBER_EVERY: u16 = 8;
 /// The name of a table and the gap behind it.
 pub(crate) const TABLE_NAME: u16 = 13;
 
@@ -187,17 +187,17 @@ mod tests {
     fn the_numbers_above_the_experts_begin_with_the_first_and_end_with_the_last() {
         assert_eq!(
             text(64, 1),
-            "0               16              32              48            63"
+            "0       8       16      24      32      40      48      56    63"
         );
         assert_eq!(
             text(256, 4),
-            "0               64              128             192          255"
+            "0       32      64      96      128     160     192     224  255"
         );
         assert_eq!(
             text(60, 1),
-            "0               16              32              48        59"
+            "0       8       16      24      32      40      48        59"
         );
-        assert_eq!(text(18, 1), "0               17");
+        assert_eq!(text(18, 1), "0       8       17");
         assert_eq!(text(8, 1), "0      7");
         assert_eq!(text(4, 1), "0  3");
         assert_eq!(text(2, 1), "0");
