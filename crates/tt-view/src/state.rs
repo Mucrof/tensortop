@@ -74,6 +74,8 @@ pub(crate) struct Found<'a> {
 /// ran of which nobody knows what they read. The numbers do not say which of the two it was.
 const UNCERTAIN: &str = "Some of what came from the disk may have been read for something else.";
 
+const NO_FILE: &str = "The file of the engine's model was not found. Name it with --model.";
+
 /// So far the kernel reads ahead when a disk asks for nothing else.
 /// KERNEL(7.0, 7.4): include/linux/pagemap.h VM_READAHEAD_PAGES
 const USUAL: u64 = 128 << 10;
@@ -206,16 +208,21 @@ fn about_engine(moment: &Moment) -> Option<String> {
     let loaded = moment.model.as_ref();
     let pass = loaded.and_then(|loaded| loaded.pass);
     let recorded = moment.origin == Origin::Recording;
+    // Its passes say nothing about the model that the engine computes now.
+    let is_gone = loaded.is_some_and(|loaded| loaded.presence == Presence::Gone);
     let sees_nothing = match moment.sources.get(&Source::Tensors) {
-        Some(SourceState::Missing(why)) if pass.is_none() => {
-            let sentence = "tensortop cannot see what the engine uses";
-            Some(because(moment, sentence, why))
-        }
+        Some(SourceState::Missing(why)) if pass.is_none() || is_gone => Some(match why {
+            // This one has a remedy.
+            Reason::NoFile if !recorded => NO_FILE.to_owned(),
+            why => because(moment, "tensortop cannot see what the engine uses", why),
+        }),
         _ => None,
     };
     Some(match moment.engine.state {
         EngineState::Live => return pass.and_then(end_not_seen),
-        EngineState::Waiting | EngineState::NoPasses if sees_nothing.is_some() => {
+        EngineState::Waiting | EngineState::NoPasses | EngineState::NoModel
+            if sees_nothing.is_some() =>
+        {
             return sees_nothing;
         }
         // The model can have passes from before it was loaded again.
@@ -341,6 +348,10 @@ pub(crate) fn why(reason: &Reason) -> String {
                 "the engine reads the model from another file, {}",
                 plain(name)
             )
+        }
+        Reason::NoFile => "its model file was not found".to_owned(),
+        Reason::BadFile(what) => {
+            format!("its model file cannot be read ({})", plain(what))
         }
         Reason::ComputedOnGpu => "the GPU computes them".to_owned(),
         Reason::LongPass { followed } => {

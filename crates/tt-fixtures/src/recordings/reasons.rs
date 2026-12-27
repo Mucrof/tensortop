@@ -116,6 +116,11 @@ pub(super) fn reasons() -> Story {
         ),
         (2, Why::UnknownLayout("names of \"tensors\"".to_owned())),
         (1, Why::OtherFile("another-model.gguf".to_owned())),
+        (2, Why::NoFile),
+        (
+            1,
+            Why::BadFile("cut-off.gguf: it ends too early".to_owned()),
+        ),
         (1, Why::NotAsked),
     ];
     for (tokens, why) in missing {

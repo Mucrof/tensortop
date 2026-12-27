@@ -161,6 +161,10 @@ pub enum Reason {
     /// The engine reads the model from this file, and the file is none of those that the model was
     /// found in.
     OtherFile(String),
+    /// The engine computes a model that is in none of the files that were found.
+    NoFile,
+    /// The file of the model cannot be read, for this reason.
+    BadFile(String),
     ComputedOnGpu,
     /// Only the first so many tokens of a pass are followed.
     LongPass {

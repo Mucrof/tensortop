@@ -223,6 +223,8 @@ pub enum Why {
     EngineLacks(String),
     UnknownLayout(String),
     OtherFile(String),
+    NoFile,
+    BadFile(String),
     OnGpu,
     LongPass { followed: u32 },
     Lost { records: u64 },

@@ -459,6 +459,31 @@ fn without_the_right_to_look_a_waiting_engine_is_not_said_to_be_ready() {
     );
 }
 
+/// The engine computes something, and nobody knows from which file. That is so before any model was
+/// seen, and after one went away.
+#[test]
+fn a_model_whose_file_is_unknown_is_not_said_to_be_missing_in_the_engine() {
+    let bad = Reason::BadFile("a.gguf: it ends early".into());
+    for mut scene in [scenes::no_model(), scenes::no_passes(), scenes::asleep()] {
+        let missing = |why| SourceState::Missing(why);
+        scene
+            .sources
+            .insert(Source::Tensors, missing(Reason::NoFile));
+        let sentence = "The file of the engine's model was not found. Name it with --model.";
+        assert_eq!(told(&scene).1, sentence);
+        scene.sources.insert(Source::Tensors, missing(bad.clone()));
+        let sentence = "tensortop cannot see what the engine uses. Press s to see why.";
+        assert_eq!(told(&scene).1, sentence);
+        // Nobody can give a name to what is recorded already.
+        scene.origin = Origin::Recording;
+        scene
+            .sources
+            .insert(Source::Tensors, missing(Reason::NoFile));
+        let sentence = "tensortop cannot see what the engine uses: its model file was not found.";
+        assert_eq!(told(&scene).1, sentence);
+    }
+}
+
 /// In a large window there is room for all sentences, so all that can meet do.
 #[test]
 fn sentences_come_in_the_order_of_their_weight() {

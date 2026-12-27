@@ -128,6 +128,8 @@ pub struct Story<'a, T> {
     running: HashMap<u64, Running>,
     /// A check has failed, and nothing about the tensors is believed any more.
     failed: bool,
+    /// It was told that the engine computes a model whose file is not known.
+    lacks_file: bool,
     /// None when nobody can see what is in RAM.
     ram: Option<Ram>,
     follow: Option<&'a Follow<'a>>,
@@ -173,6 +175,7 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
             last: HashMap::new(),
             running: HashMap::new(),
             failed: false,
+            lacks_file: false,
             ram: None,
             follow: None,
             sees_disk: false,
@@ -674,8 +677,15 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         at_ns: u64,
         now_ns: u64,
     ) -> Option<Told> {
-        let on_disk = self.best_model(list)?;
         let at = self.time(at_ns);
+        let Some(on_disk) = self.best_model(list) else {
+            self.miss_file(at);
+            return None;
+        };
+        if mem::take(&mut self.lacks_file) {
+            let (source, state) = (Source::Tensors, SourceState::Working);
+            self.tell(Observation::SourceChanged { source, state, at });
+        }
         let model_no = self.model(on_disk, at);
         let of = self.models.get_mut(&on_disk)?;
         // One that is told late says nothing about the time since the model went away.
@@ -903,6 +913,21 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
         scores.iter().position(|score| score == best)
     }
 
+    /// Says that the engine computes a model whose file is not known. While another one is loaded
+    /// whose passes can be seen, the count of what is lost says enough.
+    fn miss_file(&mut self, at: Time) {
+        let mut models = self.models.values();
+        let sees_one = models.any(|of| of.stay.presence() == Presence::Loaded);
+        if self.lacks_file || self.failed || sees_one {
+            return;
+        }
+        self.lacks_file = true;
+        let why = self.files.why_not();
+        let state = SourceState::Missing(why.map_or(Reason::NoFile, Reason::BadFile));
+        let source = Source::Tensors;
+        self.tell(Observation::SourceChanged { source, state, at });
+    }
+
     /// The name of a file that has weights of this model and is none of its files.
     fn other_file(&self, list: &List, on_disk: &OnDisk) -> Option<String> {
         self.ram.as_ref()?;
@@ -1020,6 +1045,72 @@ mod tests {
         list::Product,
         system::Mapped,
     };
+
+    /// So nobody can say what it uses, and the user can do something about it. While another model is
+    /// loaded, only the passes are counted that are lost.
+    #[test]
+    fn a_model_whose_file_is_not_found_is_told_until_one_is() {
+        let dir = Directory::new("no-file");
+        let path = dir.0.join("model.gguf");
+        hollow(&path, 4096);
+        let mut shell = Shell::new(&[]);
+        let weight = |name: &str| Weight {
+            name: name.to_owned(),
+            ty: 0,
+            size_bytes: 4096,
+            data: Address(0),
+            converted: false,
+            experts: 1,
+        };
+        let weights = || vec![weight("a.weight"), weight("b.weight")];
+        let files = Files::new(shell.process(), &[]).unwrap();
+        let mut told = Vec::new();
+        let mut story = Story::new(shell.process(), files, 1000, |o| told.push(o));
+        let (known, unknown) = (whole(&[0]), whole(&[1]));
+        story.take(news(weights()), 1000);
+        story.take(began(1, 1, &known), 1000);
+        story.take(began(2, 1, &known), 1000);
+        shell.open(&[&path]);
+        story.look(|| 1003);
+        story.take(began(4, 1, &known), 1000);
+        story.take(began(5, 2, &unknown), 1000);
+        story.take(gone(&[0], weights(), 6), 1000);
+        story.take(began(7, 2, &unknown), 1000);
+        drop(story);
+        let missing = || SourceState::Missing(Reason::NoFile);
+        let states = [missing(), SourceState::Working, missing()];
+        assert_eq!(changes(&told), states.map(|state| (Source::Tensors, state)));
+        let lost = |o: &Observation| match o {
+            Observation::Lost { at, .. } => Some(at.0),
+            _ => None,
+        };
+        let lost: Vec<u64> = told.iter().filter_map(lost).collect();
+        assert_eq!(lost, [1, 2, 5, 7]);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_named_with_the_reason() {
+        let dir = Directory::new("bad-file");
+        let path = dir.0.join("cut-off.gguf");
+        fs::write(&path, b"GGUF").unwrap();
+        let mut shell = Shell::new(&[]);
+        shell.open(&[&path]);
+        let mut files = Files::new(shell.process(), &[]).unwrap();
+        files.look(&shell.process().mappings().unwrap());
+        let loaded = Loaded::new("dense", "bad-file");
+        let weight = loaded.weight("blk.0.attn_q.weight");
+        let mut told = Vec::new();
+        let mut story = Story::new(shell.process(), files, 1000, |o| told.push(o));
+        for message in [news(vec![weight]), began(1, 1, &whole(&[0]))] {
+            story.take(message, 1000);
+        }
+        drop(story);
+        let [(Source::Tensors, SourceState::Missing(Reason::BadFile(why)))] = &changes(&told)[..]
+        else {
+            panic!("{told:?}");
+        };
+        assert!(why.starts_with(path.to_str().unwrap()), "{why}");
+    }
 
     /// The memory of a scheduler that was thrown away is used again, for one of another model.
     #[test]
@@ -1976,7 +2067,12 @@ mod tests {
         let read = loaded.reads(query, &story.files);
         story.take(period(3000, &[1, 2], read), 3000);
         drop(story);
-        assert_eq!(changes(&told), [(Source::Disk, SourceState::Working)]);
+        let expected = [
+            (Source::Tensors, SourceState::Missing(Reason::NoFile)),
+            (Source::Disk, SourceState::Working),
+            (Source::Tensors, SourceState::Working),
+        ];
+        assert_eq!(changes(&told), expected);
         // The first pass still ran, and may have read some of it.
         assert_eq!(periods(&told), [(2000, vec![CallNo(2)], true)]);
     }

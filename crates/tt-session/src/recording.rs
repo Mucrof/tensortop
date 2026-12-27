@@ -44,6 +44,8 @@
 //! | `engine_lacks` | `what` | the engine has no such function |
 //! | `unknown_layout` | `what` | the engine's structures failed this check |
 //! | `other_file` | `what` | the engine reads the model from this file, which is not listed with it |
+//! | `no_file` | | the engine computes a model that is in none of the files that were found |
+//! | `bad_file` | `what` | the file of the model cannot be read, for this reason |
 //! | `on_gpu` | | the GPU computes it |
 //! | `long_pass` | `followed` | only the first so many tokens of a pass are followed |
 //! | `lost` | `records` | so many records found no room |

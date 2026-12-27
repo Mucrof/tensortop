@@ -410,6 +410,8 @@ fn reason(why: &Why) -> String {
         Why::EngineLacks(function) => what("engine_lacks", function),
         Why::UnknownLayout(check) => what("unknown_layout", check),
         Why::OtherFile(name) => what("other_file", name),
+        Why::NoFile => r#""why":"no_file""#.to_owned(),
+        Why::BadFile(why) => what("bad_file", why),
         Why::OnGpu => r#""why":"on_gpu""#.to_owned(),
         Why::LongPass { followed } => format!(r#""why":"long_pass","followed":{followed}"#),
         Why::Lost { records } => format!(r#""why":"lost","records":{records}"#),
