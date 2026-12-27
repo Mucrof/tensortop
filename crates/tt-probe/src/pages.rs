@@ -27,10 +27,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use libbpf_rs::{Link, MapCore, MapHandle, Object, ObjectBuilder, ProgramInput, ProgramMut};
+use libbpf_rs::{MapCore, MapHandle, Object, ObjectBuilder, ProgramInput, ProgramMut};
 
 use crate::{
-    load::{Error, Loaded, Reader, refused},
+    load::{Attached, Error, Loaded, Reader, refused, take_out},
     shared::{Added, Answer, BLOCK_WORDS, Block, Counts, Periods, Shared, Touched},
 };
 
@@ -302,7 +302,7 @@ fn not_shared(why: io::Error) -> Error {
 /// The programs for the page cache, at work. Dropping this ends them.
 pub struct Pages {
     /// Whoever adds files holds this meanwhile.
-    attached: Mutex<Vec<Link>>,
+    attached: Mutex<Vec<Attached>>,
     /// In the order in which they were added. The thread that takes the periods never waits here for
     /// one that adds files.
     groups: [OnceLock<Group>; MOST_GROUPS],
@@ -335,11 +335,17 @@ impl Pages {
             let link = link
                 .transpose()
                 .map_err(refused("a probe on the page cache"))?;
-            attached.extend(link);
+            attached.extend(link.map(Attached));
         }
         // From now on a compute call ends a period.
         let _ = self.periods[0].now.compare_exchange(0, 1, SeqCst, SeqCst);
         Ok(first..first + files.len())
+    }
+
+    /// The programs, for whoever takes them out together with others. Nothing is noted after that.
+    pub fn end(&self) -> Vec<Attached> {
+        let attached = self.attached.lock();
+        std::mem::take(&mut attached.unwrap_or_else(PoisonError::into_inner))
     }
 
     fn groups(&self) -> impl Iterator<Item = &Group> {
@@ -423,6 +429,12 @@ impl Pages {
     pub fn missed(&self) -> Result<u64, Error> {
         let skipped: Result<u64, Error> = self.groups().map(Group::skipped).sum();
         Ok(self.periods[0].missed.load(Relaxed) + skipped?)
+    }
+}
+
+impl Drop for Pages {
+    fn drop(&mut self) {
+        take_out(self.end());
     }
 }
 

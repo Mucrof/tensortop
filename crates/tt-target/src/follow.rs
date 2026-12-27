@@ -21,7 +21,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tt_probe::{Attached, Events, Fields, Loaded, MappedFile, Pages, Program, Resets, Text};
+use tt_probe::{
+    Attached, Events, Fields, Loaded, MappedFile, Pages, Program, Resets, Text, take_out,
+};
 use tt_session::{Observation, Reason, Source, SourceState};
 
 use crate::{
@@ -323,9 +325,17 @@ impl Engine {
                 }
             };
 
-            // The starts go first, so that no call begins whose end nobody sees.
-            take_out(iter::once(on_compute).chain(on_look_up));
-            take_out(iter::once(on_reset).chain(returns));
+            let starts = iter::once(on_compute).chain(on_look_up);
+            let others = iter::once(on_reset).chain(returns);
+            if ended {
+                // Nothing happens any more, so all of them can go at the same time.
+                let pages = pages.as_ref().map(Pages::end);
+                take_out(starts.chain(others).chain(pages.unwrap_or_default()));
+            } else {
+                // The starts go first, so that no call begins whose end nobody sees.
+                take_out(starts);
+                take_out(others);
+            }
             drop(at_the_end);
             story.stop_asking();
             let _ = system::go_first(false);
@@ -381,19 +391,6 @@ fn follow_pages(
         model.read_ahead_bytes = most_pages.map(|pages| pages * page_bytes);
     }
     Ok(since_ns)
-}
-
-/// Takes these probes out, all at the same time. For each one the kernel first waits until none of
-/// its programs runs any more, which takes some 40 ms, and only then changes the engine back. When
-/// this program is killed before that, the probe stays in the engine.
-/// KERNEL(7.0, 7.4): kernel/trace/bpf_trace.c perf_event_detach_bpf_prog
-fn take_out(probes: impl Iterator<Item = Attached>) {
-    thread::scope(|scope| {
-        for probe in probes {
-            // When there is no thread for it, it is taken out here.
-            let _ = thread::Builder::new().spawn_scoped(scope, move || drop(probe));
-        }
-    });
 }
 
 /// Whether the engine has ended or is about to. Then a step here can fail in many ways, a moment

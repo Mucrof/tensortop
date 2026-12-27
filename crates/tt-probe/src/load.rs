@@ -14,6 +14,7 @@ use std::{
         Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    thread,
 };
 
 use libbpf_rs::{
@@ -132,7 +133,20 @@ pub struct Loaded<'a> {
 }
 
 /// Keeps one program where it was put. Dropping it takes the program away again.
-pub struct Attached(#[allow(dead_code, reason = "it works by being dropped")] Link);
+pub struct Attached(#[allow(dead_code, reason = "it works by being dropped")] pub(crate) Link);
+
+/// Takes these away, all at the same time. For each one the kernel first waits until none of its
+/// programs runs any more, which takes some 40 ms, and only then changes an engine back. When this
+/// program is killed before that, a probe stays in the engine.
+/// KERNEL(7.0, 7.4): kernel/trace/bpf_trace.c perf_event_detach_bpf_prog
+pub fn take_out(probes: impl IntoIterator<Item = Attached>) {
+    thread::scope(|scope| {
+        for probe in probes {
+            // When there is no thread for it, it is taken out here.
+            let _ = thread::Builder::new().spawn_scoped(scope, move || drop(probe));
+        }
+    });
+}
 
 /// Loads the programs, does the work with them, and takes them away. `room_bytes` is the size of the
 /// buffer in which their records wait: a power of two, and whole pages.

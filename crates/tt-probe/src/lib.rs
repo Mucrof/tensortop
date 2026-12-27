@@ -12,7 +12,7 @@ mod shared;
 
 pub use event::{Event, Numbers, What};
 pub use load::{
-    Attached, Counts, Error, Events, Fields, Loaded, Program, Reader, Resets, Text, with,
+    Attached, Counts, Error, Events, Fields, Loaded, Program, Reader, Resets, Text, take_out, with,
 };
 pub use pages::{InFile, MappedFile, Pages, Table, Taken, Word};
 
