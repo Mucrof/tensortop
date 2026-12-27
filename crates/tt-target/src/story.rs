@@ -1153,11 +1153,11 @@ mod tests {
 
     impl Loaded {
         /// Its file lies beside this program and so on a disk. A directory for temporary files can lie in
-        /// memory.
+        /// memory. No other test may have the same names.
         fn new(label: &str, test: &str) -> Loaded {
             let name = format!("tensortop-{}-{test}-{label}", std::process::id());
             let dir = std::env::current_exe().unwrap().with_file_name(name);
-            fs::create_dir_all(&dir).unwrap();
+            fs::create_dir(&dir).unwrap();
             let made = tt_fixtures::model(&dir, label).unwrap();
             let file = File::open(&made.files[0]).unwrap();
             let bytes = usize::try_from(file.metadata().unwrap().len()).unwrap();
@@ -1549,7 +1549,7 @@ mod tests {
     /// The engine makes a new scheduler then, and usually somewhere else.
     #[test]
     fn a_model_that_is_loaded_again_goes_on_with_its_passes() {
-        let loaded = Loaded::new("dense", "again");
+        let loaded = Loaded::new("dense", "loaded_again");
         let [query, key] =
             ["attn_q", "attn_k"].map(|name| loaded.weight(&format!("blk.0.{name}.weight")));
         let told = told(vec![
