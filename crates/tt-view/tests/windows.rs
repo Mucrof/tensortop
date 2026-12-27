@@ -58,6 +58,10 @@ fn looks() -> Vec<(Look, Colours)> {
         look.page = page;
         looks.push((look, Colours::None));
     }
+    // With all colours there is one key more to explain.
+    let mut help = Look::default();
+    help.page = Page::Help;
+    looks.push((help, Colours::Full));
     let mut text = Look::default();
     text.text = Some(true);
     looks.push((text, Colours::Of16));

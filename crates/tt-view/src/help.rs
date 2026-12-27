@@ -79,7 +79,7 @@ pub(crate) fn page(paper: &mut Paper, moment: &Moment, colours: Colours) {
         ("space", "pause, and go on"),
         ("End", "the latest pass"),
         ("w", window.as_str()),
-        ("t", "the text under the map"),
+        ("t", "the text, this pass underlined"),
         ("p", "the list of passes"),
         ("s", "where all this comes from"),
         ("m", "the other model, if any"),
@@ -90,6 +90,8 @@ pub(crate) fn page(paper: &mut Paper, moment: &Moment, colours: Colours) {
     let right = list(paper, RIGHT, right + 1, "Keys", &plain(&does));
 
     let words = [
+        // So short that the last key finds room beside it.
+        ("▂▅█", "what each pass read from the disk"),
         (
             "used",
             "what the passes read of the model, each byte counted once",
