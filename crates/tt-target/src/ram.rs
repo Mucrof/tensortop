@@ -263,6 +263,8 @@ impl Ram {
             };
             of.due |= !mem::replace(&mut tensor.named, true);
             if how == How::Rows && !mem::replace(&mut tensor.by_row, true) {
+                // Its pages would give the text away, so they are hidden at once, although the next
+                // account of what is in RAM can have to wait for a copy.
                 self.cache.hide(model, no);
                 of.due = true;
             }

@@ -146,7 +146,11 @@ fn root_a_recording_holds_the_experts_of_every_pass() {
     assert_eq!(file.mode() & 0o777, 0o600);
     let user = std::env::var("SUDO_UID").map_or(0, |id| id.parse().unwrap());
     assert_eq!(file.uid(), user, "it belongs to whoever has called sudo");
-    assert!(printed(&place).contains("pass "));
+    let shown = printed(&place);
+    assert!(shown.contains("pass "));
+    // A recording holds all that it takes to show it.
+    fs::remove_file(&model.file).unwrap();
+    assert_eq!(printed(&place), shown);
 }
 
 #[test]

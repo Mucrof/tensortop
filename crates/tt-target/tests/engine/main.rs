@@ -11,6 +11,7 @@ use tt_fixtures::{Routed, Server, routed};
 use tt_model::{Kind, Model};
 use tt_session::{
     ChosenExperts, How, Observation, PassBegan, PassEnded, Reason, Session, WorkList,
+    recording::{Reader, Writer},
 };
 use tt_target::{Engine, Error, Stop};
 
@@ -205,6 +206,17 @@ fn follow_a_known_model(options: &[&str], prompt: usize, written: usize) {
             tensor.name
         );
     }
+
+    // A recording says the same again, so a session that is fed with it knows the same after every
+    // pass.
+    let mut recording = Writer::new(Vec::new()).unwrap();
+    for observation in &seen.all {
+        recording.write(observation).unwrap();
+    }
+    let recording = recording.finish().unwrap();
+    let read = Reader::new(&recording[..]).unwrap();
+    let read: Vec<Observation> = read.map(Result::unwrap).collect();
+    assert!(read == seen.all, "{read:#?}");
 }
 
 #[test]
