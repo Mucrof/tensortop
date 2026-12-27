@@ -25,7 +25,8 @@ pub enum Seen {
     Some,
 }
 
-/// The number of each process, the program, and the size and the name of each of its models.
+/// The number of each process, the program, and the size and the name of each of its models. An engine
+/// can have none at the moment, or one whose file is not to be found.
 pub fn list(engines: &[Running]) -> Vec<String> {
     let models = engines.iter().flat_map(|engine| &engine.models);
     let pids = widest(engines.iter().map(|engine| engine.pid.to_string()));
@@ -36,7 +37,7 @@ pub fn list(engines: &[Running]) -> Vec<String> {
         let program = plain(&engine.program);
         let mut front = format!("  {:>pids$}  {program:programs$}", engine.pid);
         if engine.models.is_empty() {
-            lines.push(front.trim_end().to_owned());
+            lines.push(format!("{front}  no model found"));
         }
         for (name, size) in &engine.models {
             let size = bytes(*size);
@@ -133,10 +134,7 @@ mod tests {
                 "its version of ggml is not one that tensortop knows, because the work list has \
                  no \u{1b}[31mtensors",
             ),
-            cannot(
-                engine(1_417_300, "llama-server", &[]),
-                "no model file was found in it",
-            ),
+            engine(1_417_300, "llama-server", &[]),
         ];
         let expected = r#"
 Engines that run here:
@@ -147,8 +145,7 @@ Engines that run here:
   1417200  llama\u{1b}[2J  3.92 GiB  OLMoE-1B-7B-0924-Q4_K_M.gguf
            tensortop cannot follow it: its version of ggml is not one that
            tensortop knows, because the work list has no \u{1b}[31mtensors.
-  1417300  llama-server
-           tensortop cannot follow it: no model file was found in it.
+  1417300  llama-server    no model found
 
 Run "sudo tensortop attach 9417" to follow the first of them.
 "#;

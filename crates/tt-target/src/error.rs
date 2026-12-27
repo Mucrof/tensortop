@@ -17,8 +17,6 @@ pub enum Error {
     SeveralEngines(usize),
     /// The engine's structures are not the ones that are known.
     UnknownLayout(String),
-    /// It has neither a model file open nor one on its command line.
-    NoModel,
     /// A model file that the user named, or the only one that it has, cannot be read.
     BadModel(String),
     /// The text was asked for, and none of the models has words that can be read.
@@ -50,9 +48,6 @@ impl std::fmt::Display for Error {
                     f,
                     "its version of ggml is not one that tensortop knows, because {what}"
                 )
-            }
-            Error::NoModel => {
-                f.write_str("no model file was found in it. Name the file with --model")
             }
             Error::BadModel(why) => write!(f, "the model file cannot be read: {why}"),
             Error::NoWords(why) => write!(

@@ -918,7 +918,7 @@ impl<'a, T: FnMut(Observation)> Story<'a, T> {
     fn miss_file(&mut self, at: Time) {
         let mut models = self.models.values();
         let sees_one = models.any(|of| of.stay.presence() == Presence::Loaded);
-        if self.lacks_file || self.failed || sees_one {
+        if self.lacks_file || sees_one {
             return;
         }
         self.lacks_file = true;
@@ -1077,9 +1077,14 @@ mod tests {
         story.take(gone(&[0], weights(), 6), 1000);
         story.take(began(7, 2, &unknown), 1000);
         drop(story);
+        let state = |o: &Observation| match o {
+            Observation::SourceChanged { state, at, .. } => Some((at.0, state.clone())),
+            _ => None,
+        };
+        let states: Vec<_> = told.iter().filter_map(state).collect();
         let missing = || SourceState::Missing(Reason::NoFile);
-        let states = [missing(), SourceState::Working, missing()];
-        assert_eq!(changes(&told), states.map(|state| (Source::Tensors, state)));
+        let expected = [(1, missing()), (4, SourceState::Working), (7, missing())];
+        assert_eq!(states, expected);
         let lost = |o: &Observation| match o {
             Observation::Lost { at, .. } => Some(at.0),
             _ => None,

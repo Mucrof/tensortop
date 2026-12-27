@@ -584,6 +584,42 @@ fn root_show_does_not_wait_long_for_an_idle_engine() {
     assert!(sums.ends_with(" unknown 3088384"), "{sums}");
 }
 
+/// It has copied the model and closed the file, and nothing in it names the file. Such an engine looks
+/// like one without a model until it computes.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_a_model_that_nobody_finds_can_be_named() {
+    let place = place("unnamed");
+    let model = routed(&place, 6).unwrap();
+    let server = Server::start_unnamed(&model.file, &["--load-mode", "none"]).unwrap();
+    let pid = server.pid().to_string();
+    let missing = "The file of the engine's model was not found. Name it with --model.\n";
+
+    let recording = Recording::start(&place, &["--passes", "5", &pid]);
+    assert!(server.complete(&[1, 2, 3], 80).unwrap());
+    let (status, said) = recording.ended();
+    let none = "No model was found in it so far. One that it loads is recorded.\n";
+    let expected = format!("{none}recording holds 0 passes.\n{missing}");
+    assert_eq!((said, status.code()), (expected, Some(1)));
+    fs::remove_file(place.join("recording")).unwrap();
+
+    let mut show = Command::new(PROGRAM);
+    let output = show.args(["show", &pid]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let said = str::from_utf8(&output.stderr).unwrap();
+    let none = "No model was found in the engine. If it has one, name the file with --model.";
+    assert!(said.starts_with(none), "{said}");
+
+    let named = ["--model", model.file.to_str().unwrap()];
+    let recording = Recording::start(&place, &[&["--passes", "60", &pid], &named[..]].concat());
+    assert!(server.complete(&[1, 2, 3], 80).unwrap());
+    let (status, said) = recording.ended();
+    assert_eq!(
+        (&*said, status.code()),
+        ("recording holds 60 passes.\n", Some(0))
+    );
+}
+
 /// What the program prints about the engines, without the help that follows.
 fn listed(command: &mut Command) -> String {
     let output = command.output().unwrap();
@@ -598,15 +634,23 @@ fn listed(command: &mut Command) -> String {
 /// Whether a list names this engine, with its model. The list can hold other engines too, which have
 /// nothing to do with the test, and its columns are as wide as they need.
 fn names(list: &str, pid: u32) -> bool {
-    let line = format!("{pid} llama-server 3.0 MiB routed-6.gguf");
+    place_in(list, pid, "3.0 MiB routed-6.gguf").is_some()
+}
+
+/// The line that says this about an engine.
+fn place_in(list: &str, pid: u32, about: &str) -> Option<usize> {
+    let line = format!("{pid} llama-server {about}");
     let mut lines = list.lines();
-    lines.any(|words| words.split_whitespace().eq(line.split(' ')))
+    lines.position(|words| words.split_whitespace().eq(line.split(' ')))
 }
 
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_several_engines_are_listed() {
     let place = place("several");
+    let model = routed(&place, 6).unwrap();
+    // It has the lowest number, and still it comes last.
+    let unnamed = Server::start_unnamed(&model.file, &["--load-mode", "none"]).unwrap();
     let (_, one) = engine(&place);
     let (_, two) = engine(&place);
     let output = Command::new(PROGRAM)
@@ -617,9 +661,12 @@ fn root_several_engines_are_listed() {
     assert_eq!(output.status.code(), Some(1));
     let said = String::from_utf8(output.stderr).unwrap();
     let list = listed(&mut Command::new(PROGRAM));
-    for server in [one, two] {
-        assert!(names(&said, server.pid()), "{said}");
-        assert!(names(&list, server.pid()), "{list}");
+    for list in [&said, &list] {
+        let last = place_in(list, unnamed.pid(), "no model found");
+        for server in [&one, &two] {
+            let place = place_in(list, server.pid(), "3.0 MiB routed-6.gguf");
+            assert!(place.is_some() && place < last, "{list}");
+        }
     }
     let last = "Several engines run, and these are they. Name one of them by its number.\n";
     assert!(said.ends_with(last), "{said}");
@@ -641,10 +688,13 @@ fn engine_of_our_own_is_listed_without_root() {
     let is_root = fs::metadata("/proc/self").unwrap().uid() == 0;
     assert!(!is_root, "this is what somebody sees who is not root");
     let place = place("own");
-    let (_, server) = engine(&place);
+    let (model, server) = engine(&place);
+    let unnamed = Server::start_unnamed(&model.file, &["--load-mode", "none"]).unwrap();
     let pid = server.pid().to_string();
     let list = listed(&mut Command::new(PROGRAM));
     assert!(names(&list, server.pid()), "{list}");
+    let has_none = place_in(&list, unnamed.pid(), "no model found");
+    assert!(has_none.is_some(), "{list}");
     assert!(list.contains("shown to root only"), "{list}");
 
     let output = Command::new(PROGRAM)

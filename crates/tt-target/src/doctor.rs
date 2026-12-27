@@ -66,9 +66,10 @@ fn running(found: &Found) -> Option<Running> {
             let maps = process.mappings().ok()?;
             let mut files = Files::new(process, &[]).ok()?;
             files.look(&maps);
-            // Then its memory has not been looked at.
-            let unknown = *why == Error::NeedsRoot;
-            if unknown && (files.found.is_empty() || !runs_an_engine(process, &maps)) {
+            // Its memory has not been looked at then. Most processes are no engine, and to read all the
+            // libraries of one without a model would take long.
+            let may_be = |path: &str| !files.found.is_empty() || is_called_like_an_engine(path);
+            if *why == Error::NeedsRoot && !runs_an_engine(process, &maps, may_be) {
                 return None;
             }
             (names(&files), Some(why.clone()))
@@ -87,15 +88,25 @@ fn names(files: &Files) -> Vec<(String, u64)> {
     files.found.iter().map(name).collect()
 }
 
+/// The library that schedules the work, and the programs that have it built in, are named after ggml
+/// or llama.cpp in most engines.
+fn is_called_like_an_engine(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    ["ggml", "llama"].iter().any(|part| name.contains(part))
+}
+
 /// Whether one of the libraries of this process, or its program, names the function that every pass
-/// goes through. Their files can be read without root, and the memory cannot.
-fn runs_an_engine(process: Process, maps: &Mappings) -> bool {
+/// goes through. Their files can be read without root, and the memory cannot. `may_be` says of which
+/// ones that is worth the time.
+fn runs_an_engine(process: Process, maps: &Mappings, may_be: impl Fn(&str) -> bool) -> bool {
     let mut seen = HashSet::new();
     let code = maps.iter().filter(|m| m.executable && m.file.is_some());
-    code.filter(|m| seen.insert(&m.path)).any(|m| {
-        let path = process.file("root").join(m.path.trim_start_matches('/'));
-        system::open_file(&path).is_ok_and(|file| holds(file, COMPUTE, 1 << 20).unwrap_or(false))
-    })
+    code.filter(|m| may_be(&m.path) && seen.insert(&m.path))
+        .any(|m| {
+            let path = process.file("root").join(m.path.trim_start_matches('/'));
+            system::open_file(&path)
+                .is_ok_and(|file| holds(file, COMPUTE, 1 << 20).unwrap_or(false))
+        })
 }
 
 /// Whether this text stands somewhere in a file, of which so many bytes are read at once.

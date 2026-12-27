@@ -22,21 +22,30 @@ impl Server {
     /// Starts the one in the directory that the variable TENSORTOP_ENGINE_DIR names, and waits until
     /// it takes requests.
     pub fn start(model: &Path, options: &[&str], variables: &[(&str, &str)]) -> Result<Server> {
+        let variables = variables.iter().copied();
+        Server::run(|server| server.arg("-m").arg(model).args(options).envs(variables))
+    }
+
+    /// The same, but its command line does not name the model. So nobody can find the file as long as
+    /// the engine has it neither open nor mapped.
+    pub fn start_unnamed(model: &Path, options: &[&str]) -> Result<Server> {
+        // ENGINE(llama.cpp b13710): common/arg.cpp LLAMA_ARG_MODEL
+        Server::run(|server| server.env("LLAMA_ARG_MODEL", model).args(options))
+    }
+
+    fn run(with: impl FnOnce(&mut Command) -> &mut Command) -> Result<Server> {
         let engine = std::env::var_os("TENSORTOP_ENGINE_DIR")
             .ok_or_else(|| Error::other("TENSORTOP_ENGINE_DIR is not set"))?;
         // Bound and let go, so that nobody else has it at this moment.
         let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
-        let program = Command::new(Path::new(&engine).join("llama-server"))
-            .arg("-m")
-            .arg(model)
+        let mut program = Command::new(Path::new(&engine).join("llama-server"));
+        program
             .args(["-t", "2", "-c", "4096", "-np", "1"])
             .args(["--port", &port.to_string()])
-            .args(options)
-            .envs(variables.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::null());
+        let program = with(&mut program).spawn()?;
         let server = Server { program, port };
         let started = Instant::now();
         while !server.is_ready() {

@@ -30,6 +30,12 @@ fn a_model_that_the_engine_has_given_back_is_not_shown() {
                 assert!(models.is_empty());
                 let known = show::known(&session);
                 assert!(known.homes && known.in_ram);
+                let begin = match session.models().is_empty() {
+                    true => "No model was found in the engine. If it has one, name the file",
+                    false => "The engine has no model loaded. An engine can give its model back",
+                };
+                let why = show::no_model(&session);
+                assert!(why.starts_with(begin), "{why}");
                 without += 1;
             }
             EngineState::Loading if models.iter().all(|model| model.pass().is_none()) => {

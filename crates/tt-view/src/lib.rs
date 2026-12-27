@@ -44,3 +44,4 @@ pub use live::{Look, Page, picture};
 pub use moment::{Ask, AskPass, Loaded, Moment, ReadByPass, Total, everything};
 pub use notes::Notes;
 pub use screen::{Colours, FileScreen, Key, Origin, Screen, Wish};
+pub use state::sees_nothing;

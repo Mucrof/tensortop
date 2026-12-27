@@ -74,7 +74,18 @@ pub(crate) struct Found<'a> {
 /// ran of which nobody knows what they read. The numbers do not say which of the two it was.
 const UNCERTAIN: &str = "Some of what came from the disk may have been read for something else.";
 
-const NO_FILE: &str = "The file of the engine's model was not found. Name it with --model.";
+const SEES_NOTHING: &str = "tensortop cannot see what the engine uses";
+
+/// Why nobody can see what the engine uses, for those who follow it without a screen.
+pub fn sees_nothing(reason: &Reason) -> String {
+    match reason {
+        // This one has a remedy.
+        Reason::NoFile => {
+            "The file of the engine's model was not found. Name it with --model.".to_owned()
+        }
+        reason => format!("{SEES_NOTHING}: {}.", why(reason)),
+    }
+}
 
 /// So far the kernel reads ahead when a disk asks for nothing else.
 /// KERNEL(7.0, 7.4): include/linux/pagemap.h VM_READAHEAD_PAGES
@@ -210,20 +221,17 @@ fn about_engine(moment: &Moment) -> Option<String> {
     let recorded = moment.origin == Origin::Recording;
     // Its passes say nothing about the model that the engine computes now.
     let is_gone = loaded.is_some_and(|loaded| loaded.presence == Presence::Gone);
-    let sees_nothing = match moment.sources.get(&Source::Tensors) {
+    let blind = match moment.sources.get(&Source::Tensors) {
         Some(SourceState::Missing(why)) if pass.is_none() || is_gone => Some(match why {
-            // This one has a remedy.
-            Reason::NoFile if !recorded => NO_FILE.to_owned(),
-            why => because(moment, "tensortop cannot see what the engine uses", why),
+            Reason::NoFile if !recorded => sees_nothing(why),
+            why => because(moment, SEES_NOTHING, why),
         }),
         _ => None,
     };
     Some(match moment.engine.state {
         EngineState::Live => return pass.and_then(end_not_seen),
-        EngineState::Waiting | EngineState::NoPasses | EngineState::NoModel
-            if sees_nothing.is_some() =>
-        {
-            return sees_nothing;
+        EngineState::Waiting | EngineState::NoPasses | EngineState::NoModel if blind.is_some() => {
+            return blind;
         }
         // The model can have passes from before it was loaded again.
         EngineState::Waiting | EngineState::Idle => match pass {

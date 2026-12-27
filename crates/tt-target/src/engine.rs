@@ -44,7 +44,8 @@ pub fn is_closed(process: Process) -> bool {
     read.is_err_and(|why| why.kind() == io::ErrorKind::PermissionDenied)
 }
 
-/// An engine that is understood and can be followed.
+/// An engine that is understood and can be followed. It can be without a model: one that nobody asks
+/// anything gives it back, and what is loaded later is found then.
 pub struct Engine {
     pub(crate) process: Process,
     /// Becomes readable when the process ends.
@@ -79,7 +80,7 @@ fn engines(process: Process, images: &[Image]) -> Vec<(&Image, Address, Address)
 }
 
 impl Engine {
-    /// `models` are files that the user names, for an engine that shows none.
+    /// `models` are files that the user names, for an engine whose files cannot be found.
     pub fn open(pid: u32, models: &[PathBuf]) -> Result<Engine, Error> {
         let process = Process(i32::try_from(pid).map_err(|_| Error::Gone)?);
         let end = system::end_of(process.0).map_err(failed("waiting for its end"))?;
@@ -163,14 +164,10 @@ impl Engine {
     fn files(process: Process, maps: &Mappings, models: &[PathBuf]) -> Result<Files, Error> {
         let mut files = Files::new(process, models).map_err(Error::BadModel)?;
         files.look(maps);
-        match files.why_not() {
-            Some(why) => Err(Error::BadModel(why)),
-            None if files.found.is_empty() => Err(Error::NoModel),
-            None => Ok(files),
-        }
+        files.why_not().map(Error::BadModel).map_or(Ok(files), Err)
     }
 
-    /// The model files that were found, as the engine sees them, and their sizes.
+    /// The model files that were found so far, as the engine sees them, and their sizes.
     pub fn models(&self) -> impl Iterator<Item = (&std::path::Path, u64)> {
         self.files
             .found

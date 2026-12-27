@@ -345,12 +345,16 @@ impl Engine {
 }
 
 /// Notes from now on which pages of these models come and leave, and learns how much of them the kernel
-/// reads at once. The answer is the time since when.
+/// reads at once. The answer is the time since when. Without a model nothing is noted, and the kernel
+/// is not asked whether it could be.
 fn follow_pages(
     pages: &Pages,
     models: &mut [OnDisk],
     page_bytes: u64,
 ) -> Result<u64, tt_probe::Error> {
+    if models.is_empty() {
+        return Ok(now_ns());
+    }
     let mapped = models.iter().flat_map(|model| model.mapped(page_bytes));
     let mapped: Vec<MappedFile> = mapped.collect();
     let mut numbers = pages.follow(&mapped)?;

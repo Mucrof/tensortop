@@ -1,4 +1,4 @@
-//! Finds the engines that run and have a model.
+//! Finds the engines that run.
 
 use std::{collections::HashSet, fs, path::PathBuf};
 
@@ -43,7 +43,7 @@ fn entry(pid: u32) -> Option<Entry> {
 
 /// Looks at the processes with this number or name and at everything that they have started, or at
 /// all processes. An engine that only starts others for its models is found in this way. The ones
-/// that can be followed come first.
+/// that can be followed come first, and among them those that have a model.
 pub fn find(which: Option<&str>, models: &[PathBuf]) -> Vec<Found> {
     let own = std::process::id();
     let pids = fs::read_dir("/proc").into_iter().flatten().flatten();
@@ -68,7 +68,14 @@ pub fn find(which: Option<&str>, models: &[PathBuf]) -> Vec<Found> {
         engine: Engine::open(e.pid, models),
     };
     let mut found: Vec<Found> = all.into_iter().map(look).collect();
-    found.sort_by_key(|f| (f.engine.is_err(), f.pid));
+    let has_model = |engine: &Engine| engine.models().next().is_some();
+    found.sort_by_key(|f| {
+        (
+            f.engine.is_err(),
+            !f.engine.as_ref().is_ok_and(has_model),
+            f.pid,
+        )
+    });
     found
 }
 

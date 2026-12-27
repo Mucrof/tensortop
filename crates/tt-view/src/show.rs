@@ -165,6 +165,18 @@ fn why_not(session: &Session, source: Source) -> Option<String> {
     }
 }
 
+/// Why there is no table, because no model is loaded as far as anybody knows.
+pub fn no_model(session: &Session) -> String {
+    let what = match session.models().is_empty() {
+        true => "No model was found in the engine. If it has one, name the file with --model.",
+        false => "The engine has no model loaded.",
+    };
+    format!(
+        "{what} An engine can give its model back while nobody asks it anything, and then it loads \
+         it for the next request."
+    )
+}
+
 /// What the table leaves open, and why: one sentence for each reason.
 pub fn left_open(session: &Session) -> Vec<String> {
     const OF_THE_FILE: &str = "the bytes in RAM are those of the file";

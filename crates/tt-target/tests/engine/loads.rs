@@ -6,7 +6,7 @@ use std::{fs::File, os::fd::AsRawFd, thread, time::Duration};
 
 use tt_fixtures::Server;
 use tt_model::Piece;
-use tt_session::{Observation, SchedulerNo, Session};
+use tt_session::{Observation, PassBegan, SchedulerNo, Session};
 
 use crate::{
     engine, expected_experts, follow, made,
@@ -62,6 +62,42 @@ fn sleep_and_wake(name: &str, options: &[&str]) -> Session {
 #[ignore = "needs root and the engine"]
 fn root_a_model_that_is_loaded_again_is_the_same_one() {
     sleep_and_wake("asleep", &["--no-repack"]);
+}
+
+/// While it sleeps, nobody can say from outside which model it will load.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_an_engine_without_a_model_is_followed_until_it_has_one() {
+    let made = made("unnamed");
+    let options = ["--no-repack", "--sleep-idle-seconds", "1"];
+    let server = Server::start_unnamed(&made.file, &options).unwrap();
+    server.falls_asleep().unwrap();
+    let engine = engine(&server);
+    assert_eq!(engine.models().count(), 0);
+
+    let prompt = [4, 5, 6];
+    let mut seen = follow(&server, vec![engine], || {
+        assert!(server.complete(&prompt, 5).unwrap());
+    });
+    let seen = seen.remove(0);
+    let word = |o: &Observation| match o {
+        Observation::ModelFound { .. } => Some("found"),
+        Observation::ModelGone { .. } => Some("gone"),
+        Observation::PassBegan(_) => Some("pass"),
+        Observation::SourceChanged { .. } => Some("changed"),
+        _ => None,
+    };
+    let mut words: Vec<&str> = seen.all.iter().filter_map(word).collect();
+    words.dedup();
+    // The model is so small that its load is over before anybody can look at it.
+    assert_eq!(words, ["found", "pass"]);
+
+    let passes = seen.passes();
+    let is_prompt = |begin: &PassBegan| begin.tokens == 3;
+    let end = passes.iter().find(|(_, begin, _)| is_prompt(begin));
+    let experts = &end.unwrap().2.unwrap().experts;
+    assert_eq!(*experts, expected_experts(&made, &prompt));
+    assert_same_as_kernel(&session(&seen), &[File::open(&made.file).unwrap()]);
 }
 
 /// The memory of such a small copy can stay with the engine when it is given back.

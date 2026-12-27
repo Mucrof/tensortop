@@ -12,8 +12,9 @@ use anyhow::{Context, anyhow, bail};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 use signal_hook::iterator::Signals;
 use tt_session::recording::Writer;
-use tt_session::{CallNo, Observation};
+use tt_session::{CallNo, Observation, Source, SourceState};
 use tt_target::Stop;
+use tt_view::sees_nothing;
 use tt_view::terminal::End;
 
 use crate::engines::{cannot_follow, choose};
@@ -102,6 +103,7 @@ impl Recording {
 /// signal comes.
 pub fn record(out: &Path, wanted: &Wanted, most_passes: Option<u64>) -> anyhow::Result<End> {
     let (pid, engine) = choose(wanted)?;
+    let has_model = engine.models().next().is_some();
     let mut recording = Recording::create(out)?;
     let stop = Arc::new(Stop::new().map_err(|why| anyhow!("{why}"))?);
     // From now on none of these ends the program, also not a second one.
@@ -117,18 +119,40 @@ pub fn record(out: &Path, wanted: &Wanted, most_passes: Option<u64>) -> anyhow::
     });
 
     let mut passes = Passes::until(most_passes);
-    let (mut failed, mut is_gone) = (None, false);
+    let (mut failed, mut is_gone, mut blind) = (None, false, None);
     let private = if wanted.text {
         "The file will hold the words"
     } else {
         "Which experts were used gives a part of the text away"
     };
     let end = engine.follow(&stop, |observation| {
-        match observation {
-            Observation::Start(_) => say::say(&format!(
-                "Recording process {pid}. {private}, so the file is as private as the conversation."
-            )),
+        match &observation {
+            Observation::Start(_) => {
+                say::say(&format!(
+                    "Recording process {pid}. {private}, so the file is as private as the \
+                     conversation."
+                ));
+                if !has_model {
+                    say::say("No model was found in it so far. One that it loads is recorded.");
+                }
+            }
             Observation::TargetGone { .. } => is_gone = true,
+            Observation::SourceChanged {
+                source: Source::Tensors,
+                state,
+                ..
+            } => {
+                blind = match state {
+                    SourceState::Missing(why) => Some(sees_nothing(why)),
+                    _ => None,
+                };
+                match &blind {
+                    // None of the passes that are asked for would come.
+                    Some(_) if most_passes.is_some() => stop.now(),
+                    Some(sentence) => say::say(sentence),
+                    None => {}
+                }
+            }
             _ => {}
         }
         if !passes.want(&observation) {
@@ -160,10 +184,14 @@ pub fn record(out: &Path, wanted: &Wanted, most_passes: Option<u64>) -> anyhow::
     say::say(&format!("{} holds {held}.", say::name(out)));
     // Whoever has asked for a number of passes may count on them.
     if let Some(most) = most_passes
-        && is_gone
         && !passes.are_enough()
     {
-        bail!("The engine ended before pass {most}");
+        if let Some(sentence) = blind {
+            bail!(sentence);
+        }
+        if is_gone {
+            bail!("The engine ended before pass {most}");
+        }
     }
     Ok(End::Quit)
 }

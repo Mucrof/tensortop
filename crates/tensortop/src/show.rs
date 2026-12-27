@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail};
 use tt_session::{Observation, Session};
 use tt_target::Stop;
-use tt_view::show::{Known, known, left_open, models, table};
+use tt_view::show::{Known, known, left_open, models, no_model, table};
 use tt_view::terminal::End;
 
 use crate::attach::leaving;
@@ -51,10 +51,7 @@ pub fn show(which: &Which) -> anyhow::Result<End> {
     }
     let models = models(&session);
     if models.is_empty() {
-        bail!(
-            "Process {pid} has no model loaded. An engine can give its model back while nobody asks \
-             it anything, and then it loads it for the next request"
-        );
+        bail!(no_model(&session));
     }
     let printed = crate::print(&table(&models))?;
     for sentence in left_open(&session) {

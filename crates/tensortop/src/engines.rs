@@ -72,16 +72,27 @@ pub fn the_one(which: &Which) -> anyhow::Result<(u32, Engine)> {
     only_one(process, find(process, &which.model))
 }
 
-/// The only one among these processes that can be followed.
+/// Whether nobody has to choose. An engine with a model comes before all that have none.
+fn is_one_meant(engines: &[Running]) -> bool {
+    let can_be = engines.iter().filter(|engine| engine.why_not.is_none());
+    let (with, without): (Vec<_>, Vec<_>) = can_be.partition(|engine| !engine.models.is_empty());
+    match with.len() {
+        0 => without.len() <= 1,
+        with => with == 1,
+    }
+}
+
+/// The only one among these processes that can be followed and has a model. When none has one, the only
+/// one that can be followed.
 fn only_one(which: Option<&str>, found: Vec<Found>) -> anyhow::Result<(u32, Engine)> {
     let there = engines(&found);
-    if there.iter().filter(|e| e.why_not.is_none()).count() > 1 {
+    if !is_one_meant(&there) {
         for line in view::list(&shown(&there)) {
             say::say(&line);
         }
         bail!("Several engines run, and these are they. Name one of them by its number");
     }
-    // The one that can be followed comes first, and a process before those that it has started.
+    // The one that is meant comes first, and a process before those that it has started.
     let first = found
         .into_iter()
         .next()
@@ -97,4 +108,34 @@ fn only_one(which: Option<&str>, found: Vec<Found>) -> anyhow::Result<(u32, Engi
         (_, None, None) => bail!("Only root can follow an engine, so start tensortop with sudo"),
     };
     Err(cannot_follow(pid, &why))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_engine_with_a_model_is_meant_before_those_without() {
+        let engine = |sign| Running {
+            pid: 1,
+            program: "llama-server".to_owned(),
+            models: Vec::from_iter((sign == 'm').then(|| ("a.gguf".to_owned(), 1))),
+            why_not: (sign == 'x').then_some(Error::NeedsRoot),
+        };
+        // m has a model, o has none, and x cannot be followed.
+        for (engines, expected) in [
+            ("", true),
+            ("x", true),
+            ("o", true),
+            ("ox", true),
+            ("oo", false),
+            ("m", true),
+            ("moox", true),
+            ("mm", false),
+            ("mmo", false),
+        ] {
+            let engines: Vec<Running> = engines.chars().map(engine).collect();
+            assert_eq!(is_one_meant(&engines), expected);
+        }
+    }
 }
