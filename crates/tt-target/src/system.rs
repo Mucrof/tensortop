@@ -3,11 +3,12 @@
 #![allow(unsafe_code, reason = "each call says why it is sound")]
 
 use std::{
+    ffi::CString,
     fs::File,
     io::{self, Read, Write},
     os::{
         fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, RawFd},
-        unix::fs::OpenOptionsExt,
+        unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     },
     path::{Path, PathBuf},
     time::Duration,
@@ -114,11 +115,58 @@ pub fn grace_period() -> io::Result<()> {
 /// something when it is opened. Whoever has made the path can change what lies there at any moment, so
 /// it is followed only once.
 pub fn open_file(path: &Path) -> io::Result<File> {
-    // This finds a file without opening it.
-    let found = File::options()
-        .read(true)
-        .custom_flags(libc::O_PATH)
-        .open(path)?;
+    open_found(&find(path)?)
+}
+
+/// The same for a path that begins at `root`, as if this were the root directory of everything. So no
+/// link in the path leads out of it, and `..` does not either.
+pub fn open_in_root(root: &Path, path: &Path) -> io::Result<File> {
+    let root = find(root)?;
+    let found = match find_in_root(&root, path) {
+        // An old kernel does not know the call, and a sandbox can refuse it.
+        Err(why) if matches!(why.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
+            find(&link_to(&root).join(path))
+        }
+        found => found,
+    };
+    open_found(&found?)
+}
+
+/// Finds what lies at this path without opening it.
+fn find(path: &Path) -> io::Result<File> {
+    let mut how = File::options();
+    how.read(true).custom_flags(libc::O_PATH).open(path)
+}
+
+fn find_in_root(root: &File, path: &Path) -> io::Result<File> {
+    const TRIES: u32 = 1000;
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: all fields are plain numbers, for which zero is a value.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = u64::from((libc::O_PATH | libc::O_CLOEXEC).unsigned_abs());
+    how.resolve = libc::RESOLVE_IN_ROOT;
+    let (root, path, how) = (root.as_raw_fd(), path.as_ptr(), &raw const how);
+    let find = || {
+        let call = libc::SYS_openat2;
+        // SAFETY: the path ends with a zero, `how` has the size that is told, and both outlive the call.
+        let fd = unsafe { libc::syscall(call, root, path, how, size_of::<libc::open_how>()) };
+        owned(i32::try_from(fd).unwrap_or(-1))
+    };
+    // When anybody renames anything while the kernel follows a `..`, it does not know for sure where
+    // that has led, and wants to be asked again.
+    // KERNEL(7.0, 7.4): fs/namei.c handle_dots
+    let is_sure = |found: &io::Result<File>| {
+        let why = found.as_ref().err().and_then(io::Error::raw_os_error);
+        why != Some(libc::EAGAIN)
+    };
+    let mut tries = (0..TRIES).map(|_| find());
+    tries
+        .find(is_sure)
+        .unwrap_or_else(|| Err(io::ErrorKind::WouldBlock.into()))
+}
+
+/// Opens what was found when it is an ordinary file.
+fn open_found(found: &File) -> io::Result<File> {
     if !found.metadata()?.is_file() {
         return Err(io::Error::other("it is no ordinary file"));
     }
@@ -127,7 +175,7 @@ pub fn open_file(path: &Path) -> io::Result<File> {
     File::options()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open(link_to(&found))
+        .open(link_to(found))
 }
 
 /// The link of the kernel to a file that we have. It leads to this very file, whatever lies under its
@@ -332,6 +380,47 @@ mod tests {
         changes.join().unwrap();
         fs::remove_dir_all(&dir).unwrap();
         assert!(0 < count && count < TIMES, "{count} of {TIMES}");
+    }
+
+    #[test]
+    fn no_link_leads_out_of_a_root_directory() {
+        let (dir, outside) = directory("root");
+        let root = dir.join("root");
+        let inside = root.join(outside.strip_prefix("/").unwrap());
+        fs::create_dir_all(inside.parent().unwrap()).unwrap();
+        fs::write(&inside, "inside").unwrap();
+        fs::write(root.join("top"), "top").unwrap();
+        symlink(&outside, root.join("absolute")).unwrap();
+        symlink("../../../../top", root.join("up")).unwrap();
+        symlink(dir.join("not-inside"), root.join("away")).unwrap();
+        fs::write(dir.join("not-inside"), "outside").unwrap();
+        let read = |path: &str| {
+            let mut file = open_in_root(&root, Path::new(path)).ok()?;
+            let mut text = String::new();
+            file.read_to_string(&mut text).unwrap();
+            Some(text)
+        };
+        let texts = [
+            "absolute",
+            "up",
+            "../../top",
+            "top",
+            "away",
+            "tmp",
+            "nothing",
+        ]
+        .map(read);
+        fs::remove_dir_all(&dir).unwrap();
+        let expected = [
+            Some("inside"),
+            Some("top"),
+            Some("top"),
+            Some("top"),
+            None,
+            None,
+            None,
+        ];
+        assert_eq!(texts.each_ref().map(|text| text.as_deref()), expected);
     }
 
     /// The owner of a file can ask the kernel to let everybody wait who opens it.

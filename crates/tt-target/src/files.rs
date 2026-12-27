@@ -21,7 +21,7 @@ use tt_probe::MappedFile;
 
 use crate::{
     memory::{FileId, Mapping, Mappings, Process},
-    system::{self, Mapped, link_to, open_file},
+    system::{self, Mapped, link_to, open_file, open_in_root},
 };
 
 /// A model on the disk.
@@ -59,6 +59,8 @@ impl Part {
 struct Loose {
     /// As the engine sees it, or as the user has named it.
     path: PathBuf,
+    /// The path is that of the user, who does not see the files as the engine does.
+    path_is_ours: bool,
     /// The user has named it.
     named: bool,
     /// It was deleted, or replaced by another file, since the engine has loaded it. So its path and the
@@ -74,6 +76,7 @@ impl Loose {
         let header = tt_model::Part::read(name, file).map_err(|why| why.to_string())?;
         Ok(Loose {
             path: path.to_owned(),
+            path_is_ours: named,
             named,
             deleted: false,
             part: Part::new(file, header.size_bytes()).map_err(|why| why.to_string())?,
@@ -283,12 +286,18 @@ impl Files {
         self.join();
     }
 
-    /// Where a file of the engine lies for us.
-    fn path_here(&self, path: &Path) -> PathBuf {
-        match path.strip_prefix("/") {
-            Ok(path) => self.process.file("root").join(path),
-            Err(_) => self.process.file("cwd").join(path),
+    /// Opens the file that has this path for the engine.
+    fn open_by_path(&self, path: &Path) -> io::Result<File> {
+        let root = self.process.file("root");
+        if let Ok(path) = path.strip_prefix("/") {
+            return open_in_root(&root, path);
         }
+        // The path begins at the engine's directory, and a link in it at the root. The kernel takes only
+        // one of them, so the directory becomes a part of the path.
+        let directory = fs::read_link(self.process.file("cwd"))?;
+        let inside = directory.strip_prefix(fs::read_link(&root)?);
+        let inside = inside.map_err(|_| io::ErrorKind::NotFound)?;
+        open_in_root(&root, &inside.join(path))
     }
 
     /// Takes a file that the engine has mapped or open when it is a model. `path` is what the kernel
@@ -301,7 +310,7 @@ impl Files {
         }
         // Only root can follow the link of a mapping. The path can lead to another file by now.
         let by_path = || {
-            let file = open_file(&self.path_here(&path)).ok();
+            let file = self.open_by_path(&path).ok();
             let file = file.filter(begins_like_a_model)?;
             (id_of(&file).ok()? == *id).then_some(file)
         };
@@ -324,7 +333,7 @@ impl Files {
 
     /// Opens what lies at this path of the engine now, unless the engine has an older file from there.
     fn open_there(&self, path: &Path) -> Result<File, String> {
-        let file = open_file(&self.path_here(path)).map_err(|why| reason(&why))?;
+        let file = self.open_by_path(path).map_err(|why| reason(&why))?;
         let is_held = path_of(&file).is_ok_and(|path| self.held.contains(&path));
         if is_held && !id_of(&file).is_ok_and(|id| self.knows(&id)) {
             return Err("the engine has loaded the file that was there before".to_owned());
@@ -373,6 +382,7 @@ impl Files {
             // One file with two names. The usual one leads to the other parts.
             Some(known) if known.header.name_of(0).is_none() => {
                 known.path = one.path;
+                known.path_is_ours = one.path_is_ours;
                 known.deleted = one.deleted;
                 known.header = one.header;
             }
@@ -456,7 +466,7 @@ impl Files {
                  newer as well"
                     .to_owned(),
             )
-        } else if one.named {
+        } else if one.path_is_ours {
             open_file(&path).map_err(|why| reason(&why))
         } else {
             self.open_there(&path)
@@ -464,7 +474,11 @@ impl Files {
         let other = file.and_then(|file| Loose::read(&path, &file, one.named));
         let why = match other {
             Ok(other) if other.header.no() == no && other.header.count() == one.header.count() => {
-                return Ok(other);
+                let path_is_ours = one.path_is_ours;
+                return Ok(Loose {
+                    path_is_ours,
+                    ..other
+                });
             }
             Ok(_) => "it says that it is another part, or belongs to another model".to_owned(),
             Err(why) => why,
@@ -532,9 +546,14 @@ mod tests {
     impl Shell {
         /// These arguments stand on its command line.
         fn new(arguments: &[&str]) -> Shell {
+            Shell::new_in(Path::new("/"), arguments)
+        }
+
+        fn new_in(dir: &Path, arguments: &[&str]) -> Shell {
             let mut program = Command::new("sh")
                 .args(["-s", "--"])
                 .args(arguments)
+                .current_dir(dir)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()
@@ -744,6 +763,20 @@ mod tests {
         let mut shell = Shell::new(&[]);
         shell.open(&[&parts[0], &parts[1]]);
         assert_eq!(paths(&shell.files(&[&links[2]])), [&links[0]]);
+    }
+
+    /// The user and the engine have different names for one file, and the engine has its own directory.
+    #[test]
+    fn a_name_is_looked_up_where_it_comes_from() {
+        let dir = Directory::new("where");
+        let (parts, _) = dir.split("blobs", ["c", "a", "b"]);
+        for (part, link) in parts.iter().zip(USUAL) {
+            std::os::unix::fs::symlink(part, dir.0.join(link)).unwrap();
+        }
+        let shell = Shell::new_in(&dir.0, &["-m", USUAL[0]]);
+        let files = shell.files(&[&parts[0]]);
+        assert_eq!(names(&files), [USUAL]);
+        assert_eq!(files.found[0].path, Path::new(USUAL[0]));
     }
 
     #[test]

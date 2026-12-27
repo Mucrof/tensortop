@@ -1,13 +1,18 @@
 //! Which files an engine has loaded, whatever became of their names since.
 
+#![allow(unsafe_code, reason = "the standard library cannot make a container")]
+
 use std::{
+    env,
     fs::{self, File},
+    os::unix::fs::{chroot, symlink},
     path::{Path, PathBuf},
+    process::Command,
     thread,
     time::Duration,
 };
 
-use tt_fixtures::Server;
+use tt_fixtures::{Server, routed};
 use tt_model::Piece;
 use tt_session::Observation;
 
@@ -94,4 +99,53 @@ fn root_a_newer_file_that_is_loaded_later_is_not_taken_for_the_older_one() {
     // It is not known, or it is right.
     let told = after.disk(&all).map(|disk| disk.read_bytes);
     assert!(read > 0 && told.is_none_or(|told| told == read), "{told:?}");
+}
+
+/// Runs a command that has to work.
+fn run(program: &str, arguments: &[&Path]) {
+    let status = Command::new(program).args(arguments).status().unwrap();
+    assert!(status.success(), "{program} {arguments:?}");
+}
+
+/// An engine in a container has a root directory of its own, and under one path another file can lie in
+/// it than outside. It has copied its model, so nothing but the command line leads to the file.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_a_path_of_an_engine_in_a_container_leads_to_its_own_file() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("container");
+    let [data, inside, jail] = ["data", "inside", "jail"].map(|name| dir.join(name));
+    let _ = fs::remove_dir_all(&dir);
+    for dir in [&data, &inside, &jail] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let place = |layers, dir: &Path| {
+        let made = routed(dir, layers).unwrap().file;
+        fs::rename(made, dir.join("model.gguf")).unwrap();
+    };
+    place(1, &data);
+    place(6, &inside);
+    symlink(data.join("model.gguf"), dir.join("current.gguf")).unwrap();
+    // A thread can have its own root directory and mounts, and hands them on to what it starts.
+    let server = thread::scope(|scope| {
+        let start = || {
+            // SAFETY: the call takes a number, and changes nothing but this thread.
+            assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNS) }, 0);
+            run("mount", &["--make-rprivate", "/"].map(Path::new));
+            run("mount", &[Path::new("--rbind"), Path::new("/"), &jail]);
+            let data = jail.join(data.strip_prefix("/").unwrap());
+            run("mount", &[Path::new("--bind"), &inside, &data]);
+            chroot(&jail).unwrap();
+            env::set_current_dir(&dir).unwrap();
+            Server::start(
+                Path::new("current.gguf"),
+                &["--no-repack", "--load-mode", "none"],
+                &[],
+            )
+        };
+        scope.spawn(start).join().unwrap().unwrap()
+    });
+    let engine = engine(&server);
+    let sizes: Vec<u64> = engine.models().map(|(_, bytes)| bytes).collect();
+    let expected = inside.join("model.gguf").metadata().unwrap().len();
+    assert_eq!(sizes, [expected]);
 }
