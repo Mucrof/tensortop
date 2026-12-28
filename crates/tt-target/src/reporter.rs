@@ -259,8 +259,9 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         let disk = (Source::Disk, SourceState::Working);
         self.is_disk_available = start.sources.contains(&disk);
         self.report(Observation::Start(start));
-        for on_disk in 0..self.files.models.len() {
-            self.model_id(on_disk, self.time(now_ns));
+        self.maps = self.process.mappings().unwrap_or_default();
+        if !self.maps.is_empty() {
+            self.update_load_states(now_ns);
         }
         if let Some(ram) = &mut self.ram {
             ram.query_all_pages(true, now_ns);
@@ -539,6 +540,9 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             return;
         };
         let model = reported.id;
+        // There can be another change after this one. The session applies them one by one, so do the
+        // same here.
+        reported.load.set(load_state);
         reported.search = (load_state == LoadState::Loaded).then(|| PendingSearch {
             next_ns: at_ns.saturating_add(nanoseconds(WARM_UP_TIME)),
             failed: 0,
@@ -768,20 +772,15 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
     /// compute call.
     fn handle_weight_changes(&mut self, changes: WeightChanges, at_ns: u64, now_ns: u64) {
         if !changes.removed.is_empty() {
-            let models = self.models.iter_mut();
-            let unloaded = models.filter(|(_, model)| {
+            let is_unloaded = |(_, model): &(&usize, &ReportedModel)| {
+                let mut removed = changes.removed.iter();
                 // If the model is already loading again, the unload was reported before.
-                let is_unloaded = changes
-                    .removed
-                    .iter()
-                    .any(|id| model.graph_info.weights.contains(id));
-                is_unloaded && model.load.state() == LoadState::Loaded
-            });
-            let unloaded = unloaded.map(|(on_disk, model)| {
-                model.load.set(LoadState::Unloaded);
-                *on_disk
-            });
-            for on_disk in unloaded.collect::<Vec<usize>>() {
+                model.load.state() == LoadState::Loaded
+                    && removed.any(|id| model.graph_info.weights.contains(id))
+            };
+            let unloaded = self.models.iter().filter(is_unloaded);
+            let unloaded: Vec<usize> = unloaded.map(|(on_disk, _)| *on_disk).collect();
+            for on_disk in unloaded {
                 self.report_load_state(on_disk, LoadState::Unloaded, at_ns);
             }
             // The tensors are numbered from 0 again, including those of models that are still
@@ -1010,11 +1009,6 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             self.report(Observation::SourceChanged { source, state, at });
         }
         let model_id = self.model_id(on_disk, at);
-        let reported = self.models.get_mut(&on_disk)?;
-        // A pass that began before the last unload doesn't show that the model is loaded.
-        if at_ns >= reported.load_changed_ns {
-            reported.load.set(LoadState::Loaded);
-        }
         if let Some(name) = self.find_misplaced(graph, &self.files.models[on_disk]) {
             self.has_misplaced_tensor = true;
             let reason = Reason::UnknownLayout(format!("wrong file offset of {name}"));
@@ -1023,6 +1017,11 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             return None;
         }
 
+        let reported = self.models.get_mut(&on_disk)?;
+        // A pass that began before the last unload doesn't show that the model is loaded.
+        if at_ns >= reported.load_changed_ns {
+            reported.load.set(LoadState::Loaded);
+        }
         if let Some(name) = self.other_file(graph, &self.files.models[on_disk]) {
             self.disable_page_sources(Reason::OtherFile(name), at);
         }
@@ -2351,6 +2350,93 @@ mod tests {
             .locations
             .file;
         assert!(file.unknown_bytes == 0 && file.not_in_ram_bytes > 0);
+    }
+
+    /// The session only keeps the last unloaded models. It must forget the same ones as the
+    /// reporter, or it would reject observations about the others.
+    #[test]
+    fn models_removed_at_the_same_time_are_all_reported_as_unloaded() {
+        let name = "blk.0.attn_q.weight";
+        let models: Vec<TestModel> = (0..MAX_UNLOADED_MODELS + 1)
+            .map(|index| TestModel::new("dense", &format!("pair-{index}")))
+            .collect();
+        let weights = |models: &[TestModel]| models.iter().map(|m| m.weight(name)).collect();
+        // The last two models are loaded at the same time, the others one after the other.
+        let (alone, pair) = models.split_at(MAX_UNLOADED_MODELS - 1);
+        let mut messages = vec![weights_message(weights(&alone[..1]))];
+        for (index, call) in (1..alone.len()).zip(1..) {
+            messages.push(begin_message(call, call, &graph_reading(&[0])));
+            let next = weights(&alone[index..=index]);
+            messages.push(unload_message(&[0], next, call + 1));
+        }
+        messages.push(begin_message(50, 50, &graph_reading(&[0])));
+        messages.push(unload_message(&[0], weights(pair), 51));
+        messages.push(begin_message(52, 52, &graph_reading(&[0])));
+        messages.push(begin_message(53, 53, &graph_reading(&[1])));
+        messages.push(unload_message(&[0, 1], Vec::new(), 54));
+        let session = session(&observe(messages));
+        // If no model is loaded, `models` returns the unloaded ones.
+        assert_eq!(session.models().len(), MAX_UNLOADED_MODELS);
+        let states = session
+            .models()
+            .into_iter()
+            .map(|id| session.load_state(id));
+        assert!(
+            states
+                .into_iter()
+                .all(|state| state == Some(LoadState::Unloaded))
+        );
+    }
+
+    #[test]
+    fn reload_between_two_checks_drops_the_oldest_unloaded_model() {
+        let dir = Directory::new("many");
+        let path = |index| dir.0.join(format!("{index}.gguf"));
+        let paths: Vec<PathBuf> = (0..MAX_UNLOADED_MODELS + 1).map(path).collect();
+        let last = paths.len() - 1;
+        for (index, path) in paths.iter().enumerate() {
+            // Only the last model is small enough to be in the memory of the shell.
+            sparse_model(path, if index == last { 64 } else { 1 << 30 });
+        }
+        let arguments = paths.iter().map(|path| path.to_str().unwrap());
+        let mut shell = Shell::new(&arguments.collect::<Vec<_>>());
+        let files = Files::new(shell.process(), &[]).unwrap();
+        let mut observations = Vec::new();
+        let mut reporter = Reporter::new(shell.process(), files, 0, |observation| {
+            observations.push(observation)
+        });
+        reporter.poll(|| 0);
+        for state in [LoadState::Unloaded, LoadState::Loaded] {
+            reporter.report_load_state(last, state, 1);
+        }
+        // The engine loads the model that was unloaded first.
+        shell.open(&[&paths[0]]);
+        reporter.poll(|| 2_000_000_000);
+        drop(reporter);
+        assert_eq!(session(&observations).models().len(), 2);
+    }
+
+    #[test]
+    fn many_models_on_the_command_line_are_accepted() {
+        let dir = Directory::new("seventy");
+        let path = |index| dir.0.join(format!("{index}.gguf"));
+        let paths: Vec<PathBuf> = (0..70).map(path).collect();
+        paths.iter().for_each(|path| sparse_model(path, 1 << 30));
+        let arguments = paths.iter().map(|path| path.to_str().unwrap());
+        let shell = Shell::new(&arguments.collect::<Vec<_>>());
+        let mut files = Files::new(shell.process(), &[]).unwrap();
+        files.scan(&shell.process().mappings().unwrap());
+        assert_eq!(files.models.len(), 70);
+        let mut observations = Vec::new();
+        let mut reporter = Reporter::new(shell.process(), files, 1000, |observation| {
+            observations.push(observation)
+        });
+        reporter.start(start(&[Source::Tensors]), 1000);
+        reporter.poll(|| 1_000_001_000);
+        drop(reporter);
+        // The first observation is the start.
+        let session = session(&observations[1..]);
+        assert_eq!(session.models().len(), MAX_UNLOADED_MODELS);
     }
 
     /// Writes a sparse model file with a single tensor of this size.
