@@ -258,6 +258,11 @@ impl Scan<'_> {
     /// Returns the address range of a weight buffer. Returns `None` for other buffers and for freed
     /// ones, whose function pointers have usually been overwritten.
     fn buffer_range(&self, buffer: Address) -> Option<Range<u64>> {
+        // ggml allocates these structs on the heap, so an address in a mapped file is stale. Reading
+        // it could load a page of the model into RAM.
+        if self.maps.at(buffer)?.file.is_some() {
+            return None;
+        }
         let layout = &self.searcher.layout;
         let size = layout.buffer_size;
         let context = size.checked_sub(CONTEXT_BEFORE_SIZE)?;
@@ -280,7 +285,10 @@ impl Scan<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fmt::Write, sync::Mutex};
+    use std::{
+        fmt::Write,
+        sync::{Mutex, atomic::AtomicU64},
+    };
 
     use super::*;
     use crate::ggml::Operations;
@@ -291,6 +299,9 @@ mod tests {
     const SIZE: usize = 24;
     const USAGE: usize = 32;
     const BUFFER_BYTES: usize = 48;
+    /// A buffer struct in the data section, which is a private mapping of the program's file.
+    static IN_PROGRAM_FILE: [AtomicU64; BUFFER_BYTES / 8] =
+        [const { AtomicU64::new(1) }; BUFFER_BYTES / 8];
     /// These tests scan the memory of the test process, including memory that another test has just
     /// freed, so they can't run at the same time.
     static SERIAL: Mutex<()> = Mutex::new(());
@@ -443,6 +454,15 @@ mod tests {
             }),
             ("buffer address is invalid", false, |memory, at| {
                 memory.write_u64(at + tensor::BUFFER, 16)
+            }),
+            ("buffer in a mapped file", false, |memory, at| {
+                let (data, usage) = (memory.address(at + DATA).0, USAGE_WEIGHTS.into());
+                let fields = [code(), code(), data, 64, usage];
+                for (field, value) in IN_PROGRAM_FILE.iter().zip(fields) {
+                    field.store(value, Ordering::Relaxed);
+                }
+                let buffer = IN_PROGRAM_FILE.as_ptr().addr() as u64;
+                memory.write_u64(at + tensor::BUFFER, buffer);
             }),
             ("other type", false, |memory, at| {
                 memory.write(at + tensor::TYPE, &[8])
