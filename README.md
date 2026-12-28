@@ -199,6 +199,10 @@ drivers have not been examined.
   model.
 - **Parallel requests are not separated.** A server can process several requests
   in one pass. The map is correct for the pass, but not for a single request.
+- **A file system that doesn't respond can block the search for engines.** To
+  find them, tensortop reads the memory of every process. This can hang if one
+  of the programs is on a FUSE or network file system whose server is gone.
+  Specify the PID of the engine to avoid the search.
 
 ## Requirements and overhead
 

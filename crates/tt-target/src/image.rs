@@ -39,6 +39,11 @@ const PT_DYNAMIC: u64 = 2;
 /// and that must not hold up a scan of all processes. Real processes have a few hundred libraries
 /// at most, and a library has about ten segments, fewer than a hundred dynamic entries, and hash
 /// chains of up to twenty names.
+///
+/// These limits don't help if a library is on a FUSE or network file system that doesn't respond. A
+/// page that isn't in RAM then blocks the read, and not even SIGKILL ends it. We can't skip these
+/// file systems, because AppImages run from FUSE.
+/// KERNEL(7.0, 7.4): fs/fuse/dev.c request_wait_answer
 const MAX_IMAGES: usize = 2000;
 const MAX_SEGMENTS: u64 = 64;
 const MAX_ENTRIES: u64 = 512;
