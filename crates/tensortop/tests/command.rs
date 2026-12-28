@@ -285,6 +285,43 @@ fn pass_option_selects_the_first_model_with_enough_passes() {
     );
 }
 
+/// tensortop reads a few passes past the requested one, because the disk reads of a pass are recorded
+/// later. A larger model that appears in these passes must not be selected instead.
+#[test]
+fn pass_option_keeps_the_model_if_a_larger_one_appears() {
+    let dir = test_dir("larger_model");
+    let mut text = String::from(
+        r#"{"tensortop":1,"version":"0.1.0","page":4096,"sources":{"tensors":"working"}}"#,
+    );
+    let mut call = 0;
+    for (id, name, rows, passes) in [(1, "Small", 32, 3), (2, "Large", 64, 9)] {
+        let (at, tensor_bytes) = (call * 1000, rows * 256);
+        let file_bytes = 4096 + tensor_bytes;
+        text += &format!(
+            r#"
+{{"model":{id},"at":{at},"name":"{name}","architecture":"llama","experts_used":[],"value_experts_used":[],"files":[["{name}.gguf",{file_bytes}]],"tensors":[["blk.0.ffn_up.weight",0,[64,{rows}],0,4096,{tensor_bytes}]]}}
+{{"list":{id},"model":{id},"scheduler":{id},"reads":[[0,"whole","file"]],"experts":[],"matched":1}}"#
+        );
+        for _ in 0..passes {
+            call += 1;
+            let at = call * 1000;
+            text += &format!(
+                r#"
+{{"begin":{call},"at":{at},"list":{id},"tokens":1,"outputs":1}}
+{{"pass":{call},"ns":500,"experts":[],"rows":[]}}"#
+            );
+        }
+    }
+    recording::write(&dir, &(text + "\n"));
+    for (pass, model) in [("3", "Small"), ("4", "Large")] {
+        let mut command = tensortop(&dir, &["replay", "recording", "--print"]);
+        let output = command.args(["--pass", pass]).output().unwrap();
+        let picture = succeeds(&output);
+        assert!(picture.contains(model), "{picture}");
+        assert!(picture.contains(&format!(" pass {pass} ")), "{picture}");
+    }
+}
+
 /// A recording of a router contains several engines, one after the other.
 #[test]
 fn recording_with_several_engines_is_printed() {

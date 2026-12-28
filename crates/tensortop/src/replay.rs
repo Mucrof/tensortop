@@ -95,7 +95,11 @@ fn lock(session: &Mutex<Session>) -> std::sync::MutexGuard<'_, Session> {
 /// The model that a new screen would show, and the number of its latest pass.
 fn latest(session: &Session) -> Option<(ModelId, u64)> {
     let model = *session.models().first()?;
-    Some((model, session.current(model)?.pass()?.number.0))
+    Some((model, latest_pass(session, model)?))
+}
+
+fn latest_pass(session: &Session, model: ModelId) -> Option<u64> {
+    Some(session.current(model)?.pass()?.number.0)
 }
 
 /// Reads a recording and feeds it to the sessions.
@@ -222,20 +226,26 @@ impl<R: Read> Player<R> {
     /// belongs to. Passes are numbered per model, so this is the first model that has enough of
     /// them.
     fn skip_to(&mut self, sessions: &Sessions, pass: u64) -> anyhow::Result<ModelId> {
-        let mut last = None;
+        let (mut selected, mut last, mut has_begun) = (None, None, false);
         loop {
             let is_over = self.next_due()?.is_none() || self.is_engine_start();
             let unloaded = match &self.next_observation {
                 Some(Observation::ModelUnloaded { model, .. }) => Some(*model),
                 _ => None,
             };
-            let begins = matches!(self.next_observation, Some(Observation::PassBegan(_)));
-            if is_over || begins || unloaded.is_some() {
-                let shown = latest(&lock(&sessions.latest()));
-                if let Some((model, latest)) = shown.filter(|(_, latest)| *latest >= pass) {
-                    // The next line could put another model on the screen.
+            if is_over || has_begun || unloaded.is_some() {
+                let session = sessions.latest();
+                let session = lock(&session);
+                let shown = latest(&session);
+                // Later on, a larger model can take its place on the screen.
+                let has_enough = shown.filter(|(_, latest)| *latest >= pass);
+                selected = selected.or(has_enough.map(|(model, _)| model));
+                if let Some(model) = selected {
+                    // After the next line, the model could be gone.
                     let removes_model = is_over || unloaded == Some(model);
-                    if removes_model || latest >= pass.saturating_add(EXTRA_PASSES) {
+                    let has_extra_passes = latest_pass(&session, model)
+                        .is_some_and(|latest| latest >= pass.saturating_add(EXTRA_PASSES));
+                    if removes_model || has_extra_passes {
                         return Ok(model);
                     }
                 }
@@ -244,6 +254,7 @@ impl<R: Read> Player<R> {
             if self.next_observation.is_none() {
                 break;
             }
+            has_begun = matches!(self.next_observation, Some(Observation::PassBegan(_)));
             self.step(sessions)?;
         }
         match last {
