@@ -45,26 +45,36 @@ impl ModelState {
                 query,
             )
         } else {
-            let mut intervals: BTreeMap<u64, &Interval> = BTreeMap::new();
-            for pass in run {
-                intervals.extend(self.intervals_of(*pass)?);
-            }
-            self.sum_activity(intervals.into_values(), query)
+            self.sum_activity(self.intervals_of_run(run)?.into_values(), query)
         };
-        let mut passes = run.iter().filter_map(|number| self.passes()?.get(*number));
         Some(DiskActivity {
-            is_partial: passes.any(|pass| self.is_partial(pass)),
+            is_partial: self.is_any_partial(run),
             ..activity?
         })
     }
 
-    /// Returns what a pass read from disk that can't be assigned to a piece of the model. `None` if
-    /// it has no intervals or if some have been dropped.
-    pub(crate) fn unattributed_reads(&self, number: u64) -> Option<UnattributedReads> {
+    /// Returns what these passes read from disk that can't be assigned to a piece of the model.
+    /// Shared and unknown intervals are treated as in [`ModelState::disk`].
+    pub(crate) fn unattributed_reads(&self, run: &[u64]) -> Option<UnattributedReads> {
         Some(UnattributedReads {
-            is_partial: self.is_partial(self.passes()?.get(number)?),
-            ..sum_unattributed(self.intervals_of(number)?.map(|(_, interval)| interval))
+            is_partial: self.is_any_partial(run),
+            ..sum_unattributed(self.intervals_of_run(run)?.into_values())
         })
+    }
+
+    /// Returns the intervals of these passes with their numbers. `None` if any pass has none or if
+    /// some have been dropped.
+    fn intervals_of_run(&self, run: &[u64]) -> Option<BTreeMap<u64, &Interval>> {
+        let mut intervals = BTreeMap::new();
+        for pass in run {
+            intervals.extend(self.intervals_of(*pass)?);
+        }
+        Some(intervals)
+    }
+
+    fn is_any_partial(&self, run: &[u64]) -> bool {
+        let mut passes = run.iter().filter_map(|number| self.passes()?.get(*number));
+        passes.any(|pass| self.is_partial(pass))
     }
 
     /// Returns the intervals of a pass with their numbers. `None` if there are none or if some have

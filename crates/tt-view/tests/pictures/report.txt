@@ -1,0 +1,43 @@
+ Long   48 KiB
+
+ synthetic   Demo data, not a measurement.
+ recorded    by tensortop 0.1.0
+ prompts     7 tokens in 2 passes. A prompt used up to 37 KiB (76 %).
+ generated   78 tokens in 78 passes, 1,111 tokens/s.
+ from disk   105 B per pass, 105 B of it used.
+ location    48 KiB mapped from the file.
+ in RAM      44 KiB (92 %) after the last pass. Most common folio sizes:
+             4 KiB (100 %).
+
+ Working set
+
+ How much of the model several consecutive passes use, and how much RAM the
+ page cache needs to hold it. The kernel caches files in folios, and large ones
+ also contain data that isn't used.
+
+            used, KiB              RAM needed, KiB, with folios of
+                                   256 KiB           2 MiB
+  passes   median              max   median      max   median      max
+       1     16.1    34 %     16.1     52.1     52.1     52.1     52.1
+       2     24.3    51 %     24.3     52.3     52.3     52.3     52.3
+       4     32.5    68 %     36.5     52.5     52.5     52.5     52.5
+       8     37.0    77 %     41.0     53.0     53.0     53.0     53.0
+      16     38.0    79 %     42.0     54.0     54.0     54.0     54.0
+      32     40.0    83 %     44.0     56.0     56.0     56.0     56.0
+      64     48.0   100 %     48.0     60.0     60.0     60.0     60.0
+      78     48.0   100 %     48.0     60.0     60.0     60.0     60.0
+
+ Disk reads with less RAM
+
+ What a pass would read from disk on average if the page cache could only hold
+ this much of the model. The calculation assumes that the kernel evicts the
+ least recently used folios first, which is not exactly what it does. Its
+ read-ahead comes on top.
+
+               read per pass with folios of
+  page cache       4 KiB     256 KiB       2 MiB
+      24 KiB     4.6 KiB      52 KiB      52 KiB
+      32 KiB     3.9 KiB      52 KiB      52 KiB
+      40 KiB           0      52 KiB      52 KiB
+      48 KiB           0      52 KiB      52 KiB
+      56 KiB           0           0           0

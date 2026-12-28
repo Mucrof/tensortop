@@ -56,6 +56,11 @@ impl Pair {
         assert_eq!(self.fast.start(), self.model.start(), "{label}");
         assert_eq!(self.fast.engine(), self.model.engine(), "{label}");
         assert_eq!(self.fast.models(), self.model.models(), "{label}");
+        assert_eq!(
+            self.fast.known_models(),
+            self.model.known_models(),
+            "{label}"
+        );
         for model in self.model.model_numbers() {
             let load_state = self.fast.load_state(model);
             assert_eq!(load_state, self.model.load_state(model), "{label}");
@@ -134,8 +139,22 @@ impl Pair {
                 all.range_disk_activity(slow, &indices, pieces),
                 "{label}"
             );
+            assert_eq!(
+                fast.unattributed_reads(),
+                all.range_unattributed_reads(&indices),
+                "{label}"
+            );
             let set = all.working_set(slow, &indices, pieces);
             assert_eq!(fast.working_set(pieces), set, "{label}");
+
+            let known = all.passes_with_known_reads(&indices);
+            let fast = fast.with_known_reads();
+            assert_eq!(usize::try_from(fast.passes()), Ok(known.len()), "{label}");
+            assert_eq!(
+                fast.disk(pieces),
+                all.range_disk_activity(slow, &known, pieces),
+                "{label}"
+            );
         }
     }
 
@@ -151,12 +170,8 @@ impl Pair {
             let run = self.model.complete_passes(&all);
             let label = format!("{}, {model:?}", self.label);
             assert_eq!(usize::try_from(fast_run.passes()), Ok(run.len()), "{label}");
-            let left_out = fast_run.left_out().map_or(0, |(passes, _)| passes);
-            assert_eq!(
-                usize::try_from(left_out),
-                Ok(all.len() - run.len()),
-                "{label}"
-            );
+            let left_out = fast_run.left_out();
+            assert_eq!(left_out.len(), all.len() - run.len(), "{label}");
 
             let page = self.fast.start().unwrap().page.bytes();
             for folio_bytes in [None, Some(page), Some(4 * page), Some(64 * page)] {

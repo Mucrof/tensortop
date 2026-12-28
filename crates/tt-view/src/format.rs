@@ -30,6 +30,31 @@ pub(crate) fn bytes_in_unit_of(bytes: u64, total: u64) -> String {
     )
 }
 
+/// Formats a size for a table whose heading contains the unit, see [`unit_name_of`]: `0.69`. All
+/// numbers with the same `total` have the same number of decimals.
+pub(crate) fn number_in_unit_of(bytes: u64, total: u64) -> String {
+    let unit = unit_of(total);
+    let decimals = match total / unit {
+        0..10 => 2,
+        10..100 => 1,
+        _ => 0,
+    };
+    let scale = 10_u128.pow(decimals);
+    let number = div_rounded(bytes.into(), unit.into(), scale);
+    match decimals {
+        0 => number.to_string(),
+        decimals => {
+            let width = usize::try_from(decimals).unwrap_or(0);
+            format!("{}.{:0width$}", number / scale, number % scale)
+        }
+    }
+}
+
+/// Returns the unit that suits `total`.
+pub(crate) fn unit_name_of(total: u64) -> &'static str {
+    unit_name(unit_of(total))
+}
+
 /// Formats a size and its percentage of `total`: `0.69 GiB 18 %`.
 pub(crate) fn bytes_and_percent(bytes: u64, total: u64) -> String {
     match bytes {
@@ -228,6 +253,11 @@ mod tests {
         assert_eq!(bytes_and_percent(0, total), "0");
         assert_eq!(bytes_and_percent(113 * KIB, 2150 * KIB), "0.11 MiB 5 %");
         assert_eq!(bytes_and_percent(total, total), "3.92 GiB 100 %");
+        assert_eq!(number_in_unit_of(740_884_480, total), "0.69");
+        assert_eq!(number_in_unit_of(5 * MIB, total), "0.00");
+        assert_eq!(number_in_unit_of(5 * GIB / 4, 12 * GIB), "1.3");
+        assert_eq!(number_in_unit_of(12 * GIB, 590 * GIB), "12");
+        assert_eq!(unit_name_of(total), "GiB");
     }
 
     #[test]

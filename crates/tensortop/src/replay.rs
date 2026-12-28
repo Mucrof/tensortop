@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use tt_session::recording::{ReadError, Reader};
-use tt_session::{CallId, ModelId, Observation, PassNumber, Session, Time};
+use tt_session::{CallId, InvalidObservation, ModelId, Observation, PassNumber, Session, Time};
 use tt_view::terminal::{self, ExitReason};
 use tt_view::{ColorSupport, Origin, Screen, Sessions};
 
@@ -87,6 +87,19 @@ fn warn_if_truncated(cut_off: bool) {
     }
 }
 
+/// Explains why a line of a recording can't be read.
+pub fn read_error(error: ReadError) -> anyhow::Error {
+    match error {
+        ReadError::Io(error) => anyhow!(message::file_error(&error)),
+        ReadError::Line { number, error } => anyhow!("line {number}: {error}"),
+    }
+}
+
+/// Explains why an observation is impossible after the ones before it.
+pub fn contradiction(line: u64, error: &InvalidObservation) -> anyhow::Error {
+    anyhow!("line {line} contradicts earlier lines: {error}")
+}
+
 /// Lock poisoning can be ignored, because a panic in any thread ends the program.
 fn lock(session: &Mutex<Session>) -> std::sync::MutexGuard<'_, Session> {
     session.lock().unwrap_or_else(PoisonError::into_inner)
@@ -152,10 +165,7 @@ impl<R: Read> Player<R> {
     /// Returns the time of the next observation, or `None` at the end of the recording.
     fn next_due(&mut self) -> anyhow::Result<Option<Time>> {
         if self.next_observation.is_none() {
-            self.next_observation = self.lines.next().transpose().map_err(|error| match error {
-                ReadError::Io(error) => anyhow!(message::file_error(&error)),
-                ReadError::Line { number, error } => anyhow!("line {number}: {error}"),
-            })?;
+            self.next_observation = self.lines.next().transpose().map_err(read_error)?;
         }
         Ok(self
             .next_observation
@@ -210,7 +220,7 @@ impl<R: Read> Player<R> {
         // line if none is waiting.
         let line = self.lines.number();
         let result = sessions.observe(next);
-        result.map_err(|error| anyhow!("line {line} contradicts earlier lines: {error}"))
+        result.map_err(|error| contradiction(line, &error))
     }
 
     /// Processes the observations at time 0, so that the first picture shows the model.

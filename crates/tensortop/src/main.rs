@@ -9,6 +9,7 @@ mod message;
 mod options;
 mod record;
 mod replay;
+mod report;
 mod run;
 mod show;
 mod user_file;
@@ -61,6 +62,7 @@ fn run(options: &Options) -> anyhow::Result<ExitReason> {
         Some(Command::Replay { file, pass, print }) => {
             replay::replay(file, *pass, *print, options.color.resolve(on_terminal))
         }
+        Some(Command::Report { file }) => print(&report::report(file)?),
     }
 }
 

@@ -110,6 +110,15 @@ pub enum Command {
         #[arg(long)]
         print: bool,
     },
+    /// Print how much of the model was used and how much RAM it needs
+    ///
+    /// Shows the working set of several consecutive tokens, and how much would have
+    /// to be read from disk for each token if the machine had less RAM.
+    #[command(verbatim_doc_comment)]
+    Report {
+        /// A file written by "tensortop record".
+        file: PathBuf,
+    },
     /// Check what works on this machine
     ///
     /// Needs root for a complete result. No engine has to be running.

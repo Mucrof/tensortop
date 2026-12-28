@@ -24,8 +24,7 @@ use crate::{PredictedReads, Reason, WindowSize};
 pub struct RunUsage<'a> {
     layout: &'a ModelLayout,
     passes: Vec<(&'a Graph, &'a PassResult)>,
-    left_out: u32,
-    reason: Option<&'a Reason>,
+    left_out: Vec<&'a Reason>,
 }
 
 /// A part of the model files that is always read and evicted as a whole. It's needed by every pass
@@ -58,8 +57,7 @@ impl ModelState {
         let mut usage = RunUsage {
             layout: &self.layout,
             passes: Vec::new(),
-            left_out: 0,
-            reason: None,
+            left_out: Vec::new(),
         };
         for pass in self.records(run) {
             let Some(graph) = self.graphs.get(pass.graph) else {
@@ -72,10 +70,7 @@ impl ModelState {
             };
             match (&pass.end, unknown) {
                 (Some(end), None) => usage.passes.push((graph, end)),
-                (_, reason) => {
-                    usage.left_out += 1;
-                    usage.reason = usage.reason.or(reason);
-                }
+                (_, reason) => usage.left_out.extend(reason),
             }
         }
         usage
@@ -88,9 +83,9 @@ impl RunUsage<'_> {
         self.passes.len().try_into().unwrap_or(u32::MAX)
     }
 
-    /// Number of passes that were left out, and why the first of them was.
-    pub fn left_out(&self) -> Option<(u32, &Reason)> {
-        self.reason.map(|reason| (self.left_out, reason))
+    /// For each pass that was left out, the reason.
+    pub fn left_out(&self) -> &[&Reason] {
+        &self.left_out
     }
 
     /// Returns the size of the working set for windows of these lengths, which have to be in

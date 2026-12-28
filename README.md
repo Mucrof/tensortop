@@ -17,9 +17,9 @@ runs one forward pass through the model. For each pass, tensortop shows:
 - whether they were in RAM or had to be read from disk first,
 - how much RAM it would take to avoid these disk reads.
 
-It can also record an engine and replay the recording later. This is pass 40 of
-a recording, printed without colors. The engine was limited to 2.5 GiB of RAM
-and ran a 3.9 GiB model:
+It can also record an engine, replay the recording later, and calculate from it
+how much RAM the model needs. This is pass 40 of a recording, printed without
+colors. The engine was limited to 2.5 GiB of RAM and ran a 3.9 GiB model:
 
 ```
  tensortop   llama-server 1244261   Olmoe Instruct Hf Q4_K_M   3.92 GiB  REPLAY
@@ -100,6 +100,48 @@ token. The model above uses 8 of its 64 experts per layer. Such a model can run
 with less RAM than its size if the right experts are cached at the right time.
 tensortop shows which ones these are, and what it costs when they are missing.
 
+## How much RAM a model needs
+
+`tensortop report` prints how much of the model a recorded engine used, and how
+much it would read from disk with less RAM. These are the two tables for the
+recording above, in which each pass generates one token:
+
+```
+            used, GiB              RAM needed, GiB, with folios of
+                                   256 KiB           2 MiB
+  passes   median              max   median      max   median      max
+       1     0.69    18 %     0.69     0.78     0.78     1.34     1.39
+       2     1.03    26 %     1.10     1.16     1.25     1.99     2.16
+       4     1.47    38 %     1.65     1.65     1.84     2.65     2.89
+       8     2.06    53 %     2.29     2.25     2.47     3.27     3.44
+      16     2.61    67 %     2.90     2.78     3.05     3.62     3.70
+      32     3.03    77 %     3.29     3.16     3.40     3.77     3.82
+      63     3.56    91 %     3.56     3.62     3.62     3.86     3.86
+
+               read per pass with folios of
+  page cache       4 KiB     256 KiB       2 MiB
+    1.00 GiB     301 MiB     363 MiB    1.34 GiB
+    1.50 GiB     191 MiB     235 MiB     617 MiB
+    2.00 GiB     117 MiB     152 MiB     522 MiB
+    2.50 GiB      65 MiB      83 MiB     297 MiB
+    3.00 GiB      28 MiB      33 MiB     166 MiB
+    3.50 GiB           ?           ?      47 MiB
+    4.00 GiB           0           0           0
+```
+
+One token uses 18 % of the model, and 63 consecutive tokens together use 91 %.
+The kernel caches files in chunks called folios, whose size depends on the file
+system and the disk's read-ahead. With the default read-ahead, a folio has at
+most 256 KiB. Larger folios also contain experts that aren't used, so the page
+cache needs more RAM.
+
+The second table is a prediction for a page cache that can only hold this much
+of the model and evicts the least recently used data first. A `?` means that the
+recording is too short to tell. The kernel does worse than the prediction. This
+engine had 2.3 GiB of the model in RAM. For each token, it read 105 MiB of the
+data that it used, instead of the predicted 86 MiB, and the kernel's read-ahead
+added another 20 MiB.
+
 ## Getting started
 
 You need Rust 1.89 or newer, clang, make, pkg-config, a C compiler, and the
@@ -130,11 +172,13 @@ To see how the engine loads the model, let tensortop start it:
 | `tensortop show [ENGINE]` | Print one line per tensor: its size, how much of it is in RAM, and whether the engine reads it from the mapped file or from a copy |
 | `tensortop record -o FILE [ENGINE]` | Record without a screen. `attach` can record too, with `--record FILE` |
 | `tensortop replay FILE` | Play a recording. `--pass N --print` prints one pass, as above |
+| `tensortop report FILE` | Print how much of the model a recorded engine used, and how much RAM it needs |
 | `tensortop doctor` | Check what works on this machine |
 
-`attach`, `run`, `show` and `record` need root. `model` and `replay` need neither
-root nor an engine. `sudo` removes most environment variables, so specify those
-of the engine after it: `sudo CUDA_VISIBLE_DEVICES=0 ./tensortop run ...`.
+`attach`, `run`, `show` and `record` need root. `model`, `replay` and `report`
+need neither root nor an engine. `sudo` removes most environment variables, so
+specify those of the engine after it: `sudo CUDA_VISIBLE_DEVICES=0 ./tensortop
+run ...`.
 
 The llama.cpp router starts one engine per model. Attach to the router, and
 tensortop switches to the engine that is working. If a server unloads its model
@@ -225,8 +269,7 @@ layers it was 0.46 ms per pass, most of it for tracing the experts.
 ## Next steps
 
 1. **Observe**: test with real GPUs and with Ollama.
-2. **Measure**: how much of a model is used over time, and how fast it runs with
-   less RAM than it needs.
+2. **Measure**: how fast an engine runs with less RAM than its model needs.
 3. **Act**: share the results with the developers of the engines.
 
 ## Related work

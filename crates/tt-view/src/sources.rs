@@ -177,7 +177,7 @@ fn no_experts_text(shown: &ShownModel) -> Option<String> {
 }
 
 /// `0.98 GiB mapped from the file, 2.94 GiB repacked.` Returns `None` if no location is known.
-fn locations(total: &Stats) -> Option<String> {
+pub(crate) fn locations(total: &Stats) -> Option<String> {
     let locations = &total.locations;
     let format_bytes = |bytes| bytes_in_unit_of(bytes, total.size_bytes);
     let parts: Vec<String> = [
@@ -207,9 +207,20 @@ fn locations(total: &Stats) -> Option<String> {
 
 /// Shows the engine and the machine. For a recording, also when and by which version it was made.
 fn draw_engine(page: &mut PageWriter, start: &Start, origin: Origin) {
+    for (name, text) in engine_facts(start) {
+        page.line(name, "", &text);
+    }
+    if origin == Origin::Recording {
+        page.line("recorded", "", &recorded_text(start));
+    }
+}
+
+/// Describes the engine and the machine, one line for each fact.
+pub(crate) fn engine_facts(start: &Start) -> Vec<(&'static str, String)> {
+    let mut facts = Vec::new();
     if let Some(engine) = &start.engine {
         let version = escape(&engine.version);
-        page.line("engine", "", &format!("{} {version}", escape(&engine.name)));
+        facts.push(("engine", format!("{} {version}", escape(&engine.name))));
         let options = engine.options.iter().map(|(option, value)| match value {
             Some(value) => format!("{} {}", escape(option), escape(value)),
             None => escape(option),
@@ -219,23 +230,25 @@ fn draw_engine(page: &mut PageWriter, start: &Start, origin: Origin) {
             [] => "none".to_owned(),
             options => options.join(", "),
         };
-        page.line("options", "", &options);
+        facts.push(("options", options));
     }
     if let Some(machine) = &start.machine {
         let kernel = escape(&machine.kernel);
         let processor = escape(&machine.processor);
-        page.line("machine", "", &format!("{processor}, Linux {kernel}"));
-        page.line("memory", "", &memory_text(machine));
+        facts.push(("machine", format!("{processor}, Linux {kernel}")));
+        facts.push(("memory", memory_text(machine)));
     }
-    if origin == Origin::Recording {
-        let date = start
-            .date
-            .as_deref()
-            .map(|date| format!("{}, ", escape(date)));
-        let version = escape(&start.version);
-        let date = date.unwrap_or_default();
-        page.line("recorded", "", &format!("{date}by tensortop {version}"));
-    }
+    facts
+}
+
+/// When and by which version of tensortop a recording was made.
+pub(crate) fn recorded_text(start: &Start) -> String {
+    let date = start
+        .date
+        .as_deref()
+        .map(|date| format!("{}, ", escape(date)));
+    let version = escape(&start.version);
+    format!("{}by tensortop {version}", date.unwrap_or_default())
 }
 
 /// `128 GiB installed, 64 GiB of it only for the GPU`

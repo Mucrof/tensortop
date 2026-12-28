@@ -1,0 +1,541 @@
+//! The output of `tensortop report`: how much of its model an engine used, and how much it would
+//! read from disk with less RAM.
+
+use std::cmp::Reverse;
+use std::panic::resume_unwind;
+use std::thread;
+
+use tt_model::Piece;
+use tt_session::{
+    Amount, BytesByLocation, ModelId, ModelView, Pass, PassEnd, PassKind, PredictedReads, Reason,
+    Residency, RunUsage, Session, Source, Start, Stats, WindowSize,
+};
+
+use crate::canvas::wrap;
+use crate::format::{
+    bytes, bytes_in_unit_of, count, enumerate, number_in_unit_of, percent, plural, rate,
+    unit_name_of,
+};
+use crate::frame_data::all_tensors;
+use crate::map_text::in_ram;
+use crate::sources::{engine_facts, locations, recorded_text};
+use crate::state::{model_name, read_ahead_text, reason_text, unavailable_reason};
+
+const WIDTH: u16 = 80;
+/// Column where the text after a label starts.
+const TEXT_COLUMN: u16 = 13;
+
+/// The folio sizes for which the needed RAM is calculated. ext4 and xfs use folios of up to 2 MiB,
+/// depending on the disk's read-ahead. With the default read-ahead, a model that llama.cpp maps is
+/// cached in folios of up to 256 KiB. With single pages, the needed RAM would hardly differ from
+/// the used size, because experts and tensors are much larger than a page.
+const FOLIO_SIZES: [u64; 2] = [256 << 10, 2 << 20];
+
+/// Predictions that are based on fewer passes are not shown. They would mostly depend on which
+/// tokens these passes happen to contain.
+const MIN_PASSES: u32 = 16;
+
+/// Describes each model that has generated text. Empty if there is none.
+pub fn reports(session: &Session) -> Vec<String> {
+    let models = session.known_models().into_iter();
+    models
+        .filter_map(|model| report(session, session.start()?, model))
+        .collect()
+}
+
+fn report(session: &Session, start: &Start, id: ModelId) -> Option<String> {
+    let last = session.passes(id).next_back()?;
+    let model = session.at_pass(id, last.number)?;
+    let run = model.window(u32::MAX);
+    if run.passes() == 0 {
+        return None;
+    }
+    let all = all_tensors(model.model());
+    let report = Report {
+        session,
+        id,
+        start,
+        model,
+        stats: model.stats(&all),
+        all,
+    };
+    let usage = run.run_usage();
+    let lengths = window_lengths(usage.passes());
+    let [small, large] = FOLIO_SIZES.map(Some);
+    let sizes = in_parallel([None, small, large], |folio| {
+        usage.working_sets(&lengths, folio)
+    });
+    let one_pass = sizes[0].first().map_or(0, |window| window.max_bytes);
+    let text = [
+        report.context(),
+        report.working_set(&usage, &sizes),
+        report.predicted_reads(&usage, one_pass),
+    ];
+    Some(format!("{}\n", text.concat().trim_end()))
+}
+
+/// Calculates something for several folio sizes at the same time. For a long recording of a very
+/// large model, each of these calculations takes seconds.
+fn in_parallel<T: Send, const N: usize>(
+    folio_sizes: [Option<u64>; N],
+    calculate: impl Fn(Option<u64>) -> T + Sync,
+) -> [T; N] {
+    let calculate = &calculate;
+    thread::scope(|scope| {
+        let threads = folio_sizes.map(|size| scope.spawn(move || calculate(size)));
+        threads.map(|thread| thread.join().unwrap_or_else(|panic| resume_unwind(panic)))
+    })
+}
+
+struct Report<'a> {
+    session: &'a Session,
+    id: ModelId,
+    start: &'a Start,
+    /// The model after the last pass.
+    model: ModelView<'a>,
+    /// Totals of all tensors.
+    stats: Stats,
+    all: Vec<Piece>,
+}
+
+impl Report<'_> {
+    /// Where the numbers come from, and what was measured.
+    fn context(&self) -> String {
+        let name = model_name(self.model.model());
+        let mut text = paragraph(&format!("{name}   {}", bytes(self.stats.size_bytes)));
+        if self.start.is_synthetic {
+            text += &labeled("synthetic", "Demo data, not a measurement.");
+        }
+        for (name, fact) in engine_facts(self.start) {
+            text += &labeled(name, &fact);
+        }
+        text += &labeled("recorded", &recorded_text(self.start));
+
+        let passes: Vec<&Pass> = self.session.passes(self.id).collect();
+        let first = passes.first().map_or(1, |pass| pass.number.0);
+        if first > 1 {
+            let left_out = plural(first - 1, "pass is", "passes are");
+            let message = format!("The recording is very long. The first {left_out} not included.");
+            text += &labeled("left out", &message);
+        }
+        let is_prompt = |pass: &&Pass| pass.kind == PassKind::Prompt;
+        let (prompts, generating): (Vec<&Pass>, Vec<&Pass>) =
+            passes.into_iter().partition(is_prompt);
+        if !prompts.is_empty() {
+            text += &labeled("prompts", &self.prompts(&prompts));
+        }
+        text += &labeled("generated", &generation_text(&generating));
+        text += &labeled("from disk", &self.disk_reads());
+        if let Some(locations) = locations(&self.stats) {
+            text += &labeled("location", &locations);
+        }
+        text += &labeled("in RAM", &self.in_ram());
+        if let Some(cache_bytes) = self.model.cache_bytes() {
+            let message = format!("{}, not included in the numbers below.", bytes(cache_bytes));
+            text += &labeled("KV cache", &message);
+        }
+        let lost: u64 = self.session.losses().values().sum();
+        if lost > 0 {
+            text += &labeled("lost", &format!("{}.", plural(lost, "event", "events")));
+        }
+        text + "\n"
+    }
+
+    fn prompts(&self, prompts: &[&Pass]) -> String {
+        // A long prompt is processed in several passes, and only the last one returns an output.
+        let last_passes = prompts.iter().filter(|pass| pass.outputs > 0);
+        let used = last_passes.filter_map(|pass| {
+            let prompt = self.session.at_pass(self.id, pass.number)?.prompt();
+            Some(prompt.working_set(&self.all).used)
+        });
+        let used = used.max_by_key(|used| used.bytes()).map(|used| {
+            let bound = match used {
+                Amount::Exactly(_) => "up to",
+                Amount::AtLeast(_) => "at least",
+            };
+            format!(
+                " A prompt used {bound} {}.",
+                part_of(used.bytes(), self.stats.size_bytes)
+            )
+        });
+        format!("{}.{}", tokens_in_passes(prompts), used.unwrap_or_default())
+    }
+
+    /// What the generating passes read from disk on average.
+    fn disk_reads(&self) -> String {
+        let run = self.model.window(u32::MAX).with_known_reads();
+        let reread_bytes = run.unattributed_reads().map(|read| read.reread_bytes);
+        let total = run.disk(&self.all).zip(reread_bytes);
+        let passes = u64::from(run.passes());
+        let average = total.and_then(|(disk, reread_bytes)| {
+            let per_pass = (disk.read_bytes + reread_bytes).checked_div(passes)?;
+            Some((disk, per_pass))
+        });
+        let Some((disk, per_pass)) = average else {
+            return self.unknown(Source::Disk);
+        };
+        let read_ahead = self.model.read_ahead_bytes().map(read_ahead_text);
+        let read_ahead = read_ahead.map_or(String::new(), |text| format!(" {text}"));
+        if per_pass == 0 {
+            return format!("Nothing.{read_ahead}");
+        }
+        let (used, bound) = match disk.used {
+            Amount::Exactly(used) => (used, ""),
+            Amount::AtLeast(used) => (used, "at least "),
+        };
+        format!(
+            "{}{} per pass, {bound}{} of it used.{read_ahead}",
+            if disk.uncertain { "At most " } else { "" },
+            bytes(per_pass),
+            bytes(used / passes)
+        )
+    }
+
+    /// How much of the data that the engine reads is in RAM after the last pass, and the most common
+    /// folio sizes.
+    fn in_ram(&self) -> String {
+        let locations = self.stats.locations;
+        let without_gpu = BytesByLocation {
+            gpu: Residency::default(),
+            ..locations
+        };
+        let (in_ram_bytes, bound) = match in_ram(&without_gpu) {
+            Some(Amount::Exactly(bytes)) => (bytes, ""),
+            Some(Amount::AtLeast(bytes)) => (bytes, "At least "),
+            None => return self.unknown(Source::Ram),
+        };
+        let total_bytes = locations.all().iter().map(|(_, at)| at.bytes()).sum();
+        let mut folios = self.model.folio_sizes();
+        let cached_bytes: u64 = folios.iter().map(|(_, cached)| cached).sum();
+        folios.sort_by_key(|(_, cached)| Reverse(*cached));
+        let folios = folios.iter().take(3).map(|(size, cached)| {
+            let percent = percent(*cached, cached_bytes);
+            format!("{} ({percent})", bytes(*size))
+        });
+        let folios: Vec<String> = folios.collect();
+        let folios = match folios.as_slice() {
+            [] => String::new(),
+            sizes => format!(" Most common folio sizes: {}.", enumerate(sizes)),
+        };
+        let in_ram = part_of(in_ram_bytes, total_bytes);
+        format!("{bound}{in_ram} after the last pass.{folios}")
+    }
+
+    /// The value of a line whose source has no data.
+    fn unknown(&self, source: Source) -> String {
+        match unavailable_reason(self.session, source) {
+            Some(reason) => format!("Unknown: {reason}."),
+            None => "Unknown.".to_owned(),
+        }
+    }
+
+    /// `sizes` contains the working sets in used bytes, and then for each of [`FOLIO_SIZES`].
+    fn working_set(&self, usage: &RunUsage, sizes: &[Vec<WindowSize>; 3]) -> String {
+        let mut text = heading("Working set");
+        let is_cut_off = |reason: &&Reason| **reason == Reason::NotEnded;
+        let (cut_off, incomplete): (Vec<&Reason>, Vec<&Reason>) =
+            usage.left_out().iter().copied().partition(is_cut_off);
+        if usage.passes() == 0 {
+            let reason = match incomplete.as_slice() {
+                [] => "the end of the pass was not recorded".to_owned(),
+                reasons => unknown_experts_text(reasons),
+            };
+            return text + &paragraph(&format!("Unknown, because {reason}."));
+        }
+        text += &paragraph(
+            "How much of the model several consecutive passes use, and how much RAM the page cache \
+             needs to hold it. The kernel caches files in folios, and large ones also contain \
+             data that isn't used.",
+        );
+        if !cut_off.is_empty() {
+            text += &paragraph(&plural(
+                length(&cut_off),
+                "pass is not included, because its end was not recorded.",
+                "passes are not included, because their end was not recorded.",
+            ));
+        }
+        if !incomplete.is_empty() {
+            let passes = plural(length(&incomplete), "pass is", "passes are");
+            let reason = unknown_experts_text(&incomplete);
+            text += &paragraph(&format!("{passes} not included, because {reason}."));
+        }
+
+        let [used, needed @ ..] = sizes;
+        let total_bytes = self.stats.size_bytes;
+        let unit = unit_name_of(total_bytes);
+        let used_title = format!("used, {unit}");
+        let needed_title = format!("RAM needed, {unit}, with folios of");
+        let folio_sizes = FOLIO_SIZES.map(|folio| format!("{:<18}", bytes(folio)));
+        let columns = "   median      max".repeat(FOLIO_SIZES.len());
+        text += &line(&format!("{:12}{used_title:<23}{needed_title}", ""));
+        text += &line(&format!("{:35}{}", "", folio_sizes.concat()));
+        text += &line(&format!("  passes   median              max{columns}"));
+        let number = |bytes| number_in_unit_of(bytes, total_bytes);
+        for (row, window) in used.iter().enumerate() {
+            let mut cells = format!(
+                "{:>8}{:>9}{:>8}{:>9}",
+                count(window.passes.into()),
+                number(window.median_bytes),
+                percent(window.median_bytes, total_bytes),
+                number(window.max_bytes)
+            );
+            for window in needed.iter().filter_map(|sizes| sizes.get(row)) {
+                let (median, max) = (number(window.median_bytes), number(window.max_bytes));
+                cells += &format!("{median:>9}{max:>9}");
+            }
+            text += &line(&cells);
+        }
+        text += "\n";
+
+        let locations = self.stats.locations;
+        let options = [
+            (locations.repacked, "--no-repack"),
+            (locations.copied, "--load-mode mmap"),
+            (locations.gpu, "--n-gpu-layers 0"),
+        ];
+        let options = options.into_iter().filter(|(at, _)| at.bytes() > 0);
+        let options: Vec<String> = options.map(|(_, option)| option.to_owned()).collect();
+        if !options.is_empty() {
+            text += &paragraph(&format!(
+                "The needed RAM and the disk reads below don't apply to this run, but to one in \
+                 which the engine reads all tensors from the mapped file, for example llama.cpp \
+                 with {}.",
+                enumerate(&options)
+            ));
+        }
+        text
+    }
+
+    /// `one_pass` is the size of the largest working set of a single pass.
+    fn predicted_reads(&self, usage: &RunUsage, one_pass: u64) -> String {
+        if usage.passes() == 0 {
+            return String::new();
+        }
+        let mut text = heading("Disk reads with less RAM");
+        if self.model.model().expert_sets().is_empty() {
+            return text
+                + &paragraph(&format!(
+                    "The model has no experts, so every pass uses the same {}. If the page cache \
+                     can't hold all of it and evicts the least recently used data first, every \
+                     pass has to read all of it again.",
+                    bytes(one_pass)
+                ));
+        }
+        if usage.passes() <= MIN_PASSES {
+            return text
+                + &paragraph(&format!(
+                    "Unknown. This needs a recording with more than {MIN_PASSES} passes that \
+                     generate text."
+                ));
+        }
+        text += &paragraph(
+            "What a pass would read from disk on average if the page cache could only hold this \
+             much of the model. The calculation assumes that the kernel evicts the least recently \
+             used folios first, which is not exactly what it does. Its read-ahead comes on top.",
+        );
+        let file_bytes = self.model.model().size_bytes();
+        let caches = cache_sizes(one_pass, file_bytes);
+        let [small, large] = FOLIO_SIZES;
+        let folio_sizes = [self.start.page.bytes(), small, large];
+        let columns = in_parallel(folio_sizes.map(Some), |folio| {
+            per_pass(&usage.predicted_reads(&caches, folio), file_bytes)
+        });
+        let names = folio_sizes.map(|folio| format!("{:>12}", bytes(folio)));
+        text += &line(&format!("{:15}read per pass with folios of", ""));
+        text += &line(&format!("  page cache{}", names.concat()));
+        for (row, cache_bytes) in caches.iter().enumerate() {
+            let cells = columns.iter().filter_map(|cells| cells.get(row));
+            let cells = cells.map(|cell| cell.map_or("?".to_owned(), bytes));
+            let cells: String = cells.map(|cell| format!("{cell:>12}")).collect();
+            let cache = bytes_in_unit_of(*cache_bytes, file_bytes);
+            text += &line(&format!("{cache:>12}{cells}"));
+        }
+        let mut cells = columns.iter().flatten();
+        if cells.any(Option::is_none) {
+            text += "\n";
+            text += &paragraph("? means that the recording is too short to tell.");
+        }
+        text
+    }
+}
+
+/// `0.69 GiB (18 %)`
+fn part_of(bytes: u64, total: u64) -> String {
+    let percent = percent(bytes, total);
+    format!("{} ({percent})", bytes_in_unit_of(bytes, total))
+}
+
+/// Why it's unknown which experts some passes used, worded as the end of a sentence.
+fn unknown_experts_text(reasons: &[&Reason]) -> String {
+    let mut texts = Vec::new();
+    for reason in reasons {
+        let text = match reason {
+            // The number of events is different for each pass, and the total is shown separately.
+            Reason::Lost { .. } => "events were lost".to_owned(),
+            reason => reason_text(reason),
+        };
+        if !texts.contains(&text) {
+            texts.push(text);
+        }
+    }
+    let reasons = enumerate(&texts);
+    format!("the recording doesn't contain all of the used experts: {reasons}")
+}
+
+/// The average number of bytes that a pass reads, for each cache size. `None` if the recording is
+/// too short to tell.
+fn per_pass(reads: &[PredictedReads], file_bytes: u64) -> Vec<Option<u64>> {
+    let mut results = Vec::new();
+    for read in reads {
+        let average = read.read_bytes.checked_div(read.passes.into());
+        results.push(match results.last() {
+            // The whole model fits. A smaller cache could also hold everything that these passes
+            // used, but later passes would use other experts.
+            _ if read.cache_bytes >= file_bytes => Some(0),
+            // A larger cache never reads more than a smaller one.
+            Some(Some(0)) => Some(0),
+            _ => average.filter(|_| read.passes >= MIN_PASSES),
+        });
+    }
+    results
+}
+
+/// `199 tokens in 199 passes, 3.4 tokens/s.`
+fn generation_text(passes: &[&Pass]) -> String {
+    let (mut tokens, mut total_ns) = (0, 0_u64);
+    for pass in passes {
+        if let PassEnd::Completed { ns } = pass.end {
+            tokens += u64::from(pass.tokens);
+            total_ns = total_ns.saturating_add(ns);
+        }
+    }
+    let speed = rate(tokens, total_ns).map(|rate| format!(", {rate} tokens/s"));
+    format!("{}{}.", tokens_in_passes(passes), speed.unwrap_or_default())
+}
+
+/// `57 tokens in 1 pass`
+fn tokens_in_passes(passes: &[&Pass]) -> String {
+    let tokens = passes.iter().map(|pass| u64::from(pass.tokens)).sum();
+    let passes = plural(length(passes), "pass", "passes");
+    format!("{} in {passes}", plural(tokens, "token", "tokens"))
+}
+
+fn length<T>(list: &[T]) -> u64 {
+    u64::try_from(list.len()).unwrap_or(u64::MAX)
+}
+
+/// Powers of two, and the length of the whole run.
+fn window_lengths(passes: u32) -> Vec<u32> {
+    let powers = (0..u32::BITS).map(|exponent| 1 << exponent);
+    let shorter = powers.take_while(|length| *length < passes);
+    shorter.chain([passes]).collect()
+}
+
+/// Returns evenly spaced cache sizes, from the working set of one pass up to the size of the model.
+/// A smaller cache doesn't help at all, because every pass evicts what the next one needs first.
+fn cache_sizes(one_pass: u64, file_bytes: u64) -> Vec<u64> {
+    const MAX_ROWS: u64 = 10;
+    let mut step = 1;
+    while file_bytes / step >= MAX_ROWS {
+        step *= 2;
+    }
+    let last = file_bytes.div_ceil(step);
+    let first = (one_pass / step + 1).min(last);
+    (first..=last).map(|number| number * step).collect()
+}
+
+fn heading(title: &str) -> String {
+    format!(" {title}\n\n")
+}
+
+fn line(text: &str) -> String {
+    format!("{}\n", text.trim_end())
+}
+
+/// Wraps a text and adds an empty line.
+fn paragraph(text: &str) -> String {
+    let lines = wrap_text(text, WIDTH - 2).into_iter();
+    lines.map(|line| format!(" {line}\n")).collect::<String>() + "\n"
+}
+
+fn labeled(label: &str, text: &str) -> String {
+    let labels = [label].into_iter().chain(std::iter::repeat(""));
+    let lines = labels.zip(wrap_text(text, WIDTH - TEXT_COLUMN - 1));
+    let width = usize::from(TEXT_COLUMN) - 1;
+    let lines = lines.map(|(label, line)| format!(" {label:width$}{line}\n"));
+    lines.collect()
+}
+
+/// Wraps a text without separating a number from its unit and from the percentage after it.
+fn wrap_text(text: &str, width: u16) -> Vec<String> {
+    const NO_BREAK_SPACE: char = '\u{a0}';
+    let mut joined = String::new();
+    for character in text.replace(" (", "\u{a0}(").chars() {
+        let is_after_number = joined.ends_with(|last: char| last.is_ascii_digit());
+        joined.push(match character {
+            ' ' if is_after_number => NO_BREAK_SPACE,
+            character => character,
+        });
+    }
+    let lines = wrap(&joined, width).into_iter();
+    lines
+        .map(|line| line.replace(NO_BREAK_SPACE, " "))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn predictions_need_enough_passes() {
+        let read = |cache_bytes, passes, read_bytes| PredictedReads {
+            cache_bytes,
+            passes,
+            read_bytes,
+        };
+        let reads = [
+            read(10, 100, 5000),
+            read(20, 16, 160),
+            read(30, 15, 150),
+            read(40, 0, 0),
+            read(50, 0, 0),
+        ];
+        let expected = [Some(50), Some(10), None, None, Some(0)];
+        assert_eq!(per_pass(&reads, 50), expected);
+        // The third cache is never full, but it can't read more than the second one.
+        let reads = [read(10, 20, 200), read(20, 18, 0), read(30, 0, 0)];
+        assert_eq!(per_pass(&reads, 50), [Some(10), Some(0), Some(0)]);
+    }
+
+    #[test]
+    fn cache_sizes_reach_from_one_pass_to_the_whole_model() {
+        const GIB: u64 = 1 << 30;
+        let half = GIB / 2;
+        let olmoe = cache_sizes(740_884_480, 4_213_490_016);
+        assert_eq!(olmoe, (2..=8).map(|n| n * half).collect::<Vec<u64>>());
+        // If every pass uses the whole model, only one row is left.
+        assert_eq!(cache_sizes(4 * GIB, 4 * GIB), [4 * GIB]);
+        assert_eq!(cache_sizes(4 * GIB - 1, 4 * GIB), [4 * GIB]);
+        for file_bytes in [1, 9, 10, 4095, 590 * GIB + 1, u64::MAX / 4] {
+            let sizes = cache_sizes(0, file_bytes);
+            assert!((1..=11).contains(&sizes.len()), "{sizes:?}");
+            assert!(*sizes.last().unwrap() >= file_bytes, "{sizes:?}");
+        }
+    }
+
+    #[test]
+    fn window_lengths_double_up_to_the_whole_run() {
+        assert_eq!(window_lengths(1), [1]);
+        assert_eq!(window_lengths(4), [1, 2, 4]);
+        assert_eq!(window_lengths(63), [1, 2, 4, 8, 16, 32, 63]);
+        assert_eq!(window_lengths(u32::MAX).last(), Some(&u32::MAX));
+    }
+
+    #[test]
+    fn numbers_stay_with_their_unit() {
+        let text = "One pass reads 128 KiB (12 %) of 1 MiB.";
+        let expected = ["One pass reads", "128 KiB (12 %) of", "1 MiB."];
+        assert_eq!(wrap_text(text, 18), expected);
+    }
+}

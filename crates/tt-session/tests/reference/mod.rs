@@ -442,6 +442,13 @@ impl ReferenceSession {
         self.models.keys().copied()
     }
 
+    /// Returns the same numbers in the order in which the models were found.
+    pub fn known_models(&self) -> Vec<ModelId> {
+        let mut known: Vec<ModelId> = self.model_numbers().collect();
+        known.sort_by_key(|model| self.models[model].0);
+        known
+    }
+
     pub fn graph_match(&self, point: StatePoint) -> Option<GraphMatch> {
         let graph = self.graph(point)?;
         let tensors: BTreeSet<TensorId> = graph.reads.iter().map(|read| read.tensor).collect();
@@ -1595,14 +1602,31 @@ impl ReferenceSession {
 
     /// Returns the disk reads of a pass that can't be assigned to a piece of the model.
     pub fn unattributed_reads(&self, point: StatePoint) -> Option<UnattributedReads> {
-        let pass = point.pass?;
-        let intervals = self.intervals_of(pass);
-        let intervals: Vec<&DiskInterval> =
-            intervals.iter().map(|(_, interval)| *interval).collect();
+        self.range_unattributed_reads(&[point.pass?])
+    }
+
+    /// Returns the disk reads of several passes that can't be assigned to a piece of the model.
+    pub fn range_unattributed_reads(&self, run: &[usize]) -> Option<UnattributedReads> {
+        let mut intervals = BTreeMap::new();
+        for index in run {
+            let pass_intervals = self.intervals_of(*index);
+            if pass_intervals.is_empty() {
+                return None;
+            }
+            intervals.extend(pass_intervals);
+        }
+        let intervals: Vec<&DiskInterval> = intervals.into_values().collect();
         Some(UnattributedReads {
-            is_partial: self.is_partial(pass),
-            ..sum_unattributed(&intervals)?
+            is_partial: run.iter().any(|index| self.is_partial(*index)),
+            ..sum_unattributed(&intervals).unwrap_or_default()
         })
+    }
+
+    /// Returns those passes of a run whose disk reads are completely known.
+    pub fn passes_with_known_reads(&self, run: &[usize]) -> Vec<usize> {
+        let is_known =
+            |index: &&usize| !self.intervals_of(**index).is_empty() && !self.is_partial(**index);
+        run.iter().filter(is_known).copied().collect()
     }
 
     /// Returns whether more disk intervals can follow for this pass: either it's still running, or

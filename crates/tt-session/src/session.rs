@@ -698,6 +698,18 @@ impl Session {
         shown.into_iter().map(|(id, _)| *id).collect()
     }
 
+    /// All models that are still known, including unloaded ones, in the order in which they were
+    /// found.
+    pub fn known_models(&self) -> Vec<ModelId> {
+        let mut known: Vec<(Line, ModelId)> = self
+            .models
+            .iter()
+            .map(|(id, model)| (model.line, *id))
+            .collect();
+        known.sort_unstable();
+        known.into_iter().map(|(_, id)| id).collect()
+    }
+
     /// `None` if the model is unknown. An unloaded model remains available until
     /// [`MAX_UNLOADED_MODELS`] others have been unloaded after it. Its number is never reused.
     pub fn model(&self, id: ModelId) -> Option<&Model> {
@@ -935,7 +947,7 @@ impl<'a> ModelView<'a> {
     /// What the pass read from disk that can't be assigned to a piece of the model. `None` if
     /// that's unknown or if there hasn't been a pass yet.
     pub fn unattributed_reads(&self) -> Option<UnattributedReads> {
-        self.state.unattributed_reads(self.pass?)
+        self.state.unattributed_reads(&[self.pass?])
     }
 
     /// Everything about these pieces, taken together. Bytes that belong to two of them count once.
@@ -1046,6 +1058,23 @@ impl<'a> PassRange<'a> {
     /// if the disk reads of any of them are unknown.
     pub fn disk(&self, pieces: &[Piece]) -> Option<DiskActivity> {
         self.view.state.disk(&self.passes, &self.view.query(pieces))
+    }
+
+    /// What the passes read from disk that can't be assigned to a piece of the model. `None` in the
+    /// same cases as [`PassRange::disk`].
+    pub fn unattributed_reads(&self) -> Option<UnattributedReads> {
+        self.view.state.unattributed_reads(&self.passes)
+    }
+
+    /// Leaves out the passes whose disk reads are unknown or incomplete.
+    #[must_use]
+    pub fn with_known_reads(mut self) -> PassRange<'a> {
+        let state = self.view.state;
+        self.passes.retain(|pass| {
+            let reads = state.unattributed_reads(&[*pass]);
+            reads.is_some_and(|reads| !reads.is_partial)
+        });
+        self
     }
 }
 

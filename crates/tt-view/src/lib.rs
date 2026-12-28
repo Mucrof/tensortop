@@ -30,6 +30,7 @@ mod map_text;
 mod notes;
 mod palette;
 mod passes;
+pub mod report;
 mod screen;
 mod sessions;
 pub mod show;

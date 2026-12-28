@@ -5,13 +5,12 @@
 
 use tt_model::{Piece, TensorId};
 use tt_session::{
-    Amount, BytesByLocation, EngineState, LoadState, Location, ModelView, Session, Source,
-    SourceState, Stats,
+    Amount, BytesByLocation, EngineState, LoadState, Location, ModelView, Session, Source, Stats,
 };
 
 use crate::format::{escape, plural};
 use crate::map_text::{in_ram, location_word};
-use crate::state::{model_name, reason_text};
+use crate::state::{model_name, unavailable_reason};
 
 /// Printed for unknown values. It isn't a number, because 0 would be a valid value.
 const UNKNOWN: &str = "unknown";
@@ -157,13 +156,6 @@ pub fn models(session: &Session) -> Vec<ModelView<'_>> {
     let models = session.models().into_iter();
     let models = models.filter(|id| session.load_state(*id) != Some(LoadState::Unloaded));
     models.filter_map(|id| session.current(id)).collect()
-}
-
-fn unavailable_reason(session: &Session, source: Source) -> Option<String> {
-    match session.sources().get(&source) {
-        Some(SourceState::Unavailable(reason)) => Some(reason_text(reason)),
-        _ => None,
-    }
 }
 
 /// Whether the location of every tensor is unknown.

@@ -54,7 +54,7 @@ fn help_lists_all_commands() {
         .filter_map(|line| line.split_whitespace().next())
         .collect();
     let known = [
-        "model", "attach", "run", "show", "record", "replay", "doctor",
+        "model", "attach", "run", "show", "record", "replay", "report", "doctor",
     ];
     assert_eq!(commands, known);
     for command in commands {
@@ -81,7 +81,7 @@ fn doctor_reports_untested_sources() {
 fn errors_are_printed_on_one_line() {
     let dir = test_dir("mistakes");
     fs::write(dir.join("text"), "once upon a time").unwrap();
-    let table: [(&[&str], i32, &str); 19] = [
+    let table: [(&[&str], i32, &str); 20] = [
         (
             &["model", "none.gguf"],
             1,
@@ -151,6 +151,11 @@ fn errors_are_printed_on_one_line() {
             "Invalid command: \
              the following required arguments were not provided: <FILE>. \
              Run \"tensortop --help\" for usage.",
+        ),
+        (
+            &["report", "none"],
+            1,
+            "Cannot create a report from none: no such file.",
         ),
         (
             &["replay", "none", "--pass", "0"],
@@ -353,55 +358,59 @@ fn recording_with_several_engines_is_printed() {
 #[test]
 fn damaged_recordings_are_rejected_with_a_reason() {
     let dir = test_dir("damaged");
-    let whole = recording::text(9, 1000);
-    let passes_ended_twice = whole.replace(r#"{"pass":4,"#, r#"{"pass":3,"#);
-    let table = [
-        (
-            whole.clone(),
-            "99",
-            "there is no pass 99, the last one is 9",
-        ),
-        (
-            whole.replace(r#"{"begin":4,"at""#, r#"{"begin":4,"it""#),
-            "9",
-            "line 14: ",
-        ),
-        (
-            whole.lines().take(1).collect(),
-            "1",
-            "it contains no passes",
-        ),
-        (
-            passes_ended_twice,
-            "9",
-            "line 15 contradicts earlier lines: ",
-        ),
-        (String::new(), "1", "the recording is empty"),
-        (
-            "once upon a time\n".to_owned(),
-            "1",
-            "line 1: this is not a tensortop recording",
-        ),
-    ];
-    for (text, pass, reason) in table {
-        recording::write(&dir, &text);
-        let mut command = tensortop(&dir, &["replay", "recording", "--print", "--pass", pass]);
-        let output = command.output().unwrap();
+    let check = |text: &str, arguments: &[&str], message: String| {
+        recording::write(&dir, text);
+        let output = tensortop(&dir, arguments).output().unwrap();
         let output_text = self::text(&output.stderr);
-        let begins = format!("Cannot play recording: {reason}");
-        assert!(output_text.starts_with(&begins), "{output_text}");
+        assert!(output_text.starts_with(&message), "{output_text}");
         assert!(
             output_text.ends_with(".\n") && output_text.lines().count() == 1,
             "{output_text}"
         );
         assert_eq!(output.status.code(), Some(1), "{output_text}");
         assert_eq!(self::text(&output.stdout), "");
+    };
+    let replay = |text: &str, pass, reason: &str| {
+        let arguments = ["replay", "recording", "--print", "--pass", pass];
+        check(text, &arguments, format!("Cannot play recording: {reason}"));
+    };
+    let report = |text: &str, reason: &str| {
+        let message = format!("Cannot create a report from recording: {reason}");
+        check(text, &["report", "recording"], message);
+    };
+
+    let whole = recording::text(9, 1000);
+    replay(&whole, "99", "there is no pass 99, the last one is 9");
+    let without_passes: String = whole.lines().take(1).collect();
+    replay(&without_passes, "1", "it contains no passes");
+    report(&without_passes, "it contains no generated text");
+    let prompts_only = whole.replace(r#""tokens":1,"outputs":1"#, r#""tokens":9,"outputs":1"#);
+    report(&prompts_only, "it contains no generated text");
+
+    let table = [
+        (
+            whole.replace(r#"{"begin":4,"at""#, r#"{"begin":4,"it""#),
+            "line 14: ",
+        ),
+        (
+            whole.replace(r#"{"pass":4,"#, r#"{"pass":3,"#),
+            "line 15 contradicts earlier lines: ",
+        ),
+        (String::new(), "the recording is empty"),
+        (
+            "once upon a time\n".to_owned(),
+            "line 1: this is not a tensortop recording",
+        ),
+    ];
+    for (text, reason) in table {
+        replay(&text, "9", reason);
+        report(&text, reason);
     }
 }
 
 /// A recording ends like this if the machine crashed.
 #[test]
-fn truncated_recording_is_played_up_to_the_cut() {
+fn truncated_recordings_are_used_up_to_the_cut() {
     let dir = test_dir("cut_off");
     let whole = recording::text(9, 1000);
     let end = whole.find(r#""pass":5,"#).unwrap();
@@ -415,4 +424,32 @@ fn truncated_recording_is_played_up_to_the_cut() {
     );
     assert_eq!(output.status.code(), Some(0));
     assert!(text(&output.stdout).contains("pass 4 "));
+
+    let output = tensortop(&dir, &["report", "recording"]).output().unwrap();
+    assert_eq!(
+        text(&output.stderr),
+        "The recording is truncated, for example because of a crash. \
+         The report covers everything before the cut.\n"
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let report = text(&output.stdout);
+    let unfinished = "1 pass is not included, because its end was not recorded.";
+    assert!(report.contains(unfinished), "{report}");
+}
+
+#[test]
+fn report_covers_all_engines_of_a_recording() {
+    let dir = test_dir("report");
+    let other = recording::text(5, 1000).replace("Small", "Other");
+    recording::write(&dir, &(recording::text(3, 1000) + &other));
+    let output = tensortop(&dir, &["report", "recording"]).output().unwrap();
+    let report = succeeds(&output);
+    let models: Vec<&str> = report.split("\n\n Other ").collect();
+    let [first, second] = models[..] else {
+        panic!("{report}");
+    };
+    assert!(first.starts_with(" Small "), "{report}");
+    assert!(first.contains(" 3 tokens in 3 passes,"), "{report}");
+    assert!(second.contains(" 5 tokens in 5 passes,"), "{report}");
+    assert!(!report.contains('\u{1b}'), "{report}");
 }

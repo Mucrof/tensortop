@@ -1,9 +1,9 @@
-//! Snapshot tests. Each stored picture is a part of one view, drawn from simulated data. After an
-//! intended change to the look, update them with `RENEW_PICTURES=1 cargo test -p tt-view --test
-//! pictures` and review the diff.
+//! Snapshot tests. Each stored picture is a part of one view, drawn from simulated data, or a
+//! report. After an intended change to the look, update them with `RENEW_PICTURES=1 cargo test -p
+//! tt-view --test pictures` and review the diff.
 //!
-//! Below the text, the same rows are repeated with a letter for the style of each cell. This makes
-//! the pictures readable without a terminal, and changes of colors show up in the diff.
+//! Below the text of a view, the same rows are repeated with a letter for the style of each cell.
+//! This makes the pictures readable without a terminal, and changes of colors show up in the diff.
 
 // The clippy option that allows unwrap in tests only covers functions marked `#[test]`, not the
 // helpers in this file.
@@ -20,6 +20,9 @@ use std::path::PathBuf;
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::style::{Color, Modifier};
 use synthetic::{models, scenes};
+use tt_session::Session;
+use tt_session::recording::Reader;
+use tt_view::report::reports;
 use tt_view::{ColorSupport, FileScreen, Key, Page, ViewSettings, draw};
 
 type Rows = RangeInclusive<usize>;
@@ -87,6 +90,19 @@ fn describe(buffer: &Buffer, rows: Rows) -> String {
 fn stored_picture(name: &str) -> PathBuf {
     let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/pictures");
     directory.join(format!("{name}.txt"))
+}
+
+/// Returns the report for a recording of 80 passes.
+fn report() -> String {
+    let recordings = tt_fixtures::recordings().into_iter();
+    let long = recordings.filter(|recording| recording.label == "long");
+    let mut session = Session::new(usize::MAX);
+    for recording in long {
+        for observation in Reader::new(recording.text.as_bytes()).unwrap() {
+            session.observe(observation.unwrap()).unwrap();
+        }
+    }
+    reports(&session).concat()
 }
 
 /// Returns the lines that differ, with `-` for the stored picture and `+` for the new one.
@@ -244,10 +260,12 @@ fn views_match_the_stored_pictures() {
             0..=15,
         ),
     ];
+    let drawn = drawn.into_iter();
+    let pictures = drawn.map(|(name, buffer, rows)| (name, describe(&buffer, rows)));
+    let pictures: Vec<(&str, String)> = pictures.chain([("report", report())]).collect();
     let renew = std::env::var_os("RENEW_PICTURES").is_some();
     let mut wrong = String::new();
-    for (name, buffer, rows) in &drawn {
-        let now = describe(buffer, rows.clone());
+    for (name, now) in &pictures {
         let path = stored_picture(name);
         if renew {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -255,8 +273,8 @@ fn views_match_the_stored_pictures() {
             continue;
         }
         let before = std::fs::read_to_string(&path).unwrap_or_default();
-        if before != now {
-            writeln!(wrong, "{name}\n{}", difference(&before, &now)).unwrap();
+        if before != *now {
+            writeln!(wrong, "{name}\n{}", difference(&before, now)).unwrap();
         }
     }
     assert!(
@@ -267,7 +285,9 @@ fn views_match_the_stored_pictures() {
     let files = std::fs::read_dir(stored_picture("map").parent().unwrap()).unwrap();
     for file in files {
         let path = file.unwrap().path();
-        let known = drawn.iter().any(|(name, ..)| stored_picture(name) == path);
+        let known = pictures
+            .iter()
+            .any(|(name, _)| stored_picture(name) == path);
         assert!(known, "no test draws {}", path.display());
     }
 }

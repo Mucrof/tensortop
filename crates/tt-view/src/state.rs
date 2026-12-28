@@ -3,7 +3,7 @@
 
 use tt_model::Model;
 use tt_session::{
-    EngineState, LoadState, Pass, PassEnd, PassNumber, Reason, Source, SourceState, Stats,
+    EngineState, LoadState, Pass, PassEnd, PassNumber, Reason, Session, Source, SourceState, Stats,
 };
 
 use crate::Origin;
@@ -398,6 +398,14 @@ pub(crate) fn reason_text(reason: &Reason) -> String {
         Reason::NotEnded => "the end of the pass was not recorded".to_owned(),
         Reason::RowsRevealText => "the row numbers would reveal the text".to_owned(),
         Reason::Disabled => "disabled by --no-experts".to_owned(),
+    }
+}
+
+/// Why a source has no data. `None` if it works.
+pub(crate) fn unavailable_reason(session: &Session, source: Source) -> Option<String> {
+    match session.sources().get(&source) {
+        Some(SourceState::Unavailable(reason)) => Some(reason_text(reason)),
+        _ => None,
     }
 }
 
