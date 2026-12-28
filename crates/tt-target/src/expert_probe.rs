@@ -7,17 +7,14 @@
 //! probe has to move with it.
 //! ENGINE(llama.cpp b13710): ggml/src/ggml-backend-reg.cpp ggml_backend_load_best
 
-use std::{
-    collections::HashSet,
-    sync::{Mutex, PoisonError},
-};
+use std::sync::{Mutex, PoisonError};
 
 use tt_probe::AttachedProbe;
 use tt_session::Reason;
 
 use crate::{
     engine::{find_function, find_images},
-    memory::{Address, FileId, Mapping, Mappings, Process},
+    memory::{Address, Mapping, Mappings, Process},
     probe_location::{self, ProbeLocation},
 };
 
@@ -52,8 +49,9 @@ impl ExpertStatus {
 pub struct ExpertProbe<'a> {
     process: Process,
     status: &'a ExpertStatus,
-    /// The executable files that were mapped during the last search for the function.
-    searched_files: HashSet<FileId>,
+    /// The code that was mapped at the last search for the function. Empty if the search has to be
+    /// repeated in any case.
+    searched_code: Vec<Mapping>,
     /// The library that contains the function, and the probe.
     probe: Option<(Mapping, AttachedProbe)>,
 }
@@ -63,7 +61,7 @@ impl ExpertProbe<'_> {
         ExpertProbe {
             process,
             status,
-            searched_files: HashSet::new(),
+            searched_code: Vec::new(),
             probe: None,
         }
     }
@@ -77,20 +75,26 @@ impl ExpertProbe<'_> {
     ) -> bool {
         let is_mapped =
             |(library, _): &(Mapping, AttachedProbe)| maps.at(library.start) == Some(library);
-        let code = maps.iter().filter(|mapping| mapping.executable);
-        let files: HashSet<FileId> = code.filter_map(|mapping| mapping.file.clone()).collect();
-        if files == self.searched_files || self.probe.as_ref().is_some_and(is_mapped) {
+        let code = code_mappings(maps);
+        if code == self.searched_code || self.probe.as_ref().is_some_and(is_mapped) {
             return false;
         }
-        self.searched_files = files;
+        self.searched_code = code;
         let probe = find(self.process, maps).and_then(|(library, location)| {
             let probe = attach(&location)?;
             Ok((library, probe))
         });
-        // An exiting process has no mappings left. Don't report that as an error.
-        let is_over = || self.process.mappings().is_ok_and(|maps| maps.is_empty());
-        if probe.is_err() && is_over() {
-            return false;
+        if probe.is_err() {
+            let now = self.process.mappings().unwrap_or_default();
+            // An exiting process has no mappings left. Don't report that as an error.
+            if now.is_empty() {
+                return false;
+            }
+            // The engine has unloaded a library since `maps` was read. It can load the same one
+            // again at the same address, so the next search must not be skipped.
+            if code_mappings(&now) != self.searched_code {
+                self.searched_code.clear();
+            }
         }
         let is_new = self.status.set(probe.as_ref().err().cloned());
         // This drops the old probe. It comes last because detaching takes a while.
@@ -102,6 +106,12 @@ impl ExpertProbe<'_> {
     pub fn into_probe(self) -> Option<AttachedProbe> {
         self.probe.map(|(_, probe)| probe)
     }
+}
+
+/// The mappings that contain the code of the program and its libraries.
+fn code_mappings(maps: &Mappings) -> Vec<Mapping> {
+    let is_code = |mapping: &&Mapping| mapping.executable && mapping.file.is_some();
+    maps.iter().filter(is_code).cloned().collect()
 }
 
 fn find(process: Process, maps: &Mappings) -> Result<(Mapping, ProbeLocation), Reason> {
@@ -118,4 +128,51 @@ fn find(process: Process, maps: &Mappings) -> Result<(Mapping, ProbeLocation), R
     let location =
         probe_location::function_entry(process, maps, at).map_err(Reason::UnknownLayout)?;
     Ok((library.clone(), location))
+}
+
+#[cfg(test)]
+mod tests {
+    use tt_fixtures::Server;
+
+    use super::*;
+
+    /// Returns the mappings as if the CPU library were at another address.
+    fn with_moved_library(process: Process) -> Mappings {
+        let text = process.read_text("maps").unwrap();
+        let (library, others): (Vec<&str>, Vec<&str>) =
+            text.lines().partition(|line| line.contains("libggml-cpu"));
+        let start = |line: &str| u64::from_str_radix(line.split_once('-').unwrap().0, 16).unwrap();
+        let first = start(library[0]);
+        let moved = library.iter().map(|line| {
+            let (range, rest) = line.split_once(' ').unwrap();
+            let end = u64::from_str_radix(range.split_once('-').unwrap().1, 16).unwrap();
+            // Nothing is mapped at such a low address.
+            let [start, end] = [start(line), end].map(|at| at - first + 0x10_0000);
+            format!("{start:x}-{end:x} {rest}")
+        });
+        let lines: Vec<String> = moved.chain(others.into_iter().map(str::to_owned)).collect();
+        Mappings::parse(&lines.join("\n"))
+    }
+
+    /// The engine loads the best library twice: to compare it with the others, and then to use it.
+    /// If it is unloaded during the first search, there has to be another one after the second
+    /// load.
+    #[test]
+    #[ignore = "needs root and the engine"]
+    fn root_failed_search_is_repeated_if_the_library_was_unloaded_meanwhile() {
+        let name = format!("llama-server-moved-{}", std::process::id());
+        let server = Server::start_called(&name, &[]).unwrap();
+        let process = Process(server.pid().cast_signed());
+        let (outdated, current) = (with_moved_library(process), process.mappings().unwrap());
+        let status = ExpertStatus::new(None);
+        let mut probe = ExpertProbe::new(process, &status);
+        let was_found = Reason::KernelRejected("the function was found".to_owned());
+        let mut reason = |maps: &Mappings| {
+            probe.update(maps, |_| Err(was_found.clone()));
+            status.reason()
+        };
+        let not_found = Reason::EngineLacks(GET_ROWS_FUNCTION.to_owned());
+        assert_eq!(reason(&outdated), Some(not_found));
+        assert_eq!(reason(&current), Some(was_found.clone()));
+    }
 }
