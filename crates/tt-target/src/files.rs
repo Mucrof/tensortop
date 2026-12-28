@@ -826,6 +826,17 @@ impl Files {
         parts.any(|part| part.id == *id || part.stat_id == *id)
     }
 
+    /// Whether this file was used for one of the models in `models`, including outdated ones, and
+    /// hasn't changed since.
+    fn was_used(&self, file: &File) -> bool {
+        let Ok(metadata) = file.metadata() else {
+            return false;
+        };
+        let (id, version) = (stat_id(&metadata), FileVersion::new(&metadata));
+        let mut parts = self.models.iter().flat_map(|on_disk| &on_disk.parts);
+        parts.any(|part| part.stat_id == id && part.version == version)
+    }
+
     /// Whether this file is part of a model, even if the model is still incomplete.
     fn is_known(&self, id: &FileId) -> bool {
         self.contains(id) || self.unassigned.iter().any(|file| file.part.id == *id)
@@ -958,6 +969,12 @@ impl Files {
         } else {
             self.open_in_engine_root(&path)
         };
+        // The files of a model can be replaced one after the other. The remaining old ones don't
+        // belong to the new model.
+        let file = file.and_then(|file| match self.was_used(&file) {
+            true => Err("it belongs to the previous model at this path".to_owned()),
+            false => Ok(file),
+        });
         let other = file.and_then(|file| self.read_header(&path, file, one.by_user));
         let reason = match other {
             Ok(other)
@@ -1787,6 +1804,36 @@ pub mod tests {
         assert_eq!(models(&shell.files(&[])), ["dense"]);
     }
 
+    /// Replaces a part of the model "split" with a part of the same model named "newer".
+    fn replace_with_newer(part: &Path) {
+        let mut bytes = fs::read(part).unwrap();
+        // The name is only in the first part, after its length.
+        if let Some(at) = bytes.windows(9).position(|w| w == b"\x05\0\0\0\0\0\0\0s") {
+            bytes[at + 8..at + 13].copy_from_slice(b"newer");
+        }
+        let new = part.with_extension("new");
+        fs::write(&new, bytes).unwrap();
+        fs::rename(new, part).unwrap();
+    }
+
+    /// The engine doesn't have the files open, so only the command line leads to them.
+    #[test]
+    fn parts_that_are_replaced_one_by_one_are_not_mixed() {
+        let dir = Directory::new("parts-in-turn");
+        let (parts, _) = dir.split("served", USUAL);
+        let shell = Shell::new(&["-m", parts[0].to_str().unwrap()]);
+        let mut files = shell.files(&[]);
+        for part in &parts {
+            assert_eq!(models(&files), ["split"]);
+            replace_with_newer(part);
+            files.scan(&Mappings::default());
+        }
+        assert_eq!(models(&files), ["split", "newer"]);
+        let inodes = files.models[1].parts.iter().map(|part| part.id.inode);
+        let expected = parts.map(|part| fs::metadata(part).unwrap().ino());
+        assert_eq!(inodes.collect::<Vec<_>>(), expected);
+    }
+
     #[test]
     fn old_and_new_parts_are_not_mixed() {
         let dir = Directory::new("parts-replaced");
@@ -1794,17 +1841,7 @@ pub mod tests {
         let all = [&*parts[0], &*parts[1], &*parts[2]];
         let mut shell = Shell::new(&["-m", parts[0].to_str().unwrap()]);
         shell.open(&all);
-        let newer = |part: &Path| {
-            let mut bytes = fs::read(part).unwrap();
-            // Change the name of the model. It's only in the first part, after its length.
-            if let Some(at) = bytes.windows(9).position(|w| w == b"\x05\0\0\0\0\0\0\0s") {
-                bytes[at + 8..at + 13].copy_from_slice(b"newer");
-            }
-            let new = dir.0.join("new");
-            fs::write(&new, bytes).unwrap();
-            fs::rename(new, part).unwrap();
-        };
-        newer(all[0]);
+        replace_with_newer(all[0]);
         let files = shell.files(&[]);
         assert_eq!(
             (models(&files), names(&files)),
@@ -1812,8 +1849,8 @@ pub mod tests {
         );
         assert_eq!(files.models[0].model.table().entries, entries);
 
-        newer(all[1]);
-        newer(all[2]);
+        replace_with_newer(all[1]);
+        replace_with_newer(all[2]);
         assert_eq!(models(&shell.files(&[])), ["split"]);
 
         // An engine can have both open.
