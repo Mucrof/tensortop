@@ -7,6 +7,8 @@ use std::{
     io::Write,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::Path,
+    thread,
+    time::Duration,
 };
 
 use tt_fixtures::Server;
@@ -250,6 +252,24 @@ fn root_disk_reads_of_a_pass_match_the_kernel() {
         }
     }
     assert!(used_bytes > 0);
+}
+
+/// The files of a traced engine are checked once a second. That must not load any page into RAM.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_evicted_pages_stay_evicted_while_the_engine_is_idle() {
+    let routed = model("stays-evicted");
+    let file = File::open(&routed.file).unwrap();
+    let server = Server::start(&routed.file, &["--no-repack"], &[]).unwrap();
+    trace(&server, vec![engine(&server)], || {
+        evict(server.pid(), &file);
+        thread::sleep(Duration::from_millis(2500));
+        let loaded: Vec<usize> = (0..)
+            .zip(in_ram(&file))
+            .filter_map(|(page, in_ram)| in_ram.then_some(page))
+            .collect();
+        assert_eq!(loaded, [], "these pages were read again");
+    });
 }
 
 /// The engine reads another file in the middle of every pass, and nothing from the model.

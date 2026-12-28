@@ -760,9 +760,17 @@ impl Files {
         let Ok(metadata) = file.metadata() else {
             return;
         };
-        let version = may_be_model(&file).then(|| FileVersion::new(&metadata));
+        let version = FileVersion::new(&metadata);
+        // Don't read a known version again. If the kernel has evicted its first page, that would
+        // load it back into RAM.
+        let known = self.checked.get(&key);
+        if known.is_some_and(|known| known.is_none_or(|known| known == version)) {
+            return;
+        }
         let path = key.0.clone();
-        if self.checked.insert(key, version) != Some(version) && version.is_some() {
+        let is_model = may_be_model(&file);
+        self.checked.insert(key, is_model.then_some(version));
+        if is_model {
             // An earlier error was about another version.
             self.errors
                 .retain(|error| error.path.as_ref() != Some(&path));
