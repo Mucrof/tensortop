@@ -90,8 +90,12 @@ fn root_run_traces_the_engine_and_stops_it_at_the_end() {
     terminal.press("q");
     assert_eq!(terminal.wait_for_exit().status, "0");
     assert_exited(&engine);
+    let without_sudo = match user() {
+        0 => "The engine runs as root, because tensortop was not started with sudo.\n",
+        _ => "",
+    };
     let expected = format!(
-        "Started llama-server as process {}. The map appears when it loads a model.\n\
+        "{without_sudo}Started llama-server as process {}. The map appears when it loads a model.\n\
          Stopping llama-server.\nthe end",
         engine[0]
     );

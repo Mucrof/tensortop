@@ -21,7 +21,7 @@ use std::{
 use tt_fixtures::{Routed, Server, routed};
 use tt_model::{Model, TensorKind};
 use tt_session::{
-    Access, ComputeGraph, Observation, PassBegan, PassEnded, Reason, Session, UsedExperts,
+    Access, ComputeGraph, Observation, PassBegan, PassEnded, Reason, Session, Source, UsedExperts,
     recording::{Reader, Writer},
 };
 use tt_target::{Engine, Error, StopSignal};
@@ -121,6 +121,18 @@ fn trace(server: &Server, engines: Vec<Engine>, callback: impl FnOnce()) -> Vec<
 impl Trace {
     fn work(&self) -> &[Observation] {
         &self.all[self.warm_up..]
+    }
+
+    /// Number of passes that were reported as lost after the warm-up. On a busy machine, a compute
+    /// graph can be read too late if the pass only takes a millisecond.
+    fn lost_passes(&self) -> usize {
+        let lost = self.work().iter().map(|observation| match observation {
+            Observation::Lost { source, count, .. } if *source == Source::Tensors => {
+                usize::try_from(*count).unwrap()
+            }
+            _ => 0,
+        });
+        lost.sum()
     }
 
     /// The compute graph, the begin and the end of each pass after the warm-up.
@@ -320,9 +332,7 @@ fn root_text_of_each_pass_is_reported() {
     }
 }
 
-/// Two traces don't disturb each other, even if one of them runs without experts. On a busy
-/// machine, a compute graph can be read too late if the pass only takes a millisecond. That pass is
-/// then reported as lost.
+/// Two traces don't disturb each other, even if one of them runs without experts.
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_two_simultaneous_traces_report_the_same_passes() {
@@ -334,11 +344,7 @@ fn root_two_simultaneous_traces_report_the_same_passes() {
     });
     let passes: Vec<_> = traces.iter().map(Trace::passes).collect();
     for (trace, passes) in traces.iter().zip(&passes) {
-        let lost = trace.work().iter().map(|observation| match observation {
-            Observation::Lost { count, .. } => usize::try_from(*count).unwrap(),
-            _ => 0,
-        });
-        let lost: usize = lost.sum();
+        let lost = trace.lost_passes();
         assert_eq!(passes.len() + lost, 50);
         assert!(lost <= 5, "{lost} of 50 passes were lost");
     }

@@ -1,11 +1,13 @@
 //! Switching to another engine when the current one is idle or has exited.
 
+#![allow(unsafe_code, reason = "std has no API for sending signals")]
+
 use std::{
-    fs,
+    fs, io,
     ops::ControlFlow,
-    process::{self, Command},
+    process,
     sync::Mutex,
-    thread,
+    thread::{self, ScopedJoinHandle},
     time::{Duration, Instant},
 };
 
@@ -52,11 +54,11 @@ fn assert_next(
     assert_eq!(found, expected.map(Server::pid), "traced: {traced:?}");
 }
 
-fn send(signal: &str, pid: u32) {
-    let sent = Command::new("kill")
-        .args([signal, &pid.to_string()])
-        .status();
-    assert!(sent.unwrap().success());
+/// Starting the program `kill` instead would take longer than the engine needs to load the model.
+fn send(signal: i32, pid: u32) {
+    // SAFETY: this only passes numbers to the kernel.
+    let result = unsafe { libc::kill(pid.try_into().unwrap(), signal) };
+    assert_eq!(result, 0, "{}", io::Error::last_os_error());
 }
 
 /// An engine can come with several CPU libraries and tries them one by one when it starts. Here it
@@ -77,11 +79,11 @@ fn root_experts_are_reported_if_traced_from_engine_start() {
                 break (pid, engine);
             }
         };
-        send("-STOP", pid);
+        send(libc::SIGSTOP, pid);
         engine.trace(&stop, |observation| {
             match observation {
                 // All probes are attached.
-                Observation::Start(_) => send("-CONT", pid),
+                Observation::Start(_) => send(libc::SIGCONT, pid),
                 Observation::PassEnded(pass) => passes.lock().unwrap().push(pass),
                 _ => {}
             }
@@ -179,23 +181,32 @@ fn root_next_engine_can_be_one_that_reloads_its_model() {
         let mut files = fs::read_dir(format!("/proc/{}/fd", server.pid())).unwrap();
         files.any(|file| fs::read_link(file.unwrap().path()).is_ok_and(|to| to == routed.file))
     };
-    thread::scope(|scope| {
-        let request = scope.spawn(|| server.complete(&[1, 2, 3], 1).unwrap());
-        let begin = Instant::now();
-        loop {
-            while !is_open() {
-                assert!(begin.elapsed() < Duration::from_secs(10));
+    // Returns false if the server finishes the request before it could be stopped.
+    let stop_while_loading = |request: &ScopedJoinHandle<bool>| {
+        while !request.is_finished() {
+            if !is_open() {
+                continue;
             }
-            send("-STOP", server.pid());
+            send(libc::SIGSTOP, server.pid());
             thread::sleep(Duration::from_millis(20));
             // While loading, it closes the file and opens it again.
             if is_open() {
-                break;
+                return true;
             }
-            send("-CONT", server.pid());
+            send(libc::SIGCONT, server.pid());
         }
+        false
+    };
+    thread::scope(|scope| {
+        // Loading only takes a few milliseconds, so several attempts can be necessary.
+        let request = (0..5).find_map(|_| {
+            server.wait_until_asleep().unwrap();
+            let request = scope.spawn(|| server.complete(&[1, 2, 3], 1).unwrap());
+            stop_while_loading(&request).then_some(request)
+        });
+        let request = request.expect("the server should be stopped while it loads the model");
         let found = next(MAX_WAIT);
-        send("-CONT", server.pid());
+        send(libc::SIGCONT, server.pid());
         assert_eq!(found, Some(server.pid()));
         assert!(request.join().unwrap());
     });

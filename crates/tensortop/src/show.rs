@@ -76,3 +76,25 @@ fn is_enough(completeness: Completeness, elapsed: Duration) -> bool {
     (completeness.locations || elapsed >= LOCATIONS_TIMEOUT)
         && (completeness.in_ram || elapsed >= RAM_TIMEOUT)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_is_printed_when_complete_or_after_a_timeout() {
+        for (locations, in_ram, seconds, expected) in [
+            (true, true, 0, true),
+            (false, true, 2, false),
+            (false, true, 3, true),
+            (true, false, 9, false),
+            (true, false, 10, true),
+            (false, false, 3, false),
+            (false, false, 10, true),
+        ] {
+            let completeness = Completeness { locations, in_ram };
+            let is_printed = is_enough(completeness, Duration::from_secs(seconds));
+            assert_eq!(is_printed, expected, "{locations} {in_ram} {seconds}");
+        }
+    }
+}

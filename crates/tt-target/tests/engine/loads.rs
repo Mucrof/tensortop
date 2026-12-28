@@ -10,7 +10,9 @@ use tt_session::{Observation, PassBegan, SchedulerId, Session};
 
 use crate::{
     engine, expected_experts, model,
-    pages::{assert_same_as_kernel, in_ram, read_bytes, reported_read_bytes, session},
+    pages::{
+        PAGE, assert_same_as_kernel, in_ram, other_reads, read_bytes, reported_read_bytes, session,
+    },
     trace,
 };
 
@@ -54,9 +56,18 @@ fn sleep_and_wake(name: &str, options: &[&str]) -> Session {
             prompts += 1;
         }
     }
-    assert_eq!(prompts, 2);
-    assert!(read >= file.metadata().unwrap().len());
-    assert_eq!(reported_read_bytes(&trace), read);
+    assert_eq!(prompts, 2, "{} passes were lost", trace.lost_passes());
+    let (model_bytes, (reread_bytes, other_bytes)) =
+        (reported_read_bytes(&trace), other_reads(&trace));
+    let file_bytes = file.metadata().unwrap().len().next_multiple_of(PAGE);
+    assert_eq!((model_bytes, reread_bytes), (file_bytes, 0));
+    // Loading the model again may need a part of the engine's code that isn't in RAM yet, and some
+    // kernels count that read. It must be reported as well, but not as a read of the model.
+    let all_bytes = model_bytes + other_bytes;
+    assert!(
+        (model_bytes..=all_bytes).contains(&read),
+        "{read} of {all_bytes}"
+    );
     let session = session(&trace);
     assert_same_as_kernel(&session, &[file]);
     session

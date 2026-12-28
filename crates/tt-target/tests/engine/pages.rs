@@ -17,7 +17,7 @@ use tt_session::{
 
 use crate::{Trace, engine, model, start_with_library, trace};
 
-const PAGE: u64 = 4096;
+pub const PAGE: u64 = 4096;
 
 fn size(bytes: u64) -> usize {
     usize::try_from(bytes).unwrap()
@@ -144,7 +144,7 @@ pub fn reported_read_bytes(trace: &Trace) -> u64 {
 
 /// Returns how many bytes of the model were read more than once in an interval, and how many bytes
 /// were read from other files.
-fn other_reads(trace: &Trace) -> (u64, u64) {
+pub fn other_reads(trace: &Trace) -> (u64, u64) {
     let read_bytes = |observation: &Observation| match observation {
         Observation::Disk(interval) => (interval.reread_bytes, interval.other_bytes),
         _ => (0, 0),

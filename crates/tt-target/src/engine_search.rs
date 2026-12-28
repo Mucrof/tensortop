@@ -271,7 +271,8 @@ mod tests {
         let mut next = EngineSearch::new(Some("no such process"), &[]);
         let (mut last, mut checks) = (None, 0);
         let begin = Instant::now();
-        while begin.elapsed() < SECOND {
+        while checks < 5 {
+            assert!(begin.elapsed() < Duration::from_secs(30), "{checks} scans");
             // Thread IDs come from the same counter as PIDs, so this looks like a new process.
             std::thread::spawn(|| {}).join().unwrap();
             let before = Instant::now();
@@ -284,7 +285,7 @@ mod tests {
             }
             (last, checks) = (Some((looked, duration)), checks + 1);
         }
-        assert!(checks > 1 && next.none_running());
+        assert!(next.none_running());
     }
 
     /// The engine starts right after a scan that took so long that the next one is only due three

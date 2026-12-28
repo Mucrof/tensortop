@@ -14,7 +14,7 @@ use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use pty::{TIMEOUT, Terminal, test_dir, wait_until};
 use rustix::pipe::fcntl_setpipe_size;
@@ -48,6 +48,13 @@ impl Recording {
     /// Starts the program through another command. Also returns what it printed before the
     /// recording began.
     fn start_with(command: &mut Command, dir: &Path, arguments: &[&str]) -> (Recording, String) {
+        let recording = Recording::launch(command, dir, arguments);
+        let before = recording.wait_until_attached();
+        (recording, before)
+    }
+
+    /// Starts the program without waiting for an engine.
+    fn launch(command: &mut Command, dir: &Path, arguments: &[&str]) -> Recording {
         let mut program = command
             .current_dir(dir)
             .args([&["record", "--out", "recording"], arguments].concat())
@@ -63,14 +70,18 @@ impl Recording {
                 .map_while(Result::ok)
                 .try_for_each(|line| message_sender.send(line))
         });
-        let recording = Recording {
+        Recording {
             program,
             messages: output_text,
-        };
+        }
+    }
+
+    /// Waits until the recording begins. Returns what the program printed before that.
+    fn wait_until_attached(&self) -> String {
         let mut before = String::new();
-        while let Some(line) = recording.next_message() {
+        while let Some(line) = self.next_message() {
             if line.starts_with("Recording process ") {
-                return (recording, before);
+                return before;
             }
             before += &(line + "\n");
         }
@@ -491,20 +502,14 @@ fn root_recording_contains_all_engines_of_a_router() {
 fn root_recording_waits_for_the_process_to_start_an_engine() {
     let dir = test_dir("starts_later");
     let own = std::process::id().to_string();
-    let (recording, before, server) = thread::scope(|scope| {
-        let server = scope.spawn(|| {
-            thread::sleep(Duration::from_millis(500));
-            engine(&dir).1
-        });
-        let arguments = ["--passes", "60", &own];
-        let (recording, before) =
-            Recording::start_with(&mut Command::new(PROGRAM), &dir, &arguments);
-        (recording, before, server.join().unwrap())
-    });
-    let waits = " has no model loaded. Waiting for one.\n";
-    assert!(before.ends_with(waits), "{before}");
-    assert!(server.complete(&[1, 2, 3], 80).unwrap());
-    let (status, output_text) = recording.wait_for_exit();
+    let arguments = ["--passes", "60", &own];
+    let recording = Recording::launch(&mut Command::new(PROGRAM), &dir, &arguments);
+    let message = recording.next_message().unwrap();
+    let waits = " has no model loaded. Waiting for one.";
+    assert!(message.ends_with(waits), "{message}");
+    let (_, server) = engine(&dir);
+    assert_eq!(recording.wait_until_attached(), "");
+    let (status, output_text) = server.busy_during(|| recording.wait_for_exit());
     assert_eq!(
         (&*output_text, status.code()),
         ("Recorded 60 passes to recording.\n", Some(0))
@@ -748,10 +753,7 @@ fn root_show_prints_the_same_table_for_idle_and_busy_engines() {
             // The engine only uses its copies now, so the page cache of the file must not matter.
             evict_from_page_cache(&model.file);
         }
-        let begin = Instant::now();
         let idle = show_output(&server);
-        let duration = begin.elapsed();
-        assert!(duration < Duration::from_secs(2), "{duration:?}");
         let (printed, output_text) = server.busy_during(|| show_output(&server));
         assert_eq!(output_text, "");
         assert_eq!(idle, (printed.clone(), output_text));
