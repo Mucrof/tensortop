@@ -448,7 +448,9 @@ pub struct Files {
     /// that is there now isn't the one that the engine uses.
     engine_paths: HashSet<String>,
     /// `stat_id` IDs of the files that the engine had open at the last scan.
-    pub open_files: HashSet<FileId>,
+    open_files: HashSet<FileId>,
+    /// Like `open_files`, without those that the engine keeps open while the model is loaded.
+    pub loading_files: HashSet<FileId>,
     /// Parts of split models whose other parts haven't been found yet.
     unassigned: Vec<UnassignedFile>,
     /// Why some files that look like models can't be used.
@@ -468,6 +470,7 @@ impl Files {
             checked: HashMap::new(),
             engine_paths: HashSet::new(),
             open_files: HashSet::new(),
+            loading_files: HashSet::new(),
             unassigned: Vec::new(),
             errors: Vec::new(),
             header_budget: Cell::new(MAX_HEADER_BYTES),
@@ -526,6 +529,33 @@ impl Files {
         now != self.open_files
     }
 
+    /// Returns the open files without those that belong to llama.cpp's expert cache. It opens the
+    /// files of a loaded model for direct I/O and keeps them open. While a model is being loaded,
+    /// its files are never both mapped and open for direct I/O.
+    /// ENGINE(llama.cpp b13710): src/llama-moe-cache.cpp moe_cache_reader,
+    /// src/llama-model-loader.cpp llama_model_loader
+    fn find_loading_files(&self, open: &[(FileId, PathBuf)], maps: &Mappings) -> HashSet<FileId> {
+        let mapped = self.models.iter().filter(|model| model.is_mapped(maps));
+        let mapped = mapped.flat_map(ModelOnDisk::current_parts);
+        let mapped: HashSet<&FileId> = mapped.map(|part| &part.stat_id).collect();
+        let is_loading =
+            |(id, link): &&(FileId, PathBuf)| !(mapped.contains(id) && self.is_direct(link));
+        let loading = open.iter().filter(is_loading);
+        loading.map(|(id, _)| id.clone()).collect()
+    }
+
+    /// Whether the engine has opened this descriptor for direct I/O. `link` is its link in
+    /// `/proc/PID/fd`.
+    /// KERNEL(7.0, 7.4): fs/proc/fd.c seq_show
+    fn is_direct(&self, link: &Path) -> bool {
+        let number = link.file_name().unwrap_or_default();
+        let info = fs::read_to_string(self.process.file("fdinfo").join(number));
+        let info = info.unwrap_or_default();
+        let flags = info.lines().find_map(|line| line.strip_prefix("flags:"));
+        let flags = flags.and_then(|flags| i32::from_str_radix(flags.trim(), 8).ok());
+        flags.is_some_and(|flags| flags & libc::O_DIRECT != 0)
+    }
+
     /// Like [`Files::scan`], but with another limit. Files that are skipped are checked next time.
     fn scan_with_limit(&mut self, most_bytes: u64, maps: &Mappings) {
         // At the first scan, the models named by the user are new as well.
@@ -544,9 +574,9 @@ impl Files {
                 self.check_file(Path::new(&mapping.path), id, &link);
             }
         }
-        for (id, link) in open {
-            if let Ok(path) = fs::read_link(&link) {
-                self.check_file(&path, &id, &link);
+        for (id, link) in &open {
+            if let Ok(path) = fs::read_link(link) {
+                self.check_file(&path, id, link);
             }
         }
         let arguments = self.process.arguments();
@@ -566,6 +596,7 @@ impl Files {
         if self.models.len() > known {
             self.add_extra_files(&arguments, known);
         }
+        self.loading_files = self.find_loading_files(&open, maps);
         let is_reported = |error: &FileError| error.reason == TOO_MANY;
         if self.header_budget.get() == 0 && !self.errors.iter().any(is_reported) {
             self.errors.push(FileError {
@@ -1040,7 +1071,9 @@ impl Files {
 pub mod tests {
     use std::{
         io::Write,
+        os::unix::fs::OpenOptionsExt,
         process::{Child, ChildStdout, Command, Stdio},
+        slice,
     };
 
     use super::*;
@@ -1749,6 +1782,31 @@ pub mod tests {
             let reasons: Vec<&String> = files.errors.iter().map(|error| &error.reason).collect();
             assert_eq!(reasons, [""; 0]);
         }
+    }
+
+    /// llama.cpp's expert cache keeps the files of a loaded model open.
+    #[test]
+    fn mapped_file_that_is_open_for_direct_io_is_not_loading() {
+        let dir = Directory::new("direct");
+        let path = tt_fixtures::model(&dir.0, "dense").unwrap().files[0].clone();
+        let is_loading = |flags, is_mapped| {
+            let mut options = File::options();
+            let file = options.read(true).custom_flags(flags).open(&path).unwrap();
+            let mut engine = Command::new("sleep").arg("60").stdin(file).spawn().unwrap();
+            let process = Process(i32::try_from(engine.id()).unwrap());
+            let mut files = Files::new(process, slice::from_ref(&path)).unwrap();
+            // `files` has mapped the file in this process.
+            files.scan(&match is_mapped {
+                true => Process::current().mappings().unwrap(),
+                false => Mappings::default(),
+            });
+            engine.kill().unwrap();
+            engine.wait().unwrap();
+            files.models[0].is_open_in(&files.loading_files)
+        };
+        assert!(!is_loading(libc::O_DIRECT, true));
+        assert!(is_loading(libc::O_DIRECT, false));
+        assert!(is_loading(0, true));
     }
 
     /// Otherwise the disk space would only be freed when tensortop ends.

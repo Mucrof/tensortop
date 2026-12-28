@@ -179,10 +179,10 @@ impl Engine {
             .map(|f| (f.path.as_path(), f.model.size_bytes()))
     }
 
-    /// Whether one of its model files is open, which is only the case while it's being loaded.
+    /// Whether it has a model file open in order to load it.
     pub(crate) fn is_loading_model(&self) -> bool {
         let mut found = self.files.models.iter();
-        found.any(|model| model.is_open_in(&self.files.open_files))
+        found.any(|model| model.is_open_in(&self.files.loading_files))
     }
 
     /// Whether it seems to have a model in memory: a model file is mapped, or there is enough

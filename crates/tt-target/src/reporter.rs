@@ -510,7 +510,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             let model = &self.files.models[on_disk];
             let known = self.models.get(&on_disk);
             let check = Check {
-                is_open: model.is_open_in(&self.files.open_files),
+                is_open: model.is_open_in(&self.files.loading_files),
                 is_mapped: model.is_mapped(&self.maps),
                 fits_in_memory: own_bytes >= model.min_copied_bytes(),
                 tensors_in_place: known.and_then(|reported| {
