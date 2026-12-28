@@ -141,6 +141,8 @@ pub struct Stat {
     pub session: u32,
     /// The process has exited and is a zombie until its parent waits for it.
     pub has_exited: bool,
+    /// The main thread is in an uninterruptible sleep, usually because it waits for the disk.
+    pub waits_for_disk: bool,
     /// CPU time of all threads.
     pub used_ticks: u64,
     /// Start time, relative to system boot.
@@ -148,6 +150,25 @@ pub struct Stat {
 }
 
 impl Stat {
+    /// KERNEL(7.0, 7.4): fs/proc/array.c do_task_stat, task_state_array
+    fn parse(line: &str) -> Option<Stat> {
+        // The program name is in parentheses, and can contain parentheses itself.
+        let (first_part, rest) = line.rsplit_once(')')?;
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let number = |index: usize| fields.get(index)?.parse::<u64>().ok();
+        let state = *fields.first()?;
+        Some(Stat {
+            program: first_part.split_once('(')?.1.to_owned(),
+            parent: fields.get(1)?.parse().ok()?,
+            session: fields.get(3)?.parse().ok()?,
+            has_exited: matches!(state, "Z" | "X"),
+            waits_for_disk: state == "D",
+            // utime and stime
+            used_ticks: number(11)?.checked_add(number(12)?)?,
+            started_ticks: number(19)?,
+        })
+    }
+
     /// Time since the process was started.
     pub fn age(&self) -> Duration {
         let now = Duration::from_nanos(system::boot_ns());
@@ -157,22 +178,17 @@ impl Stat {
 
 impl Process {
     /// Returns `None` if the process doesn't exist.
-    /// KERNEL(7.0, 7.4): fs/proc/array.c do_task_stat
     pub fn stat(self) -> Option<Stat> {
-        let line = self.read_text("stat").ok()?;
-        // The program name is in parentheses, and can contain parentheses itself.
-        let (first_part, rest) = line.rsplit_once(')')?;
-        let fields: Vec<&str> = rest.split_whitespace().collect();
-        let number = |index: usize| fields.get(index)?.parse::<u64>().ok();
-        Some(Stat {
-            program: first_part.split_once('(')?.1.to_owned(),
-            parent: fields.get(1)?.parse().ok()?,
-            session: fields.get(3)?.parse().ok()?,
-            has_exited: matches!(*fields.first()?, "Z" | "X"),
-            // utime and stime
-            used_ticks: number(11)?.checked_add(number(12)?)?,
-            started_ticks: number(19)?,
-        })
+        Stat::parse(&self.read_text("stat").ok()?)
+    }
+
+    /// Whether any of its threads waits for the disk, for example in a page fault. A thread also has
+    /// a `stat` file under its own ID.
+    pub fn waits_for_disk(self) -> bool {
+        let threads = fs::read_dir(self.file("task")).into_iter().flatten();
+        let ids = threads.filter_map(|thread| thread.ok()?.file_name().to_str()?.parse().ok());
+        let mut stats = ids.filter_map(|id| Process(id).stat());
+        stats.any(|stat| stat.waits_for_disk)
     }
 
     /// The test process itself.
@@ -266,6 +282,25 @@ mod tests {
         assert!(stat.used_ticks > 0 && !stat.has_exited);
         let own = Process::current().stat().unwrap();
         assert!(own.started_ticks > 0 && own.started_ticks <= stat.started_ticks);
+    }
+
+    #[test]
+    fn stat_shows_if_a_process_has_exited_or_waits_for_the_disk() {
+        for (state, has_exited, waits_for_disk) in [
+            ("R", false, false),
+            ("S", false, false),
+            ("D", false, true),
+            ("Z", true, false),
+            ("X", true, false),
+        ] {
+            let line = format!(
+                "42 (llama D) {state} 1 42 42 0 -1 0 1 2 3 4 50 6 7 8 20 0 9 0 500 1000 100"
+            );
+            let stat = Stat::parse(&line).unwrap();
+            let found = (stat.has_exited, stat.waits_for_disk);
+            assert_eq!(found, (has_exited, waits_for_disk), "{state}");
+            assert_eq!((stat.used_ticks, stat.started_ticks), (56, 500));
+        }
     }
 
     #[test]

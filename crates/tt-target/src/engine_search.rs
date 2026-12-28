@@ -179,8 +179,11 @@ impl EngineSearch {
                 || computes && engine.has_model();
             is_it.then_some((order(entry), engine))
         };
-        // The current engine may be busy with a single very long pass.
-        let works = idle.is_some() && current.is_some_and(|entry| used(entry) != Some(0));
+        // The current engine may be busy with a single very long pass. If most of its model isn't in
+        // RAM, it waits for page faults and uses hardly any CPU time.
+        let is_working =
+            |entry: &ProcessEntry| used(entry) != Some(0) || entry.process.waits_for_disk();
+        let works = idle.is_some() && current.is_some_and(is_working);
         let others = all.iter().filter(|entry| {
             let is_current = current.is_some_and(|current| current.pid == entry.pid);
             !works && !is_current
