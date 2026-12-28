@@ -153,12 +153,6 @@ impl Stat {
         let now = Duration::from_nanos(system::boot_ns());
         now.saturating_sub(system::ticks_to_duration(self.started_ticks))
     }
-
-    /// Whether the process was started within the last two seconds, which suggests that it's about
-    /// to be used.
-    pub fn is_new(&self) -> bool {
-        self.age() < Duration::from_secs(2)
-    }
 }
 
 impl Process {

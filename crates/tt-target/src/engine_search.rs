@@ -32,6 +32,8 @@ const SCAN_INTERVAL: Duration = Duration::from_millis(500);
 const FAST_SCAN_INTERVAL: Duration = Duration::from_millis(50);
 /// Scans use at most 1/20 of one CPU, even if there are thousands of processes.
 const MAX_CPU_SHARE: u32 = 20;
+/// How long a process counts as new after its start, which suggests that it's about to be used.
+const NEW_TIME: Duration = Duration::from_secs(2);
 
 /// Returns the start time of a process in clock ticks, or `None` if it has exited.
 fn start_time(process: Process) -> Option<u64> {
@@ -46,6 +48,13 @@ fn is_busy(ticks: u64, time: Duration) -> bool {
     ticks > 1 && system::ticks_to_duration(ticks).saturating_mul(50) > time
 }
 
+/// Whether a process of this age is new. After a slow scan, the next one can be due more than
+/// [`NEW_TIME`] later, and an engine can start and load its model in between. So a process that
+/// was new at the last scan, or didn't exist yet, is still new at this one.
+fn is_new(age: Duration, since_last_scan: Option<Duration>) -> bool {
+    age < NEW_TIME + since_last_scan.unwrap_or_default()
+}
+
 /// Looks for the engine that is currently in use, among the processes that the user selected.
 pub struct EngineSearch {
     selector: Option<String>,
@@ -57,7 +66,7 @@ pub struct EngineSearch {
     cpu_times: Option<(Instant, HashMap<u32, u64>)>,
     /// PID of the most recently started process on this machine, and when we first saw it.
     newest_process: (Option<u32>, Instant),
-    /// Time of the last call to `poll`.
+    /// When the last call of `poll` ended.
     last_call: Instant,
     /// When the last scan ended, and how long it took.
     last_scan: Option<(Instant, Duration)>,
@@ -157,7 +166,7 @@ impl EngineSearch {
             // Only switch to a later process. Otherwise two new ones would replace each other
             // forever.
             let is_later = current.is_none_or(|current| order(entry) > order(current));
-            let is_new = is_later && entry.stat.is_new();
+            let is_new = is_later && is_new(entry.stat.age(), since);
             // This skips nearly all processes. Opening them would take most of the time.
             if !is_new && used(entry) == Some(0) {
                 return None;
@@ -182,7 +191,9 @@ impl EngineSearch {
             let used = all.iter().map(|entry| (entry.pid, entry.stat.used_ticks));
             self.cpu_times = Some((now, used.collect()));
         }
-        self.last_scan = Some((Instant::now(), now.elapsed()));
+        let end = Instant::now();
+        self.last_scan = Some((end, end - now));
+        self.last_call = end;
         let found = found.map(|((_, pid), engine)| (pid, engine));
         found.ok_or(FAST_SCAN_INTERVAL)
     }
@@ -190,7 +201,13 @@ impl EngineSearch {
 
 #[cfg(test)]
 mod tests {
-    use std::process::{Command, Stdio};
+    use std::{
+        fs,
+        process::{Command, Stdio},
+        thread,
+    };
+
+    use tt_fixtures::{Server, routed};
 
     use super::*;
 
@@ -268,6 +285,52 @@ mod tests {
             (last, checks) = (Some((looked, duration)), checks + 1);
         }
         assert!(checks > 1 && next.none_running());
+    }
+
+    /// The engine starts right after a scan that took so long that the next one is only due three
+    /// seconds later. By then the engine is idle and older than two seconds.
+    #[test]
+    #[ignore = "needs root and the engine"]
+    fn root_engine_is_found_after_a_slow_scan() {
+        let own = std::process::id();
+        let dir = std::env::temp_dir().join(format!("tensortop-slow-scan-{own}"));
+        fs::create_dir_all(&dir).unwrap();
+        let model = routed(&dir, 2).unwrap();
+        let options = ["-m", model.file.to_str().unwrap()];
+        let name = format!("llama-server-slow-{own}");
+        let mut next = EngineSearch::new(Some(&name), &[]);
+        assert!(next.poll(None).is_err());
+        next.last_scan = Some((Instant::now(), Duration::from_millis(150)));
+        let (server, found) = thread::scope(|scope| {
+            let server = scope.spawn(|| Server::start_called(&name, &options).unwrap());
+            let deadline = Instant::now() + Duration::from_secs(6);
+            let mut found = None;
+            while found.is_none() && Instant::now() < deadline {
+                match next.poll(None) {
+                    Ok((pid, _)) => found = Some(pid),
+                    Err(pause) => thread::sleep(pause),
+                }
+            }
+            (server.join().unwrap(), found)
+        });
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, Some(server.pid()));
+    }
+
+    #[test]
+    fn process_that_was_new_at_the_last_scan_is_still_new() {
+        for (age, since_last_scan, expected) in [
+            (1.9, None, true),
+            (2.1, None, false),
+            (2.1, Some(0.5), true),
+            (2.6, Some(0.5), false),
+            // It was started while the search waited for the next scan.
+            (6.0, Some(7.0), true),
+        ] {
+            let since = since_last_scan.map(Duration::from_secs_f64);
+            let is_new = is_new(Duration::from_secs_f64(age), since);
+            assert_eq!(is_new, expected, "{age} s, {since:?}");
+        }
     }
 
     /// A clock tick is 10 ms.
