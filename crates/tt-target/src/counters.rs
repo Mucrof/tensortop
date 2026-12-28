@@ -1,9 +1,6 @@
 //! Per-process counters from `/proc`: CPU time, memory usage and disk reads.
 
-use std::{
-    fs::{self, File},
-    os::unix::fs::FileExt,
-};
+use std::{fs::File, os::unix::fs::FileExt};
 
 use tt_probe::{FileEvents, PageInterval, PageProbes};
 use tt_session::{ProcessCounters, Time};
@@ -15,8 +12,7 @@ use crate::{
 
 /// Returns the current counters of the process, or `None` if it has exited.
 pub fn process_counters(process: Process, at: Time) -> Option<ProcessCounters> {
-    let read = |name: &str| fs::read_to_string(process.file(name)).ok();
-    let field = |file: &str, name: &str| field(&read(file)?, name);
+    let field = |file: &str, name: &str| field(&process.read_text(file).ok()?, name);
     let used = system::ticks_to_duration(process.stat()?.used_ticks);
     Some(ProcessCounters {
         at,
@@ -37,7 +33,7 @@ pub fn anonymous_bytes(process: Process, maps: &Mappings) -> u64 {
     {
         return u64::MAX;
     }
-    let status = fs::read_to_string(process.file("status")).unwrap_or_default();
+    let status = process.read_text("status").unwrap_or_default();
     let kib = |name| field(&status, name).unwrap_or(0);
     let all = ["RssAnon", "RssShmem", "VmSwap", "HugetlbPages"].map(kib);
     all.into_iter()
@@ -100,4 +96,20 @@ fn field(text: &str, name: &str) -> Option<u64> {
     let line = text.lines().find_map(|line| line.strip_prefix(name))?;
     let number = line.strip_prefix(':')?.split_whitespace().next()?;
     number.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{files::tests::Shell, info};
+
+    #[test]
+    fn memory_is_measured_if_the_process_name_is_cut_off_in_a_character() {
+        let mut shell = Shell::new(&[]);
+        shell.run("printf 'llama-server-f\\303\\274' > /proc/$$/comm\n".to_owned());
+        let process = shell.process();
+        let target = info::target(process).unwrap();
+        assert_eq!(target.program, "llama-server-f\u{fffd}");
+        assert!(anonymous_bytes(process, &process.mappings().unwrap()) > 0);
+    }
 }

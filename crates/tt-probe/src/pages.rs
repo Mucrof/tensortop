@@ -499,7 +499,9 @@ impl Drop for PageProbes {
 /// KERNEL(7.0, 7.4): fs/proc/array.c task_state, kernel/pid_namespace.c pidns_get
 fn pid_in_own_namespace(pid: i32) -> io::Result<[u64; 3]> {
     let namespace = fs::metadata(format!("/proc/{pid}/ns/pid"))?;
-    let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
+    // The process name in this file doesn't have to be valid UTF-8.
+    let status = fs::read(format!("/proc/{pid}/status"))?;
+    let status = String::from_utf8_lossy(&status);
     // One PID for each namespace that contains the process. The innermost one comes last.
     let pids = status.lines().find_map(|line| line.strip_prefix("NStgid:"));
     let own_pid = pids.and_then(|pids| pids.split_whitespace().last()?.parse().ok());
@@ -596,5 +598,18 @@ impl EventReader<'_> {
             .compare_exchange(now, now + 1, SeqCst, SeqCst);
         taken_now.map_err(|_| Error::Timeout("another thread that collects intervals"))?;
         Ok(Some(interval))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_pid_is_found_if_the_process_name_is_not_utf8() {
+        fs::write("/proc/self/comm", b"\xff").unwrap();
+        let pid = std::process::id();
+        let [own_pid, ..] = pid_in_own_namespace(pid.cast_signed()).unwrap();
+        assert_eq!(own_pid, u64::from(pid));
     }
 }

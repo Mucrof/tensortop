@@ -29,18 +29,24 @@ impl ProcessEntry {
         Some(ProcessEntry { pid, stat, process })
     }
 
+    /// Whether a program with this name can have the name that the kernel shows. The kernel
+    /// truncates it, even in the middle of a character.
+    fn may_have_name(&self, name: &str) -> bool {
+        let short = &self.stat.program;
+        name.starts_with(short.trim_end_matches(char::REPLACEMENT_CHARACTER))
+    }
+
     /// The full program name. The kernel truncates it, so the rest comes from the command line.
     fn program(&self) -> String {
-        let short = &self.stat.program;
         let arguments = self.process.arguments();
         let program = arguments.first().and_then(|path| path.rsplit('/').next());
-        let program = program.filter(|name| name.starts_with(short));
-        program.unwrap_or(short).to_owned()
+        let program = program.filter(|name| self.may_have_name(name));
+        program.unwrap_or(&self.stat.program).to_owned()
     }
 
     fn has_name(&self, name: &str) -> bool {
         // Compare the short name first. It's already known and rules out nearly all processes.
-        name.starts_with(&self.stat.program) && self.program() == name
+        self.may_have_name(name) && self.program() == name
     }
 }
 
@@ -96,23 +102,56 @@ pub fn find_engines(which: Option<&str>, models: &[PathBuf]) -> Vec<FoundProcess
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, os::unix::fs::symlink, process::Command};
+    use std::{
+        ffi::OsStr,
+        os::unix::{ffi::OsStrExt, fs::symlink},
+        process::{Command, Stdio},
+        thread,
+        time::Duration,
+    };
 
     use super::*;
 
-    #[test]
-    fn process_with_a_non_utf8_name_is_found() {
-        let dir = format!("tensortop-find-{}", std::process::id());
+    /// Starts a program with this name. Returns its PID, and the processes that are found with this
+    /// selector, or with the PID if there is none.
+    fn find_program(name: &[u8], selector: Option<&str>) -> (u32, Vec<FoundProcess>) {
+        let dir = format!("tensortop-find-{}-{}", std::process::id(), name.len());
         let dir = std::env::temp_dir().join(dir);
         fs::create_dir(&dir).unwrap();
-        let program = dir.join(OsStr::from_bytes(b"\xff"));
-        symlink("/bin/sleep", &program).unwrap();
-        let mut start_process = Command::new(&program).arg("60").spawn().unwrap();
-        let processes = find_engines(Some(&start_process.id().to_string()), &[]);
+        let program = dir.join(OsStr::from_bytes(name));
+        symlink("/bin/sh", &program).unwrap();
+        // It waits for input until it is killed.
+        let mut command = Command::new(&program);
+        let command = command.args(["-c", "read line"]).stdin(Stdio::piped());
+        let mut start_process = command.spawn().unwrap();
+        let pid = start_process.id();
+        // The kernel shows the command line a moment after the name.
+        while Process(pid.cast_signed()).arguments().len() < 2 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let processes = find_engines(Some(selector.unwrap_or(&pid.to_string())), &[]);
         start_process.kill().unwrap();
         start_process.wait().unwrap();
         fs::remove_dir_all(&dir).unwrap();
+        (pid, processes)
+    }
+
+    #[test]
+    fn process_with_a_non_utf8_name_is_found() {
+        let (pid, processes) = find_program(b"\xff", None);
         let pids: Vec<u32> = processes.iter().map(|process| process.pid).collect();
-        assert_eq!(pids, [start_process.id()]);
+        assert_eq!(pids, [pid]);
+    }
+
+    #[test]
+    fn process_is_found_by_name_if_the_kernel_cuts_it_off_in_a_character() {
+        // The kernel shows 15 bytes, and the last character has two.
+        let name = format!("find-{:09}\u{fc}", std::process::id());
+        let (pid, processes) = find_program(name.as_bytes(), Some(&name));
+        let found: Vec<(u32, &str)> = processes
+            .iter()
+            .map(|process| (process.pid, process.program.as_str()))
+            .collect();
+        assert_eq!(found, [(pid, name.as_str())]);
     }
 }

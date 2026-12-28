@@ -159,8 +159,7 @@ impl Process {
     /// Returns `None` if the process doesn't exist.
     /// KERNEL(7.0, 7.4): fs/proc/array.c do_task_stat
     pub fn stat(self) -> Option<Stat> {
-        let line = fs::read(self.file("stat")).ok()?;
-        let line = String::from_utf8_lossy(&line);
+        let line = self.read_text("stat").ok()?;
         // The program name is in parentheses, and can contain parentheses itself.
         let (first_part, rest) = line.rsplit_once(')')?;
         let fields: Vec<&str> = rest.split_whitespace().collect();
@@ -193,6 +192,14 @@ impl Process {
     /// Path of a file in `/proc/PID`.
     pub fn file(self, name: &str) -> PathBuf {
         PathBuf::from(format!("/proc/{}/{name}", self.0))
+    }
+
+    /// Reads a file in `/proc/PID`. Invalid UTF-8 is replaced: `stat`, `status` and `comm` contain
+    /// the program name, which can be any sequence of bytes. The kernel also cuts it off after 15
+    /// bytes, which can be in the middle of a character.
+    pub fn read_text(self, name: &str) -> io::Result<String> {
+        let bytes = fs::read(self.file(name))?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     pub fn mappings(self) -> io::Result<Mappings> {
