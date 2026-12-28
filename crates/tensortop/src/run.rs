@@ -269,7 +269,7 @@ impl Output {
     fn show(&self) {
         if let Output::Buffer(buffer) = self {
             let mut state = buffer.lock();
-            let _ = io::stderr().write_all(state.tail.0.make_contiguous());
+            let _ = io::stderr().write_all(state.tail.bytes.make_contiguous());
             (state.tail, state.is_shown) = (Tail::default(), true);
         }
     }
@@ -287,12 +287,15 @@ impl Output {
             Output::Buffer(buffer) => {
                 // The pipe stays open if the engine has left another process behind.
                 let _ = buffer.end.recv_timeout(Duration::from_millis(500));
-                let lines = buffer.lock().tail.lines();
+                let (lines, is_complete) = buffer.lock().tail.lines();
                 if !lines.is_empty() {
                     print_message(&format!("Last output of {program}:"));
                 }
                 for line in lines {
                     print_message(&format!("  {line}"));
+                }
+                if !is_complete {
+                    print_message("Use --engine-output FILE to store the complete output.");
                 }
             }
         }
@@ -347,31 +350,53 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The last part of a text.
 #[derive(Default)]
-struct Tail(VecDeque<u8>);
+struct Tail {
+    bytes: VecDeque<u8>,
+    /// Whether the beginning of the text was dropped.
+    is_cut: bool,
+}
 
 impl Tail {
     const MAX_BYTES: usize = 16 << 10;
     const MAX_LINES: usize = 20;
 
     fn push(&mut self, bytes: &[u8]) {
-        self.0.extend(bytes);
-        let excess = self.0.len().saturating_sub(Tail::MAX_BYTES);
-        self.0.drain(..excess);
+        self.bytes.extend(bytes);
+        let excess = self.bytes.len().saturating_sub(Tail::MAX_BYTES);
+        self.bytes.drain(..excess);
+        self.is_cut |= excess > 0;
     }
 
-    /// Returns the last lines. If a line was overwritten with carriage returns, as progress bars
-    /// do, only its last version is returned.
-    fn lines(&self) -> Vec<String> {
-        let bytes: Vec<u8> = self.0.iter().copied().collect();
+    /// Returns the last lines, and whether this is the complete text. If the reason of a crash comes
+    /// before them, it's the first line. If a line was overwritten with carriage returns, as
+    /// progress bars do, only its last version is returned.
+    fn lines(&self) -> (Vec<String>, bool) {
+        let bytes: Vec<u8> = self.bytes.iter().copied().collect();
         let text = String::from_utf8_lossy(&bytes);
         let last_version = |line: &str| {
             let line = line.trim_end().rsplit('\r').next()?;
             Some(line.replace('\t', "    "))
         };
         let mut lines: Vec<String> = text.trim_end().lines().filter_map(last_version).collect();
-        lines.drain(..lines.len().saturating_sub(Tail::MAX_LINES));
-        lines
+        let last_lines = lines.split_off(lines.len().saturating_sub(Tail::MAX_LINES));
+        let is_complete = lines.is_empty() && !self.is_cut;
+        let reason = lines.into_iter().rfind(|line| is_crash_reason(line));
+        let reason = reason.map(|reason| [reason, "...".to_owned()]);
+        let lines = reason.into_iter().flatten().chain(last_lines).collect();
+        (lines, is_complete)
     }
+}
+
+/// Whether this is the message of a failed assertion or another fatal error of ggml, such as
+/// `/src/ggml.c:123: GGML_ASSERT(a == b) failed`. It's followed by a backtrace. If gdb is installed,
+/// that also has a line for each thread, so it can have hundreds of lines.
+/// ENGINE(llama.cpp b13710): ggml/src/ggml.c ggml_abort
+fn is_crash_reason(line: &str) -> bool {
+    let mut parts = line.splitn(3, ':');
+    let (Some(file), Some(number), Some(_)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    file.contains('/') && number.parse::<u32>().is_ok()
 }
 
 #[cfg(test)]
@@ -381,17 +406,42 @@ mod tests {
     #[test]
     fn tail_keeps_the_last_lines() {
         let mut tail = Tail::default();
-        assert!(tail.lines().is_empty());
+        assert_eq!(tail.lines(), (vec![], true));
         tail.push(b"first\n\n 10%\r 20%\r100%\r\n\tla");
         tail.push(b"st\n\n");
-        assert_eq!(tail.lines(), ["first", "", "100%", "    last"]);
+        let expected = ["first", "", "100%", "    last"].map(str::to_owned);
+        assert_eq!(tail.lines(), (expected.to_vec(), true));
         for number in 0..10_000 {
             tail.push(format!("line {number}\n").as_bytes());
         }
-        let lines = tail.lines();
-        assert_eq!(lines.len(), Tail::MAX_LINES);
+        let (lines, is_complete) = tail.lines();
+        assert_eq!((lines.len(), is_complete), (Tail::MAX_LINES, false));
         assert_eq!((&*lines[0], &*lines[19]), ("line 9980", "line 9999"));
-        assert_eq!(tail.0.len(), Tail::MAX_BYTES);
+        assert_eq!(tail.bytes.len(), Tail::MAX_BYTES);
+    }
+
+    #[test]
+    fn reason_of_a_crash_is_kept_if_the_backtrace_is_long() {
+        let reason = "/src/ggml/src/ggml.c:3214: GGML_ASSERT(a->ne[2] == b->ne[0]) failed";
+        let gdb = [
+            "[New LWP 4711]",
+            "#3  0x00007f1c in ggml_abort (line=3214) at /src/ggml/src/ggml.c:270",
+            "270\t    abort();",
+            "#4  0x00007f1d in std::thread::_M_run (this=0x7f) at /usr/include/thread:290",
+        ];
+        for length in [10, 30] {
+            let mut tail = Tail::default();
+            tail.push(format!("load_model: loading\n{reason}\n").as_bytes());
+            for line in gdb.iter().cycle().take(length) {
+                tail.push(format!("{line}\n").as_bytes());
+            }
+            let (lines, is_complete) = tail.lines();
+            let is_cut = length > Tail::MAX_LINES;
+            assert_eq!(is_complete, !is_cut);
+            let begin = ["load_model: loading", reason, "..."];
+            let begin = if is_cut { &begin[1..] } else { &begin[..2] };
+            assert_eq!(lines[..2], *begin);
+        }
     }
 
     #[test]
