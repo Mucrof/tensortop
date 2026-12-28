@@ -155,8 +155,8 @@ pub struct Reporter<'a, T> {
     models: BTreeMap<usize, ReportedModel>,
     /// Counts how often any model started loading or was unloaded.
     load_changes: u64,
-    /// Length of `Files::models` at the last check.
-    checked_files: usize,
+    /// Length of `Files::models` at the last check, or `None` before the first one.
+    checked_files: Option<usize>,
     /// Time of the next full check.
     next_check_ns: u64,
     next_scheduler: u32,
@@ -216,7 +216,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             schedulers: HashMap::new(),
             models: BTreeMap::new(),
             load_changes: 0,
-            checked_files: 0,
+            checked_files: None,
             next_check_ns: 0,
             next_scheduler: 1,
             next_model: 1,
@@ -519,7 +519,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             // The session has forgotten this model, and it is still unloaded, so don't report it
             // again.
             if known.is_none()
-                && on_disk < self.checked_files
+                && self.checked_files.is_some_and(|checked| on_disk < checked)
                 && !(check.is_open || check.is_mapped)
             {
                 continue;
@@ -530,7 +530,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
                 self.report_load_state(on_disk, *load_state, at_ns);
             }
         }
-        self.checked_files = self.files.models.len();
+        self.checked_files = Some(self.files.models.len());
     }
 
     fn report_load_state(&mut self, on_disk: usize, load_state: LoadState, at_ns: u64) {
@@ -1164,7 +1164,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         self.next_model += 1;
         let reported = ReportedModel {
             id: model,
-            load: LoadTracker::default(),
+            load: LoadTracker::new(self.checked_files.is_some()),
             load_changed_ns: 0,
             load_change: 0,
             graph_info: GraphInfo::default(),
@@ -1547,6 +1547,32 @@ mod tests {
         };
         let words: Vec<&str> = observations.iter().filter_map(word).collect();
         assert_eq!(words, ["lost", "found", "pass"]);
+    }
+
+    #[test]
+    fn new_file_beside_a_copied_model_is_not_loaded() {
+        let dir = Directory::new("beside");
+        let path = dir.0.join("model.gguf");
+        // So small that it fits into the memory of the shell.
+        sparse_model(&path, 64);
+        let shell = Shell::new(&["-m", path.to_str().unwrap()]);
+        let files = Files::new(shell.process(), &[]).unwrap();
+        let mut observations = Vec::new();
+        let mut reporter = Reporter::new(shell.process(), files, 0, |observation| {
+            observations.push(observation)
+        });
+        reporter.poll(|| 0);
+        let newer = dir.0.join("newer.gguf");
+        sparse_model(&newer, 96);
+        fs::rename(&newer, &path).unwrap();
+        for second in 1..4 {
+            reporter.poll(|| second * 1_000_000_000);
+        }
+        let states = reporter.models.values().map(|model| model.load.state());
+        assert_eq!(
+            states.collect::<Vec<_>>(),
+            [LoadState::Loaded, LoadState::Unloaded]
+        );
     }
 
     /// The engine has a copy of the model, so it can still use that.

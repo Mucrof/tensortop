@@ -34,6 +34,9 @@ pub struct Check {
 pub struct LoadTracker {
     /// `None` until the first check or pass.
     state: Option<LoadState>,
+    /// Set if the file was found after the engine's first check. The engine's anonymous memory then
+    /// belongs to other models, unless it opens this file.
+    is_late: bool,
     /// Result of the last check.
     last_check: Option<Check>,
     /// When the files of a loading model were found closed. `None` if one is open or the model
@@ -42,6 +45,14 @@ pub struct LoadTracker {
 }
 
 impl LoadTracker {
+    /// `is_late` is set if the file was found after the engine's first check.
+    pub fn new(is_late: bool) -> LoadTracker {
+        LoadTracker {
+            is_late,
+            ..LoadTracker::default()
+        }
+    }
+
     /// Returns the current state. A model counts as loaded until a check shows otherwise.
     pub fn state(&self) -> LoadState {
         self.state.unwrap_or(LoadState::Loaded)
@@ -64,14 +75,18 @@ impl LoadTracker {
         let before = self.last_check.replace(now).unwrap_or(now);
         let states: &[LoadState] = match self.state {
             None if now.is_open => &[Loading],
-            None if now.is_mapped || now.fits_in_memory => &[],
+            None if now.is_mapped || now.fits_in_memory && !self.is_late => &[],
             None => &[Unloaded],
             Some(Loaded) => {
                 // Without a mapped file or known tensor locations, it's uncertain whether the model
                 // is loaded.
                 let is_certain = now.tensors_in_place.is_some() || before.is_mapped;
+                // The next model can get the same addresses, but not before the memory of this one
+                // was freed. Only the change counts, because a copy is smaller than expected if the
+                // engine skips some tensors.
+                let is_freed = before.fits_in_memory && !now.fits_in_memory && !now.is_mapped;
                 let is_present = match now.tensors_in_place {
-                    Some(in_place) => in_place,
+                    Some(in_place) => in_place && !is_freed,
                     None if before.is_mapped => now.is_mapped,
                     None => now.is_mapped || now.fits_in_memory,
                 };
@@ -201,6 +216,25 @@ mod tests {
         assert_eq!(changes(&mapped), [(1, Unloaded), (1, Loaded)]);
         let copied = [in_place(false, true), in_place(false, false)];
         assert_eq!(changes(&copied), [(1, Unloaded)]);
+    }
+
+    #[test]
+    fn freed_copy_is_unloaded_even_if_its_addresses_are_in_use() {
+        let copied = Check {
+            tensors_in_place: Some(true),
+            ..ROOM
+        };
+        let freed = Check {
+            fits_in_memory: false,
+            ..copied
+        };
+        assert_eq!(changes(&[copied, copied, freed]), [(2, Unloaded)]);
+        // This copy is smaller than expected, because the engine skipped some tensors.
+        let mut tracker = LoadTracker::default();
+        tracker.set(Loaded);
+        for second in 0..3 {
+            assert_eq!(tracker.update(freed, second * 1_000_000_000), []);
+        }
     }
 
     #[test]
