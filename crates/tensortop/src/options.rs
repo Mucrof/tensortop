@@ -58,6 +58,10 @@ pub enum Command {
     ///
     /// The engine runs as the user who ran sudo and gets no input. When you press q,
     /// it is stopped together with everything that the command has started.
+    ///
+    /// sudo removes most environment variables. Specify them after sudo:
+    ///
+    ///     sudo CUDA_VISIBLE_DEVICES=0 tensortop run llama-server -m FILE.gguf
     #[command(verbatim_doc_comment)]
     Run(RunArgs),
     /// Print the location of each tensor and how much of it is in RAM

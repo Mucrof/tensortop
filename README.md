@@ -133,7 +133,8 @@ To see how the engine loads the model, let tensortop start it:
 | `tensortop doctor` | Check what works on this machine |
 
 `attach`, `run`, `show` and `record` need root. `model` and `replay` need neither
-root nor an engine.
+root nor an engine. `sudo` removes most environment variables, so specify those
+of the engine after it: `sudo CUDA_VISIBLE_DEVICES=0 ./tensortop run ...`.
 
 The llama.cpp router starts one engine per model. Attach to the router, and
 tensortop switches to the engine that is working. If a server unloads its model
