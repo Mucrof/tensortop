@@ -1,8 +1,6 @@
 //! An engine that unloads its idle model and loads it again later.
 
-#![allow(unsafe_code, reason = "std has no API for evicting pages")]
-
-use std::{fs::File, os::fd::AsRawFd, thread, time::Duration};
+use std::{fs::File, thread, time::Duration};
 
 use tt_fixtures::Server;
 use tt_model::Piece;
@@ -11,7 +9,8 @@ use tt_session::{Observation, PassBegan, SchedulerId, Session};
 use crate::{
     engine, expected_experts, model,
     pages::{
-        PAGE, assert_same_as_kernel, in_ram, other_reads, read_bytes, reported_read_bytes, session,
+        PAGE, assert_same_as_kernel, drop_cached_pages, in_ram, other_reads, read_bytes,
+        reported_read_bytes, session,
     },
     trace,
 };
@@ -29,9 +28,7 @@ fn sleep_and_wake(name: &str, options: &[&str]) -> Session {
         server.wait_until_asleep().unwrap();
         // Loaded models are checked once per second.
         thread::sleep(Duration::from_millis(1200));
-        file.sync_all().unwrap();
-        // SAFETY: the file is open, and all other arguments are numbers.
-        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        drop_cached_pages(&file);
         assert!(!in_ram(&file).contains(&true));
         let before = read_bytes(server.pid());
         assert!(server.complete(&prompt, 5).unwrap());

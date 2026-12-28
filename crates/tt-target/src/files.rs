@@ -7,11 +7,12 @@
 
 use std::{
     cell::Cell,
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::OsStr,
     fs::{self, File, Metadata},
     io::{self, BufRead, BufReader, Seek},
     iter, mem,
+    ops::Range,
     os::unix::{
         ffi::OsStrExt,
         fs::{FileExt, MetadataExt},
@@ -33,9 +34,12 @@ pub struct ModelOnDisk {
     pub path: PathBuf,
     pub model: Model,
     parts: Vec<FilePart>,
-    /// The first file, which contains the vocabulary. `None` if too many files were already kept
-    /// open.
-    first_file: Option<File>,
+    /// The files can no longer be loaded, because one of them was overwritten or deleted. If the
+    /// engine has a copy of the model, it can still use that.
+    is_outdated: bool,
+    /// The numbers of its files in [`tt_probe::PageProbes`]. Empty if their page events aren't
+    /// traced.
+    pub traced_files: Range<usize>,
     /// How many bytes the kernel reads at once if a page is missing (the disk's read-ahead
     /// setting). `None` until the kernel was asked.
     pub read_ahead_bytes: Option<u64>,
@@ -46,29 +50,59 @@ pub struct ModelOnDisk {
     pub vocabulary: Option<Vocabulary>,
 }
 
+/// Identifies the content of a file. It changes with every write.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct FileVersion {
+    size_bytes: u64,
+    /// Seconds and nanoseconds. Unlike the modification time, programs can't set this one.
+    changed: (i64, i64),
+}
+
+impl FileVersion {
+    fn new(metadata: &Metadata) -> FileVersion {
+        FileVersion {
+            size_bytes: metadata.len(),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
+
 /// One file of a model.
 struct FilePart {
     /// The file's ID in `/proc/PID/maps`, and its ID according to `stat_id`. They can differ.
     id: FileId,
     stat_id: FileId,
-    /// Our own mapping of the file, which we need to query its resident pages.
-    mapping: FileMapping,
+    /// The version whose header was read.
+    version: FileVersion,
+    /// `None` if too many files were already kept open. We don't notice then if this one changes.
+    file: Option<File>,
+    /// Our own mapping of the file, which we need to query its resident pages. `None` after
+    /// [`ModelOnDisk::release`].
+    mapping: Option<FileMapping>,
     size_bytes: u64,
     /// The file is on a RAM-based file system, so it's never read from disk.
     is_in_memory: bool,
 }
 
 impl FilePart {
-    fn new(file: &File, size_bytes: u64) -> io::Result<FilePart> {
+    fn new(file: File, version: FileVersion, size_bytes: u64) -> io::Result<FilePart> {
         let bytes = usize::try_from(size_bytes).map_err(|_| io::ErrorKind::OutOfMemory)?;
-        let mapped = FileMapping::new(file, bytes)?;
+        let mapped = FileMapping::new(&file, bytes)?;
         Ok(FilePart {
             id: mapping_id(&mapped)?,
             stat_id: stat_id(&file.metadata()?),
-            mapping: mapped,
+            version,
+            mapping: Some(mapped),
             size_bytes,
-            is_in_memory: system::is_in_memory(file),
+            is_in_memory: system::is_in_memory(&file),
+            file: Some(file),
         })
+    }
+
+    /// Returns the current version of the file, and whether it was deleted.
+    fn state(&self) -> Option<(FileVersion, bool)> {
+        let metadata = self.file.as_ref()?.metadata().ok()?;
+        Some((FileVersion::new(&metadata), metadata.nlink() == 0))
     }
 }
 
@@ -85,23 +119,18 @@ struct UnassignedFile {
     deleted: bool,
     header: tt_model::Part,
     part: FilePart,
-    /// The open file, if this is the first part of its model.
-    file: Option<File>,
 }
 
 impl UnassignedFile {
-    fn parse(path: &Path, file: &File, by_user: bool) -> Result<UnassignedFile, String> {
-        let name = path.file_name().unwrap_or_default();
-        let header = tt_model::Part::read(name, file).map_err(|error| error.to_string())?;
-        Ok(UnassignedFile {
+    fn new(path: &Path, header: tt_model::Part, part: FilePart, by_user: bool) -> UnassignedFile {
+        UnassignedFile {
             path: path.to_owned(),
             is_our_path: by_user,
             by_user,
             deleted: false,
-            part: FilePart::new(file, header.size_bytes()).map_err(|error| error.to_string())?,
-            file: None,
             header,
-        })
+            part,
+        }
     }
 
     /// Returns the key of this file for a grouping criterion. Files with the same key are assumed
@@ -163,9 +192,8 @@ impl ModelOnDisk {
     /// Builds a model from all of its files.
     fn new(mut files: Vec<UnassignedFile>) -> Result<ModelOnDisk, String> {
         files.sort_by_key(|file| file.header.index());
-        let first = files.first_mut();
-        let first = first.map(|first| (first.path.clone(), first.file.take()));
-        let (path, first) = first.unwrap_or_default();
+        let path = files.first().map(|first| first.path.clone());
+        let path = path.unwrap_or_default();
         let files = files.into_iter().map(|file| (file.header, file.part));
         let (headers, parts) = files.unzip();
         let model = tt_model::join_parts(headers)
@@ -174,7 +202,8 @@ impl ModelOnDisk {
             path,
             model,
             parts,
-            first_file: first,
+            is_outdated: false,
+            traced_files: 0..0,
             read_ahead_bytes: None,
             traced_since_ns: None,
             vocabulary: None,
@@ -184,7 +213,8 @@ impl ModelOnDisk {
     /// Reads the vocabulary. This uses the file that is already open, because its path may lead to
     /// another file by now.
     fn read_vocabulary(&mut self) -> Result<(), String> {
-        let parsed = match &self.first_file {
+        // The first file contains the vocabulary.
+        let parsed = match self.parts.first().and_then(|part| part.file.as_ref()) {
             Some(file) => Vocabulary::from_file(file).map_err(|error| error.to_string()),
             None => Err("too many files are open".to_owned()),
         };
@@ -219,10 +249,20 @@ impl ModelOnDisk {
         Ok(())
     }
 
+    /// Returns the files of the model. There are none if they are outdated, because the engine
+    /// then has another model in a file with the same ID.
+    fn current_parts(&self) -> &[FilePart] {
+        match self.is_outdated {
+            true => &[],
+            false => &self.parts,
+        }
+    }
+
     /// Returns the index of the model's file that is mapped here.
     pub fn file_at(&self, mapping: &Mapping) -> Option<usize> {
         let id = mapping.file.as_ref()?;
-        self.parts.iter().position(|part| part.id == *id)
+        let mut parts = self.current_parts().iter();
+        parts.position(|part| part.id == *id)
     }
 
     /// Minimum amount of anonymous memory that a copy of this model takes: three quarters of the
@@ -243,15 +283,31 @@ impl ModelOnDisk {
 
     /// Whether one of the model's files is in this set of `stat_id` IDs.
     pub fn is_open_in(&self, files: &HashSet<FileId>) -> bool {
-        self.parts.iter().any(|part| files.contains(&part.stat_id))
+        let mut parts = self.current_parts().iter();
+        parts.any(|part| files.contains(&part.stat_id))
     }
 
-    /// Returns our own mappings of the files, which exist as long as `self` does.
+    /// Returns our own mappings of the files, which exist until [`ModelOnDisk::release`].
     pub fn mappings(&self, page_bytes: u64) -> impl Iterator<Item = MappedFile> {
-        self.parts.iter().map(move |part| MappedFile {
-            address: part.mapping.address().0,
-            pages: part.size_bytes.div_ceil(page_bytes),
+        self.parts.iter().filter_map(move |part| {
+            Some(MappedFile {
+                address: part.mapping.as_ref()?.address().0,
+                pages: part.size_bytes.div_ceil(page_bytes),
+            })
         })
+    }
+
+    /// Whether the files are outdated, but still mapped by us.
+    pub fn must_be_released(&self) -> bool {
+        self.is_outdated && self.parts.iter().any(|part| part.mapping.is_some())
+    }
+
+    /// Unmaps and closes the files. Otherwise deleted ones would keep their disk space. Their page
+    /// events must not be traced anymore.
+    pub fn release(&mut self) {
+        for part in &mut self.parts {
+            (part.mapping, part.file) = (None, None);
+        }
     }
 
     /// Whether all files are on a RAM-based file system.
@@ -274,9 +330,9 @@ const MIN_HEADER_BYTES: u64 = 256 << 10;
 const FILE_BYTES: u64 = 16 << 10;
 const TOO_MANY: &str = "the engine has too many open files";
 
-/// Maximum number of files to keep open per engine. An engine only has a few models, and the number
-/// of open files per process is limited.
-const MAX_OPEN_FILES: usize = 32;
+/// Maximum number of files to keep open per engine. The usual limit per process is 1,024, and page
+/// cache tracing needs up to 576 of them.
+const MAX_OPEN_FILES: usize = 256;
 
 /// Per-layer embedding table. It's the largest part of some models for small devices.
 const PER_LAYER: &str = "per_layer_token_embd.weight";
@@ -364,12 +420,30 @@ fn has_gguf_magic(file: &File) -> bool {
     file.read_exact_at(&mut start, 0).is_ok() && start == *b"GGUF"
 }
 
+/// Whether this is a model file, or a file without content that can become one. Some download
+/// programs create the file with its final size before they write to it.
+fn may_be_model(file: &File) -> bool {
+    let mut start = [0; 4];
+    // The rest stays zero if the file is shorter.
+    file.read_at(&mut start, 0).is_ok() && (start == *b"GGUF" || start == [0; 4])
+}
+
+struct FileError {
+    /// `None` if the error isn't about a specific file.
+    path: Option<PathBuf>,
+    /// The file was named by the user.
+    by_user: bool,
+    reason: String,
+}
+
 /// The model files of an engine.
 pub struct Files {
     process: Process,
-    /// Files that were already checked, whether they are models or not. The ID is needed because a
-    /// new file can appear under a known path.
-    checked: HashSet<(PathBuf, FileId)>,
+    /// Files that were already checked, and their version at that time. A file that is still being
+    /// downloaded is checked again after it has changed. `None` if the file can't be opened or
+    /// isn't a model, which won't change. The ID is needed because a new file can appear under a
+    /// known path.
+    checked: HashMap<(PathBuf, FileId), Option<FileVersion>>,
     /// Paths of all files that the engine has mapped or open. If one of them was replaced, the file
     /// that is there now isn't the one that the engine uses.
     engine_paths: HashSet<String>,
@@ -377,11 +451,8 @@ pub struct Files {
     pub open_files: HashSet<FileId>,
     /// Parts of split models whose other parts haven't been found yet.
     unassigned: Vec<UnassignedFile>,
-    /// Why some files that look like models can't be used. The flag is true if the file was named
-    /// by the user.
-    errors: Vec<(bool, String)>,
-    /// Number of files that are kept open.
-    open_count: usize,
+    /// Why some files that look like models can't be used.
+    errors: Vec<FileError>,
     /// How much header data may still be read during this scan.
     header_budget: Cell<u64>,
     /// Whether the vocabularies were requested.
@@ -394,12 +465,11 @@ impl Files {
     pub fn new(process: Process, named: &[PathBuf]) -> Result<Files, String> {
         let mut files = Files {
             process,
-            checked: HashSet::new(),
+            checked: HashMap::new(),
             engine_paths: HashSet::new(),
             open_files: HashSet::new(),
             unassigned: Vec::new(),
             errors: Vec::new(),
-            open_count: 0,
             header_budget: Cell::new(MAX_HEADER_BYTES),
             needs_vocabulary: false,
             models: Vec::new(),
@@ -465,20 +535,20 @@ impl Files {
         };
         self.engine_paths.clear();
         self.header_budget.set(most_bytes);
+        let open: Vec<(FileId, PathBuf)> = open_files(self.process).collect();
+        self.open_files = open.iter().map(|(id, _)| id.clone()).collect();
+        self.find_outdated_files(maps);
         for mapping in maps.iter() {
             if let Some(id) = &mapping.file {
                 let link = self.process.file(&mapping_link(mapping));
                 self.check_file(Path::new(&mapping.path), id, &link);
             }
         }
-        let mut open = HashSet::new();
-        for (id, link) in open_files(self.process) {
+        for (id, link) in open {
             if let Ok(path) = fs::read_link(&link) {
                 self.check_file(&path, &id, &link);
             }
-            open.insert(id);
         }
-        self.open_files = open;
         let arguments = self.process.arguments();
         let paths = arguments.iter().flat_map(|argument| {
             let value = argument.split_once('=').map(|(_, value)| value);
@@ -496,15 +566,63 @@ impl Files {
         if self.models.len() > known {
             self.add_extra_files(&arguments, known);
         }
-        let limit_reached = (false, TOO_MANY.to_owned());
-        if self.header_budget.get() == 0 && !self.errors.contains(&limit_reached) {
-            self.errors.push(limit_reached);
+        let is_reported = |error: &FileError| error.reason == TOO_MANY;
+        if self.header_budget.get() == 0 && !self.errors.iter().any(is_reported) {
+            self.errors.push(FileError {
+                path: None,
+                by_user: false,
+                reason: TOO_MANY.to_owned(),
+            });
         }
     }
 
     fn charge(&self, read_bytes: u64) {
         let remaining_bytes = self.header_budget.get().saturating_sub(read_bytes);
         self.header_budget.set(remaining_bytes);
+    }
+
+    /// Finds the known files that were overwritten, or that were deleted while the engine doesn't
+    /// use them. The next file at the same path is a new model, even if it has the same inode.
+    fn find_outdated_files(&mut self, maps: &Mappings) {
+        for index in 0..self.models.len() {
+            let model = &self.models[index];
+            let is_used = model.is_mapped(maps) || model.is_open_in(&self.open_files);
+            let mut is_outdated = model.is_outdated;
+            for part in 0..model.current_parts().len() {
+                let Some((version, is_deleted)) = self.models[index].parts[part].state() else {
+                    continue;
+                };
+                is_outdated |= is_deleted && !is_used;
+                if version == self.models[index].parts[part].version {
+                    continue;
+                }
+                match self.has_new_content(&self.models[index], part) {
+                    // The limit for this scan has been reached.
+                    None => {}
+                    // For example, the file was renamed.
+                    Some(false) => self.models[index].parts[part].version = version,
+                    Some(true) => is_outdated = true,
+                }
+            }
+            self.models[index].is_outdated = is_outdated;
+        }
+        let open_files = &self.open_files;
+        self.unassigned.retain(|file| {
+            let is_mapped = || maps.iter().any(|m| m.file.as_ref() == Some(&file.part.id));
+            let is_used = || open_files.contains(&file.part.stat_id) || is_mapped();
+            file.part.state().is_none_or(|(version, is_deleted)| {
+                version == file.part.version && !(is_deleted && !is_used())
+            })
+        });
+    }
+
+    /// Returns whether a changed file has other tensors than before, or `None` if the limit for
+    /// this scan has been reached.
+    fn has_new_content(&self, model: &ModelOnDisk, part: usize) -> Option<bool> {
+        let file = model.parts[part].file.as_ref()?;
+        let index = FileIndex(u32::try_from(part).ok()?);
+        let header = self.read_with_limit(OsStr::new(""), file, false).ok()?;
+        Some(!header.is_ok_and(|header| header.matches(model.model.table(), index)))
     }
 
     /// Adds the files from `--shard` and `--ple` to the main model. Nothing in their metadata says
@@ -574,7 +692,11 @@ impl Files {
     fn check_file(&mut self, path: &Path, id: &FileId, link: &Path) {
         let (path, deleted) = original_path(path);
         self.engine_paths.insert(escape_path(&path));
-        if self.header_budget.get() == 0 || !self.checked.insert((path.clone(), id.clone())) {
+        let key = (path.clone(), id.clone());
+        if self.header_budget.get() == 0
+            || self.contains(id)
+            || self.checked.get(&key) == Some(&None)
+        {
             return;
         }
         self.charge(FILE_BYTES);
@@ -585,20 +707,35 @@ impl Files {
             let file = file.filter(has_gguf_magic)?;
             (maps_id(&file).ok()? == *id).then_some(file)
         };
-        if let Some(file) = open_file(link).ok().or_else(by_path) {
-            self.add_file(&path, deleted, file);
+        match open_file(link).ok().or_else(by_path) {
+            Some(file) => self.check_version(key, deleted, file),
+            None => _ = self.checked.insert(key, None),
         }
     }
 
     /// Adds a file named on the command line, if it's a model. An engine that has copied its model
     /// has the file neither mapped nor open.
     fn check_argument(&mut self, path: &Path) {
-        let file = self.open_in_engine_root(path);
-        if let Ok(file) = file
+        if self.header_budget.get() > 0
+            && let Ok(file) = self.open_in_engine_root(path)
             && let Ok(metadata) = file.metadata()
-            && self.checked.insert((path.to_owned(), stat_id(&metadata)))
         {
-            self.add_file(path, false, file);
+            self.check_version((path.to_owned(), stat_id(&metadata)), false, file);
+        }
+    }
+
+    /// Adds a file if it's a model, unless this version of it was checked before.
+    fn check_version(&mut self, key: (PathBuf, FileId), deleted: bool, file: File) {
+        let Ok(metadata) = file.metadata() else {
+            return;
+        };
+        let version = may_be_model(&file).then(|| FileVersion::new(&metadata));
+        let path = key.0.clone();
+        if self.checked.insert(key, version) != Some(version) && version.is_some() {
+            // An earlier error was about another version.
+            self.errors
+                .retain(|error| error.path.as_ref() != Some(&path));
+            self.add_file(&path, deleted, file);
         }
     }
 
@@ -616,18 +753,33 @@ impl Files {
         Ok(file)
     }
 
-    /// Reads the header of a file, unless the limit for this scan has been reached.
-    fn read_header(&self, path: &Path, file: File, named: bool) -> Result<UnassignedFile, String> {
+    /// Reads the header of a file. The outer error is returned if the limit for this scan has been
+    /// reached.
+    fn read_with_limit(
+        &self,
+        name: &OsStr,
+        file: &File,
+        named: bool,
+    ) -> Result<Result<tt_model::Part, tt_model::Error>, String> {
         if self.header_budget.get() == 0 && !named {
             return Err(TOO_MANY.to_owned());
         }
-        let one = UnassignedFile::parse(path, &file, named);
+        let header = tt_model::Part::read(name, file);
         // The position shows how much was read, even if the header is broken.
-        let read_bytes = (&file).stream_position().unwrap_or(u64::MAX);
+        let read_bytes = { file }.stream_position().unwrap_or(u64::MAX);
         self.charge(read_bytes.max(MIN_HEADER_BYTES));
-        let one = one?;
-        let file = (one.header.index() == 0).then_some(file);
-        Ok(UnassignedFile { file, ..one })
+        Ok(header)
+    }
+
+    fn read_header(&self, path: &Path, file: File, named: bool) -> Result<UnassignedFile, String> {
+        let text = |error: io::Error| error.to_string();
+        // If the file changes while its header is being read, the version differs in the next scan.
+        let version = FileVersion::new(&file.metadata().map_err(text)?);
+        let name = path.file_name().unwrap_or_default();
+        let header = self.read_with_limit(name, &file, named)?;
+        let header = header.map_err(|error| error.to_string())?;
+        let part = FilePart::new(file, version, header.size_bytes()).map_err(text)?;
+        Ok(UnassignedFile::new(path, header, part, named))
     }
 
     fn add_file(&mut self, path: &Path, deleted: bool, file: File) {
@@ -637,9 +789,11 @@ impl Files {
         match self.read_header(path, file, false) {
             Ok(file) if file.header.is_adapter() => {}
             Ok(file) => self.add_part(UnassignedFile { deleted, ..file }),
-            Err(reason) => self
-                .errors
-                .push((false, format!("{}: {reason}", path.display()))),
+            Err(reason) => self.errors.push(FileError {
+                path: Some(path.to_owned()),
+                by_user: false,
+                reason: format!("{}: {reason}", path.display()),
+            }),
         }
     }
 
@@ -665,10 +819,11 @@ impl Files {
         Some(path.file_name()?.to_string_lossy().into_owned())
     }
 
-    /// Whether this file belongs to one of the models in `models`.
+    /// Whether this file belongs to one of the models in `models`. `id` can be from either source,
+    /// see `FilePart::id`.
     fn contains(&self, id: &FileId) -> bool {
-        let mut parts = self.models.iter().flat_map(|on_disk| &on_disk.parts);
-        parts.any(|part| part.id == *id)
+        let mut parts = self.models.iter().flat_map(ModelOnDisk::current_parts);
+        parts.any(|part| part.id == *id || part.stat_id == *id)
     }
 
     /// Whether this file is part of a model, even if the model is still incomplete.
@@ -679,8 +834,14 @@ impl Files {
     /// Adds a file. If it's a complete model, the model is added to `models`. A part of a split
     /// model has to wait for the other parts.
     fn add_part(&mut self, mut file: UnassignedFile) {
-        file.file = file.file.filter(|_| self.open_count < MAX_OPEN_FILES);
-        self.open_count += usize::from(file.file.is_some());
+        let assigned = self.models.iter().flat_map(|on_disk| &on_disk.parts);
+        let unassigned = self.unassigned.iter().map(|file| &file.part);
+        let open = assigned
+            .chain(unassigned)
+            .filter(|part| part.file.is_some());
+        if open.count() >= MAX_OPEN_FILES {
+            file.part.file = None;
+        }
         if file.header.count() == 1 {
             return self.build_model(vec![file]);
         }
@@ -700,6 +861,7 @@ impl Files {
 
     fn build_model(&mut self, files: Vec<UnassignedFile>) {
         let named = files.iter().any(|file| file.by_user);
+        let path = files.first().map(|file| file.path.clone());
         match ModelOnDisk::new(files) {
             Ok(mut on_disk) => {
                 if self.needs_vocabulary {
@@ -708,7 +870,11 @@ impl Files {
                 }
                 self.models.push(on_disk);
             }
-            Err(reason) => self.errors.push((named, reason)),
+            Err(reason) => self.errors.push(FileError {
+                path,
+                by_user: named,
+                reason,
+            }),
         }
     }
 
@@ -817,8 +983,8 @@ impl Files {
     /// why the engine's own ones can't. `None` if there is no problem.
     pub fn error(&self) -> Option<String> {
         let counts = |named: bool| named || self.models.is_empty();
-        if let Some((_, reason)) = self.errors.iter().find(|(named, _)| counts(*named)) {
-            return Some(reason.clone());
+        if let Some(error) = self.errors.iter().find(|error| counts(error.by_user)) {
+            return Some(error.reason.clone());
         }
         let file = self.unassigned.iter().find(|file| counts(file.by_user))?;
         // With standard names, the message can say which file is missing.
@@ -1132,7 +1298,11 @@ pub mod tests {
             file.set_len((1 << 26) + 64).unwrap();
         }
         let shell = Shell::new(&paths.each_ref().map(|path| path.to_str().unwrap()));
-        assert_eq!(names(&shell.files(&[])), [["1"], ["2"]]);
+        let mut files = shell.files(&[]);
+        assert_eq!(names(&files), [["1"], ["2"]]);
+        // The next scan continues where this one stopped.
+        files.scan(&Mappings::default());
+        assert_eq!(names(&files), [["1"], ["2"], ["3"], ["4"]]);
         // The limit doesn't apply to files named by the user.
         assert_eq!(shell.files(&[&paths[3], &paths[2]]).models.len(), 4);
     }
@@ -1477,6 +1647,120 @@ pub mod tests {
             files.scan(&Mappings::default());
             assert_eq!(models(&files), ["dense", "padded"]);
         }
+    }
+
+    /// `cp` and `llama-quantize` write to the existing file, so it keeps its inode.
+    #[test]
+    fn overwritten_file_is_a_separate_model() {
+        let dir = Directory::new("overwritten");
+        let path = dir.0.join("served.gguf");
+        replace_file(&path, &dir, "dense");
+        let newer = tt_fixtures::model(&dir.0, "padded").unwrap().files[0].clone();
+        let mut shell = Shell::new(&["-m", path.to_str().unwrap()]);
+        let mut files = shell.files(&[]);
+        assert_eq!(models(&files), ["dense"]);
+        let inode = || fs::metadata(&path).unwrap().ino();
+        let before = inode();
+        fs::copy(&newer, &path).unwrap();
+        assert_eq!(inode(), before);
+        shell.open(&[&path]);
+        for _ in 0..2 {
+            files.scan(&Mappings::default());
+            assert_eq!(models(&files), ["dense", "padded"]);
+        }
+        let is_open = |model: &ModelOnDisk| model.is_open_in(&files.open_files);
+        assert_eq!(
+            files.models.iter().map(is_open).collect::<Vec<_>>(),
+            [false, true]
+        );
+        let must_be_released = files.models.iter().map(ModelOnDisk::must_be_released);
+        assert_eq!(must_be_released.collect::<Vec<_>>(), [true, false]);
+    }
+
+    /// Renaming a file changes the same timestamp as writing to it. Writing the same content does
+    /// so as well.
+    #[test]
+    fn file_with_the_same_tensors_is_still_the_same_model() {
+        let dir = Directory::new("same");
+        let paths = ["served.gguf", "renamed.gguf"].map(|name| dir.0.join(name));
+        replace_file(&paths[0], &dir, "dense");
+        let shell = Shell::new(&paths.each_ref().map(|path| path.to_str().unwrap()));
+        let mut files = shell.files(&[]);
+        let version = |files: &Files| files.models[0].parts[0].version;
+        let before = version(&files);
+        // The timestamp only changes once per tick of the kernel's clock.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::rename(&paths[0], &paths[1]).unwrap();
+        files.scan(&Mappings::default());
+        let renamed = version(&files);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&paths[1], fs::read(&paths[1]).unwrap()).unwrap();
+        files.scan(&Mappings::default());
+        let written = version(&files);
+        assert!(before != renamed && renamed != written);
+        assert_eq!(
+            (models(&files), files.models[0].is_outdated),
+            (vec!["dense"], false)
+        );
+    }
+
+    /// Copying a large model takes longer than the time between two scans.
+    #[test]
+    fn file_that_was_incomplete_is_read_again() {
+        let dir = Directory::new("incomplete");
+        let path = dir.0.join("served.gguf");
+        let source = tt_fixtures::model(&dir.0, "padded").unwrap().files[0].clone();
+        let bytes = fs::read(&source).unwrap();
+        let (first, rest) = bytes.split_at(bytes.len() / 2);
+        let shell = Shell::new(&["-m", path.to_str().unwrap()]);
+        for size_first in [false, true] {
+            let mut file = File::create(&path).unwrap();
+            if size_first {
+                file.set_len(bytes.len().try_into().unwrap()).unwrap();
+            }
+            let mut files = shell.files(&[]);
+            assert_eq!((files.models.len(), files.error()), (0, None));
+            file.write_all(first).unwrap();
+            files.scan(&Mappings::default());
+            let error = files.error();
+            // If the file has its final size, only the tensor data is missing.
+            assert_eq!(files.models.len(), usize::from(size_first));
+            assert_eq!(error.is_some(), !size_first, "{error:?}");
+            file.write_all(rest).unwrap();
+            files.scan(&Mappings::default());
+            assert_eq!((models(&files), files.error()), (vec!["padded"], None));
+            let reasons: Vec<&String> = files.errors.iter().map(|error| &error.reason).collect();
+            assert_eq!(reasons, [""; 0]);
+        }
+    }
+
+    /// Otherwise the disk space would only be freed when tensortop ends.
+    #[test]
+    fn deleted_file_is_released_once_the_engine_has_closed_it() {
+        let dir = Directory::new("deleted");
+        let path = dir.0.join("served.gguf");
+        replace_file(&path, &dir, "dense");
+        let mut shell = Shell::new(&[]);
+        shell.open(&[&path]);
+        let mut files = shell.files(&[]);
+        fs::remove_file(&path).unwrap();
+        files.scan(&Mappings::default());
+        assert!(!files.models[0].must_be_released());
+        shell.open(&[]);
+        files.scan(&Mappings::default());
+        let model = &mut files.models[0];
+        assert!(model.must_be_released());
+        let own_mappings = || {
+            let maps = Process::current().mappings().unwrap();
+            let path = path.to_str().unwrap();
+            maps.iter()
+                .filter(|mapping| mapping.path.starts_with(path))
+                .count()
+        };
+        assert_eq!((own_mappings(), model.mappings(4096).count()), (1, 1));
+        model.release();
+        assert_eq!((own_mappings(), model.mappings(4096).count()), (0, 0));
+        assert!(!model.must_be_released());
     }
 
     #[test]

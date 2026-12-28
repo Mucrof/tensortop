@@ -345,9 +345,65 @@ fn root_files_added_later_are_traced() {
         assert_eq!([present(0, 0), present(1, 0)], [0b110, 1 << 6 | 1]);
         assert_eq!([present(2, 0), present(2, 1)], [0, 1]);
         assert!(pages.cached_pages(3, 0).is_err());
-        let mapped = [0, 1, 2, 3].map(|file| pages.mapping(file));
+        let mapped = [0, 1, 2, 3].map(|file| pages.with_mapping(file, |mapping| mapping));
         let all = [one.mapping, two.mapping, three.mapping].map(Some);
         assert_eq!((&mapped[..3], mapped[3]), (&all[..], None));
+        assert_eq!(pages.lost_events().unwrap(), 0);
+    });
+    result.unwrap();
+}
+
+/// The engine can unload a model, and its file can then be overwritten with a larger one.
+#[test]
+#[ignore = "needs root"]
+fn root_removed_files_are_no_longer_traced() {
+    let [kept, removed] = ["kept", "removed"].map(|name| SparseFile::new(name, 5000));
+    let result = with_programs(FIELDS, TokenIds::Ignore, 1 << 16, |programs| {
+        let events = programs.events().unwrap();
+        let reader = events.reader(|_| {}).unwrap();
+        // The file had 4,096 pages at first.
+        let smaller = MappedFile {
+            pages: 4096,
+            ..removed.mapping
+        };
+        let pages = trace(programs, own_pid(), &[kept.mapping, smaller]);
+        let read_all = |page| [&kept, &removed].map(|file| file.read(page, 1));
+        let one_page = |word: PageWord| in_file(vec![word], 1, 0);
+        read_all(1);
+        pages.end_interval(1);
+        let interval = take(&reader, &pages).unwrap();
+        assert_eq!(
+            interval.files,
+            [(); 2].map(|()| one_page(first_word(0b10, 0)))
+        );
+
+        pages.remove_files(1..2).unwrap();
+        let is_mapped = |file| pages.with_mapping(file, |_| ()).is_some();
+        assert_eq!([0, 1, 2].map(is_mapped), [true, false, false]);
+        // There is nothing left to remove.
+        pages.remove_files(1..3).unwrap();
+        read_all(2);
+        // This page is past the end that the file had at first.
+        removed.read(4097, 1);
+        pages.end_interval(2);
+        let interval = take(&reader, &pages).unwrap();
+        let nothing = FileEvents::default;
+        assert_eq!(interval.files, [one_page(first_word(0b100, 0)), nothing()]);
+        assert_eq!(pages.lost_events().unwrap(), 0);
+
+        // Its new content is another model.
+        assert_eq!(pages.add_files(&[removed.mapping]).unwrap(), 2..3);
+        // `folio_starts` can contain bits from an earlier interval, so read from another word.
+        read_all(64);
+        pages.end_interval(3);
+        let interval = take(&reader, &pages).unwrap();
+        let expected = || {
+            one_page(PageWord {
+                index: 1,
+                ..first_word(1, 0)
+            })
+        };
+        assert_eq!(interval.files, [expected(), nothing(), expected()]);
         assert_eq!(pages.lost_events().unwrap(), 0);
     });
     result.unwrap();

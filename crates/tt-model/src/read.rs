@@ -2,6 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
+use std::io::Seek;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 
@@ -47,7 +48,9 @@ pub struct Part {
 
 impl Part {
     /// Reads the header of an open file. `name` is the file name without the directory.
-    pub fn read(name: &OsStr, file: &File) -> Result<Part, Error> {
+    pub fn read(name: &OsStr, mut file: &File) -> Result<Part, Error> {
+        // The caller may have read the file before.
+        file.rewind().map_err(|error| read_error(&error))?;
         let metadata = file.metadata().map_err(|error| read_error(&error))?;
         let header = header::read(file, metadata.len())?;
         let number = |key| header.metadata.number(key);
@@ -89,6 +92,18 @@ impl Part {
 
     pub fn size_bytes(&self) -> u64 {
         self.size_bytes
+    }
+
+    /// Whether this file has the same size and the same tensors as one file of a model.
+    pub fn matches(&self, table: &TensorTable, file: FileIndex) -> bool {
+        let index = usize::try_from(file.0).unwrap_or(usize::MAX);
+        let is_same_size = |known: &ModelFile| known.size_bytes == self.size_bytes;
+        let known = table.entries.iter().filter(|entry| entry.file == file);
+        let own = self.header.tensors.iter().cloned();
+        table.files.get(index).is_some_and(is_same_size)
+            && own
+                .map(|entry| TableEntry { file, ..entry })
+                .eq(known.cloned())
     }
 
     /// Returns whether this is a LoRA adapter or a control vector. These modify a model, but they

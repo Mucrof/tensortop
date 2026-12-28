@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use tt_probe::PageProbes;
+use tt_probe::{MappedFile, PageProbes};
 use tt_session::Reason;
 
 use crate::{
@@ -107,16 +107,25 @@ impl QueryRunner<'_> {
         Some(RamResult::Pages(pages))
     }
 
-    /// Queries the pages of a block in two ways: with `mincore`, and by reading the page cache's
-    /// XArray with an eBPF program.
+    /// Queries the pages of a block. If its file isn't traced anymore, the result is ignored later.
     fn block(&self, (file, block): BlockId) -> Result<[QueriedPages; 64], String> {
+        let query = |traced| self.traced_block(traced, (file, block));
+        let result = self.pages.with_mapping(file, query);
+        result.unwrap_or(Ok([QueriedPages::default(); 64]))
+    }
+
+    /// Queries a block in two ways: with `mincore`, and by reading the page cache's XArray with an
+    /// eBPF program.
+    fn traced_block(
+        &self,
+        traced: MappedFile,
+        (file, block): BlockId,
+    ) -> Result<[QueriedPages; 64], String> {
         const IN_BLOCK: usize = 4096;
         const _: () = assert!(
             PageProbes::PAGES_PER_BLOCK == IN_BLOCK as u64,
             "IN_BLOCK differs from tt_probe"
         );
-        let traced = self.pages.mapping(file);
-        let traced = traced.ok_or("data for an untraced file")?;
         let first = block * PageProbes::PAGES_PER_BLOCK;
         let count = usize::try_from(traced.pages.saturating_sub(first)).unwrap_or(IN_BLOCK);
         let mut bytes = [0; IN_BLOCK];

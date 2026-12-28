@@ -48,9 +48,15 @@ const WARM_UP_TIME: Duration = Duration::from_millis(500);
 /// second and doubles each time.
 const MAX_FAILED_SEARCHES: u32 = 6;
 
-/// Starts tracing page cache events for newly found models, and returns the time when tracing
-/// started. Earlier events may be missing.
-pub type TracePages<'a> = dyn Fn(&mut [ModelOnDisk]) -> Result<u64, Reason> + 'a;
+/// Traces the page cache events of model files.
+pub trait PageTracer {
+    /// Starts tracing the files of newly found models, and returns the time when tracing started.
+    /// Earlier events may be missing.
+    fn add(&self, models: &mut [ModelOnDisk]) -> Result<u64, Reason>;
+
+    /// Stops tracing the files of a model. Our mappings of them can be removed afterwards.
+    fn remove(&self, model: &ModelOnDisk);
+}
 
 /// A compute graph whose tensors have been matched to a model file.
 #[derive(Clone)]
@@ -168,7 +174,7 @@ pub struct Reporter<'a, T> {
     is_file_missing: bool,
     /// `None` if page cache tracing is unavailable or was stopped.
     ram: Option<RamTracker>,
-    trace_pages: Option<&'a TracePages<'a>>,
+    page_tracer: Option<&'a dyn PageTracer>,
     /// Sends requests to the search thread.
     search_requests: Option<Sender<SearchRequest>>,
     /// Set while a search is running: the value of `load_changes` when it was requested.
@@ -220,7 +226,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             has_misplaced_tensor: false,
             is_file_missing: false,
             ram: None,
-            trace_pages: None,
+            page_tracer: None,
             search_requests: None,
             running_search: None,
             is_disk_available: false,
@@ -231,17 +237,13 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
     }
 
     /// Enables the RAM and disk sources. The page events of all models in `files` must already be
-    /// traced. `trace_pages` is called for models that are found later.
-    pub fn with_ram(
-        mut self,
-        mut ram: RamTracker,
-        trace_pages: &'a TracePages<'a>,
-    ) -> Reporter<'a, T> {
+    /// traced. `tracer` traces those that are found later.
+    pub fn with_ram(mut self, mut ram: RamTracker, tracer: &'a dyn PageTracer) -> Reporter<'a, T> {
         for model in &mut self.files.models {
             model.traced_since_ns = Some(self.start_ns);
             ram.add(&model.model);
         }
-        (self.ram, self.trace_pages) = (Some(ram), Some(trace_pages));
+        (self.ram, self.page_tracer) = (Some(ram), Some(tracer));
         self
     }
 
@@ -307,10 +309,38 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             return false;
         }
         self.maps = maps;
-        self.files.scan(&self.maps);
-        self.trace_new_models(now_ns);
+        self.scan_files(now_ns);
         self.update_load_states(now_ns);
         true
+    }
+
+    /// Looks for model files that are new, or that the engine can no longer load. `self.maps` has
+    /// to be up to date.
+    fn scan_files(&mut self, now_ns: u64) {
+        let known = self.files.models.len();
+        self.files.scan(&self.maps);
+        for (on_disk, model) in self.files.models.iter_mut().enumerate() {
+            if model.must_be_released() {
+                if let Some(ram) = &mut self.ram {
+                    ram.clear_pages(on_disk);
+                }
+                if let Some(tracer) = self.page_tracer {
+                    tracer.remove(model);
+                }
+                model.release();
+            }
+        }
+        if self.files.models.len() > known {
+            // The engine may already use the new model. llama.cpp reuses its graph for many passes,
+            // so match the last one again.
+            self.last_graphs.clear();
+            for (weight, location) in &mut self.weights {
+                if *location == Location::Unknown {
+                    *location = locate(weight, &self.maps, &self.files);
+                }
+            }
+        }
+        self.trace_new_models(now_ns);
     }
 
     fn loaded_models(&self) -> impl Iterator<Item = (usize, &ReportedModel)> {
@@ -440,7 +470,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         let model = &self.files.models[on_disk];
         let tensor = model.model.find(&weight.name)?;
         let is_it = matches_file(weight, &model.model, tensor) && !self.is_misplaced(weight, model);
-        let location = location(weight, &self.maps, &self.files);
+        let location = locate(weight, &self.maps, &self.files);
         is_it.then(|| (tensor, self.location_of(weight, location, model)))
     }
 
@@ -767,17 +797,16 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             return;
         }
         self.maps = self.process.mappings().unwrap_or_default();
-        self.files.scan(&self.maps);
-        self.trace_new_models(now_ns);
+        self.scan_files(now_ns);
         for weight in changes.added {
-            let location = location(&weight, &self.maps, &self.files);
+            let location = locate(&weight, &self.maps, &self.files);
             self.weights.push((weight, location));
         }
     }
 
     /// Starts page cache tracing for models that were found since the last call.
     fn trace_new_models(&mut self, now_ns: u64) {
-        let (Some(ram), Some(trace_pages)) = (&mut self.ram, self.trace_pages) else {
+        let (Some(ram), Some(tracer)) = (&mut self.ram, self.page_tracer) else {
             return;
         };
         let new = self.files.models.get_mut(ram.model_count()..);
@@ -785,7 +814,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             return;
         };
         let at = Time(now_ns.saturating_sub(self.start_ns));
-        let since_ns = match trace_pages(new) {
+        let since_ns = match tracer.add(new) {
             Ok(since_ns) => since_ns,
             Err(reason) => return self.disable_page_sources(reason, at),
         };
@@ -1234,8 +1263,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         })
     }
 
-    /// Like [`location`], but the location is unknown if the tensor is mapped from another model's
-    /// file.
+    /// Returns `location`, or `Unknown` if the tensor is mapped from another model's file.
     fn location_of(&self, weight: &Weight, location: Location, model: &ModelOnDisk) -> Location {
         match self.maps.at(weight.data) {
             Some(mapping) if location == Location::File && model.file_at(mapping).is_none() => {
@@ -1360,7 +1388,7 @@ fn is_copy(location: Location) -> bool {
 
 /// Determines a tensor's location from the mapping at its address. The names of llama.cpp's buffers
 /// can't be relied on for this.
-fn location(weight: &Weight, maps: &Mappings, files: &Files) -> Location {
+fn locate(weight: &Weight, maps: &Mappings, files: &Files) -> Location {
     match maps.at(weight.data) {
         Some(mapping) if files.model_at(mapping).is_some() => Location::File,
         Some(mapping) if mapping.file.is_none() && weight.is_repacked => Location::Repacked,
@@ -1391,6 +1419,40 @@ mod tests {
         query::{RamQuery, RamResult},
         system::FileMapping,
     };
+
+    /// Stands in for the page cache probes.
+    struct TestTracer {
+        /// Result of adding models.
+        added: Result<u64, Reason>,
+        /// Names of the removed models.
+        removed: RefCell<Vec<String>>,
+    }
+
+    impl TestTracer {
+        fn since(start_ns: u64) -> TestTracer {
+            TestTracer {
+                added: Ok(start_ns),
+                removed: RefCell::default(),
+            }
+        }
+    }
+
+    impl PageTracer for TestTracer {
+        fn add(&self, models: &mut [ModelOnDisk]) -> Result<u64, Reason> {
+            for model in models {
+                model.read_ahead_bytes = Some(8192);
+            }
+            self.added.clone()
+        }
+
+        fn remove(&self, model: &ModelOnDisk) {
+            // The mappings are still needed to find the files.
+            assert_eq!(model.mappings(4096).count(), model.model.files().len());
+            self.removed
+                .borrow_mut()
+                .push(model.model.name().to_owned());
+        }
+    }
 
     /// While another model is loaded, passes with an unknown model are only counted as lost.
     #[test]
@@ -1442,6 +1504,105 @@ mod tests {
         };
         let lost: Vec<u64> = observations.iter().filter_map(lost).collect();
         assert_eq!(lost, [1, 2, 5, 7]);
+    }
+
+    /// llama.cpp reuses its graph for all tokens of an answer.
+    #[test]
+    fn reused_graph_is_matched_again_when_its_file_is_found() {
+        let dir = Directory::new("reused");
+        let path = dir.0.join("model.gguf");
+        sparse_model(&path, 4096);
+        let mut shell = Shell::new(&[]);
+        let weight = Weight {
+            name: "a.weight".to_owned(),
+            ty: 0,
+            size_bytes: 4096,
+            data: Address(0),
+            is_repacked: false,
+            experts: 1,
+        };
+        let files = Files::new(shell.process(), &[]).unwrap();
+        let mut observations = Vec::new();
+        let mut reporter = Reporter::new(shell.process(), files, 1000, |observation| {
+            observations.push(observation)
+        });
+        let graph = Arc::new(graph_reading(&[0]));
+        let begin = |call| Message::Began {
+            call,
+            at_ns: 1000 + call,
+            scheduler: Address(1),
+            graph: graph.clone(),
+        };
+        reporter.handle(weights_message(vec![weight]), 1000);
+        reporter.handle(begin(1), 1001);
+        shell.open(&[&path]);
+        reporter.poll(|| 1002);
+        reporter.handle(begin(3), 1003);
+        drop(reporter);
+        let word = |observation: &Observation| match observation {
+            Observation::Lost { .. } => Some("lost"),
+            Observation::ModelFound { .. } => Some("found"),
+            Observation::PassBegan(_) => Some("pass"),
+            _ => None,
+        };
+        let words: Vec<&str> = observations.iter().filter_map(word).collect();
+        assert_eq!(words, ["lost", "found", "pass"]);
+    }
+
+    /// The engine has a copy of the model, so it can still use that.
+    #[test]
+    fn pages_of_an_overwritten_file_are_forgotten() {
+        let dir = Directory::new("forgotten");
+        let path = dir.0.join("model.gguf");
+        sparse_model(&path, 8 * 4096);
+        let shell = Shell::new(&["-m", path.to_str().unwrap()]);
+        let (queries, query_receiver) = channel();
+        let ram = RamTracker::new(PageSize::new(4096).unwrap(), queries);
+        let mut files = Files::new(shell.process(), &[]).unwrap();
+        files.scan(&shell.process().mappings().unwrap());
+        let (observations, tracer) = (RefCell::new(Vec::new()), TestTracer::since(3000));
+        let report = |observation| observations.borrow_mut().push(observation);
+        let reporter = Reporter::new(shell.process(), files, 1000, report);
+        let mut reporter = reporter.with_ram(ram, &tracer);
+        reporter.start(start(&[Source::Tensors, Source::Ram, Source::Disk]), 1000);
+        // All pages are in RAM. Returns the blocks of the query.
+        let answer = |reporter: &mut Reporter<'_, _>| {
+            let Ok(RamQuery::Pages { blocks, .. }) = query_receiver.try_recv() else {
+                panic!("expected a query about pages");
+            };
+            let all = QueriedPages {
+                resident: u64::MAX,
+                present: u64::MAX,
+                uptodate: u64::MAX,
+                folio_starts: u64::MAX,
+            };
+            let pages = blocks.iter().map(|at| (*at, [all; 64])).collect();
+            reporter.handle(Message::RamResult(RamResult::Pages(pages)), 3000);
+            reporter.handle(Message::IntervalsFlushed, 3000);
+            blocks
+        };
+        assert_eq!(answer(&mut reporter), [(0, 0)]);
+        reporter.poll(|| 4000);
+        assert!(tracer.removed.borrow().is_empty());
+
+        sparse_model(&path, 16 * 4096);
+        reporter.poll(|| 2_000_000_000);
+        assert_eq!(tracer.removed.borrow().len(), 1);
+        // Only the pages of the new file are queried from now on.
+        assert_eq!(answer(&mut reporter), [(1, 0)]);
+        drop(reporter);
+        let bytes_in_ram = |observation: &Observation| match observation {
+            Observation::Ram(ram) => {
+                let tables = ram.tables.iter().map(|table| table.bytes);
+                let pages = ram.pages.iter().map(|run| run.pages.end - run.pages.start);
+                Some((ram.model.0, pages.sum::<u64>() * 4096 + tables.sum::<u64>()))
+            }
+            _ => None,
+        };
+        let observations = observations.into_inner();
+        let in_ram: Vec<(u32, u64)> = observations.iter().filter_map(bytes_in_ram).collect();
+        // The header shares its page with the start of the tensor.
+        assert_eq!(in_ram, [(1, 9 * 4096), (1, 0), (2, 17 * 4096)]);
     }
 
     #[test]
@@ -2018,7 +2179,8 @@ mod tests {
         let reporter = Reporter::new(Process::current(), files, 1000, |observation| {
             observations.push(observation)
         });
-        let mut reporter = reporter.with_ram(ram, &|_| Ok(1000));
+        let tracer = TestTracer::since(1000);
+        let mut reporter = reporter.with_ram(ram, &tracer);
         reporter.start(start(&[Source::Tensors, Source::Ram]), 1000);
         let Ok(RamQuery::Pages { blocks, .. }) = query_receiver.try_recv() else {
             panic!("expected a query for all pages at the start");
@@ -2105,7 +2267,8 @@ mod tests {
         let reporter = Reporter::new(Process::current(), files, 1000, |observation| {
             observations.push(observation)
         });
-        let mut reporter = reporter.with_ram(ram, &|_| Ok(1000));
+        let tracer = TestTracer::since(1000);
+        let mut reporter = reporter.with_ram(ram, &tracer);
         for message in messages {
             reporter.handle(message, 1000);
             while let Ok(query) = query_receiver.try_recv() {
@@ -2461,7 +2624,8 @@ mod tests {
         let reporter = Reporter::new(Process::current(), files, 1000, |observation| {
             observations.push(observation)
         });
-        let mut reporter = reporter.with_ram(ram, &|_| Ok(1000));
+        let tracer = TestTracer::since(1000);
+        let mut reporter = reporter.with_ram(ram, &tracer);
         reporter.start(start(&[Source::Tensors, Source::Ram]), 1000);
         reporter.handle(weights_message(vec![weight(2, in_file(2))]), 1000);
         reporter.handle(begin_message(1, 1, &graph_reading(&[0])), 1000);
@@ -2693,7 +2857,8 @@ mod tests {
         let mut observations = Vec::new();
         let report = |observation| observations.push(observation);
         let reporter = Reporter::new(Process::current(), files, 1000, report);
-        let mut reporter = reporter.with_ram(ram, &|_| Ok(2000));
+        let tracer = TestTracer::since(2000);
+        let mut reporter = reporter.with_ram(ram, &tracer);
         reporter.start(start(&[Source::Tensors, Source::Ram, Source::Disk]), 1000);
         for message in [
             weights_message(vec![model.weight("blk.0.attn_q.weight")]),
@@ -2762,14 +2927,9 @@ mod tests {
         let observations = RefCell::new(Vec::new());
         let files = Files::new(Process::current(), &[]).unwrap();
         let report = |observation| observations.borrow_mut().push(observation);
-        let trace_pages = |models: &mut [ModelOnDisk]| {
-            for model in models {
-                model.read_ahead_bytes = Some(8192);
-            }
-            Ok(3000)
-        };
+        let tracer = TestTracer::since(3000);
         let mut reporter =
-            Reporter::new(Process::current(), files, 1000, report).with_ram(ram, &trace_pages);
+            Reporter::new(Process::current(), files, 1000, report).with_ram(ram, &tracer);
         reporter.start(start(&[Source::Tensors, Source::Ram, Source::Disk]), 1000);
         let graph = graph_reading(&[0]);
         let query = "blk.0.attn_q.weight";
@@ -2838,11 +2998,14 @@ mod tests {
         let mut observations = Vec::new();
         let files = Files::new(Process::current(), &[]).unwrap();
         let reason = Reason::KernelRejected("no more programs".to_owned());
-        let trace_pages = |_: &mut [ModelOnDisk]| Err(reason.clone());
+        let tracer = TestTracer {
+            added: Err(reason.clone()),
+            ..TestTracer::since(0)
+        };
         let reporter = Reporter::new(Process::current(), files, 1000, |observation| {
             observations.push(observation)
         });
-        let mut reporter = reporter.with_ram(ram, &trace_pages);
+        let mut reporter = reporter.with_ram(ram, &tracer);
         reporter.start(start(&[Source::Tensors, Source::Ram, Source::Disk]), 1000);
         reporter.handle(
             weights_message(vec![model.weight("blk.0.attn_q.weight")]),
@@ -2869,7 +3032,8 @@ mod tests {
         let reporter = Reporter::new(Process::current(), files, 1000, |observation| {
             observations.push(observation)
         });
-        let mut reporter = reporter.with_ram(ram, &|_| Ok(1000));
+        let tracer = TestTracer::since(1000);
+        let mut reporter = reporter.with_ram(ram, &tracer);
         reporter.start(start(&[Source::Tensors, Source::Ram]), 1000);
         // The tensors of this pass don't belong to any known model.
         reporter.handle(begin_message(1, 1, &graph_reading(&[0])), 1000);
@@ -2903,7 +3067,8 @@ mod tests {
         let mut observations = Vec::new();
         let report = |observation| observations.push(observation);
         let reporter = Reporter::new(Process::current(), files, 1000, report);
-        let mut reporter = reporter.with_ram(ram, &|_| Ok(2000));
+        let tracer = TestTracer::since(2000);
+        let mut reporter = reporter.with_ram(ram, &tracer);
         reporter.start(start(&[Source::Tensors, Source::Ram, Source::Disk]), 1000);
 
         // No page is in RAM at the start.

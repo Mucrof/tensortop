@@ -42,7 +42,7 @@ struct {
 	__type(value, struct tt_page_counts);
 } page_counts SEC(".maps");
 
-/* One entry per file. Only find_file writes to this map. */
+/* One entry per file. Only find_file and forget_file write to this map. */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 1);
@@ -203,7 +203,7 @@ int on_removed(struct trace_event_raw_mm_filemap_op_page_cache *ctx)
 	return handle_event(ctx, false);
 }
 
-/* Results of the callback below. Only one find_file request runs at a time. */
+/* Results of the callback below. Only one request that uses them runs at a time. */
 static struct tt_file_id found_id;
 static __u64 found_mapping;
 static __u64 found_read_ahead;
@@ -253,6 +253,16 @@ int find_file(struct tt_find_file_args *args)
 	if (!vmemmap && !bpf_kallsyms_lookup_name("vmemmap_base", sizeof("vmemmap_base"), 0, &symbol))
 		bpf_probe_read_kernel(&vmemmap, sizeof(vmemmap), (void *)symbol);
 	return bpf_map_update_elem(&files, &found_id, &file, BPF_NOEXIST);
+}
+
+/* Called by user space. Stops tracing the file that is mapped at this address. An event that is
+ * being handled at this moment can still be recorded. */
+SEC("syscall")
+int forget_file(struct tt_find_file_args *args)
+{
+	long error = bpf_find_vma(bpf_get_current_task_btf(), args->address, read_vma_file, 0, 0);
+
+	return error ? error : bpf_map_delete_elem(&files, &found_id);
 }
 
 /*

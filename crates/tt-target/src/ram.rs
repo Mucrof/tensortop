@@ -399,6 +399,15 @@ impl RamTracker {
         }
     }
 
+    /// Forgets the pages of a model whose files were deleted or overwritten. Copies of its tensors
+    /// can still be in use.
+    pub fn clear_pages(&mut self, model: usize) {
+        self.cache.clear(model);
+        if let Some(model) = self.models.get_mut(model) {
+            model.has_changes = true;
+        }
+    }
+
     /// Applies the events of an interval. Returns the changes of each model.
     pub fn apply_interval(&mut self, interval: &PageInterval) -> Vec<CacheChanges> {
         // An interval begins when the previous one ends.

@@ -44,7 +44,7 @@ use crate::{
     probe_location::{self, ProbeLocation},
     query::{QueryRunner, RamResult},
     ram::RamTracker,
-    reporter::{Reporter, disk_state},
+    reporter::{PageTracer, Reporter, disk_state},
     search::Searcher,
     system::{self, EventFd, now_ns, wait},
 };
@@ -215,20 +215,15 @@ impl Engine {
         let (search, searches) = mpsc::channel();
         let (cancelled, is_loading) = (AtomicBool::new(false), AtomicBool::new(false));
         let (events, resets) = (programs.events()?, programs.resets());
-        let trace_later = pages.as_ref().map(|pages| {
-            move |models: &mut [ModelOnDisk]| {
-                trace_page_cache(pages, models, page_bytes)
-                    .map_err(|error| probe_error_reason(&error))
-            }
-        });
+        let tracer = pages.as_ref().map(|pages| FileTracer { pages, page_bytes });
 
         thread::scope(|scope| {
             // The reporter owns the senders for the query and search threads. It has to be dropped
             // when this closure returns, even if that's early, or the scope would wait for these
             // threads forever.
             let mut reporter = Reporter::new(process, files, now_ns(), report).with_search(search);
-            if let Some(trace_pages) = &trace_later {
-                reporter = reporter.with_ram(RamTracker::new(start.page, queries), trace_pages);
+            if let Some(tracer) = &tracer {
+                reporter = reporter.with_ram(RamTracker::new(start.page, queries), tracer);
             }
             let live = LiveGraphs {
                 reader: GraphReader::new(process, layout.clone()),
@@ -448,6 +443,25 @@ impl Engine {
     }
 }
 
+/// Traces the page cache events of models that are found during the trace.
+struct FileTracer<'a> {
+    pages: &'a PageProbes,
+    page_bytes: u64,
+}
+
+impl PageTracer for FileTracer<'_> {
+    fn add(&self, models: &mut [ModelOnDisk]) -> Result<u64, Reason> {
+        trace_page_cache(self.pages, models, self.page_bytes)
+            .map_err(|error| probe_error_reason(&error))
+    }
+
+    fn remove(&self, model: &ModelOnDisk) {
+        // If this fails, events of the next file with this inode are still recorded, but they are
+        // ignored.
+        let _ = self.pages.remove_files(model.traced_files.clone());
+    }
+}
+
 /// Starts tracing the page cache events of these models and sets their read-ahead size. Returns the
 /// time from which on no event is missed. If `models` is empty, this does nothing, so success
 /// doesn't show that tracing works.
@@ -461,10 +475,12 @@ fn trace_page_cache(
     }
     let mapped = models.iter().flat_map(|model| model.mappings(page_bytes));
     let mapped: Vec<MappedFile> = mapped.collect();
-    let mut numbers = pages.add_files(&mapped)?;
+    let mut first = pages.add_files(&mapped)?.start;
     let since_ns = now_ns();
     for model in models {
-        let own = numbers.by_ref().take(model.mappings(page_bytes).count());
+        let own = first..first + model.mappings(page_bytes).count();
+        first = own.end;
+        model.traced_files = own.clone();
         let most_pages = own.filter_map(|file| pages.read_ahead_pages(file)).max();
         model.read_ahead_bytes = most_pages.map(|pages| pages * page_bytes);
     }

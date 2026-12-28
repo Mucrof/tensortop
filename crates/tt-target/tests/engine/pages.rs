@@ -88,12 +88,19 @@ fn evict(pid: u32, file: &File) {
             assert_eq!(result, i64::try_from(piece.iov_len).unwrap());
         }
         // This also evicts pages that the engine has never touched.
-        // SAFETY: the file is open, and all other arguments are numbers.
-        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        drop_cached_pages(file);
     }
     // SAFETY: we own the descriptor, and it isn't used again.
     unsafe { libc::close(i32::try_from(process).unwrap()) };
     assert!(!in_ram(file).contains(&true));
+}
+
+/// Evicts the pages of a file that no process has mapped.
+pub fn drop_cached_pages(file: &File) {
+    // Dirty pages can't be evicted.
+    file.sync_all().unwrap();
+    // SAFETY: the file is open, and all other arguments are numbers.
+    unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
 }
 
 /// Returns how many bytes the engine has read from disk since it started, according to the kernel.

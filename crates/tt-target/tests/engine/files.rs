@@ -5,7 +5,8 @@
 use std::{
     env,
     fs::{self, File},
-    os::unix::fs::{chroot, symlink},
+    io::Write,
+    os::unix::fs::{MetadataExt, chroot, symlink},
     path::{Path, PathBuf},
     process::Command,
     thread,
@@ -17,7 +18,10 @@ use tt_session::Observation;
 
 use crate::{
     engine, model,
-    pages::{assert_same_as_kernel, reported_read_bytes, request_after_eviction, session},
+    pages::{
+        assert_same_as_kernel, drop_cached_pages, read_bytes, reported_read_bytes,
+        request_after_eviction, session,
+    },
     trace,
 };
 
@@ -179,6 +183,91 @@ fn root_newer_file_loaded_from_the_same_path_is_a_new_model() {
     assert!(read > 0);
     assert_eq!(reported_read_bytes(&trace), read);
     assert_same_as_kernel(&session(&trace), &newer);
+}
+
+/// Returns the same model with 64 KiB more metadata, so that every tensor moves.
+fn with_more_metadata(bytes: &[u8]) -> Vec<u8> {
+    const ADDED: usize = 1 << 16;
+    let number = |number: usize| u64::try_from(number).unwrap().to_le_bytes();
+    let key = b"test.padding";
+    let value = vec![b'x'; ADDED - 8 - key.len() - 4 - 8];
+    // The number of metadata entries comes after the magic, the version and the number of tensors.
+    let (count, rest) = bytes[16..].split_first_chunk().unwrap();
+    let count = (u64::from_le_bytes(*count) + 1).to_le_bytes();
+    let text_type = 8_u32.to_le_bytes();
+    let entry = [
+        &number(key.len())[..],
+        key,
+        &text_type,
+        &number(value.len()),
+        &value,
+    ];
+    [&bytes[..16], &count, &entry.concat(), rest].concat()
+}
+
+/// While a server sleeps, its model is overwritten in place, or deleted and then copied to the same
+/// path. A large file takes longer than the time between two checks, so one of them happens in the
+/// middle.
+fn write_while_asleep(name: &str, load_mode: &str, delete: bool) {
+    let path = &model(name).file;
+    let bytes = with_more_metadata(&fs::read(path).unwrap());
+    let options = [
+        "--no-repack",
+        "--load-mode",
+        load_mode,
+        "--sleep-idle-seconds",
+        "1",
+    ];
+    let server = Server::start(path, &options, &[]).unwrap();
+    let inode = fs::metadata(path).unwrap().ino();
+    let next_check = || thread::sleep(Duration::from_millis(1200));
+    let mut read = 0;
+    let mut traces = trace(&server, vec![engine(&server)], || {
+        server.wait_until_asleep().unwrap();
+        next_check();
+        if delete {
+            fs::remove_file(path).unwrap();
+            next_check();
+            let maps = fs::read_to_string("/proc/self/maps").unwrap();
+            let is_mapped = maps.contains(path.to_str().unwrap());
+            assert!(!is_mapped, "the deleted file still uses disk space");
+        }
+        let mut file = File::create(path).unwrap();
+        let (first, rest) = bytes.split_at(bytes.len() / 2);
+        file.write_all(first).unwrap();
+        next_check();
+        file.write_all(rest).unwrap();
+        drop_cached_pages(&file);
+        next_check();
+        let before = read_bytes(server.pid());
+        assert!(server.complete(&[1, 2, 3], 5).unwrap());
+        read = read_bytes(server.pid()) - before;
+    });
+    assert!(delete || fs::metadata(path).unwrap().ino() == inode);
+    let trace = traces.remove(0);
+    let is_model =
+        |observation: &&Observation| matches!(observation, Observation::ModelFound { .. });
+    assert_eq!(trace.all.iter().filter(is_model).count(), 2);
+    let changed =
+        |observation: &&Observation| matches!(observation, Observation::SourceChanged { .. });
+    assert_eq!(trace.all.iter().find(changed), None);
+    let last = trace.passes().last().map(|(graph, ..)| graph.model.0);
+    assert_eq!(last, Some(2), "{} passes were lost", trace.lost_passes());
+    assert!(read > 0);
+    assert_eq!(reported_read_bytes(&trace), read);
+    assert_same_as_kernel(&session(&trace), &[File::open(path).unwrap()]);
+}
+
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_overwritten_file_is_a_new_model() {
+    write_while_asleep("overwritten", "none", false);
+}
+
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_file_copied_again_is_a_new_model() {
+    write_while_asleep("copied-again", "mmap", true);
 }
 
 /// Runs a command and checks that it succeeds.

@@ -311,6 +311,14 @@ impl PageCache {
         self.models += 1;
     }
 
+    /// Forgets the pages of a model whose files were deleted or overwritten. The files keep their
+    /// numbers, but have no pages.
+    pub fn clear(&mut self, model: usize) {
+        for file in self.files.iter_mut().filter(|file| file.model == model) {
+            (file.pages, file.words, file.own_pages) = (0, Vec::new(), Vec::new());
+        }
+    }
+
     /// Sets which tensors of a model are listed page by page.
     pub fn set_listed(&mut self, model: usize, is_listed: impl Fn(TensorId) -> bool) {
         for file in self.files.iter_mut().filter(|file| file.model == model) {
@@ -755,6 +763,22 @@ pub mod tests {
         assert_eq!((result.retry.len(), result.corrected_pages), (0, 1));
         assert_eq!(result.changed_models, [0]);
         assert_eq!(tuples(&cache.in_ram(0).0), [(65, 66, 0)]);
+    }
+
+    /// Events and query results can still arrive after a file was overwritten.
+    #[test]
+    fn cleared_model_ignores_later_events_and_results() {
+        let mut cache = cache();
+        cache.add(&model());
+        cache.set_listed(0, |_| true);
+        cache.start_query();
+        cache.clear(0);
+        assert!(apply(&mut cache, &[word(1, 0b10, 0, 0b10)]).is_empty());
+        let result = cache.compare(&query_result(0b11, 0b11, 0b11, 0b11), true);
+        assert_eq!(result, Comparison::default());
+        assert_eq!(cache.in_ram(0), (Vec::new(), Vec::new()));
+        // The other model keeps its file number.
+        assert_eq!(cache.start_query(), [(1, 0)]);
     }
 
     #[test]

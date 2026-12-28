@@ -1,7 +1,7 @@
 /*
  * Data that the page cache programs share with user space, in addition to intervals.h. The Rust
- * side is in src/shared.rs, except for the arguments of find_file and query_pages, which
- * src/pages.rs builds as arrays of 64-bit words.
+ * side is in src/shared.rs, except for the arguments of the syscall programs, which src/pages.rs
+ * builds as arrays of 64-bit words.
  */
 #pragma once
 
@@ -63,7 +63,7 @@ struct tt_file {
 	__u64 mapping; /* address of the file's struct address_space, set by find_file */
 };
 
-/* Argument of find_file. */
+/* Argument of find_file and forget_file, which only needs the address. */
 struct tt_find_file_args {
 	__u64 address; /* where user space has mapped the file */
 	struct tt_file file;

@@ -39,11 +39,12 @@ static PROGRAMS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pages.o"));
 
 const EVENTS: [&str; 2] = ["on_added", "on_removed"];
 
-/// Maximum number of times that files can be added. Each time takes about a dozen file descriptors,
-/// and the usual limit per process is 1,024.
-const MAX_GROUPS: usize = 64;
+/// Maximum number of times that files can be added. Each time takes 18 file descriptors, and the
+/// usual limit per process is 1,024.
+const MAX_GROUPS: usize = 32;
 
-/// A traced file. This process has mapped it from its start, and has to keep the mapping.
+/// A traced file. This process has mapped it from its start, and has to keep the mapping until
+/// [`PageProbes::remove_files`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MappedFile {
     pub address: u64,
@@ -96,7 +97,8 @@ pub struct CachedPages {
 }
 
 struct TracedFile {
-    mapping: MappedFile,
+    /// `None` after the file was removed. Locked while the mapping is in use.
+    mapping: Mutex<Option<MappedFile>>,
     first_block: usize,
     blocks: usize,
     /// Kernel address of the file's `struct address_space`.
@@ -200,24 +202,35 @@ impl FileGroup {
         first_block: usize,
         blocks: usize,
     ) -> Result<(), Error> {
-        // `register_file` fails if another of our threads holds the lock of our address space, so
-        // retry.
         let number = self.files.len() as u64;
+        let words = [
+            file.address,
+            first_block as u64,
+            blocks as u64,
+            number,
+            0,
+            0,
+        ];
+        let [.., address_space, read_ahead_pages] = self.run_with_file("find_file", words)?;
+        self.files.push(TracedFile {
+            mapping: Mutex::new(Some(file)),
+            first_block,
+            blocks,
+            address_space,
+            read_ahead_pages,
+        });
+        Ok(())
+    }
+
+    /// Runs a program that looks up a file by the address of our mapping, which is the first
+    /// argument. Returns the arguments with the changes by the program.
+    fn run_with_file(&self, name: &str, words: [u64; 6]) -> Result<[u64; 6], Error> {
+        // The lookup fails if another of our threads holds the lock of our address space, so retry.
         for _ in 0..100 {
-            let words = [file.address, first_block as u64, blocks as u64, number];
-            let mut arguments = [[0; 8]; 6];
-            arguments[..4].copy_from_slice(&words.map(u64::to_ne_bytes));
-            let error_code = self.run_program("find_file", arguments.as_flattened_mut())?;
+            let mut arguments = words.map(u64::to_ne_bytes);
+            let error_code = self.run_program(name, arguments.as_flattened_mut())?;
             if error_code == 0 {
-                let [.., table, read_ahead_pages] = arguments.map(u64::from_ne_bytes);
-                self.files.push(TracedFile {
-                    mapping: file,
-                    first_block,
-                    blocks,
-                    address_space: table,
-                    read_ahead_pages,
-                });
-                return Ok(());
+                return Ok(arguments.map(u64::from_ne_bytes));
             }
             if error_code != -libc::EBUSY {
                 let error = io::Error::from_raw_os_error(-error_code);
@@ -348,6 +361,22 @@ impl PageProbes {
         Ok(first..first + files.len())
     }
 
+    /// Stops tracing these files. Their numbers aren't reused, and later intervals contain no
+    /// events for them, except for one that is being handled at this moment. After this returns,
+    /// the mappings of the files are no longer used, even if there was an error.
+    pub fn remove_files(&self, files: Range<usize>) -> Result<(), Error> {
+        let mut result = Ok(());
+        for (group, file) in files.filter_map(|number| self.file(number)) {
+            let mapping = file.mapping.lock();
+            let mapping = mapping.unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(mapping) = mapping {
+                let words = [mapping.address, 0, 0, 0, 0, 0];
+                result = result.and(group.run_with_file("forget_file", words).map(|_| ()));
+            }
+        }
+        result
+    }
+
     /// Returns the probes, so that the caller can detach them together with others. Nothing is
     /// recorded after that.
     pub fn take_probes(&self) -> Vec<AttachedProbe> {
@@ -371,9 +400,16 @@ impl PageProbes {
         })
     }
 
-    /// Returns the mapping of the file with this number.
-    pub fn mapping(&self, file: usize) -> Option<MappedFile> {
-        self.file(file).map(|(_, file)| file.mapping)
+    /// Calls `use_mapping` with the mapping of this file, which can't be removed in the meantime.
+    /// Returns `None` if there is no such file, or if it was removed.
+    pub fn with_mapping<T>(
+        &self,
+        file: usize,
+        use_mapping: impl FnOnce(MappedFile) -> T,
+    ) -> Option<T> {
+        let mapping = self.file(file)?.1.mapping.lock();
+        let mapping = mapping.unwrap_or_else(PoisonError::into_inner);
+        mapping.map(use_mapping)
     }
 
     /// Returns the kernel's read-ahead window for this file in pages, or `None` if there is no such

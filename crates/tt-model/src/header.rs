@@ -147,7 +147,8 @@ impl TensorInfo {
     }
 }
 
-/// Computes the file offset of every tensor, and sorts the tensors by it.
+/// Computes the file offset of every tensor, and sorts the tensors by it. Fails if a tensor extends
+/// past the end of the file, for example because the file is still being downloaded.
 fn locate_tensors(
     infos: Vec<TensorInfo>,
     data_start: u64,
@@ -165,17 +166,20 @@ fn locate_tensors(
     sorted.sort_unstable();
     let mut tensors = Vec::new();
     for (tensor, start) in infos.into_iter().zip(starts) {
-        let size_bytes = match tensor.size_bytes {
-            Some(size_bytes) => size_bytes,
-            None => {
-                let next = sorted.partition_point(|other| *other <= start);
-                let end = sorted.get(next).copied().unwrap_or(file_bytes);
-                estimate_size(end.saturating_sub(start), &tensor.shape).ok_or_else(|| {
-                    let name = escape_name(&tensor.name);
-                    Error::new(format!("tensor {name} extends past the end of the file"))
-                })?
-            }
+        let size_bytes = tensor.size_bytes.or_else(|| {
+            let next = sorted.partition_point(|other| *other <= start);
+            let end = sorted.get(next).copied().unwrap_or(file_bytes);
+            estimate_size(end.saturating_sub(start), &tensor.shape)
+        });
+        let is_inside = |size: &u64| {
+            start
+                .checked_add(*size)
+                .is_some_and(|end| end <= file_bytes)
         };
+        let size_bytes = size_bytes.filter(is_inside).ok_or_else(|| {
+            let name = escape_name(&tensor.name);
+            Error::new(format!("tensor {name} extends past the end of the file"))
+        })?;
         tensors.push(TableEntry {
             name: tensor.name,
             ty: tensor.ty,
