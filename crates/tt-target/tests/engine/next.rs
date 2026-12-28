@@ -15,17 +15,41 @@ use tt_target::{EngineSearch, IdleReason, StopSignal, find_engines};
 
 use crate::{StopOnDrop, model};
 
-/// Returns the engine that replaces the current one within two seconds, which is at least three
-/// scans.
-fn next_pid(next: &mut EngineSearch, traced: Option<(u32, IdleReason)>) -> Option<u32> {
+/// Normally enough time for three scans.
+const THREE_SCANS: Duration = Duration::from_secs(2);
+/// How long to wait for an engine that has to be found. On a busy machine a scan can take more than
+/// 100 ms, and the next one is delayed by 20 times as long.
+const MAX_WAIT: Duration = Duration::from_secs(20);
+
+/// Returns the engine that replaces the current one, or `None` if there is none within this time.
+fn next_pid(
+    next: &mut EngineSearch,
+    traced: Option<(u32, IdleReason)>,
+    timeout: Duration,
+) -> Option<u32> {
     let begin = Instant::now();
-    while begin.elapsed() < Duration::from_secs(2) {
+    while begin.elapsed() < timeout {
         match next.poll(traced) {
             Ok((pid, _)) => return Some(pid),
             Err(pause) => thread::sleep(pause),
         }
     }
     None
+}
+
+#[track_caller]
+fn assert_next(
+    next: &mut EngineSearch,
+    traced: Option<(u32, IdleReason)>,
+    expected: Option<&Server>,
+) {
+    let timeout = if expected.is_some() {
+        MAX_WAIT
+    } else {
+        THREE_SCANS
+    };
+    let found = next_pid(next, traced, timeout);
+    assert_eq!(found, expected.map(Server::pid), "traced: {traced:?}");
 }
 
 fn send(signal: &str, pid: u32) {
@@ -99,58 +123,44 @@ fn root_next_engine_is_a_busy_or_new_one() {
     let with_model = ["-m", routed.file.to_str().unwrap()];
     let mut next = EngineSearch::new(Some(&name), &[]);
     let _without_model = start(&[]);
-    assert_eq!(next_pid(&mut next, None), None, "it has no model");
+    assert_next(&mut next, None, None);
     let first = start(&with_model);
-    assert_eq!(
-        next_pid(&mut next, None),
-        Some(first.pid()),
-        "it has just been started"
-    );
+    assert_next(&mut next, None, Some(&first));
     let second = start(&with_model);
     let idle = |server: &Server| Some((server.pid(), IdleReason::Idle));
     let without = |server: &Server| Some((server.pid(), IdleReason::NoModel));
-    assert_eq!(next_pid(&mut next, idle(&first)), Some(second.pid()));
-    let back = next_pid(&mut next, idle(&second));
-    assert_eq!(
-        back, None,
-        "the first one is new as well, but was started earlier"
-    );
+    assert_next(&mut next, idle(&first), Some(&second));
+    // The first one is new as well, but was started earlier.
+    assert_next(&mut next, idle(&second), None);
 
     // By now, neither of them is new anymore.
     for traced in [None, idle(&first), without(&first)] {
-        assert_eq!(next_pid(&mut next, traced), None, "{traced:?}");
+        assert_next(&mut next, traced, None);
     }
     second.busy_during(|| {
         for traced in [None, idle(&first), without(&first)] {
-            assert_eq!(next_pid(&mut next, traced), Some(second.pid()));
+            assert_next(&mut next, traced, Some(&second));
         }
         // Its passes aren't traced here, but it uses CPU time.
         for traced in [idle(&second), without(&second)] {
-            assert_eq!(next_pid(&mut next, traced), None, "{traced:?}");
+            assert_next(&mut next, traced, None);
         }
         first.busy_during(|| {
             // Give the first engine time to use some CPU time before the next scan.
             thread::sleep(Duration::from_millis(100));
-            assert_eq!(next_pid(&mut next, idle(&first)), None);
-            // Both are busy from the first scan on.
+            assert_next(&mut next, idle(&first), None);
+            // Both are busy from the first scan on. The second one was started later.
             thread::sleep(Duration::from_millis(1500));
-            assert_eq!(
-                next_pid(&mut next, None),
-                Some(second.pid()),
-                "it was started later"
-            );
+            assert_next(&mut next, None, Some(&second));
         });
         // The user selected no other engine than this one.
         let number = first.pid().to_string();
         for which in [None, Some(&*number)] {
-            assert_eq!(
-                next_pid(&mut EngineSearch::new(which, &[]), idle(&first)),
-                None
-            );
+            assert_next(&mut EngineSearch::new(which, &[]), idle(&first), None);
         }
     });
     // Both have computed since the last scan, but that was too long ago.
-    assert_eq!(next_pid(&mut next, None), None, "no engine is busy");
+    assert_next(&mut next, None, None);
 }
 
 /// A server that has unloaded its model loads it again at the next request. Here it is stopped in
@@ -163,8 +173,8 @@ fn root_next_engine_can_be_one_that_reloads_its_model() {
     let model = routed.file.to_str().unwrap();
     let server = Server::start_called(&name, &["-m", model, "--sleep-idle-seconds", "1"]).unwrap();
     server.wait_until_asleep().unwrap();
-    let next = || next_pid(&mut EngineSearch::new(Some(&name), &[]), None);
-    while next().is_some() {}
+    let next = |timeout| next_pid(&mut EngineSearch::new(Some(&name), &[]), None, timeout);
+    while next(THREE_SCANS).is_some() {}
     let is_open = || {
         let mut files = fs::read_dir(format!("/proc/{}/fd", server.pid())).unwrap();
         files.any(|file| fs::read_link(file.unwrap().path()).is_ok_and(|to| to == routed.file))
@@ -184,7 +194,7 @@ fn root_next_engine_can_be_one_that_reloads_its_model() {
             }
             send("-CONT", server.pid());
         }
-        let found = next();
+        let found = next(MAX_WAIT);
         send("-CONT", server.pid());
         assert_eq!(found, Some(server.pid()));
         assert!(request.join().unwrap());
