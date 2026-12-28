@@ -967,8 +967,9 @@ impl<'a> ModelView<'a> {
         self.run(last.collect())
     }
 
-    /// The passes that processed the same prompt, up to this one. Empty if this pass generates
-    /// text.
+    /// The last passes that processed a prompt, up to this one. They belong to the same prompt,
+    /// unless the one before it was aborted, because that isn't visible in the events. Empty if
+    /// this pass generates text.
     pub fn prompt(&self) -> PassRange<'a> {
         let mut passes = Vec::new();
         for (number, pass) in self.passes_up_to_here() {

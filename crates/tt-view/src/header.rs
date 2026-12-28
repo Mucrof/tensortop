@@ -217,17 +217,13 @@ impl Header<'_> {
 
     /// Returns the label of the last line and the passes that it adds up.
     fn last_range(&self) -> Option<(String, RangeUsage)> {
-        let pass_count = |total: RangeUsage| plural(total.passes.into(), "pass", "passes");
-        match self.shown.prompt {
-            Some(prompt) if prompt.passes > 1 => {
-                Some((format!("this prompt, {}", pass_count(prompt)), prompt))
-            }
-            Some(prompt) => Some(("this prompt".to_owned(), prompt)),
-            None => match self.shown.window {
-                RangeUsage { passes: 0, .. } => None,
-                window @ RangeUsage { passes: 1, .. } => Some(("last pass".to_owned(), window)),
-                window => Some((format!("last {}", pass_count(window)), window)),
-            },
+        // These can be passes of several prompts, if all but the last one were aborted.
+        let prompt = self.shown.prompt.map(|total| (total, "prompt "));
+        let (total, kind) = prompt.unwrap_or((self.shown.window, ""));
+        match total.passes {
+            0 => None,
+            1 => Some((format!("last {kind}pass"), total)),
+            passes => Some((format!("last {passes} {kind}passes"), total)),
         }
     }
 

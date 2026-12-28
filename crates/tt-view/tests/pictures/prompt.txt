@@ -1,10 +1,10 @@
  pass 71     21 s     512 prompt tokens  used 2.68 GiB 68 %         in RAM 69 %
  from disk   259 MiB, all of it used            ▂▃▂▂▂▂▂▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁█▄
- this prompt, 2 passes  used 2.73 GiB 70 %  need 2.83 GiB 72 %       KV 123 MiB
+ last 2 prompt passes  used 2.73 GiB 70 %  need 2.83 GiB 72 %  KV cache 123 MiB
 --------------------------------------------------------------------------------
  aaaa ..     .. .     ... ...... ......  aaaa .... ... .. .         bb bbb .. .
  cccc cccc   ... .... ... .. .. ....            ccccccccccccccccccccccccccccccc
- aaaa aaaaaaa a aaaaaa  aaaa .... ... .. .  aaaa .... ... .. .       aa ... ...
+ aaaa a aaaaaa aaaaaa  aaaa .... ... .. .  aaaa .... ... .. .  aa aaaaa ... ...
 --------------------------------------------------------------------------------
 a: faint
 b: LightBlue
