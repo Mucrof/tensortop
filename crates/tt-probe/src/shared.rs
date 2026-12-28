@@ -31,7 +31,9 @@ pub struct Intervals {
     pub current: AtomicU64,
     pub missed_events: AtomicU64,
     pub target_pid: AtomicU64,
-    padding: [AtomicU64; 5],
+    pub pid_ns_device: AtomicU64,
+    pub pid_ns_inode: AtomicU64,
+    padding: [AtomicU64; 3],
     pub sets: [IntervalSet; 2],
 }
 

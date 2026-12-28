@@ -19,7 +19,8 @@ typedef __u32 __be32;
 typedef __u32 __wsum;
 
 /* KERNEL(7.0, 7.4): include/uapi/linux/bpf.h enum bpf_map_type, BPF_NOEXIST, BPF_F_MMAPABLE,
- * BPF_RB_NO_WAKEUP, BPF_RB_FORCE_WAKEUP, BPF_RB_AVAIL_DATA, struct bpf_iter_num */
+ * BPF_RB_NO_WAKEUP, BPF_RB_FORCE_WAKEUP, BPF_RB_AVAIL_DATA, struct bpf_iter_num,
+ * struct bpf_pidns_info */
 enum bpf_map_type { BPF_MAP_TYPE_HASH = 1, BPF_MAP_TYPE_ARRAY = 2, BPF_MAP_TYPE_RINGBUF = 27 };
 enum { BPF_NOEXIST = 1 };
 enum { BPF_F_MMAPABLE = 1 << 10 };
@@ -29,6 +30,11 @@ enum { BPF_RB_AVAIL_DATA = 0 };
 struct bpf_iter_num {
 	__u64 __opaque[1];
 } __attribute__((aligned(8)));
+
+struct bpf_pidns_info {
+	__u32 pid;
+	__u32 tgid;
+};
 
 /* From here on, only the names and types of the fields have to be right: libbpf adjusts every
  * access to the struct layout of the running kernel (CO-RE). A program that uses a missing field

@@ -17,7 +17,10 @@
 use std::{
     array, fs, io,
     ops::Range,
-    os::fd::{AsFd, AsRawFd, BorrowedFd},
+    os::{
+        fd::{AsFd, AsRawFd, BorrowedFd},
+        unix::fs::MetadataExt,
+    },
     sync::{
         Mutex, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering::*},
@@ -491,6 +494,19 @@ impl Drop for PageProbes {
     }
 }
 
+/// Returns the PID of a process in its own PID namespace, and the device and inode number of that
+/// namespace.
+/// KERNEL(7.0, 7.4): fs/proc/array.c task_state, kernel/pid_namespace.c pidns_get
+fn pid_in_own_namespace(pid: i32) -> io::Result<[u64; 3]> {
+    let namespace = fs::metadata(format!("/proc/{pid}/ns/pid"))?;
+    let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
+    // One PID for each namespace that contains the process. The innermost one comes last.
+    let pids = status.lines().find_map(|line| line.strip_prefix("NStgid:"));
+    let own_pid = pids.and_then(|pids| pids.split_whitespace().last()?.parse().ok());
+    let own_pid = own_pid.ok_or(io::ErrorKind::InvalidData)?;
+    Ok([own_pid, namespace.dev(), namespace.ino()])
+}
+
 /// Returns the index of the set that an interval uses.
 fn set_index(interval: u64) -> usize {
     usize::from(interval % 2 == 1)
@@ -502,9 +518,12 @@ impl Programs<'_> {
     pub fn page_probes(&self, pid: i32) -> Result<PageProbes, Error> {
         let map = self.intervals()?;
         let intervals: Shared<Intervals> = Shared::new(&map).map_err(map_error)?;
-        intervals[0]
-            .target_pid
-            .store(u64::from(pid.unsigned_abs()), SeqCst);
+        let namespace = pid_in_own_namespace(pid)
+            .map_err(|error| rejected("the lookup of the PID namespace")(error.into()))?;
+        let [own_pid, device, inode] = namespace;
+        intervals[0].target_pid.store(own_pid, SeqCst);
+        intervals[0].pid_ns_device.store(device, SeqCst);
+        intervals[0].pid_ns_inode.store(inode, SeqCst);
         Ok(PageProbes {
             probes: Mutex::new(Vec::new()),
             groups: array::from_fn(|_| OnceLock::new()),

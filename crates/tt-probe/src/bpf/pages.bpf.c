@@ -85,15 +85,29 @@ static __always_inline void record_pages(struct tt_page_bits *bits, __u32 word, 
 		__sync_fetch_and_or(&bits->folio_starts[word], folio_starts);
 }
 
-/* This function and the next one are not inlined, because the caller has no stack space left. */
-static __noinline void count_added(__u32 index, __u64 target_pid, __u64 interval, __u64 pages)
+/* This function and the next two are not inlined, because the caller has no stack space left. */
+
+/* Returns whether the current thread belongs to the traced process. */
+static __noinline bool is_target(struct tt_intervals *state)
+{
+	struct bpf_pidns_info ids;
+
+	/* This fails for threads in other PID namespaces.
+	 * KERNEL(7.0, 7.4): kernel/bpf/helpers.c bpf_get_ns_current_pid_tgid */
+	return !bpf_get_ns_current_pid_tgid(state->pid_ns_device, state->pid_ns_inode, &ids,
+					    sizeof(ids)) &&
+	       ids.tgid == state->target_pid;
+}
+
+static __noinline void count_added(__u32 index, struct tt_intervals *state, __u64 interval,
+				   __u64 pages)
 {
 	struct tt_page_counts *count = bpf_map_lookup_elem(&page_counts, &index);
 
 	if (!count)
 		return;
 	__sync_fetch_and_add(&count->set[interval & 1].pages, pages);
-	if (bpf_get_current_pid_tgid() >> 32 != target_pid)
+	if (!is_target(state))
 		__sync_fetch_and_add(&count->set[interval & 1].by_others, pages);
 }
 
@@ -172,7 +186,7 @@ handle_event(struct trace_event_raw_mm_filemap_op_page_cache *ctx, bool added)
 	if (!begin_write(state, &interval))
 		return 0;
 	if (added)
-		count_added((__u32)file->index, state->target_pid, interval, 1ULL << order);
+		count_added((__u32)file->index, state, interval, 1ULL << order);
 	mark_dirty(key, interval);
 	/* A folio with fewer than 64 pages is within one word. A larger one covers whole words. */
 	if (order < 6) {

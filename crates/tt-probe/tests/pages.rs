@@ -594,19 +594,23 @@ fn root_btrfs_files_with_the_same_inode_are_distinguished() {
 }
 
 /// A process in a PID namespace, such as a container, has a different PID outside of it. Its own
-/// reads must not be counted as reads by others.
+/// reads must not be counted as reads by others, even if it hasn't made a compute call yet.
 #[test]
 #[ignore = "needs root"]
 fn root_target_in_a_pid_namespace_is_recognized() {
-    let again = "root_pages_are_recorded_in_the_interval_of_their_call";
+    let again = [
+        "root_pages_are_recorded_in_the_interval_of_their_call",
+        "root_files_added_later_are_traced",
+    ];
     let output = process::Command::new("unshare")
         .args(["--pid", "--fork", "--mount-proc"])
         .arg(env::current_exe().unwrap())
-        .args(["--ignored", "--exact", again])
+        .args(["--ignored", "--exact"])
+        .args(again)
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("1 passed"), "{stdout}");
+    assert!(stdout.contains("2 passed"), "{stdout}");
 }
 
 /// Returns the read-ahead setting of the file's disk in bytes, as reported by sysfs. `None` for

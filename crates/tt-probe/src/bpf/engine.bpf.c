@@ -121,12 +121,8 @@ int on_compute(struct pt_regs *ctx)
 	/* Register as a writer of the interval that this call may end. Its event is then in the
 	 * buffer before that interval is collected. */
 	is_writer = state && begin_write(state, &interval);
-	if (is_writer) {
-		/* This is the PID in the initial namespace. User space may run in a PID namespace,
-		 * where the engine has a different one. */
-		state->target_pid = bpf_get_current_pid_tgid() >> 32;
+	if (is_writer)
 		ended_interval = end_interval(state, bpf_ktime_get_ns(), &first_interval);
-	}
 	lookups_in_call = 0;
 	e = reserve_event(ctx, TT_BEGIN);
 	if (e) {

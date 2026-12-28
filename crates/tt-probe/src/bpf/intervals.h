@@ -25,10 +25,13 @@ struct tt_intervals {
 	 * are traced. */
 	__u64 current;
 	__u64 missed_events; /* events that could not be recorded */
-	/* PID of the traced process. User space sets the PID that it knows, and the first compute call
-	 * replaces it with the one in the initial PID namespace. */
+	/* PID of the traced process in its own PID namespace, and the numbers that identify the
+	 * namespace. User space can't determine the PID in the initial namespace if it runs in a
+	 * container. */
 	__u64 target_pid;
-	__u64 padding[5];
+	__u64 pid_ns_device;
+	__u64 pid_ns_inode;
+	__u64 padding[3];
 	struct tt_interval_set sets[2];
 };
 
