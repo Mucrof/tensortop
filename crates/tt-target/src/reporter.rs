@@ -1239,12 +1239,16 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         let match_quality = |(index, on_disk): (usize, &ModelOnDisk)| {
             let reported = self.models.get(&index);
             let is_present = reported.is_none_or(|model| model.load.state() != LoadState::Unloaded);
-            (self.match_counts(weights(), on_disk), is_present)
+            // Two files can have the same tensors, for example after an update. The engine uses the
+            // one that it loaded last.
+            let load_change = reported.map_or(0, |model| model.load_change);
+            let counts = self.match_counts(weights(), on_disk);
+            (counts, is_present, load_change)
         };
         let found = self.files.models.iter().enumerate();
-        let scores: Vec<((usize, usize), bool)> = found.map(match_quality).collect();
+        let scores: Vec<((usize, usize), bool, u64)> = found.map(match_quality).collect();
         let best_match = scores.iter().max();
-        let best_match = best_match.filter(|(quality, _)| *quality != (0, 0))?;
+        let best_match = best_match.filter(|(counts, ..)| *counts != (0, 0))?;
         // On a tie, take the model that was found first.
         scores.iter().position(|score| score == best_match)
     }
@@ -2381,6 +2385,32 @@ mod tests {
             .locations
             .file;
         assert!(file.unknown_bytes == 0 && file.not_in_ram_bytes > 0);
+    }
+
+    #[test]
+    fn copy_of_two_equal_models_belongs_to_the_one_loaded_last() {
+        let models = ["tie-one", "tie-two"].map(|name| TestModel::new("dense", name));
+        let paths = models.each_ref().map(|m| m.generated.files[0].clone());
+        let memory = Box::new(0_u8);
+        for last in [0, 1] {
+            let files = Files::new(Process::current(), &paths).unwrap();
+            let mut observations = Vec::new();
+            let mut reporter = Reporter::new(Process::current(), files, 1000, |observation| {
+                observations.push(observation)
+            });
+            reporter.start(start(&[Source::Tensors]), 1000);
+            for state in [LoadState::Loading, LoadState::Loaded] {
+                reporter.report_load_state(last, state, 1000);
+            }
+            let weight = models[last].copy("blk.0.attn_q.weight", &memory);
+            reporter.handle(weights_message(vec![weight]), 2000);
+            reporter.handle(begin_message(1, 1, &graph_reading(&[0])), 2000);
+            let expected = reporter.models[&last].id;
+            drop(reporter);
+            let graphs = reported_graphs(&observations);
+            let used: Vec<ModelId> = graphs.iter().map(|graph| graph.model).collect();
+            assert_eq!(used, [expected]);
+        }
     }
 
     /// The session only keeps the last unloaded models. It must forget the same ones as the
