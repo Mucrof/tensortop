@@ -159,6 +159,23 @@ pub fn make_read_only(at: Address, bytes: usize) -> io::Result<()> {
     checked(unsafe { libc::mprotect(start, bytes, libc::PROT_READ) }).map(drop)
 }
 
+/// Maps the first page of a file as code of the test process, which never executes it. Replaces the
+/// mapping at `at`, which must have been created by this function.
+#[cfg(test)]
+pub fn map_code(file: &File, at: Option<Address>) -> io::Result<Address> {
+    let start =
+        usize::try_from(at.map_or(0, |at| at.0)).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let flags = libc::MAP_PRIVATE | if at.is_some() { libc::MAP_FIXED } else { 0 };
+    let protection = libc::PROT_READ | libc::PROT_EXEC;
+    let start = std::ptr::without_provenance_mut(start);
+    // SAFETY: this only replaces a mapping of this function, which has no references.
+    let mapped = unsafe { libc::mmap(start, 4096, protection, flags, file.as_raw_fd(), 0) };
+    match mapped == libc::MAP_FAILED {
+        true => Err(io::Error::last_os_error()),
+        false => Ok(Address(mapped.addr() as u64)),
+    }
+}
+
 /// Waits for an RCU grace period. When it returns, all eBPF programs that were running have
 /// finished, and pages whose eviction event had already been raised are gone from the page cache.
 /// KERNEL(7.0, 7.4): kernel/sched/membarrier.c MEMBARRIER_CMD_GLOBAL calls synchronize_rcu

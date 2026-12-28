@@ -288,7 +288,7 @@ impl Engine {
 
             let started_as = auxiliary_vector(process);
             let attach = |program, location: &ProbeLocation| {
-                let attached = programs.attach(program, process.0, &location.file, location.offset);
+                let attached = location.attach(programs, program, process);
                 attached.map_err(|error| match has_exited(process, &end) {
                     true => Error::ProcessExited,
                     false => error.into(),
@@ -300,8 +300,7 @@ impl Engine {
             let on_reset = attach(Probe::Reset, &probe_locations.reset)?;
             // This probe is optional. Passes can be traced without it.
             let attach_rows = |location: &ProbeLocation| {
-                let probe =
-                    programs.attach(Probe::RowLookup, process.0, &location.file, location.offset);
+                let probe = location.attach(programs, Probe::RowLookup, process);
                 probe.map_err(|error| probe_error_reason(&error))
             };
             let mut rows = experts.then(|| ExpertProbe::new(process, &expert_status));

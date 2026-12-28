@@ -3,48 +3,83 @@
 //! every location is checked: the file and the memory must contain the same code, and an
 //! instruction must start there.
 
-use std::{fs::File, os::unix::fs::FileExt, path::PathBuf};
+use std::{fs::File, os::unix::fs::FileExt};
+
+use tt_probe::{AttachedProbe, Probe, Programs};
 
 use crate::{
-    memory::{Address, Mapping, Mappings, Process},
-    system::open_file,
+    memory::{Address, Mappings, Process},
+    system::{fd_path, open_file},
 };
 
 /// A verified probe location.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Debug)]
 pub struct ProbeLocation {
-    /// Path under which the kernel opens the file.
-    pub file: PathBuf,
-    pub offset: usize,
+    /// The file that was checked. By now, the engine can have mapped another library in its place.
+    file: File,
+    offset: usize,
+}
+
+impl ProbeLocation {
+    /// Attaches a program to this location, for one process and all of its threads.
+    pub fn attach(
+        &self,
+        programs: &Programs<'_>,
+        program: Probe,
+        process: Process,
+    ) -> Result<AttachedProbe, tt_probe::Error> {
+        programs.attach(program, process.0, &fd_path(&self.file), self.offset)
+    }
 }
 
 /// `int3`. It replaces the first byte of an instruction in memory if another tool has already set a
 /// probe there.
 const BREAKPOINT: u8 = 0xcc;
+/// Number of bytes to compare.
+const CODE_BYTES: usize = 16;
 
-/// Opens the file that is mapped at this address. The link in `map_files` works even if the file
-/// was deleted or is inside a container.
-fn open_mapped_file(
+/// Reads the code at this address from the library's file, and checks that it's the same in memory.
+/// Other tools can have set a probe at the offsets in `probed`. Also returns the location of the
+/// first byte.
+fn read_code(
     process: Process,
     maps: &Mappings,
     address: Address,
-) -> Result<(&Mapping, PathBuf, File), String> {
+    probed: &[usize],
+) -> Result<(ProbeLocation, [u8; CODE_BYTES]), String> {
     let mapping = maps
         .at(address)
         .filter(|mapping| mapping.file.is_some() && mapping.executable);
     let mapping = mapping.ok_or_else(|| format!("{address} is not in the code of a library"))?;
+    // This link works even if the file was deleted or is inside a container.
     let link = process.file(&format!(
         "map_files/{:x}-{:x}",
         mapping.start.0, mapping.end.0
     ));
     let file = open_file(&link).map_err(|error| format!("{}: {error}", link.display()))?;
-    Ok((mapping, link, file))
+    let offset = mapping.file_offset(address);
+    let mut code = [0; CODE_BYTES];
+    file.read_exact_at(&mut code, offset)
+        .map_err(|error| format!("{}: {error}", mapping.path))?;
+    let memory: [u8; CODE_BYTES] = process
+        .read(address)
+        .map_err(|error| format!("cannot read the code at {address}: {error}"))?;
+    let is_same =
+        |i: usize| code[i] == memory[i] || (memory[i] == BREAKPOINT && probed.contains(&i));
+    if !(0..code.len()).all(is_same) {
+        return Err(format!(
+            "the code at {address} differs from {}",
+            mapping.path
+        ));
+    }
+    let offset = usize::try_from(offset).map_err(|_| "the file is too large".to_string())?;
+    Ok((ProbeLocation { file, offset }, code))
 }
 
-/// Returns the probe location for a function. That's its first instruction, or the second one if
-/// the function starts with `endbr64` and a `push`. The kernel can emulate a `push`, while it has
-/// to single-step other instructions, which costs a second exception. In both cases the stack
-/// pointer and the arguments are unchanged when the probe fires.
+/// Returns the probe location for a function that was found with these mappings. That's its first
+/// instruction, or the second one if the function starts with `endbr64` and a `push`. The kernel
+/// can emulate a `push`, while it has to single-step other instructions, which costs a second
+/// exception. In both cases the stack pointer and the arguments are unchanged when the probe fires.
 /// KERNEL(7.0, 7.4): arch/x86/kernel/uprobes.c push_setup_xol_ops
 pub fn function_entry(
     process: Process,
@@ -52,33 +87,19 @@ pub fn function_entry(
     address: Address,
 ) -> Result<ProbeLocation, String> {
     const ENDBR64: [u8; 4] = [0xf3, 0x0f, 0x1e, 0xfa];
-    let (mapping, link, file) = open_mapped_file(process, maps, address)?;
-    let offset = mapping.file_offset(address);
-    let mut code = [0; 16];
-    file.read_exact_at(&mut code, offset)
-        .map_err(|error| format!("{}: {error}", mapping.path))?;
-    let memory: [u8; 16] = process
-        .read(address)
-        .map_err(|error| format!("cannot read the code at {address}: {error}"))?;
     let second = ENDBR64.len();
-    let is_same =
-        |i: usize| code[i] == memory[i] || (memory[i] == BREAKPOINT && (i == 0 || i == second));
-    if !(0..code.len()).all(is_same) {
-        return Err(format!(
-            "the code at {address} differs from {}",
-            mapping.path
-        ));
+    let (mut location, code) = read_code(process, maps, address, &[0, second])?;
+    // At startup, an engine loads several libraries one after the other, often at the same address.
+    // If it has replaced this one since the function was found, the code belongs to the next
+    // library, and the address can be in the middle of an instruction.
+    let now = process.mappings().unwrap_or_default();
+    if now.at(address) != maps.at(address) {
+        return Err(format!("the library at {address} was unloaded"));
     }
-    let skip = if code.starts_with(&ENDBR64) && is_push(&code[second..]) {
-        second
-    } else {
-        0
-    };
-    let offset = usize::try_from(offset).map_err(|_| "the file is too large".to_string())?;
-    Ok(ProbeLocation {
-        file: link,
-        offset: offset + skip,
-    })
+    if code.starts_with(&ENDBR64) && is_push(&code[second..]) {
+        location.offset += second;
+    }
+    Ok(location)
 }
 
 /// Whether the code starts with the `push` of a register.
@@ -94,31 +115,13 @@ pub fn return_address(
     address: Address,
 ) -> Result<ProbeLocation, String> {
     const MAX_CALL_BYTES: usize = 8;
-    let (mapping, link, file) = open_mapped_file(process, maps, address)?;
-    let offset = usize::try_from(mapping.file_offset(address))
-        .ok()
-        .filter(|at| *at >= MAX_CALL_BYTES);
-    let offset = offset.ok_or("the address is at the start of the file")?;
-    let mut code = [0; MAX_CALL_BYTES + 8];
-    let from = u64::try_from(offset - MAX_CALL_BYTES).map_err(|error| error.to_string())?;
-    file.read_exact_at(&mut code, from)
-        .map_err(|error| format!("{}: {error}", mapping.path))?;
-    let instruction_start = Address(address.0.wrapping_sub(8));
-    let memory: [u8; MAX_CALL_BYTES + 8] = process
-        .read(instruction_start)
-        .map_err(|error| format!("cannot read the code at {address}: {error}"))?;
-    let is_same =
-        |i: usize| code[i] == memory[i] || (memory[i] == BREAKPOINT && i == MAX_CALL_BYTES);
-    if !(0..code.len()).all(is_same) {
-        return Err(format!(
-            "the code at {address} differs from {}",
-            mapping.path
-        ));
-    }
+    let start = Address(address.0.wrapping_sub(8));
+    let (mut location, code) = read_code(process, maps, start, &[MAX_CALL_BYTES])?;
     if !ends_with_call(&code[..MAX_CALL_BYTES]) {
         return Err(format!("there is no call instruction before {address}"));
     }
-    Ok(ProbeLocation { file: link, offset })
+    location.offset += MAX_CALL_BYTES;
+    Ok(location)
 }
 
 /// Whether these bytes end with a call instruction.
@@ -146,7 +149,35 @@ fn ends_with_call(code: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::{env, fs};
+
     use super::*;
+    use crate::system::map_code;
+
+    /// Both libraries contain valid code at this address, but not of the same function.
+    #[test]
+    #[ignore = "needs root"]
+    fn root_library_that_replaces_the_checked_one_is_not_probed() {
+        let dir = env::temp_dir().join(format!("tensortop-replaced-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let [first, second] = [0x90, 0x50].map(|instruction: u8| {
+            let path = dir.join(instruction.to_string());
+            fs::write(&path, [instruction; 4096]).unwrap();
+            File::open(path).unwrap()
+        });
+        let process = Process::current();
+        let address = map_code(&first, None).unwrap();
+        let maps = process.mappings().unwrap();
+        let location = function_entry(process, &maps, address).unwrap();
+        map_code(&second, Some(address)).unwrap();
+        let later = function_entry(process, &maps, address);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(fs::read(fd_path(&location.file)).unwrap(), [0x90; 4096]);
+        let expected = format!("the library at {address} was unloaded");
+        assert_eq!(later.unwrap_err(), expected);
+        let maps = process.mappings().unwrap();
+        assert!(function_entry(process, &maps, address).is_ok());
+    }
 
     #[test]
     fn calls_are_recognized_by_the_bytes_before_the_return_address() {

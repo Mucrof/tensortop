@@ -300,8 +300,8 @@ fn traced_events(programs: &Programs<'_>, on: &[(Probe, *const ())]) -> Result<V
         .map_err(failed("cannot read our own memory map"))?;
     let attach = |program, found: Result<ProbeLocation, String>| {
         let location = found.map_err(Error::NoProbeLocation)?;
-        programs
-            .attach(program, own_process().0, &location.file, location.offset)
+        location
+            .attach(programs, program, own_process())
             .map_err(Error::from)
     };
     let (log, returns_to) = (RefCell::new(Vec::new()), Cell::new(None));
