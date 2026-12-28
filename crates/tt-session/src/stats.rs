@@ -229,6 +229,28 @@ pub struct WorkingSet {
     pub need_bytes: Option<u64>,
 }
 
+/// Size of the working set for one window length.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WindowSize {
+    /// Number of consecutive passes in the window.
+    pub passes: u32,
+    /// Median over all positions of the window in a run of passes.
+    pub median_bytes: u64,
+    /// Maximum over the same positions.
+    pub max_bytes: u64,
+}
+
+/// How much a run of passes would read from disk with a page cache of a certain size.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PredictedReads {
+    pub cache_bytes: u64,
+    /// Number of passes that began with a full cache. Only these count, because it's unknown what
+    /// was in the cache before the run. 0 if the run uses less than fits into the cache.
+    pub passes: u32,
+    /// What these passes read together.
+    pub read_bytes: u64,
+}
+
 /// Whether a model is loaded.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum LoadState {

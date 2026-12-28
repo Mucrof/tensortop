@@ -18,6 +18,7 @@ use crate::layout::{ModelLayout, Query, total_ones};
 use crate::model_state::{ModelState, PassActivity, SchedulerState};
 use crate::numbers::index;
 use crate::passes::{IncompleteSets, PassRecord, PassResult, Passes};
+use crate::run_usage::RunUsage;
 use crate::{
     CallId, ComputeGraph, DiskActivity, DiskInterval, Engine, EngineState, GraphId, GraphMatch,
     LoadState, ModelId, Observation, Pass, PassBegan, PassEnd, PassEnded, PassKind, PassNumber,
@@ -907,6 +908,13 @@ impl<'a> ModelView<'a> {
         self.state.read_ahead_bytes
     }
 
+    /// Returns the folio sizes in which the model files are cached, each with the number of bytes in
+    /// RAM. Doesn't include embedding tables, whose pages aren't listed. Empty if nothing is known.
+    pub fn folio_sizes(&self) -> Vec<(u64, u64)> {
+        self.ram
+            .map_or(Vec::new(), |line| self.state.folio_sizes(line))
+    }
+
     /// How well the compute graph of this pass matches the model file. `None` if there hasn't been
     /// a pass yet.
     pub fn graph_match(&self) -> Option<GraphMatch> {
@@ -1010,7 +1018,12 @@ pub struct PassRange<'a> {
     passes: Vec<u64>,
 }
 
-impl PassRange<'_> {
+impl<'a> PassRange<'a> {
+    /// What each of these passes used, for calculations about many windows and cache sizes.
+    pub fn run_usage(&self) -> RunUsage<'a> {
+        self.view.state.run_usage(&self.passes)
+    }
+
     /// Number of passes, which can be lower than requested.
     pub fn passes(&self) -> u32 {
         self.passes.len().try_into().unwrap_or(u32::MAX)

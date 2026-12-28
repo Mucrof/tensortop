@@ -21,6 +21,7 @@ mod observation;
 mod passes;
 mod ram;
 pub mod recording;
+mod run_usage;
 mod session;
 mod stats;
 mod usage;
@@ -31,9 +32,10 @@ pub use observation::{
     PassEnded, ProcessCounters, RamSnapshot, Read, Reason, SchedulerId, Source, SourceState, Start,
     TableBytes, TableRows, TableTraffic, Target, Time, UsedExperts,
 };
+pub use run_usage::RunUsage;
 pub use session::{InvalidObservation, MAX_UNLOADED_MODELS, ModelView, PassRange, Session};
 pub use stats::{
     Amount, BytesByLocation, DiskActivity, Engine, EngineState, GraphMatch, LoadState, Pass,
-    PassEnd, PassKind, PassNumber, Residency, Stats, UnattributedReads, Usage, UseCount,
-    WorkingSet,
+    PassEnd, PassKind, PassNumber, PredictedReads, Residency, Stats, UnattributedReads, Usage,
+    UseCount, WindowSize, WorkingSet,
 };

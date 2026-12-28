@@ -1624,6 +1624,17 @@ impl ReferenceSession {
             .all(|(_, interval)| interval.end.0 < ended_at)
     }
 
+    /// Returns the sizes of the folios in RAM, each with the number of bytes in such folios.
+    pub fn folio_sizes(&self, point: StatePoint) -> Vec<(u64, u64)> {
+        let mut sizes = BTreeMap::new();
+        for (in_ram, order) in self.memory(point.model, point.ram_line).pages.values() {
+            if *in_ram {
+                *sizes.entry(self.page() << order).or_insert(0) += self.page();
+            }
+        }
+        sizes.into_iter().collect()
+    }
+
     pub fn working_set(&self, point: StatePoint, run: &[usize], pieces: &[Piece]) -> WorkingSet {
         let model = self.model(point.model).expect("the model exists");
         let memory = self.memory(point.model, point.ram_line);
@@ -1663,6 +1674,95 @@ impl ReferenceSession {
             used,
             need_bytes: is_known.then_some(need),
         }
+    }
+
+    /// Returns those passes of a run for which it's completely known what they used.
+    pub fn complete_passes(&self, run: &[usize]) -> Vec<usize> {
+        let is_complete = |index: &&usize| {
+            let graph = self.graph_of(&self.begins[**index].1);
+            let tensors = graph.selections.iter().map(|selection| selection.tensor);
+            let is_known = |tensor| self.are_experts_known(**index, tensor).0;
+            self.has_ended(**index) && tensors.into_iter().all(is_known)
+        };
+        run.iter().filter(is_complete).copied().collect()
+    }
+
+    /// Returns everything that these passes used, in file order and with its size. These are folios
+    /// if the files are cached in folios of the given size, and otherwise whole tensors and slices
+    /// of experts. Rows of embedding tables are only returned as a total.
+    fn used_units(
+        &self,
+        point: StatePoint,
+        run: &[usize],
+        folio_bytes: Option<u64>,
+    ) -> (BTreeMap<(u32, u64), u64>, u64) {
+        let model = self.model(point.model).expect("the model exists");
+        let all: Vec<Piece> = model.tensors().map(|(id, _)| Piece::Tensor(id)).collect();
+        let (mut units, mut rows_bytes) = (BTreeMap::new(), 0);
+        for (tensor, ranges) in self.query_ranges(model, &all) {
+            let used = self.combined_usage(model, run, tensor, &ranges, None);
+            rows_bytes += used.bytes() - total_length(&used.ranges);
+            let in_file = model.tensor(tensor).expect("the tensor exists").range;
+            let file = usize::try_from(in_file.file.0).expect("fits in usize");
+            let end_of_file = model.files()[file].size_bytes.next_multiple_of(self.page());
+            let slice = total_length(&ranges) / expert_count(model, tensor);
+            for (start, end) in &used.ranges {
+                if let Some(folio) = folio_bytes {
+                    let (start, end) = (in_file.start + start, in_file.start + end);
+                    for number in start / folio..end.div_ceil(folio) {
+                        let bytes = folio.min(end_of_file - number * folio);
+                        units.insert((in_file.file.0, number), bytes);
+                    }
+                } else {
+                    for expert in start / slice..end / slice {
+                        units.insert((tensor.0, expert), slice);
+                    }
+                }
+            }
+        }
+        (units, rows_bytes)
+    }
+
+    /// Returns the size of everything that these passes used.
+    pub fn used_bytes(&self, point: StatePoint, run: &[usize], folio_bytes: Option<u64>) -> u64 {
+        let (units, rows_bytes) = self.used_units(point, run, folio_bytes);
+        units.values().sum::<u64>() + rows_bytes
+    }
+
+    /// Simulates a cache of this size that evicts the least recently used unit first. Returns the
+    /// number of passes that began after the cache was filled, how much these had to read, and how
+    /// many units they found in the cache.
+    pub fn simulate_cache(
+        &self,
+        point: StatePoint,
+        run: &[usize],
+        cache_bytes: u64,
+        folio_bytes: Option<u64>,
+    ) -> (u32, u64, u32) {
+        // The most recently used unit is the last one.
+        let mut cache: Vec<((u32, u64), u64)> = Vec::new();
+        let mut seen = BTreeMap::new();
+        let (mut passes, mut read_bytes, mut hits) = (0, 0, 0);
+        for index in run {
+            let is_full = seen.values().sum::<u64>() >= cache_bytes;
+            passes += u32::from(is_full);
+            for (unit, bytes) in self.used_units(point, &[*index], folio_bytes).0 {
+                match cache.iter().position(|(cached, _)| *cached == unit) {
+                    Some(at) => {
+                        cache.remove(at);
+                        hits += u32::from(is_full);
+                    }
+                    None if is_full => read_bytes += bytes,
+                    None => {}
+                }
+                cache.push((unit, bytes));
+                while cache.iter().map(|(_, bytes)| bytes).sum::<u64>() > cache_bytes {
+                    cache.remove(0);
+                }
+                seen.insert(unit, bytes);
+            }
+        }
+        (passes, read_bytes, hits)
     }
 
     /// Returns which of the queried bytes these passes used, optionally only from one location.

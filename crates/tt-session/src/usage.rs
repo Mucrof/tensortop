@@ -1,14 +1,18 @@
 //! Computes what one or more passes used.
 
+use std::collections::BTreeMap;
+
 use crate::graph::{EXPERTS, Graph, ROWS, WHOLE, location_bits};
 use crate::history::Line;
-use crate::layout::{Query, TensorQuery, expert_bytes, for_each_expert_range, total_ones};
+use crate::layout::{
+    Query, TensorLayout, TensorQuery, expert_bytes, for_each_expert_range, total_ones,
+};
 use crate::model_state::ModelState;
 use crate::passes::{Entry, PassRecord, PassResult, Summary};
 use crate::ram::count_pages;
 use crate::{Amount, Location, PassNumber, Reason, Usage, UseCount, WorkingSet};
 
-static NOT_ENDED: Reason = Reason::NotEnded;
+pub(crate) static NOT_ENDED: Reason = Reason::NotEnded;
 static ROWS_REVEAL_TEXT: Reason = Reason::RowsRevealText;
 
 const ALL_LOCATIONS: u16 = WHOLE | ROWS | EXPERTS;
@@ -37,7 +41,7 @@ impl ModelState {
             let rows = rows_of(graph, end, query.index);
             return match rows {
                 0 => (0, None),
-                _ if query.is_whole() => (row_bytes(query, rows), None),
+                _ if query.is_whole() => (row_bytes(query.layout, rows), None),
                 _ => (0, Some(&ROWS_REVEAL_TEXT)),
             };
         }
@@ -128,7 +132,7 @@ impl ModelState {
         Some(PassNumber(last + 1))
     }
 
-    fn records(&self, run: &[u64]) -> impl Iterator<Item = &PassRecord> {
+    pub(crate) fn records(&self, run: &[u64]) -> impl Iterator<Item = &PassRecord> {
         let passes = self.passes();
         run.iter().filter_map(move |number| passes?.get(*number))
     }
@@ -182,6 +186,21 @@ impl ModelState {
             used: Amount::new(used_bytes, is_more),
             need_bytes: line.map(|_| count_pages(unit_pages) * self.layout.page_bytes + need_bytes),
         }
+    }
+
+    /// Returns the folio sizes in which the model files are cached, each with the number of bytes in
+    /// RAM.
+    pub(crate) fn folio_sizes(&self, line: Line) -> Vec<(u64, u64)> {
+        let page_bytes = self.layout.page_bytes;
+        let mut sizes: BTreeMap<u64, u64> = BTreeMap::new();
+        self.ram
+            .for_each_run(line, 0, self.layout.pages(), |run, in_ram| {
+                if in_ram {
+                    let pages = u64::from(run.end - run.first);
+                    *sizes.entry(page_bytes << run.folio_order).or_default() += pages * page_bytes;
+                }
+            });
+        sizes.into_iter().collect()
     }
 
     /// Groups the passes of a run by compute graph.
@@ -382,7 +401,7 @@ impl CombinedReads {
         }
         let experts = expert_bytes(tensor, &self.experts) + self.unobserved_bytes(tensor);
         let rows = if tensor.is_whole() {
-            row_bytes(tensor, self.rows)
+            row_bytes(tensor.layout, self.rows)
         } else {
             0
         };
@@ -426,7 +445,6 @@ pub(crate) fn rows_of(graph: &Graph, end: &PassResult, tensor: usize) -> u64 {
 }
 
 /// Returns the size of this many rows, but no more than the size of the table.
-pub(crate) fn row_bytes(table: &TensorQuery, rows: u64) -> u64 {
-    rows.saturating_mul(table.layout.row_bytes)
-        .min(table.layout.size_bytes)
+pub(crate) fn row_bytes(table: &TensorLayout, rows: u64) -> u64 {
+    rows.saturating_mul(table.row_bytes).min(table.size_bytes)
 }

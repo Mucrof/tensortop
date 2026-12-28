@@ -242,7 +242,7 @@ impl ModelState {
             };
             let remaining = rows
                 .entry((tensor.index, pass))
-                .or_insert_with(|| row_bytes(tensor, rows_of(graph, end, tensor.index)));
+                .or_insert_with(|| row_bytes(tensor.layout, rows_of(graph, end, tensor.index)));
             let bytes = (*remaining).min(read.all - used);
             *remaining -= bytes;
             used += bytes;

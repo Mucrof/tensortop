@@ -12,7 +12,7 @@ use tt_model::Piece;
 use tt_session::recording::Reader;
 use tt_session::{
     CallId, ComputeGraph, GraphId, ModelId, ModelView, Observation, Pass, PassBegan, PassNumber,
-    SchedulerId, Session, Time,
+    PredictedReads, SchedulerId, Session, Time, WindowSize,
 };
 
 /// Both implementations, and the random numbers that select the queries.
@@ -100,6 +100,7 @@ impl Pair {
             "{label}"
         );
         assert_eq!(fast.graph_match(), all.graph_match(slow), "{label}");
+        assert_eq!(fast.folio_sizes(), all.folio_sizes(slow), "{label}");
         let stats = fast.stats(pieces);
         assert_eq!(stats, all.stats(slow, pieces), "{label}");
         assert_eq!(fast.usage(pieces), stats.used, "{label}");
@@ -138,6 +139,67 @@ impl Pair {
         }
     }
 
+    /// Compares the working sets and the predicted disk reads of all passes. Returns for how many
+    /// cache sizes only a part of the needed data was cached. These are the cases in which it
+    /// matters what is evicted first.
+    fn compare_run_usage(&mut self) -> u32 {
+        let mut partial = 0;
+        for model in self.model.model_numbers().collect::<Vec<_>>() {
+            let fast = self.fast.current(model).unwrap().window(u32::MAX);
+            let (fast_run, slow) = (fast.run_usage(), self.model.current(model).unwrap());
+            let all = self.model.window(slow, u32::MAX);
+            let run = self.model.complete_passes(&all);
+            let label = format!("{}, {model:?}", self.label);
+            assert_eq!(usize::try_from(fast_run.passes()), Ok(run.len()), "{label}");
+            let left_out = fast_run.left_out().map_or(0, |(passes, _)| passes);
+            assert_eq!(
+                usize::try_from(left_out),
+                Ok(all.len() - run.len()),
+                "{label}"
+            );
+
+            let page = self.fast.start().unwrap().page.bytes();
+            for folio_bytes in [None, Some(page), Some(4 * page), Some(64 * page)] {
+                let label = format!("{label}, folios of {folio_bytes:?}");
+                let lengths = [1, 2, 3, 7, fast_run.passes().max(8)];
+                let expected = lengths.iter().filter_map(|length| {
+                    let windows = run.windows(usize::try_from(*length).unwrap());
+                    let sizes = windows.map(|run| self.model.used_bytes(slow, run, folio_bytes));
+                    let mut sizes: Vec<u64> = sizes.collect();
+                    sizes.sort_unstable();
+                    Some(WindowSize {
+                        passes: *length,
+                        median_bytes: *sizes.get(sizes.len() / 2)?,
+                        max_bytes: *sizes.last()?,
+                    })
+                });
+                let expected: Vec<WindowSize> = expected.collect();
+                let sizes = fast_run.working_sets(&lengths, folio_bytes);
+                assert_eq!(sizes, expected, "{label}");
+
+                let total = self.model.used_bytes(slow, &run, folio_bytes);
+                let mut caches: Vec<u64> = (0..5).map(|_| self.random.below(total + 2)).collect();
+                caches.extend([0, total]);
+                caches.sort_unstable();
+                let expected = caches.iter().map(|cache_bytes| {
+                    let (passes, read_bytes, hits) =
+                        self.model
+                            .simulate_cache(slow, &run, *cache_bytes, folio_bytes);
+                    partial += u32::from(hits > 0 && read_bytes > 0);
+                    PredictedReads {
+                        cache_bytes: *cache_bytes,
+                        passes,
+                        read_bytes,
+                    }
+                });
+                let expected: Vec<PredictedReads> = expected.collect();
+                let reads = fast_run.predicted_reads(&caches, folio_bytes);
+                assert_eq!(reads, expected, "{label}");
+            }
+        }
+        partial
+    }
+
     /// Compares the answers about random pieces of a random model, as of a random pass.
     fn compare_random(&mut self) {
         let models: Vec<ModelId> = self.model.model_numbers().collect();
@@ -173,6 +235,7 @@ fn fast_and_slow_agree_on_all_recordings() {
                 both.compare_random();
                 both.compare_random();
             }
+            both.compare_run_usage();
         }
     }
 }
@@ -197,6 +260,7 @@ fn play(seed: u64, lines: usize, keep_bytes: usize) -> u64 {
     for _ in 0..20 {
         both.compare_random();
     }
+    both.compare_run_usage();
     let models = both.model.model_numbers();
     let first = models.filter_map(|model| both.fast.passes(model).next());
     first.map(|pass| pass.number.0 - 1).max().unwrap_or(0)
@@ -207,6 +271,33 @@ fn fast_and_slow_agree_on_random_observations() {
     for seed in 0..40 {
         play(seed, 80, usize::MAX);
     }
+}
+
+/// Long runs in which the experts of every pass are known, so that the simulated caches fill up and
+/// have to evict something.
+#[test]
+fn fast_and_slow_agree_on_run_usage() {
+    let mut partial = 0;
+    for seed in 400..430 {
+        let mut maker = Generator::new(seed);
+        let mut both = Pair::new(usize::MAX, seed, format!("seed {seed}"));
+        assert!(both.observe(&maker.start()));
+        for _ in 0..600 {
+            let mut observation = maker.next();
+            if let Observation::PassEnded(pass) = &mut observation {
+                let experts = pass.experts.iter_mut();
+                experts.for_each(|used| used.incomplete = None);
+            }
+            if both.observe(&observation) {
+                maker.apply(&observation);
+            }
+        }
+        partial += both.compare_run_usage();
+    }
+    assert!(
+        partial > 500,
+        "only {partial} caches contained a part of what a pass needed"
+    );
 }
 
 /// Four contexts of the same model take turns. Each one runs several passes in a row, sometimes
