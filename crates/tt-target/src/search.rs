@@ -28,6 +28,10 @@ use crate::{
 /// Maximum amount of engine memory to scan. The heap is scanned first, and llama.cpp's tensor
 /// structs are near its start, so the limit only matters if a tensor can't be found.
 const MAX_SCAN_BYTES: u64 = 256 << 20;
+/// Maximum size of the `pagemap` entries to read. That covers 128 GiB of address space, for which
+/// the kernel needs about a second. Larger mappings contain tensor data, or only reserve address
+/// space.
+const MAX_PAGEMAP_BYTES: u64 = 256 << 20;
 /// Amount of memory to read at once.
 const CHUNK_BYTES: usize = 4 << 20;
 /// ggml allocates tensor structs at multiples of this.
@@ -90,7 +94,7 @@ impl Searcher<'_> {
             budget_bytes: MAX_SCAN_BYTES,
             scratch: vec![0; CHUNK_BYTES + self.layout.tensor_bytes],
         };
-        for mapping in searchable(&maps) {
+        for mapping in searchable(&maps, self.page_bytes) {
             // Only read resident pages. Reading the others would swap them back in.
             let size = mapping.end.0 - mapping.start.0;
             let full_range = (mapping.start, size);
@@ -144,13 +148,25 @@ fn without_leftovers(weights: BTreeSet<Weight>, maps: &Mappings) -> Vec<Weight> 
 }
 
 /// Writable anonymous mappings: the heap first, then the others from small to large. The largest
-/// ones contain tensor data and are the least likely to contain structs.
-fn searchable(maps: &Mappings) -> Vec<&Mapping> {
+/// ones contain tensor data and are the least likely to contain structs. They are left out if their
+/// `pagemap` entries exceed the limit.
+fn searchable(maps: &Mappings, page_bytes: u64) -> Vec<&Mapping> {
+    const ENTRY_BYTES: u64 = 8;
+    let size = |mapping: &Mapping| mapping.end.0 - mapping.start.0;
     let mut found: Vec<&Mapping> = maps
         .iter()
         .filter(|mapping| mapping.writable && mapping.file.is_none())
         .collect();
-    found.sort_by_key(|mapping| (mapping.path != "[heap]", mapping.end.0 - mapping.start.0));
+    found.sort_by_key(|mapping| (mapping.path != "[heap]", size(mapping)));
+    let mut pagemap_bytes = 0;
+    found.retain(|mapping| {
+        let total = pagemap_bytes + size(mapping) / page_bytes * ENTRY_BYTES;
+        let fits = total <= MAX_PAGEMAP_BYTES;
+        if fits {
+            pagemap_bytes = total;
+        }
+        fits
+    });
     found
 }
 
@@ -545,16 +561,18 @@ mod tests {
     }
 
     #[test]
-    fn heap_is_scanned_first_then_mappings_by_size() {
+    fn heap_is_scanned_first_then_mappings_up_to_a_total_size() {
         let maps = Mappings::parse(
             "100000-200000 rw-p 00000000 00:00 0 \n\
              300000-301000 r--p 00000000 00:00 0 \n\
              400000-402000 rw-p 00000000 00:00 0 \n\
              500000-900000 rw-p 00000000 00:00 0                          [heap]\n\
              a00000-a01000 rw-s 00000000 08:01 1234                       /a file\n\
-             b00000-b01000 rw-p 00000000 00:00 0                          [stack]\n",
+             b00000-b01000 rw-p 00000000 00:00 0                          [stack]\n\
+             10000000000-50000000000 rw-p 00000000 00:00 0 \n",
         );
-        let starts: Vec<u64> = searchable(&maps)
+        // The last mapping has 4 TiB, so reading its `pagemap` entries would take half a minute.
+        let starts: Vec<u64> = searchable(&maps, PAGE as u64)
             .iter()
             .map(|mapping| mapping.start.0)
             .collect();
