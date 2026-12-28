@@ -451,6 +451,9 @@ impl Session {
         });
         if is_current {
             model.pass_activity = Some(PassActivity::pass_started(model.pass_activity, event.at));
+        } else {
+            // The locations in the graph of this pass are from before the unload.
+            model.forget_locations(line);
         }
         model.update_main(at.scheduler);
         self.check_running_passes();

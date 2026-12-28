@@ -34,6 +34,9 @@ pub struct ReferenceSession {
     found_locations: Vec<(usize, FoundLocations)>,
     snapshots: Vec<(usize, RamSnapshot)>,
     begins: Vec<(usize, PassBegan)>,
+    /// The lines of passes that began before the last unload or reload of their model, but were
+    /// reported after it.
+    late_begins: Vec<(usize, ModelId)>,
     /// All main schedulers so far, each with the line of the pass that made it the main one.
     main_contexts: Vec<(usize, ContextOfModel)>,
     ends: BTreeMap<CallId, (usize, PassEnded)>,
@@ -147,6 +150,8 @@ impl ReferenceSession {
                 // reload and is reported late.
                 if self.began_after_last_unload(model, &pass) {
                     self.set_load_state(model, LoadState::Loaded, pass.at);
+                } else {
+                    self.late_begins.push((line, model));
                 }
                 self.begins.push((line, pass));
                 self.update_main_context();
@@ -476,6 +481,15 @@ impl ReferenceSession {
         left.map_or((0, Time(0)), |(line, _, at)| (line, at))
     }
 
+    /// Returns the last line before `line` after which the locations of the model's tensors were
+    /// unknown: an unload, a reload, or a pass from before that.
+    fn last_reset(&self, model: ModelId, line: usize) -> usize {
+        let mut late = self.late_begins.iter().rev();
+        let late = late.find(|(at, id)| *at < line && *id == model);
+        let unloaded = self.last_unload(model, line).0;
+        late.map_or(unloaded, |(at, _)| unloaded.max(*at))
+    }
+
     /// Returns whether a pass began after the last unload or reload of its model.
     fn began_after_last_unload(&self, model: ModelId, begin: &PassBegan) -> bool {
         begin.at >= self.last_unload(model, usize::MAX).1
@@ -729,7 +743,8 @@ impl ReferenceSession {
             model,
             pass,
             ram_line: self.lines,
-            location_line: self.lines,
+            // After the last line, because a late pass has other locations than the current state.
+            location_line: self.lines + 1,
         })
     }
 
@@ -834,7 +849,9 @@ impl ReferenceSession {
         let left = self
             .load_states_of(model)
             .filter(|(_, load_state, _)| *load_state != LoadState::Loaded);
-        let left = left.map(|(at, ..)| at).filter(|at| *at <= line);
+        let late = self.late_begins.iter().filter(|(_, id)| *id == model);
+        let left = left.map(|(at, ..)| at).chain(late.map(|(at, _)| *at));
+        let left = left.filter(|at| *at <= line);
         left.for_each(|at| _ = lines.entry(at).or_default());
         for (at, (ram, interval)) in lines {
             if ram.is_none() && interval.is_none() {
@@ -852,7 +869,7 @@ impl ReferenceSession {
                 }
                 memory.totals_only = self.totals_only_before(model, info, at);
                 memory.copies.clear();
-                for tensor in self.copies_in_graphs_before(model, at) {
+                for tensor in self.known_copies(model, at) {
                     memory.copies.insert(tensor, Vec::new());
                 }
                 for copy in &ram.copies {
@@ -956,43 +973,44 @@ impl ReferenceSession {
         (overlap_length(ranges, &there), 0)
     }
 
-    /// Returns the graphs of a model that were reported or used before this line, each with the
-    /// line where this happened. Those from before the last unload are left out, because the
-    /// tensors may have had other locations then.
-    fn graphs_before(&self, model: ModelId, line: usize) -> Vec<(usize, &ComputeGraph)> {
+    /// Returns the graphs of a model that were reported or used up to this line, each with the line
+    /// where this happened. Those from before the last reset are left out, because the tensors may
+    /// have had other locations then.
+    fn graphs_up_to(&self, model: ModelId, line: usize) -> Vec<(usize, &ComputeGraph)> {
         let reported = self.graphs.values().map(|(at, graph)| (*at, graph));
         let used = self
             .begins
             .iter()
             .map(|(at, begin)| (*at, self.graph_of(begin)));
-        let unloaded = self.last_unload(model, line).0;
+        let reset = self.last_reset(model, line);
         let mut graphs: Vec<(usize, &ComputeGraph)> = reported
             .chain(used)
-            .filter(|(at, graph)| graph.model == model && unloaded < *at && *at < line)
+            .filter(|(at, graph)| graph.model == model && reset < *at && *at <= line)
             .collect();
         graphs.sort_by_key(|(at, _)| *at);
         graphs
     }
 
-    /// Returns the results of all memory searches since the model was loaded, before this line.
-    fn found_locations_before(
+    /// Returns the results of all memory searches since the last reset, up to this line.
+    fn found_locations_up_to(
         &self,
         model: ModelId,
         line: usize,
     ) -> impl DoubleEndedIterator<Item = &FoundLocations> {
-        let unloaded = self.last_unload(model, line).0;
+        let reset = self.last_reset(model, line);
         let searches = self
             .found_locations
             .iter()
-            .filter(move |(at, found)| found.model == model && unloaded < *at && *at < line);
+            .filter(move |(at, found)| found.model == model && reset < *at && *at <= line);
         searches.map(|(_, found)| found)
     }
 
-    fn copies_in_graphs_before(&self, model: ModelId, line: usize) -> BTreeSet<TensorId> {
-        let graphs = self.graphs_before(model, line).into_iter();
+    /// Returns the tensors that the engine reads from a copy according to these graphs and searches.
+    fn known_copies(&self, model: ModelId, line: usize) -> BTreeSet<TensorId> {
+        let graphs = self.graphs_up_to(model, line).into_iter();
         let reads = graphs.flat_map(|(_, graph)| &graph.reads);
         let read = reads.map(|read| (read.tensor, read.location));
-        let searches = self.found_locations_before(model, line);
+        let searches = self.found_locations_up_to(model, line);
         let found = searches.flat_map(|found| found.tensors.iter().copied());
         read.chain(found)
             .filter(|(_, location)| is_copy(*location))
@@ -1015,7 +1033,7 @@ impl ReferenceSession {
             let copies = found.tensors.iter().filter(|(id, _)| *id == tensor);
             copies.map(|(_, location)| *location).collect()
         };
-        let searches = self.found_locations_before(model, line + 1).rev();
+        let searches = self.found_locations_up_to(model, line).rev();
         searches
             .map(locations)
             .find(|locations| !locations.is_empty())
@@ -1030,7 +1048,7 @@ impl ReferenceSession {
         tensor: TensorId,
         line: usize,
     ) -> Option<BTreeSet<Location>> {
-        let named = self.graphs_before(model, line + 1);
+        let named = self.graphs_up_to(model, line);
         let mut locations = BTreeSet::new();
         for access in [Access::Whole, Access::Rows, Access::Experts] {
             let of = |read: &&Read| read.tensor == tensor && read.access == access;

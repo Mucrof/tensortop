@@ -598,6 +598,34 @@ fn late_pass_event_does_not_mark_model_as_loaded() {
     assert_eq!(now(&session), passes_back);
 }
 
+/// The next load can put the tensors somewhere else, so the locations in the graph of a late pass
+/// only apply to that pass.
+#[test]
+fn late_pass_does_not_restore_locations_from_before_the_unload() {
+    let router = [Piece::Tensor(TensorId(1))];
+    let mut session = session_after(&[
+        START,
+        MODEL,
+        r#"{"list":7,"model":1,"scheduler":1,"reads":[[1,"whole","converted"]],"experts":[],"matched":1}"#,
+        r#"{"model_gone":1,"at":5000}"#,
+        r#"{"begin":1,"at":4000,"list":7,"tokens":1,"outputs":1}"#,
+        r#"{"model_loaded":1,"at":6000}"#,
+        r#"{"placed":1,"at":7000,"tensors":[[1,"copied"]]}"#,
+        r#"{"ram":1,"at":7500,"pages":[],"copies":[[1,0,1024]],"tables":[]}"#,
+    ]);
+    let current = |session: &Session| session.current(THIS_PASS).unwrap().stats(&router).locations;
+    assert_eq!(current(&session).copied.in_ram_bytes, 1024);
+    let pass = session.at_pass(THIS_PASS, PassNumber(1)).unwrap();
+    assert_eq!(pass.stats(&router).locations.repacked.bytes(), 1024);
+    // The reporter discards all locations as well if it reports a pass this late.
+    play(
+        &mut session,
+        r#"{"begin":2,"at":4500,"list":7,"tokens":1,"outputs":1}"#,
+    );
+    let now = current(&session);
+    assert_eq!((now.assumed_file_bytes, now.scan_only_bytes), (1024, 0));
+}
+
 /// A pass without an end event is over once its model is loaded again, even if the pass is reported
 /// late. It must not make the engine look busy after that.
 #[test]

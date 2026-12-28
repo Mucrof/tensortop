@@ -311,6 +311,11 @@ impl ModelState {
         // The copies were freed, and the next load can put the tensors somewhere else.
         self.unloaded_at = (line, at);
         self.pass_activity = None;
+        self.forget_locations(line);
+    }
+
+    /// Discards the current locations of the tensors. The passes so far keep theirs.
+    pub(crate) fn forget_locations(&mut self, line: Line) {
         self.current_graph = None;
         self.access = self.access.iter().map(|_| 0).collect();
         for tensor in 0..self.tensors.len() {
