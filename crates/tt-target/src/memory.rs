@@ -1,7 +1,8 @@
 //! Access to the engine process: its mappings, its memory, and its other files under `/proc/PID`.
 
 use std::{
-    fs, io,
+    fs::{self, File},
+    io::{self, Read},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -73,6 +74,10 @@ impl Mapping {
     }
 }
 
+/// Maximum size of a `maps` file. An engine's has less than 1 MiB, but any user can start a process
+/// with a million mappings, whose paths have up to 4 KiB each.
+const MAX_MAPS_BYTES: u64 = 64 << 20;
+
 /// All mappings of a process, sorted by address.
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub struct Mappings(Vec<Mapping>);
@@ -80,7 +85,18 @@ pub struct Mappings(Vec<Mapping>);
 impl Mappings {
     /// Reads a `maps` file. Paths can contain arbitrary bytes, so invalid UTF-8 is replaced.
     pub fn read(path: &Path) -> io::Result<Mappings> {
-        fs::read(path).map(|bytes| Mappings::parse(&String::from_utf8_lossy(&bytes)))
+        Mappings::read_with_limit(path, MAX_MAPS_BYTES)
+    }
+
+    /// Fails if the file has more than `max_bytes`.
+    fn read_with_limit(path: &Path, max_bytes: u64) -> io::Result<Mappings> {
+        let (mut file, mut bytes) = (File::open(path)?.take(max_bytes), Vec::new());
+        file.read_to_end(&mut bytes)?;
+        if file.into_inner().read(&mut [0])? > 0 {
+            let message = "the process has too many mappings";
+            return Err(io::Error::new(io::ErrorKind::InvalidData, message));
+        }
+        Ok(Mappings::parse(&String::from_utf8_lossy(&bytes)))
     }
 
     pub fn parse(text: &str) -> Mappings {
@@ -282,6 +298,18 @@ mod tests {
         assert!(stat.used_ticks > 0 && !stat.has_exited);
         let own = Process::current().stat().unwrap();
         assert!(own.started_ticks > 0 && own.started_ticks <= stat.started_ticks);
+    }
+
+    #[test]
+    fn maps_file_above_the_size_limit_is_rejected() {
+        let path = std::env::temp_dir().join(format!("tensortop-maps-{}", std::process::id()));
+        let line = "7f0000000000-7f0000001000 rw-p 00000000 00:00 0 \n";
+        fs::write(&path, line.repeat(3)).unwrap();
+        let bytes = u64::try_from(3 * line.len()).unwrap();
+        let [all, too_many] = [bytes, bytes - 1].map(|max| Mappings::read_with_limit(&path, max));
+        fs::remove_file(&path).unwrap();
+        assert_eq!(all.unwrap().iter().count(), 3);
+        assert_eq!(too_many.unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
