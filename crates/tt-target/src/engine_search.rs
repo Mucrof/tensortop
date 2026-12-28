@@ -50,9 +50,9 @@ fn is_busy(ticks: u64, time: Duration) -> bool {
 
 /// Whether a process of this age is new. After a slow scan, the next one can be due more than
 /// [`NEW_TIME`] later, and an engine can start and load its model in between. So a process that
-/// was new at the last scan, or didn't exist yet, is still new at this one.
-fn is_new(age: Duration, since_last_scan: Option<Duration>) -> bool {
-    age < NEW_TIME + since_last_scan.unwrap_or_default()
+/// was new at the start of this time without a scan, or didn't exist yet, is still new.
+fn is_new(age: Duration, without_scan: Duration) -> bool {
+    age < NEW_TIME + without_scan
 }
 
 /// Looks for the engine that is currently in use, among the processes that the user selected.
@@ -68,6 +68,9 @@ pub struct EngineSearch {
     newest_process: (Option<u32>, Instant),
     /// When the last call of `poll` ended.
     last_call: Instant,
+    /// When the calls of `poll` began, or resumed after a pause of more than a second. There is a
+    /// pause while the traced engine is in use.
+    called_since: Instant,
     /// When the last scan ended, and how long it took.
     last_scan: Option<(Instant, Duration)>,
     /// Whether any of the selected processes was running at the last scan.
@@ -87,6 +90,7 @@ impl EngineSearch {
             cpu_times: None,
             newest_process: (None, now),
             last_call: now,
+            called_since: now,
             last_scan: None,
             any_running: true,
         }
@@ -133,6 +137,7 @@ impl EngineSearch {
         // After a longer pause, the old CPU times are no longer meaningful.
         if now - self.last_call > SECOND {
             self.cpu_times = None;
+            self.called_since = now;
         }
         self.last_call = now;
         let latest = system::latest_process();
@@ -160,13 +165,18 @@ impl EngineSearch {
             entry.stat.used_ticks.checked_sub(*used.get(&entry.pid)?)
         };
         let since = self.cpu_times.as_ref().map(|(time, _)| now - *time);
+        // An engine that was started long before a pause ended isn't about to be used anymore. But
+        // the first scan after the pause can be late as well, because the last one was slow.
+        let last_scan = self.last_scan.map(|(end, duration)| end - duration);
+        let without_scan =
+            now - last_scan.map_or(self.called_since, |last| last.max(self.called_since));
         let current = traced.and_then(|(pid, _)| all.iter().find(|entry| entry.pid == pid));
         let order = |entry: &ProcessEntry| (entry.stat.started_ticks, entry.pid);
         let is_it = |entry: &ProcessEntry| {
             // Only switch to a later process. Otherwise two new ones would replace each other
             // forever.
             let is_later = current.is_none_or(|current| order(entry) > order(current));
-            let is_new = is_later && is_new(entry.stat.age(), since);
+            let is_new = is_later && is_new(entry.stat.age(), without_scan);
             // This skips nearly all processes. Opening them would take most of the time.
             if !is_new && used(entry) == Some(0) {
                 return None;
@@ -291,20 +301,21 @@ mod tests {
         assert!(next.none_running());
     }
 
-    /// The engine starts right after a scan that took so long that the next one is only due three
-    /// seconds later. By then the engine is idle and older than two seconds.
-    #[test]
-    #[ignore = "needs root and the engine"]
-    fn root_engine_is_found_after_a_slow_scan() {
+    /// The last scan took so long that the next one is only due three seconds after the engine is
+    /// started. By then the engine is idle and older than two seconds. `pause` is the time since
+    /// the last call, during which another engine was in use.
+    fn find_after_slow_scan(name: &str, pause: Duration) {
         let own = std::process::id();
-        let dir = std::env::temp_dir().join(format!("tensortop-slow-scan-{own}"));
+        let dir = std::env::temp_dir().join(format!("tensortop-{name}-{own}"));
         fs::create_dir_all(&dir).unwrap();
         let model = routed(&dir, 2).unwrap();
         let options = ["-m", model.file.to_str().unwrap()];
-        let name = format!("llama-server-slow-{own}");
+        let name = format!("llama-server-{name}-{own}");
         let mut next = EngineSearch::new(Some(&name), &[]);
         assert!(next.poll(None).is_err());
-        next.last_scan = Some((Instant::now(), Duration::from_millis(150)));
+        let last_call = Instant::now() - pause;
+        let duration = (pause + Duration::from_secs(3)) / MAX_CPU_SHARE;
+        (next.last_call, next.last_scan) = (last_call, Some((last_call, duration)));
         let (server, found) = thread::scope(|scope| {
             let server = scope.spawn(|| Server::start_called(&name, &options).unwrap());
             let deadline = Instant::now() + Duration::from_secs(6);
@@ -322,18 +333,29 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs root and the engine"]
+    fn root_engine_is_found_after_a_slow_scan() {
+        find_after_slow_scan("slow-scan", Duration::ZERO);
+    }
+
+    #[test]
+    #[ignore = "needs root and the engine"]
+    fn root_engine_is_found_after_a_slow_scan_and_a_pause() {
+        find_after_slow_scan("slow-scan-pause", Duration::from_millis(1100));
+    }
+
+    #[test]
     fn process_that_was_new_at_the_last_scan_is_still_new() {
         for (age, since_last_scan, expected) in [
-            (1.9, None, true),
-            (2.1, None, false),
-            (2.1, Some(0.5), true),
-            (2.6, Some(0.5), false),
+            (1.9, 0.0, true),
+            (2.1, 0.0, false),
+            (2.1, 0.5, true),
+            (2.6, 0.5, false),
             // It was started while the search waited for the next scan.
-            (6.0, Some(7.0), true),
+            (6.0, 7.0, true),
         ] {
-            let since = since_last_scan.map(Duration::from_secs_f64);
-            let is_new = is_new(Duration::from_secs_f64(age), since);
-            assert_eq!(is_new, expected, "{age} s, {since:?}");
+            let [age, since] = [age, since_last_scan].map(Duration::from_secs_f64);
+            assert_eq!(is_new(age, since), expected, "{age:?}, {since:?}");
         }
     }
 
