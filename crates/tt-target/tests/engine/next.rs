@@ -135,7 +135,9 @@ fn root_next_engine_is_a_busy_or_new_one() {
     // The first one is new as well, but was started earlier.
     assert_next(&mut next, idle(&second), None);
 
-    // By now, neither of them is new anymore.
+    // An engine counts as new for two seconds plus the time since the last scan. After a pause of
+    // more than a second, that time is ignored, so neither of them is new anymore.
+    thread::sleep(Duration::from_secs(1));
     for traced in [None, idle(&first), without(&first)] {
         assert_next(&mut next, traced, None);
     }

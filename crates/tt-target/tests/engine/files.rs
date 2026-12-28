@@ -14,13 +14,13 @@ use std::{
 };
 
 use tt_fixtures::{Server, routed};
-use tt_session::Observation;
+use tt_session::{ModelId, Observation};
 
 use crate::{
     engine, model,
     pages::{
-        assert_same_as_kernel, drop_cached_pages, read_bytes, reported_read_bytes,
-        request_after_eviction, session,
+        assert_same_as_kernel, drop_cached_pages, has_uncertain_reads, in_ram, loaded_bytes,
+        reported_read_bytes, request_after_eviction, session,
     },
     trace,
 };
@@ -41,7 +41,8 @@ fn assert_it_has(server: &Server, files: &[File]) {
     });
     let trace = traces.remove(0);
     assert!(read > 0);
-    assert_eq!(reported_read_bytes(&trace), read);
+    assert_eq!(reported_read_bytes(&trace, ModelId(1)), read);
+    assert!(!has_uncertain_reads(&trace));
     assert_same_as_kernel(&session(&trace), files);
 }
 
@@ -181,7 +182,7 @@ fn root_newer_file_loaded_from_the_same_path_is_a_new_model() {
         |observation: &&Observation| matches!(observation, Observation::ModelFound { .. });
     assert_eq!(trace.all.iter().filter(is_model).count(), 2);
     assert!(read > 0);
-    assert_eq!(reported_read_bytes(&trace), read);
+    assert_eq!(reported_read_bytes(&trace, ModelId(2)), read);
     assert_same_as_kernel(&session(&trace), &newer);
 }
 
@@ -208,16 +209,10 @@ fn with_more_metadata(bytes: &[u8]) -> Vec<u8> {
 /// While a server sleeps, its model is overwritten in place, or deleted and then copied to the same
 /// path. A large file takes longer than the time between two checks, so one of them happens in the
 /// middle.
-fn write_while_asleep(name: &str, load_mode: &str, delete: bool) {
+fn write_while_asleep(name: &str, delete: bool) {
     let path = &model(name).file;
     let bytes = with_more_metadata(&fs::read(path).unwrap());
-    let options = [
-        "--no-repack",
-        "--load-mode",
-        load_mode,
-        "--sleep-idle-seconds",
-        "1",
-    ];
+    let options = ["--no-repack", "--sleep-idle-seconds", "1"];
     let server = Server::start(path, &options, &[]).unwrap();
     let inode = fs::metadata(path).unwrap().ino();
     let next_check = || thread::sleep(Duration::from_millis(1200));
@@ -239,9 +234,11 @@ fn write_while_asleep(name: &str, load_mode: &str, delete: bool) {
         file.write_all(rest).unwrap();
         drop_cached_pages(&file);
         next_check();
-        let before = read_bytes(server.pid());
+        // Its header is in RAM already, because the last check has read it.
+        let file = File::open(path).unwrap();
+        let before = in_ram(&file);
         assert!(server.complete(&[1, 2, 3], 5).unwrap());
-        read = read_bytes(server.pid()) - before;
+        read = loaded_bytes(&file, &before);
     });
     assert!(delete || fs::metadata(path).unwrap().ino() == inode);
     let trace = traces.remove(0);
@@ -254,20 +251,21 @@ fn write_while_asleep(name: &str, load_mode: &str, delete: bool) {
     let last = trace.passes().last().map(|(graph, ..)| graph.model.0);
     assert_eq!(last, Some(2), "{} passes were lost", trace.lost_passes());
     assert!(read > 0);
-    assert_eq!(reported_read_bytes(&trace), read);
+    // The pages that this test writes can count for the first model until the next check.
+    assert_eq!(reported_read_bytes(&trace, ModelId(2)), read);
     assert_same_as_kernel(&session(&trace), &[File::open(path).unwrap()]);
 }
 
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_overwritten_file_is_a_new_model() {
-    write_while_asleep("overwritten", "none", false);
+    write_while_asleep("overwritten", false);
 }
 
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_file_copied_again_is_a_new_model() {
-    write_while_asleep("copied-again", "mmap", true);
+    write_while_asleep("copied-again", true);
 }
 
 /// Runs a command and checks that it succeeds.

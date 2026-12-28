@@ -14,7 +14,7 @@ use std::{
 use tt_fixtures::Server;
 use tt_model::{Piece, SetId};
 use tt_session::{
-    Amount, DiskActivity, Observation, Residency, Session, Source, SourceState, Usage,
+    Amount, DiskActivity, ModelId, Observation, Residency, Session, Source, SourceState, Usage,
 };
 
 use crate::{Trace, engine, model, start_with_library, trace};
@@ -114,30 +114,34 @@ pub fn read_bytes(pid: u32) -> u64 {
     line.unwrap().parse().unwrap()
 }
 
-/// Evicts all pages, sends a request, and returns how many bytes the engine read from disk to
-/// answer it.
+/// Returns the size of the pages that are in RAM now, but weren't before.
+pub fn loaded_bytes(file: &File, before: &[bool]) -> u64 {
+    let pages = in_ram(file).into_iter().zip(before);
+    let loaded = pages.filter(|(now, before)| *now && !**before);
+    u64::try_from(loaded.count()).unwrap() * PAGE
+}
+
+/// Evicts all pages, sends a request, and returns how many bytes of the files the engine read from
+/// disk to answer it. Its own counter can be larger, because it may also need a part of its code
+/// that isn't in RAM yet, and some kernels count that read.
 pub fn request_after_eviction(
     server: &Server,
     files: &[File],
     tokens: &[u32],
     answer_tokens: usize,
 ) -> u64 {
-    // The first requests may need parts of the engine's code that were never read from disk before.
-    for _ in 0..2 {
-        assert!(server.complete(tokens, answer_tokens).unwrap());
-    }
     for file in files {
         evict(server.pid(), file);
     }
-    let before = read_bytes(server.pid());
     assert!(server.complete(tokens, answer_tokens).unwrap());
-    read_bytes(server.pid()) - before
+    let loaded = |file: &File| loaded_bytes(file, &vec![false; in_ram(file).len()]);
+    files.iter().map(loaded).sum()
 }
 
-/// Returns the disk reads of the model after the warm-up in bytes, according to the observations.
-pub fn reported_read_bytes(trace: &Trace) -> u64 {
+/// Returns the disk reads of a model after the warm-up in bytes, according to the observations.
+pub fn reported_read_bytes(trace: &Trace, model: ModelId) -> u64 {
     let read_bytes = |observation: &Observation| match observation {
-        Observation::Disk(interval) => {
+        Observation::Disk(interval) if interval.model == model => {
             let pages: u64 = interval
                 .read
                 .iter()
@@ -149,6 +153,13 @@ pub fn reported_read_bytes(trace: &Trace) -> u64 {
         _ => 0,
     };
     trace.work().iter().map(read_bytes).sum()
+}
+
+/// Whether another process may have caused some of the reported disk reads. This includes tensortop,
+/// which must not load any page that the kernel has evicted.
+pub fn has_uncertain_reads(trace: &Trace) -> bool {
+    let is_uncertain = |observation: &Observation| matches!(observation, Observation::Disk(interval) if interval.uncertain);
+    trace.work().iter().any(is_uncertain)
 }
 
 /// Returns how many bytes of the model were read more than once in an interval, and how many bytes
@@ -214,6 +225,8 @@ fn root_disk_reads_of_a_pass_match_the_kernel() {
     let mut traces = trace(&server, vec![engine(&server)], || {
         read = request_after_eviction(&server, &file, &[TOKEN], 1);
     });
+    // The engine may need a new part of its own code at any time, and some kernels count that read.
+    // Usually this is zero.
     let other = read_bytes(server.pid()) - before - read;
     let trace = traces.remove(0);
     let lost = trace
@@ -223,9 +236,9 @@ fn root_disk_reads_of_a_pass_match_the_kernel() {
     assert_eq!(lost, None);
     assert!(read > 0);
     let (reread_pages, other_bytes) = other_reads(&trace);
-    assert_eq!((reported_read_bytes(&trace), reread_pages), (read, 0));
-    // The engine may need a new part of its own code at any time, and some kernels count that read.
-    // Usually it is zero.
+    let model_bytes = reported_read_bytes(&trace, ModelId(1));
+    assert_eq!((model_bytes, reread_pages), (read, 0));
+    assert!(!has_uncertain_reads(&trace));
     assert!(other_bytes <= other, "{other_bytes} of {other}");
 
     let session = session(&trace);
@@ -300,7 +313,8 @@ fn root_reads_from_other_files_are_reported_separately() {
     // happen while it is idle.
     assert!((passes * BYTES..(passes + 1) * BYTES).contains(&read));
     let (reread_pages, other_bytes) = other_reads(&traces[0]);
-    assert_eq!((reported_read_bytes(&traces[0]), reread_pages), (0, 0));
+    let model_bytes = reported_read_bytes(&traces[0], ModelId(1));
+    assert_eq!((model_bytes, reread_pages), (0, 0));
     assert!(
         (read..=all).contains(&other_bytes),
         "{other_bytes} of {all}"
@@ -320,7 +334,7 @@ fn root_repacked_tensors_are_in_ram_after_file_eviction() {
         read = request_after_eviction(&server, &file, &[1, 2, 3], 20);
     });
     let trace = traces.remove(0);
-    assert_eq!(reported_read_bytes(&trace), read);
+    assert_eq!(reported_read_bytes(&trace, ModelId(1)), read);
     let session = session(&trace);
     assert_same_as_kernel(&session, &file);
     let id = session.models()[0];

@@ -4,7 +4,7 @@ use std::{fs::File, thread, time::Duration};
 
 use tt_fixtures::Server;
 use tt_model::Piece;
-use tt_session::{Observation, PassBegan, SchedulerId, Session};
+use tt_session::{ModelId, Observation, PassBegan, SchedulerId, Session};
 
 use crate::{
     engine, expected_experts, model,
@@ -54,8 +54,8 @@ fn sleep_and_wake(name: &str, options: &[&str]) -> Session {
         }
     }
     assert_eq!(prompts, 2, "{} passes were lost", trace.lost_passes());
-    let (model_bytes, (reread_bytes, other_bytes)) =
-        (reported_read_bytes(&trace), other_reads(&trace));
+    let model_bytes = reported_read_bytes(&trace, ModelId(1));
+    let (reread_bytes, other_bytes) = other_reads(&trace);
     let file_bytes = file.metadata().unwrap().len().next_multiple_of(PAGE);
     assert_eq!((model_bytes, reread_bytes), (file_bytes, 0));
     // Loading the model again may need a part of the engine's code that isn't in RAM yet, and some

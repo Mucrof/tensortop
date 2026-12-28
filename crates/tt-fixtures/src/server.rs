@@ -211,12 +211,18 @@ impl Client {
     /// Keeps the server generating while `callback` runs, and stops when `callback` returns or
     /// panics.
     pub fn busy_during<T>(&self, callback: impl FnOnce() -> T) -> T {
+        self.busy_with("", callback)
+    }
+
+    /// Same as [`Server::busy_during`], for the model with this name. Only a router looks at the
+    /// name.
+    pub fn busy_with<T>(&self, model: &str, callback: impl FnOnce() -> T) -> T {
         let over = AtomicBool::new(false);
         thread::scope(|scope| {
             scope.spawn(|| {
                 while !over.load(Ordering::Relaxed) {
                     assert!(
-                        self.complete(&[1, 2, 3], 100)
+                        self.complete_with(model, &[1, 2, 3], 100)
                             .is_ok_and(|has_dropped| has_dropped)
                     );
                 }

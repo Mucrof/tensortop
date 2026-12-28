@@ -366,16 +366,13 @@ fn root_map_continues_with_the_next_engine_of_a_router() {
     let command = [PROGRAM, "attach", &pid, "--record", "recording"];
     let mut terminal = Terminal::start(&dir, &command);
     terminal.wait_for_text("llama-server has no model loaded. Send it a request to load one.");
-    // This request runs long enough to press a key meanwhile.
-    thread::scope(|scope| {
-        scope.spawn(|| router.request("routed-5", 1500));
+    router.0.busy_with("routed-5", || {
         terminal.wait_for_text("routed-5");
         terminal.wait_for_text(" tokens/s ");
         terminal.press(" ");
         terminal.wait_for_text("PAUSED");
     });
-    thread::scope(|scope| {
-        scope.spawn(|| router.request("routed-6", 1500));
+    router.0.busy_with("routed-6", || {
         terminal.wait_for_text("Another engine is active. Press End to switch to it.");
         assert!(terminal.contents().text().contains("routed-5"));
         terminal.press("\u{1b}[F");
@@ -410,8 +407,7 @@ fn root_map_switches_to_the_engine_that_is_working() {
     let mut terminal = Terminal::start(&dir, &[PROGRAM, "attach", &router.pid()]);
     terminal.wait_for_text("llama-server has no model loaded.");
     for model in ["routed-5", "routed-6", "routed-5"] {
-        thread::scope(|scope| {
-            scope.spawn(|| router.request(model, 3000));
+        router.0.busy_with(model, || {
             terminal.wait_for_text(model);
             terminal.wait_for_text(" tokens/s ");
         });
@@ -831,8 +827,7 @@ fn root_model_file_can_be_passed_if_not_detected() {
     let missing = "The model file was not found. Pass its path with --model.\n";
 
     let recording = Recording::start(&dir, &["--passes", "5", &pid]);
-    assert!(server.complete(&[1, 2, 3], 80).unwrap());
-    let (status, output_text) = recording.wait_for_exit();
+    let (status, output_text) = server.busy_during(|| recording.wait_for_exit());
     let none = "No model is loaded yet. It will be recorded as soon as it is.\n";
     let expected = format!("{none}Recorded 0 passes to recording.\n{missing}");
     assert_eq!((output_text, status.code()), (expected, Some(1)));
@@ -847,8 +842,7 @@ fn root_model_file_can_be_passed_if_not_detected() {
 
     let named = ["--model", model.file.to_str().unwrap()];
     let recording = Recording::start(&dir, &[&["--passes", "60", &pid], &named[..]].concat());
-    assert!(server.complete(&[1, 2, 3], 80).unwrap());
-    let (status, output_text) = recording.wait_for_exit();
+    let (status, output_text) = server.busy_during(|| recording.wait_for_exit());
     assert_eq!(
         (&*output_text, status.code()),
         ("Recorded 60 passes to recording.\n", Some(0))
