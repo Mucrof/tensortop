@@ -56,8 +56,8 @@ pub enum Command {
     ///
     ///     sudo tensortop run --text llama-server -m FILE.gguf
     ///
-    /// The engine runs as the user who ran sudo and gets no input. It is stopped
-    /// when you press q.
+    /// The engine runs as the user who ran sudo and gets no input. When you press q,
+    /// it is stopped together with everything that the command has started.
     #[command(verbatim_doc_comment)]
     Run(RunArgs),
     /// Print the location of each tensor and how much of it is in RAM

@@ -224,6 +224,76 @@ fn root_engine_is_stopped_if_tensortop_is_killed() {
     assert!(text.contains("Stopping sh.\nthe end"), "{text}");
 }
 
+/// The processes of this script ignore SIGTERM, so tensortop kills them after a timeout. One has its
+/// own process group, and one has its own session and no parent.
+#[test]
+#[ignore = "needs root"]
+fn root_run_stops_everything_that_a_script_has_started() {
+    let script = "trap '' TERM; (setsid sleep 60 &); timeout 60 sleep 60 & sleep 60";
+    let check = |way: &str| {
+        let dir = test_dir(&format!("run_script_{way}"));
+        let command = [PROGRAM, "run", "--record", "recording", "sh", "-c", script];
+        let mut terminal = Terminal::start(&dir, &command);
+        wait_until("the script", || descendants(&terminal.pid()).len() == 5);
+        let started = descendants(&terminal.pid());
+        if way == "closed" {
+            terminal.close();
+            wait_until("the end of the program", || !terminal.is_running());
+        } else {
+            terminal.signal("INT");
+            terminal.wait_for_text("Stopping sh.");
+            if way == "impatient" {
+                terminal.signal("INT");
+                terminal.signal("TERM");
+            }
+            assert_eq!(terminal.wait_for_exit().status, "130", "{way}");
+        }
+        assert_exited(&started);
+        assert!(!dir.join("recording").exists(), "{way}");
+    };
+    thread::scope(|scope| {
+        for way in ["interrupted", "impatient", "closed"] {
+            scope.spawn(move || check(way));
+        }
+    });
+}
+
+/// If tensortop exits too early, the kernel only stops the script and not the engine. The `sleep`
+/// ignores SIGTERM, so it takes a while to stop everything.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_run_always_stops_the_engine_of_a_script() {
+    let script = "trap '' TERM; sleep 60 & \"$@\"; true";
+    let check = |way: &str| {
+        let dir = test_dir(&format!("run_engine_{way}"));
+        let model = routed(&dir, 6).unwrap();
+        let (engine, options, _) = server_command().unwrap();
+        let mut command = vec![PROGRAM, "run", "sh", "-c", script, "sh"];
+        command.push(engine.to_str().unwrap());
+        command.extend(options.iter().map(String::as_str));
+        command.extend(["-m", model.file.to_str().unwrap()]);
+        let terminal = Terminal::start(&dir, &command);
+        wait_for_map(&terminal);
+        let started = descendants(&terminal.pid());
+        assert_eq!(started.len(), 3, "{way}");
+        if way == "blocked" {
+            terminal.stop_reading();
+            terminal.signal("TERM");
+        } else {
+            terminal.signal("INT");
+            terminal.wait_for_text("Stopping sh.");
+            terminal.signal("INT");
+        }
+        wait_until("the end of the program", || !terminal.is_running());
+        assert_exited(&started);
+    };
+    thread::scope(|scope| {
+        for way in ["blocked", "impatient"] {
+            scope.spawn(move || check(way));
+        }
+    });
+}
+
 /// Two copies of ggml in one process are not supported.
 #[test]
 #[ignore = "needs root and the engine"]

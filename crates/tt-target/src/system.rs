@@ -112,6 +112,31 @@ pub fn open_pidfd(pid: i32) -> io::Result<File> {
     owned(i32::try_from(fd).unwrap_or(-1))
 }
 
+/// Sends a signal to the process of this pidfd. Fails if it has exited.
+pub fn send_signal(pidfd: &File, signal: i32) -> io::Result<()> {
+    let information = std::ptr::null::<libc::siginfo_t>();
+    let (call, fd) = (libc::SYS_pidfd_send_signal, pidfd.as_raw_fd());
+    // SAFETY: without the optional information, the call only takes integers.
+    let result = unsafe { libc::syscall(call, fd, signal, information, 0) };
+    checked(i32::try_from(result).unwrap_or(-1)).map(drop)
+}
+
+/// Makes this process a child subreaper: if a descendant loses its parent, this process becomes its
+/// parent, and not the init process.
+/// KERNEL(7.0, 7.4): kernel/exit.c find_new_reaper
+pub fn set_subreaper() -> io::Result<()> {
+    // SAFETY: the call only takes integers.
+    checked(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) }).map(drop)
+}
+
+/// Whether this process is a child subreaper.
+pub fn is_subreaper() -> bool {
+    let mut value: libc::c_int = 0;
+    // SAFETY: the kernel writes a single `int` to the address.
+    let result = unsafe { libc::prctl(libc::PR_GET_CHILD_SUBREAPER, &raw mut value) };
+    result == 0 && value != 0
+}
+
 /// Checks with `mincore` which pages of our own memory are resident, starting at `at`. There is one
 /// byte per page, and its lowest bit is set if the page is in RAM and its data has been read. For a
 /// file mapping, this only works if we may write to the file. Otherwise the kernel reports all

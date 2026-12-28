@@ -2,8 +2,9 @@
 //! a panic in any thread, and on a signal.
 //!
 //! The program can have work that must not be interrupted, see [`CleanupGuard`]. A signal is
-//! therefore handled in this order: the screen is notified and stops drawing, the work is finished,
-//! the terminal is restored, and the process exits. A second signal waits until this is done.
+//! therefore handled in this order: the screen is notified and stops drawing, its work is finished,
+//! the terminal is restored, all other work is finished, and the process exits. A second signal
+//! waits until this is done.
 
 use std::io::{self, Write};
 use std::panic;
@@ -32,31 +33,37 @@ static IS_TAKEN: Mutex<bool> = Mutex::new(false);
 /// What has to happen when a signal arrives.
 static HANDLERS: Mutex<ExitHandlers> = Mutex::new(ExitHandlers {
     screen: None,
-    cleanup: None,
+    cleanups: Vec::new(),
     signal: None,
 });
 
 struct ExitHandlers {
     /// The running screen, which has to be notified.
     screen: Option<Sender<Event>>,
-    /// Work that has to be finished before the terminal is restored and before the process exits.
-    cleanup: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The work of all guards, in the order in which they were created.
+    cleanups: Vec<Cleanup>,
     /// The signal that was received. No screen is started after that.
     signal: Option<Signal>,
 }
+
+/// Work that has to be finished before the process exits.
+type Cleanup = Arc<dyn Fn() + Send + Sync>;
 
 /// How long the terminal may take to accept a picture. After that it counts as blocked, and we stop
 /// waiting for it.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Work that has to be finished before the process exits. As long as this value exists, the work
-/// runs when a screen ends and when a signal arrives. It runs before the terminal is restored,
-/// because that can block. Creating this value also installs the signal handler, so signals are
-/// handled even if no screen is running.
+/// runs before a signal ends the process. Creating this value also installs the signal handler, so
+/// signals are handled even if no screen is running.
+///
+/// There can be several guards, and the work of the last one runs first. It also runs when a screen
+/// ends, before the terminal is restored, because that can block. The caller of the screen has to do
+/// the work of the other guards itself.
 ///
 /// This is needed because exiting stops all other threads immediately. If one of them is removing a
 /// probe from another process at that moment, the kernel gives up and the probe stays there.
-pub struct CleanupGuard(());
+pub struct CleanupGuard(Cleanup);
 
 impl CleanupGuard {
     /// `cleanup` can be called more than once, even at the same time from the signal thread and the
@@ -64,8 +71,9 @@ impl CleanupGuard {
     /// not use the terminal or wait for one of these two threads.
     pub fn before_exit(cleanup: impl Fn() + Send + Sync + 'static) -> io::Result<CleanupGuard> {
         prepare()?;
-        lock(&HANDLERS).cleanup = Some(Arc::new(cleanup));
-        Ok(CleanupGuard(()))
+        let cleanup: Cleanup = Arc::new(cleanup);
+        lock(&HANDLERS).cleanups.push(Arc::clone(&cleanup));
+        Ok(CleanupGuard(cleanup))
     }
 
     /// Returns the signal that was received, if any. The process exits as soon as the work is done,
@@ -77,15 +85,24 @@ impl CleanupGuard {
 
 impl Drop for CleanupGuard {
     fn drop(&mut self) {
-        lock(&HANDLERS).cleanup = None;
+        let mut handlers = lock(&HANDLERS);
+        handlers.cleanups.retain(|one| !Arc::ptr_eq(one, &self.0));
     }
 }
 
-/// Runs the registered work. The caller must not hold any of the locks, because this can take a
-/// while.
-fn run_cleanup() {
-    let first = lock(&HANDLERS).cleanup.clone();
-    if let Some(cleanup) = first {
+/// Runs the work of the last guard. The caller must not hold any of the locks, because this can
+/// take a while.
+fn run_last_cleanup() {
+    let last = lock(&HANDLERS).cleanups.last().cloned();
+    if let Some(cleanup) = last {
+        cleanup();
+    }
+}
+
+/// Runs the work of all guards. The caller must not hold any of the locks.
+fn run_all_cleanups() {
+    let all = lock(&HANDLERS).cleanups.clone();
+    for cleanup in all.iter().rev() {
         cleanup();
     }
 }
@@ -125,7 +142,7 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         lock(&HANDLERS).screen = None;
-        run_cleanup();
+        run_last_cleanup();
         restore();
     }
 }
@@ -195,10 +212,11 @@ fn wait_for_signals(mut signals: Signals) {
         let was_notified = screen.is_some_and(|screen| screen.send(Event::Signal(signal)).is_ok());
         drop(waiting);
         // The screen also does this before it restores the terminal.
-        run_cleanup();
+        run_last_cleanup();
         // Wait even if no screen was notified. One may just be ending, and it still restores the
         // terminal.
         if !restore_with_timeout() || !was_notified {
+            run_all_cleanups();
             let _ = disable_raw_mode();
             signal.end_program();
         }

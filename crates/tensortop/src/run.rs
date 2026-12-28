@@ -7,18 +7,19 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use tt_target::{
-    EngineSearch, Error, LaunchedEngine, RunningEngine, StopSignal, engines, find_engines, is_root,
+    EngineSearch, Error, LaunchedEngine, RunningEngine, StopSignal, adopt_orphans, engines,
+    find_engines, is_root,
 };
 use tt_view::ColorSupport;
-use tt_view::terminal::ExitReason;
+use tt_view::terminal::{CleanupGuard, ExitReason};
 
-use crate::attach::{finish_before_exit, show_live};
+use crate::attach::show_live;
 use crate::engines::{Until, apply_options, tracing_error, wait_for};
 use crate::message::{self, print_message};
 use crate::options::{EngineArgs, RunArgs, TraceArgs};
@@ -28,6 +29,9 @@ use crate::user_file::{self, sudo_user};
 /// Most engines load their model within a fraction of a second. If it takes longer than this, we
 /// show what the engine prints, because it may be downloading a model or waiting for a request.
 const QUIET_TIME: Duration = Duration::from_secs(2);
+/// How long a signal waits for the main thread after it has stopped the engine. A blocked terminal
+/// also blocks the main thread.
+const EXIT_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub fn run(args: &RunArgs, colors: ColorSupport) -> anyhow::Result<ExitReason> {
     if !io::stdout().is_terminal() {
@@ -39,13 +43,16 @@ pub fn run(args: &RunArgs, colors: ColorSupport) -> anyhow::Result<ExitReason> {
     for file in &args.model {
         crate::open_model(file)?;
     }
+    let stop = Arc::new(StopSignal::new().map_err(|error| anyhow!("{error}"))?);
+    let launched = Arc::new(OnceLock::new());
+    // Variables are dropped in reverse order, so this is dropped after everything else.
+    let (_disconnect_on_drop, is_finished) = channel();
+    let guard = stop_before_exit(&stop, &launched, is_finished)?;
     let recording = args.record.as_deref().map(Recording::create);
     let recording = recording.transpose()?;
-    let stop = Arc::new(StopSignal::new().map_err(|error| anyhow!("{error}"))?);
-    // Variables are dropped in reverse order, so the engine is stopped before a signal can end the
-    // program.
-    let (cancelled, finished) = finish_before_exit(&stop)?;
+    adopt_orphans()?;
     let (engine, output) = start(args)?;
+    let engine = launched.get_or_init(|| engine);
     let (program, pid) = (program_name(args), engine.pid().to_string());
     print_message(&format!(
         "Started {program} as process {pid}. The map appears when it loads a model."
@@ -56,13 +63,11 @@ pub fn run(args: &RunArgs, colors: ColorSupport) -> anyhow::Result<ExitReason> {
     let found = wait_for(&mut search, Until::UserQuits, &stop, || wait.check(&output));
     output.hide();
     let has_loaded = found.is_some();
-    let shown = match (found, cancelled.signal()) {
+    let shown = match (found, guard.signal()) {
         (_, Some(signal)) => Ok(ExitReason::Signal(signal)),
         // The engine has exited.
         (None, None) => Ok(ExitReason::Quit),
         (Some((found_pid, engine)), None) => {
-            // `show_live` handles signals itself.
-            drop((cancelled, finished));
             let which = TraceArgs {
                 engine: EngineArgs {
                     process: Some(pid),
@@ -78,6 +83,28 @@ pub fn run(args: &RunArgs, colors: ColorSupport) -> anyhow::Result<ExitReason> {
     // If the engine has failed, that is probably the reason for all other errors.
     finish(engine, &output, &program, has_loaded)?;
     shown
+}
+
+/// Stops the engine before a signal ends the program. The signal thread does this itself, because
+/// the main thread can be blocked by the terminal. Usually it isn't, so the program only ends when
+/// the main thread has disconnected `is_finished`: it may still print why the engine has failed or
+/// delete an empty recording.
+fn stop_before_exit(
+    stop: &Arc<StopSignal>,
+    launched: &Arc<OnceLock<LaunchedEngine>>,
+    is_finished: Receiver<()>,
+) -> io::Result<CleanupGuard> {
+    let (stop, launched) = (Arc::clone(stop), Arc::clone(launched));
+    let is_finished = Mutex::new(is_finished);
+    CleanupGuard::before_exit(move || {
+        stop.trigger();
+        // If the engine is just being started, the kernel stops it when we exit.
+        if let Some(engine) = launched.get() {
+            // The main thread reports the error.
+            let _ = engine.stop();
+        }
+        let _ = lock(&is_finished).recv_timeout(EXIT_TIMEOUT);
+    })
 }
 
 fn program_name(args: &RunArgs) -> String {
@@ -129,20 +156,19 @@ fn start(args: &RunArgs) -> anyhow::Result<(LaunchedEngine, Output)> {
 /// Stops the engine if it is still running. Otherwise prints its last output, and returns an error
 /// if it has failed.
 fn finish(
-    engine: LaunchedEngine,
+    engine: &LaunchedEngine,
     output: &Output,
     program: &str,
     has_loaded: bool,
 ) -> anyhow::Result<()> {
-    let has_exited = engine.has_exited();
-    if !has_exited {
+    if !engine.has_exited() {
         print_message(&format!("Stopping {program}."));
     }
-    let status = engine.stop();
-    let status = status.with_context(|| format!("Cannot stop {program}"))?;
-    if has_exited {
+    let exit = engine.stop();
+    let exit = exit.with_context(|| format!("Cannot stop {program}"))?;
+    if exit.by_itself {
         output.print_last_lines(program);
-        if let Some(problem) = exit_problem(status, has_loaded) {
+        if let Some(problem) = exit_problem(exit.status, has_loaded) {
             bail!("{program} {problem}");
         }
     }
@@ -315,8 +341,8 @@ impl OutputBuffer {
     }
 }
 
-fn lock(state: &Mutex<BufferState>) -> MutexGuard<'_, BufferState> {
-    state.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The last part of a text.

@@ -35,5 +35,5 @@ pub use engine::Engine;
 pub use engine_search::{EngineSearch, IdleReason};
 pub use error::Error;
 pub use find::{FoundProcess, find_engines};
-pub use launch::LaunchedEngine;
+pub use launch::{EngineExit, LaunchedEngine, adopt_orphans};
 pub use trace::StopSignal;

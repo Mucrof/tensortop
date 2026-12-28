@@ -19,7 +19,7 @@ pub struct FoundProcess {
 pub struct ProcessEntry {
     pub pid: u32,
     pub stat: Stat,
-    process: Process,
+    pub process: Process,
 }
 
 impl ProcessEntry {
@@ -44,6 +44,17 @@ impl ProcessEntry {
     }
 }
 
+/// Adds the PIDs of all descendants of the processes in `pids`.
+pub fn add_descendants(all: &[ProcessEntry], pids: &mut HashSet<u32>) {
+    // A child can come before its parent in the list, so repeat until nothing is added.
+    while let Some(child) = all
+        .iter()
+        .find(|e| pids.contains(&e.stat.parent) && !pids.contains(&e.pid))
+    {
+        pids.insert(child.pid);
+    }
+}
+
 /// Returns the processes with this PID or name and all their descendants, or all processes if
 /// `which` is `None`. Our own process is never included.
 pub fn select_processes(which: Option<&str>) -> Vec<ProcessEntry> {
@@ -56,13 +67,7 @@ pub fn select_processes(which: Option<&str>) -> Vec<ProcessEntry> {
         let number = which.parse::<u32>().ok();
         let is_it = |e: &ProcessEntry| number.map_or_else(|| e.has_name(which), |pid| e.pid == pid);
         let mut wanted: HashSet<u32> = all.iter().filter(|e| is_it(e)).map(|e| e.pid).collect();
-        // A child can come before its parent in the list, so repeat until nothing is added.
-        while let Some(child) = all
-            .iter()
-            .find(|e| wanted.contains(&e.stat.parent) && !wanted.contains(&e.pid))
-        {
-            wanted.insert(child.pid);
-        }
+        add_descendants(&all, &mut wanted);
         all.retain(|e| wanted.contains(&e.pid));
     }
     all

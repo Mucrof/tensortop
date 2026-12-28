@@ -137,8 +137,8 @@ pub struct Stat {
     /// Program name, truncated to 15 bytes.
     pub program: String,
     pub parent: u32,
-    /// ID of its process group.
-    pub group: u32,
+    /// ID of its session.
+    pub session: u32,
     /// The process has exited and is a zombie until its parent waits for it.
     pub has_exited: bool,
     /// CPU time of all threads.
@@ -168,7 +168,7 @@ impl Process {
         Some(Stat {
             program: first_part.split_once('(')?.1.to_owned(),
             parent: fields.get(1)?.parse().ok()?,
-            group: fields.get(2)?.parse().ok()?,
+            session: fields.get(3)?.parse().ok()?,
             has_exited: matches!(*fields.first()?, "Z" | "X"),
             // utime and stime
             used_ticks: number(11)?.checked_add(number(12)?)?,

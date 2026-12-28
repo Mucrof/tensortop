@@ -126,7 +126,7 @@ To see how the engine loads the model, let tensortop start it:
 | `tensortop` | List the running engines |
 | `tensortop model FILE` | Show the map of a model file |
 | `tensortop attach [ENGINE]` | Trace a running engine. `ENGINE` is a PID or a process name, and can be omitted if only one engine is running |
-| `tensortop run COMMAND` | Start an engine and trace it from the beginning. The engine runs as your user, gets no input from the terminal, and is stopped when you press `q` |
+| `tensortop run COMMAND` | Start an engine and trace it from the beginning. The engine runs as your user and gets no input from the terminal. When you press `q`, it is stopped together with everything that the command has started |
 | `tensortop show [ENGINE]` | Print one line per tensor: its size, how much of it is in RAM, and whether the engine reads it from the mapped file or from a copy |
 | `tensortop record -o FILE [ENGINE]` | Record without a screen. `attach` can record too, with `--record FILE` |
 | `tensortop replay FILE` | Play a recording. `--pass N --print` prints one pass, as above |
@@ -207,8 +207,8 @@ process.
 
 It never modifies the engine's data, and only stops an engine that was started
 with `tensortop run`. While it is attached, the kernel keeps breakpoints in a
-few code pages of the engine. They are removed when tensortop exits. A small page that the kernel maps for them
-remains until the engine exits.
+few code pages of the engine. They are removed when tensortop exits. A small page
+that the kernel maps for them remains until the engine exits.
 
 The overhead is small. On a virtual machine with 7 CPUs, one pass of the model
 above takes 53 ms when it is completely in RAM. Tracing made no measurable

@@ -175,7 +175,8 @@ fn panic_in_another_thread(file: &Path) {
 type ExitPath = (&'static str, fn(&mut Terminal));
 
 /// Detaching the probes from the engine must not be interrupted by a second signal, a closed
-/// terminal or a terminal that doesn't accept output.
+/// terminal or a terminal that doesn't accept output. The same applies to stopping the engine,
+/// which begins after that.
 #[test]
 fn exit_waits_for_registered_work() {
     if let Some(file) = env::var_os(INSIDE) {
@@ -195,56 +196,75 @@ fn exit_waits_for_registered_work() {
             terminal.signal("TERM");
         }),
     ];
-    for (way, leave) in ways {
-        let dir = test_dir(&format!("first_{way}"));
-        let mut terminal = start_this_test_in_a_terminal(&dir, test);
-        leave(&mut terminal);
-        let has = |name: &str| dir.join(name).exists();
-        wait_until("the work to begin", || has("begun"));
-        // A picture may still arrive that was being drawn when the program was asked to exit.
-        thread::sleep(Duration::from_millis(100));
-        let before = terminal.written_bytes();
-        assert!(!has("done"), "{way}: the work is too short for this test");
-        loop {
-            let (runs, written) = (terminal.is_running(), terminal.written_bytes());
-            let shown = terminal.contents();
-            if has("done") {
-                break;
-            }
-            assert!(runs, "{way}: the program ended too early");
-            assert_eq!(
-                written, before,
-                "{way}: a picture was drawn during the exit"
-            );
-            assert!(
-                shown.is_alternate_screen(),
-                "{way}: the terminal was restored too early"
-            );
-            thread::sleep(Duration::from_millis(5));
+    thread::scope(|scope| {
+        for way in ways {
+            scope.spawn(move || check_exit(test, way));
         }
-        wait_until("the end of the program", || !terminal.is_running());
-        if way != "closed" {
-            terminal.resume_reading();
-            terminal.wait_for_exit();
+    });
+}
+
+fn check_exit(test: &str, (way, leave): ExitPath) {
+    let dir = test_dir(&format!("first_{way}"));
+    let mut terminal = start_this_test_in_a_terminal(&dir, test);
+    leave(&mut terminal);
+    let has = |name: &str| dir.join(name).exists();
+    wait_until("the work to begin", || has("begun"));
+    // A picture may still arrive that was being drawn when the program was asked to exit.
+    thread::sleep(Duration::from_millis(100));
+    let before = terminal.written_bytes();
+    assert!(!has("done"), "{way}: the work is too short for this test");
+    loop {
+        let (runs, written) = (terminal.is_running(), terminal.written_bytes());
+        let shown = terminal.contents();
+        if has("done") {
+            break;
         }
+        assert!(runs, "{way}: the program ended too early");
+        assert_eq!(
+            written, before,
+            "{way}: a picture was drawn during the exit"
+        );
+        assert!(
+            shown.is_alternate_screen(),
+            "{way}: the terminal was restored too early"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    wait_until("the end of the program", || !terminal.is_running());
+    assert!(has("all done"), "{way}: the outer work was interrupted");
+    if way != "closed" {
+        terminal.resume_reading();
+        terminal.wait_for_exit();
     }
 }
 
-/// Shows a model and registers slow work that has to finish before the program exits.
+/// Shows a model and registers slow work that has to finish before the program exits, once for the
+/// time that the model is shown and once for the whole program.
 fn run_with_registered_work(file: &Path) {
     static DONE: OnceLock<()> = OnceLock::new();
+    static ALL_DONE: OnceLock<()> = OnceLock::new();
     let model = tt_model::open(file).unwrap();
-    let cleanup = || {
+    let last_work = || {
+        ALL_DONE.get_or_init(|| {
+            assert!(DONE.get().is_some(), "the outer work began too early");
+            thread::sleep(Duration::from_millis(1500));
+            fs::write("all done", "").unwrap();
+        });
+    };
+    let _outer = CleanupGuard::before_exit(last_work).unwrap();
+    let work = || {
         DONE.get_or_init(|| {
             fs::write("begun", "").unwrap();
             thread::sleep(Duration::from_millis(1500));
             fs::write("done", "").unwrap();
         });
     };
-    let _first = CleanupGuard::before_exit(cleanup).unwrap();
-    if let ExitReason::Signal(signal) =
-        terminal::show_file(&model, FileScreen::new(ColorSupport::None)).unwrap()
-    {
+    let inner = CleanupGuard::before_exit(work).unwrap();
+    // If the terminal closes, this can fail before the signal arrives.
+    let reason = terminal::show_file(&model, FileScreen::new(ColorSupport::None));
+    drop(inner);
+    last_work();
+    if let Ok(ExitReason::Signal(signal)) = reason {
         signal.end_program();
     }
 }

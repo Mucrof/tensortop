@@ -121,17 +121,21 @@ impl Terminal {
     /// Stops reading the output of the command, and returns once a write of the command blocks.
     /// This relies on the command drawing a new picture after each change of the size.
     pub fn stop_reading(&self) {
+        // A complete picture has several thousand bytes. A program that traces an engine also
+        // writes a few bytes per second to an eventfd.
+        const MIN_PICTURE_BYTES: u64 = 500;
         run(&format!("kill -s STOP {}", self.script.id()));
         let start = Instant::now();
         for columns in 100.. {
-            let before = self.written_bytes();
+            let written = || self.written_bytes().unwrap_or(0);
+            let expected = written() + MIN_PICTURE_BYTES;
             self.resize(columns, 40);
             // Drawing a picture takes much less than a second.
             let second = Instant::now() + Duration::from_secs(1);
-            while self.written_bytes() == before && Instant::now() < second {
+            while written() < expected && Instant::now() < second {
                 thread::sleep(Duration::from_millis(1));
             }
-            if self.written_bytes() == before {
+            if written() < expected {
                 return;
             }
             assert!(start.elapsed() < TIMEOUT, "the command never blocks");
