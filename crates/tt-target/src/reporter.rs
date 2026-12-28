@@ -907,6 +907,10 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             .filter(is_unassigned)
             .and_then(|on_disk| self.models.get(&on_disk));
         self.passes.insert(call, reported.map(|model| model.id));
+        // Intervals only end once a file is traced. Without one, no pass would ever be removed.
+        if self.passes.len() > 2 * MAX_PASSES {
+            self.passes.pop_first();
+        }
     }
 
     /// Returns the text of a pass's input tokens, or `None` if the tokens or the vocabulary are
@@ -1628,6 +1632,33 @@ mod tests {
         let in_ram: Vec<(u32, u64)> = observations.iter().filter_map(bytes_in_ram).collect();
         // The header shares its page with the start of the tensor.
         assert_eq!(in_ram, [(1, 9 * 4096), (1, 0), (2, 17 * 4096)]);
+    }
+
+    /// No interval ends in this case, because no file is traced.
+    #[test]
+    fn number_of_remembered_passes_is_limited_if_no_file_is_found() {
+        let shell = Shell::new(&[]);
+        let files = Files::new(shell.process(), &[]).unwrap();
+        let (queries, _query_receiver) = channel();
+        let ram = RamTracker::new(PageSize::new(4096).unwrap(), queries);
+        let tracer = TestTracer::since(2000);
+        let reporter = Reporter::new(shell.process(), files, 1000, |_| {});
+        let mut reporter = reporter.with_ram(ram, &tracer);
+        let weight = Weight {
+            name: "a.weight".to_owned(),
+            ty: 0,
+            size_bytes: 4096,
+            data: Address(0),
+            is_repacked: false,
+            experts: 1,
+        };
+        reporter.handle(weights_message(vec![weight]), 2000);
+        for call in 1..=5000 {
+            reporter.handle(begin_message(call, 1, &graph_reading(&[0])), 2000 + call);
+        }
+        let calls: Vec<u64> = reporter.passes.keys().copied().collect();
+        // The oldest ones are dropped.
+        assert_eq!(calls, Vec::from_iter(3001..=5000));
     }
 
     #[test]
