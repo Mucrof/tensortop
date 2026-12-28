@@ -7,7 +7,7 @@
 //!
 //! Freed memory keeps its old content until it is reused, so a scan can also find structs of a
 //! model that has been unloaded. A match only counts if the buffer it points to is still in use and
-//! contains the tensor's data.
+//! contains the tensor's data, and if it doesn't contradict the other tensors in that buffer.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -106,8 +106,41 @@ impl Searcher<'_> {
         }
         let cancelled = self.cancelled.load(Ordering::Relaxed);
         let found = scan.found.into_values();
-        (!cancelled).then(|| found.map(|weights| weights.into_iter().collect()).collect())
+        (!cancelled).then(|| {
+            found
+                .map(|weights| without_leftovers(weights, &maps))
+                .collect()
+        })
     }
+}
+
+/// Removes the tensors of an earlier load from those that were found in a buffer. The struct of a
+/// buffer is often allocated at the address of the previous one, and then the old tensors seem to
+/// be in the new buffer.
+fn without_leftovers(weights: BTreeSet<Weight>, maps: &Mappings) -> Vec<Weight> {
+    let mut weights: Vec<Weight> = weights.into_iter().collect();
+    // Of a buffer in CPU memory, all tensors are mapped. Of a GPU buffer, none are.
+    let is_mapped = |weight: &Weight| maps.at(weight.data).is_some();
+    if weights.iter().any(is_mapped) {
+        weights.retain(is_mapped);
+    }
+    // The tensors of a buffer don't overlap. If two of them do, one is stale. We can't tell which
+    // one, so remove both.
+    weights.sort_by_key(|weight| weight.data);
+    let mut overlaps = vec![false; weights.len()];
+    let (mut end, mut last) = (0, 0);
+    for (index, weight) in weights.iter().enumerate() {
+        if weight.data.0 < end {
+            (overlaps[index], overlaps[last]) = (true, true);
+        }
+        let own_end = weight.data.0.saturating_add(weight.size_bytes);
+        if own_end > end {
+            (end, last) = (own_end, index);
+        }
+    }
+    let kept = weights.into_iter().zip(overlaps);
+    kept.filter_map(|(weight, overlaps)| (!overlaps).then_some(weight))
+        .collect()
 }
 
 /// Writable anonymous mappings: the heap first, then the others from small to large. The largest
@@ -423,6 +456,30 @@ mod tests {
         let expected = cases.iter().filter(|(_, is_found, _)| *is_found);
         let expected: Vec<&str> = expected.map(|(name, ..)| *name).collect();
         assert_eq!(names(&search(&all, &[])), expected);
+    }
+
+    /// The engine has loaded models before. The buffer struct of the current one is at the address
+    /// of an earlier one, and some of the earlier tensor structs still exist.
+    #[test]
+    fn leftover_tensors_in_a_reused_buffer_struct_are_skipped() {
+        const DATA: usize = 2 * PAGE;
+        let _serial = SERIAL.lock();
+        let mut memory = Memory::new(3);
+        let (buffer, data) = (memory.address(0), memory.address(DATA));
+        memory.buffer(0, (data, 1024));
+        // Each tensor has 64 bytes.
+        let tensors = [
+            ("first", data),
+            ("unmapped", Address(16)),
+            ("overlapped", data.plus(256)),
+            ("overlapping", data.plus(288)),
+            ("adjacent", data.plus(64)),
+        ];
+        for ((name, data), at) in tensors.into_iter().zip((PAGE..).step_by(tensor::BYTES)) {
+            memory.weight(at, name, buffer, data);
+        }
+        let all = tensors.map(|(name, _)| name);
+        assert_eq!(names(&search(&all, &[])), ["first", "adjacent"]);
     }
 
     #[test]
