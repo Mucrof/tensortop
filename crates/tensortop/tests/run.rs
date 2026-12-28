@@ -135,6 +135,26 @@ fn root_run_shows_the_engine_output_until_a_model_is_loaded() {
     terminal.press("q");
     assert_eq!(terminal.wait_for_exit().status, "0");
     assert_exited(&engines);
+    // The router also prints messages while the map is visible and while it exits.
+    let text = terminal.final_contents().text();
+    let end = "\nStopping llama-server.\nthe end";
+    assert!(text.trim().ends_with(end), "{text}");
+}
+
+/// While no model is loaded, nothing is cut off, even if the engine prints more at once than we
+/// would keep to show it later.
+#[test]
+#[ignore = "needs root"]
+fn root_run_shows_the_complete_output_without_a_model() {
+    let dir = test_dir("run_output");
+    let command = [PROGRAM, "run", "sh", "-c", "sleep 2.5; seq 5000; sleep 60"];
+    let terminal = Terminal::start(&dir, &command);
+    terminal.wait_for_text("\n5000");
+    let text = terminal.contents().text();
+    let expected: String = (1..=5000).map(|number| format!("\n{number}")).collect();
+    assert!(text.contains(&expected), "{text}");
+    terminal.signal("INT");
+    assert_eq!(terminal.wait_for_exit().status, "130");
 }
 
 #[test]

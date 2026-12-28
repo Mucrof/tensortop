@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, IsTerminal, Read, Write};
+use std::mem;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
@@ -11,7 +12,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
-use tt_target::{EngineSearch, Error, LaunchedEngine, StopSignal, engines, find_engines, is_root};
+use tt_target::{
+    EngineSearch, Error, LaunchedEngine, RunningEngine, StopSignal, engines, find_engines, is_root,
+};
 use tt_view::ColorSupport;
 use tt_view::terminal::ExitReason;
 
@@ -167,8 +170,7 @@ struct Wait<'a> {
     pid: &'a str,
     started: Instant,
     last_check: Instant,
-    /// Why the engine can't be traced, according to the last check, and whether that was printed.
-    problem: Option<(Error, bool)>,
+    problem: Problem,
 }
 
 impl Wait<'_> {
@@ -178,7 +180,7 @@ impl Wait<'_> {
             pid,
             started: now,
             last_check: now,
-            problem: None,
+            problem: Problem::default(),
         }
     }
 
@@ -193,20 +195,39 @@ impl Wait<'_> {
             return;
         }
         self.last_check = Instant::now();
-        let mut found = engines(&find_engines(Some(self.pid), &[])).into_iter();
+        let running = engines(&find_engines(Some(self.pid), &[]));
+        if let Some((pid, error)) = self.problem.update(running) {
+            print_message(&format!("{}.", tracing_error(pid, &error)));
+        }
+    }
+}
+
+/// Why the engine can't be traced, according to the last check.
+#[derive(Default)]
+struct Problem {
+    error: Option<Error>,
+    was_printed: bool,
+}
+
+impl Problem {
+    /// Takes the result of a check. Returns the error and the PID of the engine if they have to be
+    /// printed now, which is when two checks in a row have found the same error. A single check
+    /// isn't enough, because an engine can look unsupported while it's still loading its libraries.
+    fn update(&mut self, running: Vec<RunningEngine>) -> Option<(u32, Error)> {
         // A model file can't be read while it's being downloaded. If it is broken, the engine
         // reports that itself.
         let is_final = |error: &Error| !matches!(error, Error::BadModel(_));
-        let found = found.find_map(|engine| Some((engine.pid, engine.error.filter(is_final)?)));
-        self.problem = found.map(|(pid, error)| {
-            // An engine can look unsupported while it's still loading its libraries, so the
-            // message is only printed if two checks have the same result.
-            let last = self.problem.take().filter(|(last, _)| *last == error);
-            if last.as_ref().is_some_and(|(_, was_printed)| !was_printed) {
-                print_message(&format!("{}.", tracing_error(pid, &error)));
-            }
-            (error, last.is_some())
-        });
+        let mut errors = running
+            .into_iter()
+            .filter_map(|engine| Some((engine.pid, engine.error.filter(is_final)?)));
+        let found = errors.next();
+        let error = found.as_ref().map(|(_, error)| error.clone());
+        if self.error != error {
+            (self.error, self.was_printed) = (error, false);
+            return None;
+        }
+        let was_printed = mem::replace(&mut self.was_printed, true);
+        found.filter(|_| !was_printed)
     }
 }
 
@@ -345,6 +366,37 @@ mod tests {
         assert_eq!(lines.len(), Tail::MAX_LINES);
         assert_eq!((&*lines[0], &*lines[19]), ("line 9980", "line 9999"));
         assert_eq!(tail.0.len(), Tail::MAX_BYTES);
+    }
+
+    #[test]
+    fn problem_is_printed_once_after_two_checks() {
+        let mut problem = Problem::default();
+        let mut is_printed = |error: Option<Error>| {
+            let engine = RunningEngine {
+                pid: 1,
+                program: String::new(),
+                models: Vec::new(),
+                error,
+            };
+            problem.update(vec![engine]).is_some()
+        };
+        for (error, expected) in [
+            // It was still loading its libraries.
+            (Some(Error::NoEngine), false),
+            (None, false),
+            (Some(Error::NoEngine), false),
+            (Some(Error::NoEngine), true),
+            (Some(Error::NoEngine), false),
+            (Some(Error::MultipleEngines(2)), false),
+            (Some(Error::MultipleEngines(2)), true),
+            (None, false),
+            (None, false),
+            // The engine reports a broken model file itself.
+            (Some(Error::BadModel("cut off".to_owned())), false),
+            (Some(Error::BadModel("cut off".to_owned())), false),
+        ] {
+            assert_eq!(is_printed(error.clone()), expected, "{error:?}");
+        }
     }
 
     #[test]

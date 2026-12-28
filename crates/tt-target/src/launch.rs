@@ -275,9 +275,19 @@ mod tests {
         wait_for_exit(&child);
     }
 
+    /// The engine of a script can take longer to exit than the script.
+    #[test]
+    fn stop_lets_the_children_finish() {
+        let child = "trap 'sleep 0.3; echo finished; exit' TERM; echo ready; sleep 20 & wait";
+        let (engine, mut output) = launch(&format!("({child}) & wait"), None);
+        assert_eq!(next_line(&mut output), "ready");
+        assert_eq!(engine.stop().unwrap().signal(), Some(libc::SIGTERM));
+        assert_eq!(next_line(&mut output), "finished");
+    }
+
     #[test]
     fn process_that_ignores_sigterm_is_killed() {
-        let script = "trap '' TERM; echo ready; while :; do sleep 0.1; done";
+        let script = "trap '' TERM; echo ready; sleep 20";
         let (mut engine, mut output) = launch(script, None);
         assert_eq!(next_line(&mut output), "ready");
         let status = engine.stop_within(Duration::from_millis(300)).unwrap();
