@@ -157,6 +157,28 @@ Every token uses all attention matrices and the output matrix, and the kernel
 kept nearly all of them in RAM. It evicted experts instead: 22 % of the expert
 data that a token used had to be read from disk.
 
+How fast the engine still is has to be measured. `bench/ram_limit.py` lets
+llama.cpp generate the same text under different memory limits. These are the
+medians of four or five runs per limit on the development machine, a VM with 4
+threads for the engine, `--no-repack` and the default read-ahead:
+
+| RAM limit, relative to the size of the model | OLMoE 1B-7B, 3.92 GiB | Read from disk per token | Granite 3.1 1B, 0.77 GiB | Read from disk per token |
+|---|---|---|---|---|
+| no limit | 23.6 tokens/s | 0 | 50.0 tokens/s | 0 |
+| 100 % | 18.7 tokens/s | 1.9 MiB | 22.8 tokens/s | 8.0 MiB |
+| 90 % | 11.8 tokens/s | 15.5 MiB | 16.2 tokens/s | 24.4 MiB |
+| 80 % | 7.0 tokens/s | 43.3 MiB | 10.3 tokens/s | 57.5 MiB |
+| 70 % | 4.5 tokens/s | 83.9 MiB | 6.9 tokens/s | 113 MiB |
+| 60 % | 2.9 tokens/s | 136 MiB | 2.9 tokens/s | 332 MiB |
+| 50 % | 2.3 tokens/s | 202 MiB | 2.7 tokens/s | 335 MiB |
+
+The limit includes the engine's other memory, 162 MiB with OLMoE and 81 MiB with
+Granite. Down to 70 %, almost only experts are read again. With Granite and less
+RAM than that, the kernel also evicts the matrices that every token needs. The
+speed depends on the disk, so expect other numbers on another machine. All runs
+are in `bench/results`, and `bench/ram_limit.py table DIR` prints them with the
+range of each value.
+
 ## Getting started
 
 You need Rust 1.89 or newer, clang, make, pkg-config, a C compiler, and the
@@ -293,7 +315,7 @@ The overhead with ik_llama.cpp is unknown.
 ## Next steps
 
 1. **Observe**: test with real GPUs.
-2. **Measure**: how fast an engine runs with less RAM than its model needs.
+2. **Measure**: the speed with less RAM for larger models.
 3. **Act**: share the results with the developers of the engines.
 
 ## Related work

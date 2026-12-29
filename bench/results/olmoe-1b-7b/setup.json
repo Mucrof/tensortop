@@ -1,0 +1,18 @@
+{
+ "model": "olmoe-1b-7b-0924-instruct-q4_k_m.gguf",
+ "model_bytes": 4213512672,
+ "engine": "1.2.0-dev (build 13710, commit 5090ef288)",
+ "options": [],
+ "threads": 4,
+ "context": 1024,
+ "tokens": 161,
+ "read_ahead_kib": 128,
+ "file_system": "ext4",
+ "disk": "QEMU HARDDISK",
+ "kernel": "7.0.0-48-generic",
+ "multi_gen_lru": "0x0007",
+ "transparent_huge_pages": "madvise",
+ "cpu": "Intel(R) Core(TM) i7-8650U CPU @ 1.90GHz",
+ "cpus": 7,
+ "ram_mib": 11948
+}
