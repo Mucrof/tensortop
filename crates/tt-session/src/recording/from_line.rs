@@ -59,10 +59,10 @@ fn read_start(json: &mut Json) -> Result<Start> {
         match key {
             "tensortop" => {
                 let form = json.number()?;
-                // The same keys and words may have a different meaning in another version.
-                if form != VERSION {
+                // The same keys and words may have a different meaning in a later version.
+                if !(1..=VERSION).contains(&form) {
                     return Err(LineError(format!(
-                        "the recording has format version {form}, but only version {VERSION} is supported"
+                        "the recording has format version {form}, but only versions 1 to {VERSION} are supported"
                     )));
                 }
             }
@@ -666,6 +666,7 @@ fn read_reason(
         "kernel_refused" => Reason::KernelRejected(need(what, "what")?),
         "engine_lacks" => Reason::EngineLacks(need(what, "what")?),
         "unknown_layout" => Reason::UnknownLayout(need(what, "what")?),
+        "unsupported_engine" => Reason::UnsupportedEngine(need(what, "what")?),
         "other_file" => Reason::OtherFile(need(what, "what")?),
         "no_file" => Reason::NoFile,
         "bad_file" => Reason::BadFile(need(what, "what")?),

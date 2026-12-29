@@ -17,7 +17,7 @@ use crate::layout::Layout;
 use crate::live::{ViewSettings, draw_detail_header, hints};
 use crate::map_text::{UnknownLocation, in_ram, locations};
 use crate::palette::{Brightness, DataLocation, symbol_color};
-use crate::state::{PageFindings, page_messages};
+use crate::state::{PageFindings, page_messages, passes_are_unavailable};
 use crate::strip::Strip;
 use crate::symbols::{Symbol, main_location, ram_symbol};
 use crate::{ColorSupport, file, legend};
@@ -78,19 +78,23 @@ pub(crate) fn draw_page(
     };
 
     draw_title(canvas, row, width, tensor, &heading(model, index));
+    let unnamed = UnknownLocation::new(frame, shown, &total);
+    let used = match passes_are_unavailable(frame) {
+        true => "unknown".to_owned(),
+        false => usage_text(shown, id, &stats.used),
+    };
     let mut entries = file_values(model, tensor);
     entries.extend([
         (
             "read from",
-            location_text(
-                &stats.locations,
-                UnknownLocation::new(shown, &total),
-                colors,
-            ),
+            location_text(&stats.locations, unnamed, colors),
         ),
         ("in RAM", Line::from(amount_in_ram(&stats))),
-        ("used", Line::from(usage_text(shown, id, &stats.used))),
-        ("from disk", Line::from(disk_text(&stats))),
+        ("used", Line::from(used)),
+        (
+            "from disk",
+            Line::from(disk_text(&stats, shown.pass.is_some())),
+        ),
     ]);
     row = draw_values(canvas, row + 1, &entries);
 
@@ -237,6 +241,7 @@ fn location_text(
         _ if at.assumed_file_bytes == 0 => return locations(at, unnamed, colors),
         UnknownLocation::Unloaded => "not loaded",
         UnknownLocation::NoPass => "unknown until the first pass",
+        UnknownLocation::NotTraced => "unknown",
         UnknownLocation::NotUsed => "unknown, not used since the model was loaded",
     };
     Line::from(reason)
@@ -285,12 +290,13 @@ fn usage_text(shown: &ShownModel, id: TensorId, now: &Usage) -> String {
     }
 }
 
-fn disk_text(stats: &Stats) -> String {
+fn disk_text(stats: &Stats, has_pass: bool) -> String {
     match stats.disk {
-        Some(disk) => {
+        Some(disk) if has_pass => {
             let suffix = if disk.is_partial { " so far" } else { "" };
             format!("{}{suffix} in this pass", bytes(disk.read_bytes))
         }
+        Some(disk) => format!("{} in the last second", bytes(disk.read_bytes)),
         None => "unknown".to_owned(),
     }
 }

@@ -253,19 +253,27 @@ it can't determine are shown as unknown. It never guesses.
 | llama.cpp or Ollama with the whole model on a GPU | as listed in the compute graph | no | only that they are on the GPU | only while loading |
 | llama.cpp with a MoE model that doesn't fit on the GPU. By default it keeps the experts of some layers on the CPU | yes | in these layers, while generating | for these experts | for these experts |
 | llama.cpp with `--cpu-moe` (all experts on the CPU, everything else on the GPU) | yes | while generating | for the experts | for the experts, with `--load-mode mmap` |
+| Any other program that maps a GGUF file, and llama.cpp without symbols | no | no | only the file, not copies of its tensors | yes, per second instead of per pass |
 
 The rows without a GPU are tested: llama.cpp with four builds (built from source,
 statically linked, the official release, and the Ubuntu package), ik_llama.cpp
-with commit 34eb4f67, and Ollama with version 0.40.26. The rows with a GPU are
-based on the source code of llama.cpp, Ollama and AMD's driver. Other GPU drivers
-have not been examined.
+with commit 34eb4f67, and Ollama with version 0.40.26. For the last row, it was a
+statically linked llama.cpp without symbols and a small test program. The rows
+with a GPU are based on the source code of llama.cpp, Ollama and AMD's driver.
+Other GPU drivers have not been examined.
 
-An engine that runs from an AppImage works too, unless it is statically linked.
+An engine that runs from an AppImage works too. If it is statically linked, it
+counts as an engine without symbols.
 
 ## Limitations
 
-- **Only engines based on ggml**, the library of llama.cpp. tensortop refuses to
-  attach to anything else.
+- **Passes can only be traced in engines based on ggml**, the library of
+  llama.cpp. tensortop finds its functions by their symbols, and a statically
+  linked engine loses them if it is stripped. For such an engine, and for any
+  other program that maps a GGUF file, the map shows which parts of the file are
+  in RAM and what is read from disk, but not what is used. `tensortop` only lists
+  these programs if their name contains `llama` or `ggml`, but you can attach to
+  any of them by name or PID.
 - **No GPU memory accesses.** AMD's driver has no interface to monitor them. If
   the GPU computes the experts, tensortop can't tell which ones were used. With
   `--cpu-moe`, llama.cpp computes the experts on the CPU and everything else on

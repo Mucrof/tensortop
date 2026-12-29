@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime};
 
 use pty::{TIMEOUT, Terminal, test_dir, wait_until};
 use rustix::pipe::fcntl_setpipe_size;
-use tt_fixtures::{Routed, Server, is_ik_llama_cpp, routed};
+use tt_fixtures::{Mapper, Routed, Server, is_ik_llama_cpp, routed};
 use tt_model::Tensor;
 use tt_session::{CallId, Observation, PassEnded};
 
@@ -259,6 +259,41 @@ fn root_recording_is_complete_after_a_signal_or_engine_exit() {
     assert_eq!(output_text, format!("Cannot write recording: {reason}.\n"));
     let after = fs::read(dir.join("recording")).unwrap();
     assert_eq!(after, b"an older one");
+}
+
+/// The program maps a model file, but doesn't contain ggml.
+#[test]
+#[ignore = "needs root"]
+fn root_recording_without_passes_says_what_it_contains() {
+    let dir = test_dir("record_file_only");
+    let model = routed(&dir, 6).unwrap();
+    let process = Mapper::start(&model.file).unwrap();
+    let pid = process.pid().to_string();
+    let reason = "it has no symbols of ggml, llama.cpp's library";
+
+    // It would never reach a number of passes.
+    let output = Command::new(PROGRAM)
+        .current_dir(&dir)
+        .args(["record", "--out", "recording", "--passes", "1", &pid])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        str::from_utf8(&output.stderr).unwrap(),
+        format!("The passes of process {pid} can't be traced: {reason}.\n")
+    );
+    assert!(!dir.join("recording").exists());
+
+    let recording = Recording::start(&dir, &[&pid]);
+    process.exit().unwrap();
+    let (status, output_text) = recording.wait_for_exit();
+    assert_eq!(status.code(), Some(0));
+    let expected = format!(
+        "Tensor usage is unavailable: this engine is not supported ({reason}). The recording will \
+         only show which parts of the model file are in RAM and what is read from disk.\n\
+         Recorded 0 passes to recording.\n"
+    );
+    assert_eq!(output_text, expected);
 }
 
 /// Without CAP_CHOWN, changing the owner fails as it does on a file system without owners.

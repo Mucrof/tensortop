@@ -12,11 +12,11 @@ use tt_session::Start;
 use crate::{
     Error,
     counters::anonymous_bytes,
-    files::Files,
+    files::{Files, mapping_link},
     ggml::{self, Layout},
     image::{Image, add_symtab_functions, images},
     info,
-    memory::{Address, Mappings, Process},
+    memory::{Address, Mapping, Mappings, Process},
     probe_location::{self, ProbeLocation},
     system,
 };
@@ -44,18 +44,25 @@ pub fn is_unreadable(process: Process) -> bool {
     read.is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
 }
 
+/// What we need to know about ggml in this process to trace the passes.
+pub(crate) struct Ggml {
+    pub(crate) layout: Layout,
+    pub(crate) probe_locations: ProbeLocations,
+    library: String,
+}
+
 /// An engine that can be traced. It may have no model: a server can unload an idle model, and a
 /// model that is loaded later is found then.
 pub struct Engine {
     pub(crate) process: Process,
     /// A pidfd, which becomes readable when the process exits.
     pub(crate) pidfd: File,
-    pub(crate) layout: Layout,
-    pub(crate) probe_locations: ProbeLocations,
+    /// The error says why the passes can't be traced. The engine has mapped a model file then, so
+    /// we can still report which parts of the file are in RAM and which are read from disk.
+    pub(crate) ggml: Result<Ggml, Error>,
     pub(crate) files: Files,
     /// Whether to trace which experts are used.
     pub(crate) traces_experts: bool,
-    library: String,
 }
 
 fn failed(what: &str) -> impl Fn(io::Error) -> Error {
@@ -110,9 +117,45 @@ pub fn find_images(process: Process, maps: &Mappings) -> (Vec<Image>, Option<Str
     (images, limit_error)
 }
 
+/// Checks that we can follow the link to the file that is mapped here. Tracing the engine requires
+/// that, and only root can do it.
+/// KERNEL(7.0, 7.4): fs/proc/base.c proc_map_files_get_link
+fn check_link(process: Process, mapping: &Mapping) -> Result<(), Error> {
+    let link = system::open_path(&process.file(&mapping_link(mapping)));
+    link.map(drop).map_err(failed("cannot open its files"))
+}
+
+impl Ggml {
+    fn find(process: Process, maps: &Mappings) -> Result<Ggml, Error> {
+        let (images, limit_error) = find_images(process, maps);
+        let (library, compute, reset) = match engine_images(process, &images).as_slice() {
+            [] => return Err(limit_error.map_or(Error::NoEngine, Error::System)),
+            [one] => *one,
+            several => return Err(Error::MultipleEngines(several.len())),
+        };
+        let layout = ggml::detect_layout(process, library).map_err(Error::UnknownLayout)?;
+        if let Some(mapping) = maps.at(compute) {
+            check_link(process, mapping)?;
+        }
+        let location =
+            |at| probe_location::function_entry(process, maps, at).map_err(Error::NoProbeLocation);
+        Ok(Ggml {
+            layout,
+            probe_locations: ProbeLocations {
+                compute: location(compute)?,
+                reset: location(reset)?,
+            },
+            library: library.path.clone(),
+        })
+    }
+}
+
 impl Engine {
     /// `models` are files named by the user, for an engine whose model files can't be found.
-    pub fn open(pid: u32, models: &[PathBuf]) -> Result<Engine, Error> {
+    /// `is_selected` says whether the user has selected this process or one of its ancestors. If
+    /// not, a process without ggml is only an engine if it has the name of one, because many
+    /// programs can map a model file, for example to check it.
+    pub fn open(pid: u32, models: &[PathBuf], is_selected: bool) -> Result<Engine, Error> {
         let process = Process(i32::try_from(pid).map_err(|_| Error::NoProcess)?);
         let end = system::open_pidfd(process.0).map_err(failed("cannot wait for its exit"))?;
         let maps = process
@@ -133,36 +176,52 @@ impl Engine {
         if is_unreadable(process) {
             return Err(Error::NeedsRoot);
         }
-        let (images, limit_error) = find_images(process, &maps);
-        let (library, compute, reset) = match engine_images(process, &images).as_slice() {
-            [] => return Err(limit_error.map_or(Error::NoEngine, Error::System)),
-            [one] => *one,
-            several => return Err(Error::MultipleEngines(several.len())),
+        let ggml = Ggml::find(process, &maps);
+        let files = match &ggml {
+            Ok(_) => Engine::find_files(process, &maps, models, false)?,
+            Err(error) => Engine::find_mapped_files(process, &maps, models, is_selected, error)?,
         };
-        let layout = ggml::detect_layout(process, library).map_err(Error::UnknownLayout)?;
-        if let Some(mapping) = maps.at(compute) {
-            // Attaching a probe requires this link, and only root can follow it.
-            // KERNEL(7.0, 7.4): fs/proc/base.c proc_map_files_get_link
-            let link = format!("map_files/{:x}-{:x}", mapping.start.0, mapping.end.0);
-            system::open_path(&process.file(&link)).map_err(failed("cannot open its library"))?;
-        }
-        let location =
-            |at| probe_location::function_entry(process, &maps, at).map_err(Error::NoProbeLocation);
-        let probe_locations = ProbeLocations {
-            compute: location(compute)?,
-            reset: location(reset)?,
-        };
-        let files = Engine::find_files(process, &maps, models)?;
-        let library = library.path.clone();
         Ok(Engine {
             process,
             pidfd: end,
-            layout,
-            probe_locations,
+            ggml,
             files,
             traces_experts: true,
-            library,
         })
+    }
+
+    /// Returns the model files of an engine whose passes can't be traced. Fails with the given
+    /// reason if there is nothing else to report about it either.
+    fn find_mapped_files(
+        process: Process,
+        maps: &Mappings,
+        models: &[PathBuf],
+        is_selected: bool,
+        error: &Error,
+    ) -> Result<Files, Error> {
+        let has_engine_name = || {
+            let program = process.file("exe").read_link().unwrap_or_default();
+            has_engine_name(&program.to_string_lossy())
+        };
+        let is_candidate = match error {
+            Error::NeedsRoot | Error::NoProcess => false,
+            Error::NoEngine => is_selected || has_engine_name(),
+            _ => true,
+        };
+        let files = is_candidate.then(|| Engine::find_files(process, maps, models, true).ok());
+        let files = files.flatten().ok_or_else(|| error.clone())?;
+        let is_model = |mapping: &&Mapping| {
+            let mut models = files.models.iter();
+            models.any(|model| model.file_at(mapping).is_some())
+        };
+        let mapped = maps.iter().find(is_model).ok_or_else(|| error.clone())?;
+        check_link(process, mapped)?;
+        Ok(files)
+    }
+
+    /// Why its passes can't be traced, or `None` if they can.
+    pub fn passes_error(&self) -> Option<&Error> {
+        self.ggml.as_ref().err()
     }
 
     /// Turns off expert tracing. It needs a probe that every thread of the engine hits in every
@@ -182,8 +241,14 @@ impl Engine {
         self.files.read_vocabularies().map_err(Error::NoVocabulary)
     }
 
-    fn find_files(process: Process, maps: &Mappings, models: &[PathBuf]) -> Result<Files, Error> {
+    fn find_files(
+        process: Process,
+        maps: &Mappings,
+        models: &[PathBuf],
+        may_stay_open: bool,
+    ) -> Result<Files, Error> {
         let mut files = Files::new(process, models).map_err(Error::BadModel)?;
+        files.may_stay_open = may_stay_open;
         files.scan(maps);
         files.error().map(Error::BadModel).map_or(Ok(files), Err)
     }
@@ -214,6 +279,8 @@ impl Engine {
     /// Returns what is known about the session before tracing starts. `sources` is still empty.
     pub(crate) fn session_start(&self) -> Result<Start, Error> {
         let page = system::page_bytes().and_then(tt_model::PageSize::new);
+        let engine =
+            |ggml: &Ggml| info::engine(self.process, &ggml.library, ggml.layout.version.clone());
         Ok(Start {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             date: system::date(),
@@ -221,11 +288,7 @@ impl Engine {
             page: page.ok_or_else(|| Error::System("the page size is unknown".to_owned()))?,
             machine: info::machine(),
             target: info::target(self.process),
-            engine: Some(info::engine(
-                self.process,
-                &self.library,
-                self.layout.version.clone(),
-            )),
+            engine: self.ggml.as_ref().ok().map(engine),
             sources: Vec::new(),
         })
     }
@@ -247,7 +310,7 @@ mod tests {
     use crate::ggml::{IK_LLAMA_CPP, LLAMA_CPP};
 
     fn open_error(pid: u32) -> Option<Error> {
-        Engine::open(pid, &[]).err()
+        Engine::open(pid, &[], true).err()
     }
 
     /// Otherwise the function isn't found in a statically linked engine.

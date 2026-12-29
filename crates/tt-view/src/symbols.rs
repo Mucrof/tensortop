@@ -10,6 +10,8 @@ use crate::palette::{Brightness, DataLocation};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) enum Symbol {
+    /// Read from disk, if there is no pass. Whether it was used is unknown then.
+    Read,
     Used,
     UsedFromDisk,
     ReadAhead,
@@ -39,15 +41,41 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-    /// Whether the symbol describes use. The others only show how much is in RAM.
-    pub(crate) fn describes_usage(&self) -> bool {
-        self.priority.is_some()
+    /// Whether the symbol only shows how much is in RAM. The others describe use or disk reads.
+    pub(crate) fn is_about_ram(&self) -> bool {
+        self.priority.is_none()
+    }
+
+    /// Returns the description for the help page and for printed output. Without a pass, nothing is
+    /// said about use.
+    pub(crate) fn full_description(&self, has_pass: bool) -> &'static str {
+        if self.is_about_ram() && !has_pass {
+            self.descriptions[0]
+        } else {
+            self.help
+        }
     }
 }
 
-/// All symbols in legend order: first those that describe use, then those that show how much is in
-/// RAM.
-pub(crate) const SYMBOLS: [Entry; 10] = [
+/// Returns the symbols that can be on a map with or without a pass, in legend order.
+pub(crate) fn possible_symbols(has_pass: bool) -> impl Iterator<Item = &'static Entry> {
+    SYMBOLS.iter().filter(move |entry| match entry.symbol {
+        Symbol::Read => !has_pass,
+        _ => has_pass || entry.is_about_ram(),
+    })
+}
+
+/// All symbols in legend order: first those that describe use or disk reads, then those that show
+/// how much is in RAM.
+const SYMBOLS: [Entry; 11] = [
+    Entry {
+        symbol: Symbol::Read,
+        character: '●',
+        priority: Some(1),
+        brightness: Some(Brightness::Bright),
+        descriptions: ["read from disk", "from disk"],
+        help: "read from disk in the last second",
+    },
     Entry {
         symbol: Symbol::Used,
         character: '█',
@@ -169,7 +197,7 @@ pub(crate) fn cell_mark(pieces: &[Stats], pass: Option<PassNumber>) -> CellMark 
     let about = pieces.iter().zip(symbols());
     let about = about.filter(|(_, other)| *other == Some(symbol));
     let about: Vec<Stats> = about.map(|(stats, _)| stats.clone()).collect();
-    let location = if about.iter().any(is_from_disk) {
+    let location = if symbol == Symbol::Read || about.iter().any(is_from_disk) {
         DataLocation::Disk
     } else {
         main_location(&about)
@@ -178,9 +206,13 @@ pub(crate) fn cell_mark(pieces: &[Stats], pass: Option<PassNumber>) -> CellMark 
 }
 
 /// Returns the symbol for the use of one piece. `None` if it was neither used recently nor read
-/// ahead.
+/// from disk.
 fn usage_symbol(stats: &Stats, pass: Option<PassNumber>) -> Option<Symbol> {
-    let passes_since = |last: PassNumber| Some(pass?.0.saturating_sub(last.0));
+    let Some(pass) = pass else {
+        let read = stats.disk.map_or(0, |disk| disk.read_bytes);
+        return is_enough_of_file(read, stats).then_some(Symbol::Read);
+    };
+    let passes_since = |last: PassNumber| pass.0.saturating_sub(last.0);
     match stats.used {
         Usage::Yes(_) if is_from_disk(stats) => Some(Symbol::UsedFromDisk),
         Usage::Yes(_) => Some(Symbol::Used),
@@ -189,8 +221,7 @@ fn usage_symbol(stats: &Stats, pass: Option<PassNumber>) -> Option<Symbol> {
         Usage::No
             if stats
                 .last_use
-                .and_then(passes_since)
-                .is_some_and(|passes| passes <= RECENT_PASSES) =>
+                .is_some_and(|last| passes_since(last) <= RECENT_PASSES) =>
         {
             match ram_symbol(std::slice::from_ref(stats)) {
                 Symbol::NotInRam => Some(Symbol::Evicted),
@@ -209,10 +240,9 @@ fn is_from_disk(stats: &Stats) -> bool {
         return false;
     };
     let in_file = stats.locations.file.bytes();
-    let some = |bytes| bytes > 0 && reaches_percent(bytes, stats.size_bytes, MIN_PERCENT);
     match stats.used {
-        Usage::Yes(_) => some(disk.used.bytes()),
-        Usage::Unknown(_) => in_file > 0 && some(disk.read_bytes),
+        Usage::Yes(_) => is_enough(disk.used.bytes(), stats),
+        Usage::Unknown(_) => is_enough_of_file(disk.read_bytes, stats),
         // If several passes share these numbers, another one may have used the bytes. If that's
         // unknown, don't show them as read ahead.
         Usage::No => match disk.used {
@@ -223,6 +253,16 @@ fn is_from_disk(stats: &Stats) -> bool {
             Amount::AtLeast(_) => false,
         },
     }
+}
+
+/// Whether this many bytes of a piece are enough to show that it was read from disk.
+fn is_enough(bytes: u64, stats: &Stats) -> bool {
+    bytes > 0 && reaches_percent(bytes, stats.size_bytes, MIN_PERCENT)
+}
+
+/// The same for bytes that may not have been used. They don't matter if the engine reads a copy.
+fn is_enough_of_file(bytes: u64, stats: &Stats) -> bool {
+    stats.locations.file.bytes() > 0 && is_enough(bytes, stats)
 }
 
 /// Returns the symbol that shows how much of these pieces is in RAM.
@@ -646,20 +686,52 @@ mod tests {
         assert_eq!(drawn(&[partly(80, 20)]).0, '_');
     }
 
+    /// Without a pass, it's unknown whether the engine used what was read.
     #[test]
-    fn nothing_is_recently_used_before_the_first_pass() {
-        let mark = cell_mark(&[idle()], None);
-        assert_eq!(mark.symbol, Symbol::InRam);
+    fn only_ram_and_disk_reads_are_shown_without_a_pass() {
+        let of_file = |bytes| Stats {
+            disk: Some(DiskActivity {
+                used: Amount::AtLeast(0),
+                read_bytes: bytes,
+                ..DiskActivity::default()
+            }),
+            ..in_ram(50)
+        };
+        for (pieces, symbol, location) in [
+            (vec![idle()], Symbol::InRam, DataLocation::File),
+            (vec![in_ram(0)], Symbol::NotInRam, DataLocation::NotInRam),
+            (vec![of_file(4)], Symbol::PartlyInRam, DataLocation::File),
+            (vec![of_file(5)], Symbol::Read, DataLocation::Disk),
+            (
+                vec![in_ram(0), of_file(5)],
+                Symbol::Read,
+                DataLocation::Disk,
+            ),
+            // Read-ahead of the file next to a tensor that the engine reads from a copy.
+            (
+                vec![Stats {
+                    locations: copied(0),
+                    ..of_file(100)
+                }],
+                Symbol::InRam,
+                DataLocation::Copy,
+            ),
+        ] {
+            let mark = cell_mark(&pieces, None);
+            assert_eq!(mark, CellMark { symbol, location }, "{pieces:?}");
+            assert!(possible_symbols(false).any(|entry| entry.symbol == symbol));
+        }
     }
 
     #[test]
-    fn every_symbol_in_the_table_has_its_own_character() {
-        for entry in &SYMBOLS {
-            assert_eq!(entry.symbol.entry().character, entry.character);
-            let is_same = SYMBOLS
-                .iter()
-                .filter(|other| other.character == entry.character);
-            assert_eq!(is_same.count(), 1, "{}", entry.character);
+    fn every_symbol_on_a_map_has_its_own_character() {
+        for has_pass in [false, true] {
+            for entry in possible_symbols(has_pass) {
+                assert_eq!(entry.symbol.entry().character, entry.character);
+                let is_same =
+                    possible_symbols(has_pass).filter(|other| other.character == entry.character);
+                assert_eq!(is_same.count(), 1, "{}", entry.character);
+            }
         }
     }
 

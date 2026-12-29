@@ -9,10 +9,15 @@
 #[allow(dead_code)]
 mod synthetic;
 
-use ratatui::buffer::Buffer;
+use std::collections::HashSet;
+
+use ratatui::{buffer::Buffer, style::Color};
 use synthetic::{ONE_TOKEN, PassParams, Scene, models, scenes};
 use tt_session::{EngineState, Location, PassKind, Reason, Source, SourceState};
 use tt_view::{ColorSupport, Origin, Page, ViewSettings, draw};
+
+/// The bars for the amounts of disk reads.
+const BARS: &str = "▁▂▃▄▅▆▇█";
 
 fn rows(buffer: &Buffer) -> Vec<String> {
     let width = usize::from(buffer.area.width);
@@ -56,6 +61,11 @@ fn every_engine_state_has_a_label_and_a_message() {
             scenes::waiting(),
             "WAITING",
             "Attached. Send a request to the engine to see its passes.",
+        ),
+        (
+            scenes::file_only(),
+            "FILE ONLY",
+            "Tensor usage is unavailable. Press s for details.",
         ),
         (
             scenes::working(),
@@ -494,6 +504,119 @@ fn missing_permissions_are_reported_while_waiting() {
     scene.sources.insert(Source::Tensors, missing);
     let (_, message) = status(&scene);
     assert_eq!(message, "Tensor usage is unavailable: root is required.");
+}
+
+#[test]
+fn unsupported_engine_is_explained_on_the_sources_page() {
+    let scene = scenes::file_only();
+    let mut settings = ViewSettings::default();
+    settings.page = Page::Sources;
+    let page = draw_rows(&scene, &mut settings, 120, 24).join("\n");
+    let expected = "This engine is not supported (it has no symbols of ggml, llama.cpp's library).";
+    assert!(page.contains(expected), "{page}");
+}
+
+/// If the passes of an engine can't be traced, the pages only show what is known without them. A
+/// zero, "not used" or "no passes yet" would be wrong.
+#[test]
+fn untraceable_engine_is_not_shown_as_unused() {
+    let scene = scenes::file_only();
+    for page in [
+        Page::Map,
+        Page::Layer,
+        Page::Tensor,
+        Page::Passes,
+        Page::Help,
+    ] {
+        // The options about passes have no effect.
+        for (window, half_rows) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut settings = ViewSettings::default();
+            (settings.page, settings.window, settings.half_rows) = (page, window, half_rows);
+            (settings.selected_layer, settings.selected_tensor) = (Some(7), 9);
+            let rows = draw_rows(&scene, &mut settings, 100, 40);
+            let text = rows.join("\n");
+            for wrong in [
+                "0 of 0",
+                "blank: none",
+                "in this pass",
+                "not used",
+                "used recently",
+                "none yet",
+                "o passes yet",
+                "No token",
+                "first pass",
+            ] {
+                assert!(!text.contains(wrong), "{wrong:?} on {page:?}: {text}");
+            }
+            if matches!(page, Page::Map | Page::Layer | Page::Tensor) {
+                assert!(
+                    rows[1].starts_with(" passes      can't be traced "),
+                    "{text}"
+                );
+                // The two layers that were read in the last second.
+                assert!(rows[2].starts_with(" from disk   465 MiB/s, "), "{text}");
+                assert!(rows[2].contains(" GiB in the last 60 s   "), "{text}");
+            }
+        }
+    }
+}
+
+/// With two layers per row, the brightness normally shows usage. Without a pass, every color on the
+/// map must be explained by the legend.
+#[test]
+fn half_height_map_without_a_pass_only_has_colors_of_the_legend() {
+    let mut settings = ViewSettings::default();
+    settings.half_rows = true;
+    let frame = scenes::file_only();
+    let picture = draw(
+        &frame.frame_data(),
+        &mut settings,
+        ColorSupport::Full,
+        80,
+        24,
+    );
+    let cells = picture.content.iter();
+    let on_map: HashSet<Color> = cells
+        .clone()
+        .filter(|cell| cell.symbol() == "▀")
+        .flat_map(|cell| [cell.fg, cell.bg])
+        .collect();
+    // The last row of the map and the legend.
+    let explained: HashSet<Color> = cells
+        .filter(|cell| cell.symbol() == "█")
+        .map(|cell| cell.fg)
+        .collect();
+    assert_eq!(on_map.len(), 3);
+    assert_eq!(on_map, explained);
+}
+
+/// Before the first pass of any engine, the disk reads are shown per second.
+#[test]
+fn disk_reads_are_shown_before_the_first_pass() {
+    let mut scene = scenes::waiting().read_without_pass(9);
+    scene.disk_uncertain = true;
+    let rows = drawn(&scene);
+    assert!(rows[0].ends_with("WAITING"), "{rows:#?}");
+    assert!(rows[1].starts_with(" pass        none yet "), "{rows:#?}");
+    assert!(rows[2].starts_with(" from disk   465 MiB/s, "), "{rows:#?}");
+    assert!(rows[2].contains(" GiB in the last 9 s   "), "{rows:#?}");
+    assert_eq!(rows[2].chars().filter(|bar| BARS.contains(*bar)).count(), 9);
+    let mut settings = ViewSettings::default();
+    let rows = draw_rows(&scene, &mut settings, 80, 40);
+    for text in [
+        "● read from disk  · in RAM  blank: not in RAM",
+        "Some of these disk reads may belong to other programs.",
+    ] {
+        assert!(rows.iter().any(|row| row.trim() == text), "{rows:#?}");
+    }
+
+    // As soon as there is a pass, it's shown instead. The symbol means something else then.
+    let mut scene = scene.run(1, ONE_TOKEN);
+    scene.disk_uncertain = false;
+    let rows = draw_rows(&scene, &mut settings, 80, 40);
+    assert!(rows[1].starts_with(" pass 40 "), "{rows:#?}");
+    let legend = rows.iter().find(|row| row.contains("█ used")).unwrap();
+    assert!(!legend.contains("read from disk"), "{legend}");
 }
 
 /// The engine runs a model whose file wasn't found. This can happen before any model was found, and

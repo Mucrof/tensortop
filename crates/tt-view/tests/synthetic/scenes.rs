@@ -12,7 +12,7 @@ const MIB: u64 = 1 << 20;
 
 /// All scenes in this file. Unused in the example, which refers to each of them by name.
 #[allow(dead_code)]
-pub const ALL: [fn() -> Scene; 29] = [
+pub const ALL: [fn() -> Scene; 30] = [
     low_memory,
     text,
     lost_text,
@@ -26,6 +26,7 @@ pub const ALL: [fn() -> Scene; 29] = [
     shared_interval,
     shared_interval_without_end,
     waiting,
+    file_only,
     working,
     idle,
     missing_end,
@@ -205,6 +206,18 @@ pub fn shared_interval_without_end() -> Scene {
 pub fn waiting() -> Scene {
     let mut scene = olmoe();
     scene.state(EngineState::Waiting, 3);
+    scene
+}
+
+/// The passes of this engine can't be traced, so only RAM usage and disk reads are known.
+pub fn file_only() -> Scene {
+    let mut scene = olmoe().read_without_pass(60);
+    let reason = Reason::UnsupportedEngine("it has no symbols of ggml, llama.cpp's library".into());
+    for source in [Source::Tensors, Source::Experts] {
+        let state = SourceState::Unavailable(reason.clone());
+        scene.sources.insert(source, state);
+    }
+    scene.state(EngineState::Waiting, 70);
     scene
 }
 

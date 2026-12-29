@@ -138,6 +138,7 @@ fn views_match_the_stored_pictures() {
     let half_rows = map(&deepseek, ColorSupport::Ansi256, |settings| {
         settings.half_rows = true
     });
+    let file_only = map(&scenes::file_only(), of16, unchanged);
     let with_text = scenes::text();
     let large = draw(
         &with_text.frame_data(),
@@ -182,6 +183,8 @@ fn views_match_the_stored_pictures() {
             1..=6,
         ),
         ("no-experts", map(&scenes::dense(), of16, unchanged), 4..=8),
+        ("file-only", file_only.clone(), 0..=4),
+        ("file-only-below-the-map", file_only, 10..=23),
         ("other-layers", map(&deepseek, of16, unchanged), 4..=9),
         (
             "selected-layer",

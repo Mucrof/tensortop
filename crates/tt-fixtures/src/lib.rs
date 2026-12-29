@@ -1,5 +1,6 @@
 //! Test data with known contents: GGUF model files, and synthetic recordings together with the
-//! answers that a session has to give for them. [`Server`] starts a real llama-server for tests.
+//! answers that a session has to give for them. [`Server`] starts a real llama-server for tests, and
+//! [`Mapper`] a program without ggml that maps a model file.
 //!
 //! This crate doesn't depend on the crates it tests. Otherwise the same bug could be in the code
 //! and in the test data, and no test would notice it.
@@ -12,6 +13,7 @@ mod answers;
 mod event;
 mod gguf;
 mod malformed;
+mod mapper;
 mod models;
 mod numbers;
 mod recordings;
@@ -19,6 +21,7 @@ mod routed;
 mod server;
 
 pub use malformed::{malformed_files, valid_file};
+pub use mapper::Mapper;
 pub use models::{model, models};
 pub use recordings::recordings;
 pub use routed::{Routed, routed};
@@ -225,6 +228,7 @@ pub enum UnknownReason {
     KernelRejected(String),
     EngineLacks(String),
     UnknownLayout(String),
+    UnsupportedEngine(String),
     OtherFile(String),
     NoFile,
     BadFile(String),

@@ -6,14 +6,18 @@ use std::collections::BTreeMap;
 
 use tt_model::{Model, Piece};
 use tt_session::{
-    Amount, CallId, DiskActivity, Engine, EngineState, GraphMatch, LoadState, ModelId, ModelView,
-    Pass, PassEnd, PassKind, PassNumber, PassRange, Session, Source, SourceState, Start, Stats,
-    UnattributedReads, Usage, UseCount, WorkingSet,
+    Amount, BytesRead, CallId, DiskActivity, Engine, EngineState, GraphMatch, LoadState, ModelId,
+    ModelView, Pass, PassEnd, PassKind, PassNumber, PassRange, Session, Source, SourceState, Start,
+    Stats, UnattributedReads, Usage, UseCount, WorkingSet,
 };
 
 use crate::Origin;
 use crate::notes::NotesState;
 use crate::symbols::WINDOW;
+
+/// Without a pass, the disk reads of this many seconds are shown.
+const SHOWN_SECONDS: usize = 60;
+const SECOND_NS: u64 = 1_000_000_000;
 
 /// The input for one picture. The same input always produces the same picture.
 pub struct FrameData<'a> {
@@ -72,10 +76,14 @@ pub struct ShownModel<'a> {
     pub read_ahead_bytes: Option<u64>,
     /// How well the compute graph of the pass matches the model file.
     pub graph_match: Option<GraphMatch>,
-    /// The state after the shown pass.
+    /// The state after the shown pass. Without a pass, it contains the disk reads of the last
+    /// second.
     pub stats: PieceQuery<'a, Stats>,
     /// How many passes of the window used any of the pieces.
     pub use_count: PieceQuery<'a, UseCount>,
+    /// What was read from disk in each of the last seconds, latest first. Empty if there is a pass,
+    /// because its disk reads are shown then.
+    pub reads_by_second: Vec<BytesRead>,
     /// The shown pass and its neighbors, oldest first.
     pub nearby_passes: Vec<&'a Pass>,
     /// What one of these passes used, what it read from disk, and what was read between it and the
@@ -272,6 +280,15 @@ impl<'a> ShownModel<'a> {
         if let Some(first) = nearby_passes.first() {
             cache.drop_before(first);
         }
+        let has_pass = pass.is_some();
+        let stats = move |pieces: &[Piece]| {
+            let stats = after.stats(pieces);
+            let disk = match has_pass {
+                true => stats.disk,
+                false => session.latest_reads(id, SECOND_NS, pieces),
+            };
+            Stats { disk, ..stats }
+        };
         ShownModel {
             model,
             load_state: session.load_state(id).unwrap_or(LoadState::Unloaded),
@@ -284,8 +301,12 @@ impl<'a> ShownModel<'a> {
             cache_bytes: after.cache_bytes(),
             read_ahead_bytes: after.read_ahead_bytes(),
             graph_match: after.graph_match(),
-            stats: Box::new(move |pieces| after.stats(pieces)),
+            stats: Box::new(stats),
             use_count: Box::new(move |pieces| window.use_count(pieces)),
+            reads_by_second: match has_pass {
+                true => Vec::new(),
+                false => session.reads_by_time(id, SECOND_NS, SHOWN_SECONDS),
+            },
             nearby_passes,
             usage: Box::new(move |pass| match session.at_pass(id, pass) {
                 Some(after) => after.usage(&all_tensors(model)),

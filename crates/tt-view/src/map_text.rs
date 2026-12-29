@@ -10,16 +10,18 @@ use tt_session::{Amount, BytesByLocation, LoadState, Location, Residency, Stats,
 use crate::ColorSupport;
 use crate::canvas::{Canvas, DIM, PLAIN};
 use crate::format::{bytes, percent, plural};
-use crate::frame_data::ShownModel;
+use crate::frame_data::{FrameData, ShownModel};
 use crate::layout::{self, LineKind};
 use crate::map::Map;
 use crate::map_cells::{line_pieces, rows_are_hidden};
 use crate::palette::{DataLocation, text_style};
+use crate::state::passes_are_unavailable;
 
 pub(crate) struct MapText<'a> {
     pub shown: &'a ShownModel<'a>,
     pub map: &'a Map<'a>,
-    /// Whether the map shows all passes in the window instead of a single one.
+    /// Whether the map shows all passes in the window instead of a single one. Not set if there is
+    /// no pass.
     pub window: bool,
 }
 
@@ -30,6 +32,8 @@ pub(crate) enum UnknownLocation {
     Unloaded,
     /// No pass has begun since the model was loaded.
     NoPass,
+    /// The passes of this engine can't be traced.
+    NotTraced,
     /// Passes have run since then, but none has used the tensor.
     NotUsed,
 }
@@ -37,10 +41,11 @@ pub(crate) enum UnknownLocation {
 impl UnknownLocation {
     /// `total` contains the facts about the entire model. Once a pass has started, its compute
     /// graph provides the location of at least some tensors.
-    pub(crate) fn new(shown: &ShownModel, total: &Stats) -> UnknownLocation {
+    pub(crate) fn new(frame: &FrameData, shown: &ShownModel, total: &Stats) -> UnknownLocation {
         match shown.load_state {
             _ if located_bytes(total) > 0 => UnknownLocation::NotUsed,
             LoadState::Unloaded => UnknownLocation::Unloaded,
+            _ if passes_are_unavailable(frame) => UnknownLocation::NotTraced,
             LoadState::Loading | LoadState::Loaded => UnknownLocation::NoPass,
         }
     }
@@ -49,7 +54,9 @@ impl UnknownLocation {
     fn word(self) -> &'static str {
         match self {
             UnknownLocation::Unloaded => "unloaded",
-            UnknownLocation::NoPass | UnknownLocation::NotUsed => "unknown",
+            UnknownLocation::NoPass | UnknownLocation::NotTraced | UnknownLocation::NotUsed => {
+                "unknown"
+            }
         }
     }
 }
@@ -132,7 +139,8 @@ impl MapText<'_> {
             };
             return format!("{used}, {in_ram}");
         }
-        let mut parts = vec![lookup_text(tensor, &stats.used), in_ram];
+        let used = self.shown.pass.map(|_| lookup_text(tensor, &stats.used));
+        let mut parts: Vec<String> = used.into_iter().chain([in_ram]).collect();
         if let Some(disk) = stats.disk.filter(|disk| disk.read_bytes > 0) {
             parts.push(format!("{} read from disk", bytes(disk.read_bytes)));
         }

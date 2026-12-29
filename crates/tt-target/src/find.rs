@@ -81,22 +81,21 @@ pub fn select_processes(which: Option<&str>) -> Vec<ProcessEntry> {
 
 /// Looks for engines in the processes with this PID or name and in all their descendants, or in all
 /// processes if `which` is `None`. A router, for example, starts a child process for each model.
-/// Engines that can be traced come first, and among them those with a model.
+/// The engines with the most to show come first.
 pub fn find_engines(which: Option<&str>, models: &[PathBuf]) -> Vec<FoundProcess> {
     let poll = |e: ProcessEntry| FoundProcess {
         pid: e.pid,
         program: e.program(),
-        engine: Engine::open(e.pid, models),
+        engine: Engine::open(e.pid, models, which.is_some()),
     };
     let mut processes: Vec<FoundProcess> = select_processes(which).into_iter().map(poll).collect();
-    let has_model = |engine: &Engine| engine.models().next().is_some();
-    processes.sort_by_key(|f| {
-        (
-            f.engine.is_err(),
-            !f.engine.as_ref().is_ok_and(has_model),
-            f.pid,
-        )
-    });
+    let rank = |found: &FoundProcess| match &found.engine {
+        Ok(engine) if engine.passes_error().is_some() => 1,
+        Ok(engine) if engine.models().next().is_some() => 0,
+        Ok(_) => 2,
+        Err(_) => 3,
+    };
+    processes.sort_by_key(|found| (rank(found), found.pid));
     processes
 }
 

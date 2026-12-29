@@ -186,6 +186,7 @@ pub fn explain_unknown_values(session: &Session) -> Vec<String> {
     let mut messages = Vec::new();
     if let Some(reason) = unavailable_reason(session, Source::Tensors) {
         messages.push(format!("Tensor locations are unknown: {reason}."));
+        messages.push(format!("The column {OF_THE_FILE}."));
     } else if !completeness.locations {
         messages.push(match session.engine().state {
             _ if !models.iter().all(no_location_known) => format!(

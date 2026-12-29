@@ -14,7 +14,6 @@
 use std::{
     cell::{Cell, RefCell},
     fs::{self, File},
-    iter,
     ops::ControlFlow,
     os::fd::AsFd,
     sync::{
@@ -35,7 +34,7 @@ use crate::{
     Error, IdleReason,
     calls::{self, Calls, Message},
     counters::{OtherReads, process_counters},
-    engine::Engine,
+    engine::{Engine, Ggml},
     expert_probe::{ExpertProbe, ExpertStatus},
     files::ModelOnDisk,
     ggml::{LLAMA_CPP, tensor},
@@ -80,7 +79,8 @@ impl StopSignal {
 
 /// Reads compute graphs out of the running engine.
 struct LiveGraphs<'a> {
-    reader: GraphReader,
+    /// `None` if the passes of this engine can't be traced. There are no compute calls then.
+    reader: Option<GraphReader>,
     resets: Option<ResetCounter<'a>>,
 }
 
@@ -92,7 +92,10 @@ impl calls::GraphSource for LiveGraphs<'_> {
             self.resets
                 .is_some_and(|counter| counter.is_unchanged_since(resets))
         };
-        let (graph, changes) = self.reader.read(at, whole);
+        let Some(reader) = &mut self.reader else {
+            return (None, WeightChanges::default());
+        };
+        let (graph, changes) = reader.read(at, whole);
         (graph.ok(), changes)
     }
 }
@@ -148,11 +151,16 @@ impl Engine {
             u32::try_from(bytes)
                 .map_err(|_| Error::UnknownLayout("field offset out of range".to_owned()))
         };
+        // Without ggml, the programs that use these offsets are loaded but never attached.
+        let variant = self
+            .ggml
+            .as_ref()
+            .map_or(&LLAMA_CPP, |ggml| ggml.layout.variant);
         let fields = TensorOffsets {
-            sources: offset(self.layout.variant.sources)?,
+            sources: offset(variant.sources)?,
             sizes: offset(tensor::SIZES)?,
             strides: offset(tensor::STRIDES)?,
-            data: offset(self.layout.variant.data)?,
+            data: offset(variant.data)?,
         };
         let text = match self.files.needs_vocabulary {
             true => TokenIds::Read,
@@ -173,16 +181,20 @@ impl Engine {
     ) -> Result<(), Error> {
         let mut start = self.session_start()?;
         let (experts, text) = (self.traces_experts, self.files.needs_vocabulary);
-        let expert_status = ExpertStatus::new((!experts).then_some(Reason::Disabled));
+        let limitation = self.passes_error().map(limitation_reason);
+        let disabled = (!experts).then_some(Reason::Disabled);
+        let expert_status = ExpertStatus::new(limitation.clone().or(disabled));
         let rows_state = |is_wanted: bool| match expert_status.reason() {
             _ if !is_wanted => SourceState::Off,
             None => SourceState::Working,
             Some(reason) => SourceState::Unavailable(reason),
         };
-        let (expert_probe, expert_function) = self.layout.variant.expert_probe;
+        let expert_probe = self.ggml.as_ref().ok();
+        let expert_probe = expert_probe.map(|ggml| ggml.layout.variant.expert_probe);
         // The probe on GET_ROWS provides the experts and the text. Others only provide the experts.
+        let has_only_experts = expert_probe.is_some_and(|(program, _)| program != Probe::RowLookup);
         let text_state = || match rows_state(text) {
-            SourceState::Working if expert_probe != Probe::RowLookup => {
+            SourceState::Working if has_only_experts => {
                 let function = LLAMA_CPP.expert_probe.1.to_owned();
                 SourceState::Unavailable(Reason::EngineLacks(function))
             }
@@ -191,8 +203,7 @@ impl Engine {
         let Engine {
             process,
             pidfd: end,
-            layout,
-            probe_locations,
+            ggml,
             mut files,
             ..
         } = self;
@@ -229,12 +240,16 @@ impl Engine {
             // The reporter owns the senders for the query and search threads. It has to be dropped
             // when this closure returns, even if that's early, or the scope would wait for these
             // threads forever.
-            let mut reporter = Reporter::new(process, files, now_ns(), report).with_search(search);
+            let mut reporter = Reporter::new(process, files, now_ns(), report);
+            if ggml.is_ok() {
+                reporter = reporter.with_search(search);
+            }
             if let Some(tracer) = &tracer {
                 reporter = reporter.with_ram(RamTracker::new(start.page, queries), tracer);
             }
+            let new_reader = |ggml: &Ggml| GraphReader::new(process, ggml.layout.clone());
             let live = LiveGraphs {
-                reader: GraphReader::new(process, layout.clone()),
+                reader: ggml.as_ref().ok().map(new_reader),
                 resets,
             };
             let send = {
@@ -266,21 +281,21 @@ impl Engine {
                     }
                 })
             });
-            let searcher = scope.spawn({
+            let searcher = ggml.as_ref().ok().map(|ggml| {
                 let send = send.clone();
                 let searcher = Searcher {
                     process,
-                    layout,
+                    layout: ggml.layout.clone(),
                     page_bytes,
                     cancelled: &cancelled,
                 };
-                move || {
+                scope.spawn(move || {
                     for request in searches {
                         if let Some(found) = searcher.search(request) {
                             send(Message::SearchResult(found));
                         }
                     }
-                }
+                })
             });
             let reader = scope.spawn({
                 let (wakeup, eventfds, pages) = (&wakeup, [&stop_event, &answered], pages.as_ref());
@@ -305,20 +320,25 @@ impl Engine {
             // Attach the reset probe first, because no reset may be missed after the first compute
             // call. The row lookup probe comes next, so that we see the experts of every call that
             // we trace.
-            let on_reset = attach(Probe::Reset, &probe_locations.reset)?;
+            let probe_locations = ggml.as_ref().ok().map(|ggml| &ggml.probe_locations);
+            let on_reset = probe_locations.map(|all| attach(Probe::Reset, &all.reset));
+            let on_reset = on_reset.transpose()?;
             // This probe is optional. Passes can be traced without it.
-            let attach_rows = |location: &ProbeLocation| {
-                let probe = location.attach(programs, expert_probe, process);
+            let attach_rows = |program, location: &ProbeLocation| {
+                let probe = location.attach(programs, program, process);
                 probe.map_err(|error| probe_error_reason(&error))
             };
-            let mut rows =
-                experts.then(|| ExpertProbe::new(process, expert_function, &expert_status));
+            let mut rows = expert_probe
+                .filter(|_| experts)
+                .map(|program| ExpertProbe::new(process, program, &expert_status));
             if let Some(rows) = &mut rows {
                 rows.update(&process.mappings().unwrap_or_default(), attach_rows);
             }
-            let on_compute = attach(Probe::Compute, &probe_locations.compute)?;
+            let on_compute = probe_locations.map(|all| attach(Probe::Compute, &all.compute));
+            let on_compute = on_compute.transpose()?;
+            let tensors = limitation.map_or(SourceState::Working, SourceState::Unavailable);
             start.sources = vec![
-                (Source::Tensors, SourceState::Working),
+                (Source::Tensors, tensors),
                 (Source::Experts, rows_state(experts)),
                 (Source::Ram, ram),
                 (Source::Disk, disk),
@@ -327,7 +347,9 @@ impl Engine {
             // The first compute call tells us its return address, and we have to attach a probe
             // there before the call returns. Without real-time priority we may miss the end of this
             // one call.
-            let _ = system::set_realtime(true);
+            if on_compute.is_some() {
+                let _ = system::set_realtime(true);
+            }
             reporter.start(start, now_ns());
 
             let mut returns: Vec<AttachedProbe> = Vec::new();
@@ -406,8 +428,8 @@ impl Engine {
             };
 
             let on_rows = rows.and_then(ExpertProbe::into_probe);
-            let starts = iter::once(on_compute).chain(on_rows);
-            let others = iter::once(on_reset).chain(returns);
+            let starts = on_compute.into_iter().chain(on_rows);
+            let others = on_reset.into_iter().chain(returns);
             if ended {
                 // The engine is gone, so all probes can be detached at the same time.
                 let pages = pages.as_ref().map(PageProbes::take_probes);
@@ -426,7 +448,7 @@ impl Engine {
                 .map_err(|_| Error::System("the event reader crashed".to_owned()));
             let query_result = runner.map_or(Ok(()), |runner| runner.join());
             query_result.map_err(|_| Error::System("the page query thread crashed".to_owned()))?;
-            let search_result = searcher.join();
+            let search_result = searcher.map_or(Ok(()), |searcher| searcher.join());
             search_result
                 .map_err(|_| Error::System("the memory search thread crashed".to_owned()))?;
             for message in messages.try_iter() {
@@ -506,6 +528,14 @@ fn has_exited(process: Process, end: &File) -> bool {
     // The kernel frees the memory before it reports the exit, which takes a while for a large
     // engine.
     exited || process.mappings().map_or(true, |maps| maps.is_empty())
+}
+
+/// Converts the error of an engine whose passes can't be traced.
+fn limitation_reason(error: &Error) -> Reason {
+    match error {
+        Error::UnknownLayout(check) => Reason::UnknownLayout(check.clone()),
+        error => Reason::UnsupportedEngine(error.to_string()),
+    }
 }
 
 /// Converts a probe error to the reason why a source is unavailable.

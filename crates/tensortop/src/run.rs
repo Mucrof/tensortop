@@ -453,6 +453,7 @@ mod tests {
                 program: String::new(),
                 models: Vec::new(),
                 error,
+                limitation: None,
             };
             problem.update(vec![engine]).is_some()
         };

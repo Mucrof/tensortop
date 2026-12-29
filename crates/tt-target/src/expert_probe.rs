@@ -10,7 +10,7 @@
 
 use std::sync::{Mutex, PoisonError};
 
-use tt_probe::AttachedProbe;
+use tt_probe::{AttachedProbe, Probe};
 use tt_session::Reason;
 
 use crate::{
@@ -44,8 +44,8 @@ impl ExpertStatus {
 
 pub struct ExpertProbe<'a> {
     process: Process,
-    /// Name of the function that the probe belongs to.
-    function: &'static str,
+    /// The eBPF program, and the name of the function that it belongs to.
+    program: (Probe, &'static str),
     status: &'a ExpertStatus,
     /// The code that was mapped at the last search for the function. Empty if the search has to be
     /// repeated in any case.
@@ -57,12 +57,12 @@ pub struct ExpertProbe<'a> {
 impl ExpertProbe<'_> {
     pub fn new<'a>(
         process: Process,
-        function: &'static str,
+        program: (Probe, &'static str),
         status: &'a ExpertStatus,
     ) -> ExpertProbe<'a> {
         ExpertProbe {
             process,
-            function,
+            program,
             status,
             searched_code: Vec::new(),
             probe: None,
@@ -74,7 +74,7 @@ impl ExpertProbe<'_> {
     pub fn update(
         &mut self,
         maps: &Mappings,
-        attach: impl FnOnce(&ProbeLocation) -> Result<AttachedProbe, Reason>,
+        attach: impl FnOnce(Probe, &ProbeLocation) -> Result<AttachedProbe, Reason>,
     ) -> bool {
         let is_mapped =
             |(library, _): &(Mapping, AttachedProbe)| maps.at(library.start) == Some(library);
@@ -83,9 +83,10 @@ impl ExpertProbe<'_> {
             return false;
         }
         self.searched_code = code;
-        let found = find(self.process, self.function, maps);
+        let (program, function) = self.program;
+        let found = find(self.process, function, maps);
         let probe = found.and_then(|(library, location)| {
-            let probe = attach(&location)?;
+            let probe = attach(program, &location)?;
             Ok((library, probe))
         });
         if probe.is_err() {
@@ -175,10 +176,10 @@ mod tests {
         let (outdated, current) = (with_moved_library(process), process.mappings().unwrap());
         let status = ExpertStatus::new(None);
         let function = LLAMA_CPP.expert_probe.1;
-        let mut probe = ExpertProbe::new(process, function, &status);
+        let mut probe = ExpertProbe::new(process, LLAMA_CPP.expert_probe, &status);
         let was_found = Reason::KernelRejected("the function was found".to_owned());
         let mut reason = |maps: &Mappings| {
-            probe.update(maps, |_| Err(was_found.clone()));
+            probe.update(maps, |_, _| Err(was_found.clone()));
             status.reason()
         };
         let not_found = Reason::EngineLacks(function.to_owned());

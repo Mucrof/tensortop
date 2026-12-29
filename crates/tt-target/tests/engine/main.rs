@@ -5,6 +5,7 @@
 mod files;
 mod idle;
 mod loads;
+mod mapped;
 mod next;
 mod pages;
 
@@ -27,7 +28,7 @@ use tt_session::{
 use tt_target::{Engine, Error, StopSignal};
 
 fn engine(server: &Server) -> Engine {
-    Engine::open(server.pid(), &[]).unwrap()
+    Engine::open(server.pid(), &[], true).unwrap()
 }
 
 /// The observations of one trace.
@@ -116,6 +117,31 @@ fn trace(server: &Server, engines: Vec<Engine>, callback: impl FnOnce()) -> Vec<
             warm_up: before,
         })
         .collect()
+}
+
+/// Traces an engine until its process exits, which `callback` has to cause.
+fn trace_until_exit(engine: Engine, callback: impl FnOnce()) -> Trace {
+    let stop = StopSignal::new().unwrap();
+    let all: Mutex<Vec<Observation>> = Mutex::default();
+    let push = |observation| {
+        all.lock().unwrap().push(observation);
+        ControlFlow::Continue(())
+    };
+    thread::scope(|scope| {
+        let end = StopOnDrop(&stop);
+        let handle = scope.spawn(|| engine.trace(&stop, push));
+        while all.lock().unwrap().is_empty() {
+            assert!(!handle.is_finished(), "the trace ended early");
+            thread::sleep(Duration::from_millis(5));
+        }
+        callback();
+        handle.join().unwrap().unwrap();
+        drop(end);
+    });
+    Trace {
+        all: all.into_inner().unwrap(),
+        warm_up: 0,
+    }
 }
 
 impl Trace {

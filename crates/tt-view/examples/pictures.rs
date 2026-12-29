@@ -232,6 +232,36 @@ const DRAWINGS: &[Drawing] = &[
         Content::Running(scenes::waiting, map),
     ),
     small(
+        "file-only",
+        "The passes of this engine can't be traced, so the map only shows RAM usage and disk reads.",
+        Content::Running(scenes::file_only, map),
+    ),
+    small(
+        "file-only-half-height",
+        "The same with two layers per row.",
+        Content::Running(scenes::file_only, half_rows),
+    ),
+    small(
+        "file-only-layer",
+        "One layer of the same model.",
+        Content::Running(scenes::file_only, layer),
+    ),
+    small(
+        "file-only-tensor",
+        "One tensor of the same model.",
+        Content::Running(scenes::file_only, tensor),
+    ),
+    small(
+        "file-only-passes",
+        "The list of passes explains why there are none.",
+        Content::Running(scenes::file_only, passes),
+    ),
+    small(
+        "file-only-help",
+        "The help for this engine leaves out everything about passes.",
+        Content::Running(scenes::file_only, help),
+    ),
+    small(
         "working",
         "A long prompt is being processed. The numbers grow until the pass ends.",
         Content::Running(scenes::working, map),

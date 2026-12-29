@@ -38,7 +38,7 @@ impl std::fmt::Display for Error {
             Error::MainThreadExited => {
                 f.write_str("its main thread has exited, so the kernel can't report its events")
             }
-            Error::NoEngine => f.write_str("it doesn't use ggml, the library of llama.cpp"),
+            Error::NoEngine => f.write_str("it has no symbols of ggml, llama.cpp's library"),
             Error::MultipleEngines(n) => {
                 write!(f, "it has loaded ggml {n} times, which is not supported")
             }

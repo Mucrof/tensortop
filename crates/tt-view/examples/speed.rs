@@ -58,6 +58,18 @@ fn main() {
         }
         measure(description, &session);
     }
+
+    let mut session = Session::new(MAX_HISTORY_BYTES);
+    let mut engine = Engine::new(&model, 26);
+    let initial = engine.initial_observations().into_iter();
+    for observation in initial.filter(|one| !matches!(one, Observation::Graph(_))) {
+        session.observe(observation).unwrap();
+    }
+    // More seconds than the header shows.
+    for _ in 0..100 {
+        session.observe(engine.second_without_pass()).unwrap();
+    }
+    measure("the passes can't be traced", &session);
 }
 
 /// Creates a model with a stacked expert tensor of 10 GiB in its last layer.
@@ -76,7 +88,7 @@ fn model() -> Model {
     Model::new(table).unwrap()
 }
 
-/// Measures all pages that show data from passes, for the latest pass and for one far back.
+/// Measures the pages that show data about the model, for the latest pass and for one far back.
 fn measure(description: &str, session: &Session) {
     let kept: Vec<PassNumber> = session.passes(MODEL).map(|pass| pass.number).collect();
     println!("\n{description}, {} passes kept", kept.len());
@@ -93,7 +105,10 @@ fn measure(description: &str, session: &Session) {
         ("layer", vec![Key::Down, Key::Enter]),
         ("stacked tensor of 10 GiB", to_the_stack.collect()),
     ] {
-        for (when, pass) in [("", None), (", old pass", Some(kept[kept.len() / 2]))] {
+        let old = kept
+            .get(kept.len() / 2)
+            .map(|pass| (", old pass", Some(*pass)));
+        for (when, pass) in [("", None)].into_iter().chain(old) {
             let mut screen = Screen::new(ColorSupport::Full, Origin::Live);
             if let Some(pass) = pass {
                 screen.select_pass(MODEL, pass);
@@ -234,9 +249,9 @@ impl Engine<'_> {
         ]
     }
 
-    /// Returns the observations of the next pass.
-    fn pass(&mut self) -> Vec<Observation> {
-        self.call += 1;
+    /// Simulates a pass. Returns the pages that it reads, those that are evicted, and the experts
+    /// that it uses.
+    fn use_experts(&mut self) -> (Vec<PageRun>, Vec<PageRun>, Vec<UsedExperts>) {
         let (mut read, mut evicted, mut experts) = (Vec::new(), Vec::new(), Vec::new());
         for set in 0..self.in_ram.len() {
             let all = u64::from(self.model.expert_sets()[set].experts);
@@ -261,22 +276,25 @@ impl Engine<'_> {
                 incomplete: None,
             });
         }
+        (read, evicted, experts)
+    }
+
+    /// Returns what an engine reads from disk in the next second if its passes can't be traced.
+    fn second_without_pass(&mut self) -> Observation {
+        self.call += 1;
+        // The next one starts with other experts in RAM, so this is a typical amount.
+        let (read, evicted, _) = self.use_experts();
+        let end = Time(self.call * 1_000_000_000);
+        disk_reads(Vec::new(), end, read, evicted)
+    }
+
+    /// Returns the observations of the next pass.
+    fn pass(&mut self) -> Vec<Observation> {
+        self.call += 1;
+        let (read, evicted, experts) = self.use_experts();
         const DURATION_NS: u64 = 100_000_000;
         let start = self.call * (DURATION_NS + 1_000_000);
         let calls = vec![CallId(self.call)];
-        let interval = |calls, at, read, evicted| {
-            Observation::Disk(DiskInterval {
-                model: MODEL,
-                calls,
-                end: Time(at),
-                read,
-                evicted,
-                tables: Vec::new(),
-                reread_bytes: 0,
-                other_bytes: 0,
-                uncertain: false,
-            })
-        };
         vec![
             Observation::PassBegan(PassBegan {
                 call: CallId(self.call),
@@ -285,7 +303,7 @@ impl Engine<'_> {
                 tokens: 1,
                 outputs: 1,
             }),
-            interval(Vec::new(), start, Vec::new(), Vec::new()),
+            disk_reads(Vec::new(), Time(start), Vec::new(), Vec::new()),
             Observation::PassEnded(PassEnded {
                 call: CallId(self.call),
                 duration_ns: DURATION_NS,
@@ -296,7 +314,26 @@ impl Engine<'_> {
                 }],
                 text: None,
             }),
-            interval(calls, start + DURATION_NS, read, evicted),
+            disk_reads(calls, Time(start + DURATION_NS), read, evicted),
         ]
     }
+}
+
+fn disk_reads(
+    calls: Vec<CallId>,
+    end: Time,
+    read: Vec<PageRun>,
+    evicted: Vec<PageRun>,
+) -> Observation {
+    Observation::Disk(DiskInterval {
+        model: MODEL,
+        calls,
+        end,
+        read,
+        evicted,
+        tables: Vec::new(),
+        reread_bytes: 0,
+        other_bytes: 0,
+        uncertain: false,
+    })
 }

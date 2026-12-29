@@ -124,7 +124,8 @@ impl EngineSearch {
     /// right one may not have been started yet.
     ///
     /// An engine that has a model is only replaced if the user selected several processes, by name
-    /// or by their parent process.
+    /// or by their parent process. An engine whose passes can't be traced never replaces another
+    /// one.
     ///
     /// The error is the time to wait before the next call.
     pub fn poll(&mut self, traced: Option<(u32, IdleReason)>) -> Result<(u32, Engine), Duration> {
@@ -181,13 +182,17 @@ impl EngineSearch {
             if !is_new && used(entry) == Some(0) {
                 return None;
             }
-            let engine = Engine::open(entry.pid, &self.models).ok()?;
+            let engine = Engine::open(entry.pid, &self.models, self.selector.is_some()).ok()?;
+            let has_passes = engine.passes_error().is_none();
+            if traced.is_some() && !has_passes {
+                return None;
+            }
             let computes = used(entry).zip(since);
             let computes = computes.is_some_and(|(ticks, since)| is_busy(ticks, since));
             let is_it = is_new && engine.models().next().is_some()
                 || engine.is_loading_model()
                 || computes && engine.has_model();
-            is_it.then_some((order(entry), engine))
+            is_it.then_some(((has_passes, order(entry)), engine))
         };
         // The current engine may be busy with a single very long pass. If most of its model isn't in
         // RAM, it waits for page faults and uses hardly any CPU time.
@@ -207,7 +212,7 @@ impl EngineSearch {
         let end = Instant::now();
         self.last_scan = Some((end, end - now));
         self.last_call = end;
-        let found = found.map(|((_, pid), engine)| (pid, engine));
+        let found = found.map(|((_, (_, pid)), engine)| (pid, engine));
         found.ok_or(FAST_SCAN_INTERVAL)
     }
 }

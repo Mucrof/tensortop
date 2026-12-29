@@ -1,0 +1,34 @@
+   6 · ···· ●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●
+   7 · ···· ●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●
+   8 · ····
+   9 · ····
+  10 · ····
+  11 · ····
+  12 · ····
+  13 · ····
+  14 · ····
+  15 · ····
+ end · ·    token_embd   33 % in RAM
+ ● read from disk  · in RAM  blank: not in RAM
+ Tensor usage is unavailable. Press s for details.
+ ↑↓ layer   s sources   ? help   q quit
+--------------------------------------------------------------------------------
+   . a aaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+   . a aaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+   . a aaaa
+   . a aaaa
+  .. a aaaa
+  .. a aaaa
+  .. a aaaa
+  .. a aaaa
+  .. a aaaa
+  .. a aaaa
+ ... a a    cccccccccc   .. . .. ...
+ . cccc cccc cccc  . cc ccc  cccccc ccc cc ccc
+ ...... ..... .. ............ ..... . ... ........
+ dd ccccc   d ccccccc   d cccc   d cccc
+--------------------------------------------------------------------------------
+a: LightBlue
+b: LightYellow
+c: faint
+d: bold

@@ -17,7 +17,9 @@ use crate::layout::{Layout, line_count, tensors_at};
 use crate::map::Map;
 use crate::map_cells::MapCells;
 use crate::map_text::{MapText, UnknownLocation};
-use crate::state::{PageFindings, common_messages, model_messages, page_messages};
+use crate::state::{
+    PageFindings, common_messages, model_messages, page_messages, passes_are_unavailable,
+};
 use crate::symbols::Symbol;
 use crate::{ColorSupport, Key, help, layer, legend, passes, sources, tensor, text};
 
@@ -248,6 +250,7 @@ fn header<'a>(
     Header {
         shown,
         machine: frame.start.and_then(|start| start.machine.as_ref()),
+        passes_unavailable: passes_are_unavailable(frame),
         total,
         colors,
         width,
@@ -290,7 +293,8 @@ fn draw_map_page(
     }
     let rows = Layout::rows(shown.model, window, room, text_rows, settings.half_rows);
     let layout = settings.layout(shown.model, window, rows);
-    let cells = MapCells::new(shown, &layout, settings.window);
+    let shows_window = settings.window && shown.pass.is_some();
+    let cells = MapCells::new(shown, &layout, shows_window);
     head.width = layout.columns.text_width(window);
 
     draw_title(canvas, frame, head.width);
@@ -311,13 +315,14 @@ fn draw_map_page(
     let map_text = MapText {
         shown,
         map: &map,
-        window: settings.window,
+        window: shows_window,
     };
     map_text.draw_tables(canvas);
     let dense = layout.columns.blocks.is_empty();
     // With two layers per row, there's no room for text about each layer.
     if dense && !settings.half_rows {
-        map_text.draw_layers(canvas, UnknownLocation::new(shown, &total), colors);
+        let unnamed = UnknownLocation::new(frame, shown, &total);
+        map_text.draw_layers(canvas, unnamed, colors);
     }
     let letters = match colors {
         ColorSupport::None => map_text.draw_letters(canvas),
@@ -327,7 +332,7 @@ fn draw_map_page(
     let findings = PageFindings {
         total: &total,
         unknown_reasons: &cells.unknown_reasons,
-        shows_use_counts: settings.window,
+        shows_use_counts: shows_window,
     };
     let room = canvas.height().saturating_sub(map.end() + 1);
     let text = shows_text.then(|| text::lay_out(frame, shown, head.width, room));

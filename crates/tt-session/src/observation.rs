@@ -160,6 +160,8 @@ pub enum Reason {
     EngineLacks(String),
     /// The engine's structs don't have the expected layout. Names the check that failed.
     UnknownLayout(String),
+    /// No pass of this engine can be traced. Contains the reason, as a sentence about the process.
+    UnsupportedEngine(String),
     /// The engine loaded the model from this file, which isn't one of the files that we found.
     OtherFile(String),
     /// The engine runs a model that isn't in any of the files that we found.

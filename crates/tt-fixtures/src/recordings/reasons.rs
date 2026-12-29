@@ -141,6 +141,10 @@ pub(super) fn reasons() -> Scenario {
             2,
             UnknownReason::UnknownLayout("names of \"tensors\"".to_owned()),
         ),
+        (
+            1,
+            UnknownReason::UnsupportedEngine("it has no symbols of ggml".to_owned()),
+        ),
         (1, UnknownReason::OtherFile("another-model.gguf".to_owned())),
         (2, UnknownReason::NoFile),
         (

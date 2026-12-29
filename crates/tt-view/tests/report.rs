@@ -335,7 +335,7 @@ fn missing_results_are_explained() {
         (
             "reasons",
             0,
-            "13 passes are not included, because the recording doesn't contain all of the used \
+            "14 passes are not included, because the recording doesn't contain all of the used \
              experts: they are computed on the GPU, events were lost, root is required,",
         ),
         (

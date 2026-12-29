@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
 use tt_model::{Piece, SetId};
-use tt_session::recording::{ReadError, Reader, Writer, from_line, to_line};
+use tt_session::recording::{ReadError, Reader, VERSION, Writer, from_line, to_line};
 use tt_session::{Observation, PassNumber, Session};
 
 /// The observations of all fixture recordings.
@@ -234,6 +234,26 @@ fn invalid_page_size_is_rejected() {
     for page in [0, 4097, 1 << 31, 1 << 63] {
         let reason = head(page).unwrap_err().to_string();
         let wanted = format!("invalid page size: {page} bytes");
+        assert_eq!(reason, wanted);
+    }
+}
+
+#[test]
+fn earlier_format_versions_are_accepted_and_later_ones_rejected() {
+    let head = |version: u64| {
+        from_line(&format!(
+            r#"{{"tensortop":{version},"version":"0.1.0","page":4096,"sources":{{}}}}"#
+        ))
+    };
+    assert_eq!(VERSION, 2);
+    for version in [1, 2] {
+        assert!(head(version).is_ok(), "{version}");
+    }
+    for version in [0, 3] {
+        let reason = head(version).unwrap_err().to_string();
+        let wanted = format!(
+            "the recording has format version {version}, but only versions 1 to 2 are supported"
+        );
         assert_eq!(reason, wanted);
     }
 }

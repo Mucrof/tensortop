@@ -13,10 +13,21 @@ pub(crate) enum DataLocation {
     Copy,
     /// In a GPU buffer.
     Gpu,
-    /// In RAM, and read from disk in this pass.
+    /// In RAM, and read from disk in this pass or, without a pass, in the last second.
     Disk,
     NotInRam,
     Unknown,
+}
+
+impl DataLocation {
+    /// Returns the shade of this location's color if the brightness doesn't show usage.
+    pub(crate) fn default_brightness(self) -> Brightness {
+        match self {
+            // A bright gray would stand out more than the colors.
+            DataLocation::NotInRam => Brightness::Normal,
+            _ => Brightness::Bright,
+        }
+    }
 }
 
 /// Brightness of a color. In cells without room for a symbol, it shows when something was used.
@@ -34,7 +45,18 @@ pub(crate) struct LocationColor {
     shades: [([u8; 3], u8); 3],
     ansi: Color,
     /// Description for the legend and the help page, and a shorter one in case it doesn't fit.
-    pub descriptions: [&'static str; 2],
+    descriptions: [&'static str; 2],
+}
+
+impl LocationColor {
+    /// Returns the long and the short description. Without a pass, disk reads are counted per
+    /// second.
+    pub(crate) fn descriptions(&self, has_pass: bool) -> [&'static str; 2] {
+        match self.location {
+            DataLocation::Disk if !has_pass => ["read from disk in the last second", "from disk"],
+            _ => self.descriptions,
+        }
+    }
 }
 
 pub(crate) const LOCATION_COLORS: [LocationColor; 6] = [

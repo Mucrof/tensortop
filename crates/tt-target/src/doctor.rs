@@ -22,7 +22,7 @@ use tt_probe::{EventKind, MappedFile, PageProbes, Probe, Programs, TensorOffsets
 use tt_session::{Reason, Source};
 
 use crate::{
-    Error,
+    Engine, Error,
     engine::{COMPUTE_FUNCTION, has_engine_name, is_unreadable},
     files::{Files, ModelOnDisk},
     find::FoundProcess,
@@ -40,6 +40,8 @@ pub struct RunningEngine {
     pub models: Vec<(String, u64)>,
     /// Why it can't be traced, or `None` if it can.
     pub error: Option<Error>,
+    /// Why its passes can't be traced, if only its model file can.
+    pub limitation: Option<Error>,
 }
 
 /// Whether we run as root. In a container, root may still lack the capabilities that we need.
@@ -56,6 +58,7 @@ pub fn engines(found: &[FoundProcess]) -> Vec<RunningEngine> {
 
 /// Returns `None` if there is no engine in this process, or if we can't tell.
 fn running_engine(found: &FoundProcess) -> Option<RunningEngine> {
+    let limitation = found.engine.as_ref().ok().and_then(Engine::passes_error);
     let (models, error) = match &found.engine {
         Ok(engine) => (model_names(&engine.files), None),
         Err(Error::NoEngine | Error::NoProcess | Error::MainThreadExited | Error::System(_)) => {
@@ -81,6 +84,7 @@ fn running_engine(found: &FoundProcess) -> Option<RunningEngine> {
         program: found.program.clone(),
         models,
         error,
+        limitation: limitation.cloned(),
     })
 }
 

@@ -363,7 +363,7 @@ fn open_file_path(file: &File) -> io::Result<PathBuf> {
 
 /// Returns the link in `/proc/PID` that leads to a mapped file, even if the file was deleted. Only
 /// root can follow it.
-fn mapping_link(mapping: &Mapping) -> String {
+pub fn mapping_link(mapping: &Mapping) -> String {
     format!("map_files/{:x}-{:x}", mapping.start.0, mapping.end.0)
 }
 
@@ -451,6 +451,9 @@ pub struct Files {
     open_files: HashSet<FileId>,
     /// Like `open_files`, without those that the engine keeps open while the model is loaded.
     pub loading_files: HashSet<FileId>,
+    /// Whether a mapped file counts as loaded even if it is still open. llama.cpp closes a file when
+    /// it has loaded the model, but other programs can keep it open as long as they use it.
+    pub may_stay_open: bool,
     /// Parts of split models whose other parts haven't been found yet.
     unassigned: Vec<UnassignedFile>,
     /// Why some files that look like models can't be used.
@@ -471,6 +474,7 @@ impl Files {
             engine_paths: HashSet::new(),
             open_files: HashSet::new(),
             loading_files: HashSet::new(),
+            may_stay_open: false,
             unassigned: Vec::new(),
             errors: Vec::new(),
             header_budget: Cell::new(MAX_HEADER_BYTES),
@@ -529,7 +533,7 @@ impl Files {
         now != self.open_files
     }
 
-    /// Returns the open files without those that belong to llama.cpp's expert cache. It opens the
+    /// Returns the open files without those of loaded models. llama.cpp's expert cache opens the
     /// files of a loaded model for direct I/O and keeps them open. While a model is being loaded,
     /// its files are never both mapped and open for direct I/O.
     /// ENGINE(llama.cpp b13710): src/llama-moe-cache.cpp moe_cache_reader,
@@ -538,9 +542,10 @@ impl Files {
         let mapped = self.models.iter().filter(|model| model.is_mapped(maps));
         let mapped = mapped.flat_map(ModelOnDisk::current_parts);
         let mapped: HashSet<&FileId> = mapped.map(|part| &part.stat_id).collect();
-        let is_loading =
-            |(id, link): &&(FileId, PathBuf)| !(mapped.contains(id) && self.is_direct(link));
-        let loading = open.iter().filter(is_loading);
+        let is_loaded = |(id, link): &(FileId, PathBuf)| {
+            mapped.contains(id) && (self.may_stay_open || self.is_direct(link))
+        };
+        let loading = open.iter().filter(|file| !is_loaded(file));
         loading.map(|(id, _)| id.clone()).collect()
     }
 
@@ -1792,17 +1797,18 @@ pub mod tests {
         }
     }
 
-    /// llama.cpp's expert cache keeps the files of a loaded model open.
+    /// llama.cpp's expert cache keeps the files of a loaded model open, and so do other programs.
     #[test]
-    fn mapped_file_that_is_open_for_direct_io_is_not_loading() {
+    fn mapped_file_that_stays_open_is_not_loading() {
         let dir = Directory::new("direct");
         let path = tt_fixtures::model(&dir.0, "dense").unwrap().files[0].clone();
-        let is_loading = |flags, is_mapped| {
+        let is_loading = |flags, is_mapped, may_stay_open| {
             let mut options = File::options();
             let file = options.read(true).custom_flags(flags).open(&path).unwrap();
             let mut engine = Command::new("sleep").arg("60").stdin(file).spawn().unwrap();
             let process = Process(i32::try_from(engine.id()).unwrap());
             let mut files = Files::new(process, slice::from_ref(&path)).unwrap();
+            files.may_stay_open = may_stay_open;
             // `files` has mapped the file in this process.
             files.scan(&match is_mapped {
                 true => Process::current().mappings().unwrap(),
@@ -1812,9 +1818,11 @@ pub mod tests {
             engine.wait().unwrap();
             files.models[0].is_open_in(&files.loading_files)
         };
-        assert!(!is_loading(libc::O_DIRECT, true));
-        assert!(is_loading(libc::O_DIRECT, false));
-        assert!(is_loading(0, true));
+        assert!(!is_loading(libc::O_DIRECT, true, false));
+        assert!(is_loading(libc::O_DIRECT, false, false));
+        assert!(is_loading(0, true, false));
+        assert!(!is_loading(0, true, true));
+        assert!(is_loading(0, false, true));
     }
 
     /// Otherwise the disk space would only be freed when tensortop ends.

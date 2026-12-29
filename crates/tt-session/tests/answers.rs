@@ -72,6 +72,7 @@ fn unknown_reason(reason: &Reason) -> UnknownReason {
         Reason::KernelRejected(context) => UnknownReason::KernelRejected(context),
         Reason::EngineLacks(context) => UnknownReason::EngineLacks(context),
         Reason::UnknownLayout(context) => UnknownReason::UnknownLayout(context),
+        Reason::UnsupportedEngine(context) => UnknownReason::UnsupportedEngine(context),
         Reason::OtherFile(context) => UnknownReason::OtherFile(context),
         Reason::NoFile => UnknownReason::NoFile,
         Reason::BadFile(context) => UnknownReason::BadFile(context),

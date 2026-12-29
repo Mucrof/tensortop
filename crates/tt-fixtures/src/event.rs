@@ -434,6 +434,7 @@ fn reason(reason: &UnknownReason) -> String {
         UnknownReason::KernelRejected(program) => detail("kernel_refused", program),
         UnknownReason::EngineLacks(function) => detail("engine_lacks", function),
         UnknownReason::UnknownLayout(check) => detail("unknown_layout", check),
+        UnknownReason::UnsupportedEngine(why) => detail("unsupported_engine", why),
         UnknownReason::OtherFile(name) => detail("other_file", name),
         UnknownReason::NoFile => r#""why":"no_file""#.to_owned(),
         UnknownReason::BadFile(reason) => detail("bad_file", reason),

@@ -42,13 +42,14 @@ fn to_view(engines: &[RunningEngine]) -> Vec<view::RunningEngine> {
             program: engine.program.clone(),
             models: engine.models.clone(),
             problem: engine.error.as_ref().filter(known).map(reason),
+            limitation: engine.limitation.as_ref().map(reason),
         }
     };
     engines.iter().map(shown).collect()
 }
 
 /// Why an engine can't be traced, worded as the end of a sentence.
-fn reason(error: &Error) -> String {
+pub fn reason(error: &Error) -> String {
     match error {
         Error::NeedsRoot if is_root() => {
             "root lacks the required capabilities, which is normal in a container".to_owned()
@@ -200,18 +201,17 @@ pub fn trace(
     }
 }
 
-/// Whether the choice is unambiguous. Engines with a model take precedence over those without.
+/// Whether the choice is unambiguous. Engines with a model take precedence over those without, and
+/// among them those whose passes can be traced.
 fn is_unambiguous(engines: &[RunningEngine]) -> bool {
     let can_be = engines.iter().filter(|engine| engine.error.is_none());
-    let (with, without): (Vec<_>, Vec<_>) = can_be.partition(|engine| !engine.models.is_empty());
-    match with.len() {
-        0 => without.len() <= 1,
-        with => with == 1,
-    }
+    let rank = |engine: &RunningEngine| (engine.models.is_empty(), engine.limitation.is_some());
+    let ranks: Vec<_> = can_be.map(rank).collect();
+    let best = ranks.iter().min();
+    ranks.iter().filter(|rank| Some(*rank) == best).count() <= 1
 }
 
-/// Returns the only traceable engine that has a model. If none has a model, returns the only
-/// traceable engine.
+/// Returns the only engine of the best kind (see [`is_unambiguous`]).
 fn single_engine(
     which: Option<&str>,
     processes: Vec<FoundProcess>,
@@ -250,10 +250,11 @@ mod tests {
         let engine = |symbol| RunningEngine {
             pid: 1,
             program: "llama-server".to_owned(),
-            models: Vec::from_iter((symbol == 'm').then(|| ("a.gguf".to_owned(), 1))),
+            models: Vec::from_iter("ml".contains(symbol).then(|| ("a.gguf".to_owned(), 1))),
             error: (symbol == 'x').then_some(Error::NeedsRoot),
+            limitation: (symbol == 'l').then_some(Error::NoEngine),
         };
-        // m has a model, o has none, x can't be traced.
+        // m has a model, o has none, x can't be traced, and of l only the model file can be traced.
         for (engines, expected) in [
             ("", true),
             ("x", true),
@@ -264,6 +265,10 @@ mod tests {
             ("moox", true),
             ("mm", false),
             ("mmo", false),
+            ("l", true),
+            ("lm", true),
+            ("lo", true),
+            ("ll", false),
         ] {
             let engines: Vec<RunningEngine> = engines.chars().map(engine).collect();
             assert_eq!(is_unambiguous(&engines), expected);

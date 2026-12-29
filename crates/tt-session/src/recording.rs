@@ -22,7 +22,7 @@
 //! ## Start line
 //!
 //! ```json
-//! {"tensortop":1,"version":"0.1.0","date":"1970-01-01T00:00:00Z","made_up":true,"page":4096,
+//! {"tensortop":2,"version":"0.1.0","date":"1970-01-01T00:00:00Z","made_up":true,"page":4096,
 //!  "machine":{"kernel":"7.0.0","processor":"a name","memory":137438953472,"gpu":0},
 //!  "target":{"program":"llama-server","pid":4711},
 //!  "engine":{"name":"llama.cpp","version":"b13710","options":[["--threads","7"],["--api-key"]]},
@@ -31,7 +31,8 @@
 //! ```
 //!
 //! (Long lines are wrapped in this description. In a file, each of them is a single line.)
-//! `tensortop` is the format version. `date`, `machine`, `target` and `engine` are optional.
+//! `tensortop` is the format version. Version 1 is the same, except that it doesn't have the reason
+//! `unsupported_engine`. `date`, `machine`, `target` and `engine` are optional.
 //! `made_up` is only present if the data is synthetic and not a measurement. An option is listed
 //! without a value if it has none, or if the value was left out because it could be private.
 //!
@@ -51,6 +52,7 @@
 //! | `kernel_refused` | `what` | the kernel has this feature but refused access to it |
 //! | `engine_lacks` | `what` | the engine doesn't have this function |
 //! | `unknown_layout` | `what` | the layout of the engine's structs failed this check |
+//! | `unsupported_engine` | `what` | the passes of this engine can't be traced, for this reason |
 //! | `other_file` | `what` | the engine loaded the model from this file, which isn't listed |
 //! | `no_file` | | the engine runs a model that isn't in any of the files that were found |
 //! | `bad_file` | `what` | the model file can't be read |
@@ -229,8 +231,8 @@ pub use reader::{ReadError, Reader};
 pub use to_line::to_line;
 pub use writer::Writer;
 
-/// Version of the format that this crate writes, and the only one that it can read.
-pub const VERSION: u64 = 1;
+/// Version of the format that this crate writes. It can also read all earlier ones.
+pub const VERSION: u64 = 2;
 
 /// Error for a line that can't be read. The message is lowercase and has no full stop, because
 /// callers print it after "line 12: ".

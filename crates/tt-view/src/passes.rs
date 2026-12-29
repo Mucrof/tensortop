@@ -5,14 +5,14 @@ use std::borrow::Cow;
 use ratatui::style::Style;
 use tt_session::{Amount, Pass, PassEnd, PassKind, Usage};
 
-use crate::canvas::{BOLD, Canvas, DIM, PLAIN, scroll_offset};
+use crate::canvas::{BOLD, Canvas, DIM, PLAIN, scroll_offset, wrap};
 use crate::footer::{Hint, common_hints, draw_footer, wrap_all};
 use crate::format::{bytes, bytes_in_unit_of, count, duration, percent, plural};
 use crate::frame_data::{DiskReads, FrameData, Neighbors, ShownModel};
 use crate::header::draw_title;
 use crate::live::ViewSettings;
 use crate::map::SELECTION_MARK;
-use crate::state::{common_messages, losses_text};
+use crate::state::{common_messages, losses_text, no_passes_message};
 use crate::text;
 
 /// Columns at which the right-aligned numbers end. `WORK` is where the only left-aligned column
@@ -62,7 +62,10 @@ pub(crate) fn draw_page(canvas: &mut Canvas, frame: &FrameData, settings: &ViewS
     let model = frame.model.as_ref();
     let Some(model) = model.filter(|shown| !shown.nearby_passes.is_empty()) else {
         draw_footer(canvas, &messages, width, &hints);
-        canvas.text(1, HEADING, "No passes yet.", PLAIN);
+        let lines = wrap(&no_passes_message(frame), width.saturating_sub(2));
+        for (row, line) in (HEADING..).zip(lines) {
+            canvas.text(1, row, &line, PLAIN);
+        }
         return;
     };
     let list = PassList {

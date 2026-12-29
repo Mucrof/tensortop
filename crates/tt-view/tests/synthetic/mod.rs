@@ -11,9 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tt_model::{Model, PageSize, Piece, ReadPattern, SetId, Tensor, TensorId};
 use tt_session::{
-    Amount, BytesByLocation, CallId, DiskActivity, Engine, EngineInfo, EngineState, GraphMatch,
-    LoadState, Location, Machine, ModelId, Pass, PassEnd, PassKind, PassNumber, Reason, Residency,
-    Source, SourceState, Start, Stats, Target, Time, UnattributedReads, Usage, UseCount,
+    Amount, BytesByLocation, BytesRead, CallId, DiskActivity, Engine, EngineInfo, EngineState,
+    GraphMatch, LoadState, Location, Machine, ModelId, Pass, PassEnd, PassKind, PassNumber, Reason,
+    Residency, Source, SourceState, Start, Stats, Target, Time, UnattributedReads, Usage, UseCount,
     WorkingSet,
 };
 use tt_view::{DiskReads, FrameData, Origin, RangeUsage, ShownModel, all_tensors};
@@ -101,6 +101,8 @@ pub struct Scene {
     pub other_bytes: u64,
     /// For some tensors, it's unknown whether the file is in RAM in addition to their copies.
     pub unused_cache_at_least: bool,
+    /// What was read from disk in the last seconds without a pass, latest first.
+    pub reads_by_second: Vec<BytesRead>,
     /// Number of the first pass. It can be greater than 1, so that a picture of pass 122 doesn't
     /// need 121 simulated passes before it.
     first_pass: u64,
@@ -170,6 +172,7 @@ impl Scene {
             is_disk_partial: false,
             other_bytes: 0,
             unused_cache_at_least: false,
+            reads_by_second: Vec::new(),
             first_pass: 1,
             passes: Vec::new(),
             locations: vec![Location::File; model.tensors().count()],
@@ -197,6 +200,36 @@ impl Scene {
     pub fn with_warm_cache(mut self) -> Scene {
         for expert in self.experts.iter_mut().flatten() {
             expert.parts_in_ram = PARTS_PER_EXPERT;
+        }
+        self
+    }
+
+    /// Simulates an engine that needs all experts in every pass, although only half of them fit
+    /// into RAM. Its passes are unknown. In the last second, it has read two layers.
+    pub fn read_without_pass(mut self, seconds: usize) -> Scene {
+        let sets = self.experts.len();
+        for (set, experts) in self.experts.iter_mut().enumerate() {
+            let (is_in_ram, is_read) = (set < sets / 2, set + 2 == sets / 2 || set + 1 == sets / 2);
+            for expert in experts {
+                expert.parts_in_ram = if is_in_ram { PARTS_PER_EXPERT } else { 0 };
+                expert.parts_read = if is_read { PARTS_PER_EXPERT } else { 0 };
+            }
+        }
+        let model = (0..sets).map(|set| {
+            let parts = self.experts[set].iter().map(|expert| expert.parts_read);
+            parts.sum::<u64>() * self.set_bytes_in_file(set) / PARTS_PER_EXPERT
+        });
+        let latest = model.sum::<u64>();
+        for second in 0..seconds {
+            let tenths = if second == 0 {
+                10
+            } else {
+                2 + self.random.below(9)
+            };
+            self.reads_by_second.push(BytesRead {
+                model: latest / 10 * tenths,
+                other: 0,
+            });
         }
         self
     }
@@ -473,6 +506,10 @@ impl Scene {
             }),
             stats: Box::new(|pieces| self.stats(pieces)),
             use_count: Box::new(|pieces| self.use_count(pieces)),
+            reads_by_second: match latest {
+                Some(_) => Vec::new(),
+                None => self.reads_by_second.clone(),
+            },
             nearby_passes: self.passes.iter().map(|pass| &pass.pass).collect(),
             usage: Box::new(|pass| self.find(pass).map_or(Usage::No, |pass| pass.usage.clone())),
             disk: Box::new(|pass| self.disk(pass)),
@@ -592,25 +629,32 @@ impl Scene {
             (bytes, None, _) if !sum.at_least => Usage::Yes(Amount::Exactly(bytes)),
             (bytes, ..) => Usage::Yes(Amount::AtLeast(bytes)),
         };
+        let is_untraced = self.passes.is_empty() && !self.reads_by_second.is_empty();
+        let has_reads = !self.passes.is_empty() || is_untraced;
+        let mut locations = if works(Source::Ram) {
+            sum.locations
+        } else {
+            without_ram(sum.locations)
+        };
+        if is_untraced {
+            locations.assumed_file_bytes = locations.file.bytes();
+        }
         Stats {
             size_bytes: pieces
                 .iter()
                 .map(|piece| self.model.piece_bytes(*piece))
                 .sum(),
-            locations: if works(Source::Ram) {
-                sum.locations
-            } else {
-                without_ram(sum.locations)
-            },
+            locations,
             unused_cache: if self.unused_cache_at_least {
                 Amount::AtLeast(sum.unused_cache_bytes)
             } else {
                 Amount::Exactly(sum.unused_cache_bytes)
             },
             used,
-            disk: (works(Source::Disk) && !self.passes.is_empty()).then_some(DiskActivity {
+            disk: (works(Source::Disk) && has_reads).then_some(DiskActivity {
                 uncertain: self.disk_uncertain,
                 used: match self.passes.last() {
+                    None => Amount::AtLeast(0),
                     Some(pass)
                         if sum.disk.read_bytes > 0
                             && (self.experts_hidden.is_some() || broken_off(pass)) =>

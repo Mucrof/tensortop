@@ -12,6 +12,8 @@ pub struct RunningEngine {
     pub models: Vec<(String, u64)>,
     /// Why tensortop can't attach to it, worded as the end of a sentence.
     pub problem: Option<String>,
+    /// Why its passes can't be traced, if tensortop can attach to it anyway.
+    pub limitation: Option<String>,
 }
 
 /// Which processes tensortop was able to inspect.
@@ -44,9 +46,15 @@ pub fn list(engines: &[RunningEngine]) -> Vec<String> {
             // The process is only shown in front of its first model.
             first_part = " ".repeat(first_part.chars().count());
         }
-        if let Some(reason) = &engine.problem {
+        let problem = engine
+            .problem
+            .as_ref()
+            .map(|reason| ("can't attach", reason));
+        let limitation = engine.limitation.as_ref();
+        let limitation = limitation.map(|reason| ("passes can't be traced", reason));
+        if let Some((what, reason)) = problem.or(limitation) {
             let indent = " ".repeat(2 + pids + 2);
-            let reason = format!("can't attach: {}.", escape(reason));
+            let reason = format!("{what}: {}.", escape(reason));
             let wrapped = wrap(&reason, 80_u16.saturating_sub(display_width(&indent)));
             lines.extend(wrapped.iter().map(|line| format!("{indent}{line}")));
         }
@@ -115,6 +123,7 @@ mod tests {
             program: program.to_owned(),
             models: models.collect(),
             problem: None,
+            limitation: None,
         }
     }
 
@@ -137,6 +146,10 @@ mod tests {
                 "its ggml version is not supported: the compute graph has no \u{1b}[31mtensors",
             ),
             engine(1_417_300, "llama-server", &[]),
+            RunningEngine {
+                limitation: Some("it has no symbols of ggml, llama.cpp's library".to_owned()),
+                ..engine(1_417_400, "other", &[small])
+            },
         ];
         let expected = r#"
 Running engines:
@@ -148,6 +161,9 @@ Running engines:
            can't attach: its ggml version is not supported: the compute graph
            has no \u{1b}[31mtensors.
   1417300  llama-server    no model
+  1417400  other             18 MiB  stories15M-q4_0.gguf
+           passes can't be traced: it has no symbols of ggml, llama.cpp's
+           library.
 
 Run "sudo tensortop attach 9417" to trace the first one.
 "#;

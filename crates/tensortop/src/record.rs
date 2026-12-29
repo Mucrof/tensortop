@@ -17,7 +17,7 @@ use tt_target::StopSignal;
 use tt_view::no_tensors_message;
 use tt_view::terminal::ExitReason;
 
-use crate::engines::{Until, select_for_tracing, trace, tracing_error};
+use crate::engines::{Until, reason, select_for_tracing, trace, tracing_error};
 use crate::message;
 use crate::options::TraceArgs;
 use crate::user_file::{self, DeleteOnDrop};
@@ -71,6 +71,12 @@ pub fn record(
     most_passes: Option<u64>,
 ) -> anyhow::Result<ExitReason> {
     let (pid, engine) = select_for_tracing(args)?;
+    if let (Some(_), Some(error)) = (most_passes, engine.passes_error()) {
+        bail!(
+            "The passes of process {pid} can't be traced: {}",
+            reason(error)
+        );
+    }
     let mut recording = Recording::create(out)?;
     let stop = Arc::new(StopSignal::new().map_err(|error| anyhow!("{error}"))?);
     // From now on these signals only stop the recording, even if the user sends them twice.
@@ -108,8 +114,10 @@ pub fn record(
         |observation| {
             match &observation {
                 Observation::Start(start) => {
-                    // The previous value belongs to the previous engine.
-                    unavailable = None;
+                    // This also replaces the value of the previous engine.
+                    let mut sources = start.sources.iter();
+                    let tensors = sources.find(|(source, _)| *source == Source::Tensors);
+                    unavailable = tensors.and_then(|(_, state)| tensors_unavailable(state));
                     match &start.target {
                         Some(target) if target.pid != pid => message::print_message(&format!(
                             "Switched to process {}, which is working now.",
@@ -119,16 +127,19 @@ pub fn record(
                             .iter()
                             .for_each(|message| message::print_message(message)),
                     }
+                    if let Some(message) = unavailable.as_ref().filter(|_| most_passes.is_none()) {
+                        message::print_message(&format!(
+                            "{message} The recording will only show which parts of the model file \
+                             are in RAM and what is read from disk."
+                        ));
+                    }
                 }
                 Observation::SourceChanged {
                     source: Source::Tensors,
                     state,
                     ..
                 } => {
-                    unavailable = match state {
-                        SourceState::Unavailable(reason) => Some(no_tensors_message(reason)),
-                        _ => None,
-                    };
+                    unavailable = tensors_unavailable(state);
                     if let Some(message) = unavailable.as_ref().filter(|_| most_passes.is_none()) {
                         message::print_message(message);
                     }
@@ -177,6 +188,14 @@ pub fn record(
         }
     }
     Ok(ExitReason::Quit)
+}
+
+/// Returns why the tensors that a pass uses are unknown, or `None` if they are known.
+fn tensors_unavailable(state: &SourceState) -> Option<String> {
+    match state {
+        SourceState::Unavailable(reason) => Some(no_tensors_message(reason)),
+        _ => None,
+    }
 }
 
 /// Decides which observations belong in a recording that ends after a number of passes.

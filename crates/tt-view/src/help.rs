@@ -11,8 +11,9 @@ use crate::file;
 use crate::footer::{Hint, common_hints, draw_hints};
 use crate::frame_data::FrameData;
 use crate::header::draw_title;
-use crate::palette::{Brightness, DataLocation, LOCATION_COLORS, symbol_color};
-use crate::symbols::{SYMBOLS, WINDOW};
+use crate::palette::{LOCATION_COLORS, symbol_color};
+use crate::state::passes_are_unavailable;
+use crate::symbols::{WINDOW, possible_symbols};
 
 /// Width of the page, even if the window is wider.
 const WIDTH: u16 = 80;
@@ -37,18 +38,21 @@ const NAVIGATION_KEYS: [(&str, &str); 2] = [
     ("enter", "open it, esc to go back"),
 ];
 
-/// Draws the help for a running engine.
+/// Draws the help for a running engine. If its passes can't be traced, everything about passes is
+/// left out.
 pub(crate) fn draw(canvas: &mut Canvas, frame: &FrameData, colors: ColorSupport) {
     draw_title(canvas, frame, WIDTH);
+    let has_passes = !passes_are_unavailable(frame);
     let plain = |lines: &[(&str, &str)]| -> Vec<(String, Style, String)> {
         let lines = lines.iter();
         lines
             .map(|(name, text)| ((*name).to_owned(), PLAIN, (*text).to_owned()))
             .collect()
     };
-    let symbols = SYMBOLS.iter().map(|entry| {
+    let symbols = possible_symbols(has_passes).map(|entry| {
         let character = entry.character.to_string();
-        (character, PLAIN, entry.help.to_owned())
+        let description = entry.full_description(has_passes);
+        (character, PLAIN, description.to_owned())
     });
     let symbols: Vec<_> = symbols.collect();
     let left = draw_section(canvas, 1, 1, "Cells", &symbols);
@@ -62,34 +66,33 @@ pub(crate) fn draw(canvas: &mut Canvas, frame: &FrameData, colors: ColorSupport)
         draw_section(canvas, RIGHT_COLUMN, 1, "Row markers", &plain(&letters))
     } else {
         let color_entries = LOCATION_COLORS.iter().map(|entry| {
-            let brightness = match entry.location {
-                DataLocation::NotInRam => Brightness::Normal,
-                _ => Brightness::Bright,
-            };
+            let brightness = entry.location.default_brightness();
             let color = Style::new().fg(symbol_color(entry.location, brightness, colors));
-            ("█".to_owned(), color, entry.descriptions[0].to_owned())
+            let [description, _] = entry.descriptions(has_passes);
+            ("█".to_owned(), color, description.to_owned())
         });
         let color_lines: Vec<_> = color_entries.collect();
         draw_section(canvas, RIGHT_COLUMN, 1, "Colors", &color_lines)
     };
     let window = format!("the last {WINDOW} passes combined");
     let mut entries = NAVIGATION_KEYS.to_vec();
-    entries.extend([
-        ("← →", "previous or next pass"),
-        ("space", "pause or resume"),
-        ("End", "go to the latest pass"),
-        ("w", window.as_str()),
-        ("t", "text, this pass underlined"),
-        ("p", "list of passes"),
-        ("s", "data sources"),
-        ("m", "switch between models"),
-    ]);
+    if has_passes {
+        entries.extend([
+            ("← →", "previous or next pass"),
+            ("space", "pause or resume"),
+            ("End", "go to the latest pass"),
+            ("w", window.as_str()),
+            ("t", "text, this pass underlined"),
+            ("p", "list of passes"),
+        ]);
+    }
+    entries.extend([("s", "data sources"), ("m", "switch between models")]);
     if matches!(colors, ColorSupport::Full | ColorSupport::Ansi256) {
         entries.push(("h", "two layers per row"));
     }
     let right = draw_section(canvas, RIGHT_COLUMN, right + 1, "Keys", &plain(&entries));
 
-    let texts = [
+    let of_passes = [
         // Must be short, because in the smallest window the last key is in the same row.
         ("▂▅█", "disk reads of each pass"),
         (
@@ -101,10 +104,14 @@ pub(crate) fn draw(canvas: &mut Canvas, frame: &FrameData, colors: ColorSupport)
             "RAM needed to cache these bytes, counted in whole page cache folios",
         ),
     ];
+    let texts: &[_] = match has_passes {
+        true => &of_passes,
+        false => &[("▂▅█", "disk reads of each second")],
+    };
     // If the lists are long, there is no room for an empty row above these lines.
     let keys = canvas.height().saturating_sub(1);
     let row = (left.max(right) + 1).min(keys.saturating_sub(to_column(texts.len())));
-    draw_entries(canvas, 1, row, &plain(&texts));
+    draw_entries(canvas, 1, row, &plain(texts));
     draw_close_hint(canvas);
 }
 

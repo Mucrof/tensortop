@@ -1,5 +1,6 @@
-//! The page about one layer: a list of its tensors, and how often each of its experts was used. The
-//! tensors outside the layers have such a page as well.
+//! The page about one layer: a list of its tensors, and how often each of its experts was used.
+//! Without a pass, the experts look like on the map. The tensors outside the layers have such a page
+//! as well.
 
 use std::ops::Range;
 
@@ -17,7 +18,7 @@ use crate::live::{MIN_SIZE, ViewSettings, draw_detail_header, hints};
 use crate::map::{Map, SELECTION_MARK};
 use crate::map_cells::MapCells;
 use crate::map_text::{UnknownLocation, in_ram, location_names};
-use crate::state::{PageFindings, page_messages};
+use crate::state::{PageFindings, page_messages, passes_are_unavailable};
 use crate::{ColorSupport, legend};
 
 /// Alignment of a column. `Left` is the position where the text starts, `Right` is the position
@@ -95,15 +96,17 @@ pub(crate) fn draw_page(
 
     let cells = || layout.lines.iter().flat_map(|line| &line.cells);
     let has_experts = cells().any(|cell| cell.kind == CellKind::Experts);
-    let usage_cells = has_experts.then(|| MapCells::new(shown, &layout, true));
-    let mut as_window = settings.clone();
-    (as_window.window, as_window.half_rows) = (true, false);
+    let has_pass = shown.pass.is_some();
+    let usage_cells = has_experts.then(|| MapCells::new(shown, &layout, has_pass));
+    let mut of_layer = settings.clone();
+    (of_layer.window, of_layer.half_rows) = (has_pass, false);
+    of_layer.shown_symbols = usage_cells.iter().flat_map(MapCells::symbols).collect();
     let passes = shown.window.passes;
     let text_width = width.saturating_sub(1);
     let legend = usage_cells.as_ref().map(|usage_cells| {
         legend::lines(
             usage_cells,
-            &as_window,
+            &of_layer,
             passes,
             &[],
             colors,
@@ -116,7 +119,7 @@ pub(crate) fn draw_page(
         unknown_reasons: usage_cells
             .as_ref()
             .map_or(&[], |usage_cells| &usage_cells.unknown_reasons),
-        shows_use_counts: true,
+        shows_use_counts: has_pass,
     };
     let mut messages = page_messages(frame, Some(findings));
     messages.extend(
@@ -142,7 +145,8 @@ pub(crate) fn draw_page(
         selected: settings.selected_tensor,
         width,
     };
-    let unnamed = UnknownLocation::new(shown, &total);
+    let unnamed = UnknownLocation::new(frame, shown, &total);
+    let passes_unavailable = passes_are_unavailable(frame);
     let mut row = list.draw(canvas, top..end, &LIVE_COLUMNS, |id, tensor| {
         let piece = [Piece::Tensor(id)];
         let stats = (shown.stats)(&piece);
@@ -155,11 +159,14 @@ pub(crate) fn draw_page(
                 Some(Amount::AtLeast(in_ram)) => format!("≥ {}", bytes(in_ram)),
                 None => "?".to_owned(),
             }),
-            Line::from(use_count_text((shown.use_count)(&piece), passes)),
+            Line::from(match passes_unavailable {
+                true => "?".to_owned(),
+                false => use_count_text((shown.use_count)(&piece), passes),
+            }),
             Line::from(disk.unwrap_or_else(|| "?".to_owned())),
             match (stats.locations.assumed_file_bytes, unnamed) {
                 // Unknown until the first pass has started.
-                (1.., UnknownLocation::NoPass) => Line::from("?"),
+                (1.., UnknownLocation::NoPass | UnknownLocation::NotTraced) => Line::from("?"),
                 _ => location_names(&stats.locations, unnamed, colors),
             },
         ]

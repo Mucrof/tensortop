@@ -21,6 +21,10 @@ pub(crate) fn label(frame: &FrameData) -> String {
     let state = match engine.state {
         // The last known state says nothing about the present.
         _ if is_detached(frame) => "DETACHED".to_owned(),
+        // These two are only derived from the lack of passes.
+        EngineState::Waiting | EngineState::NoPasses if passes_are_unavailable(frame) => {
+            "FILE ONLY".to_owned()
+        }
         EngineState::Waiting => "WAITING".to_owned(),
         EngineState::Live => "LIVE".to_owned(),
         EngineState::Working => format!("WORKING {lasts}"),
@@ -60,6 +64,32 @@ fn is_detached(frame: &FrameData) -> bool {
     frame.is_finished && frame.engine.state != EngineState::Ended
 }
 
+/// Whether the passes of this engine can't be traced. The pages about its model then only show how
+/// much of the file is in RAM and what is read from disk.
+pub(crate) fn passes_are_unavailable(frame: &FrameData) -> bool {
+    let model = frame.model.as_ref();
+    model.is_some_and(|shown| shown.pass.is_none()) && no_tensors_reason(frame).is_some()
+}
+
+/// Returns why tensor usage can't be observed, which needs the compute graph of each pass.
+fn no_tensors_reason<'a>(frame: &'a FrameData) -> Option<&'a Reason> {
+    match frame.sources.get(&Source::Tensors) {
+        Some(SourceState::Unavailable(reason)) => Some(reason),
+        _ => None,
+    }
+}
+
+/// Replaces the list of passes if there is none.
+pub(crate) fn no_passes_message(frame: &FrameData) -> String {
+    match no_tensors_reason(frame) {
+        Some(reason) => format!(
+            "The passes of this engine can't be traced: {}.",
+            reason_text(reason)
+        ),
+        None => "No passes yet.".to_owned(),
+    }
+}
+
 /// Results of drawing a page about a model. The messages below the page depend on them.
 pub(crate) struct PageFindings<'a> {
     /// Facts about all tensors, taken together, as shown at the top of the page.
@@ -74,6 +104,8 @@ pub(crate) struct PageFindings<'a> {
 /// file at the same time, or there were passes that we know nothing about. The data doesn't show
 /// which of the two it was.
 const UNCERTAIN: &str = "Some of these disk reads may belong to other passes or programs.";
+/// The same if there are no passes to which the reads could belong.
+const UNCERTAIN_WITHOUT_PASS: &str = "Some of these disk reads may belong to other programs.";
 
 const NO_TENSORS: &str = "Tensor usage is unavailable";
 
@@ -142,7 +174,12 @@ pub(crate) fn page_messages(frame: &FrameData, findings: Option<PageFindings>) -
         return lines;
     };
     if findings.total.disk.is_some_and(|disk| disk.uncertain) {
-        lines.push(UNCERTAIN.to_owned());
+        let has_pass = model.is_some_and(|shown| shown.pass.is_some());
+        let message = match has_pass {
+            true => UNCERTAIN,
+            false => UNCERTAIN_WITHOUT_PASS,
+        };
+        lines.push(message.to_owned());
     }
     let unknown = findings.unknown_reasons.iter();
     lines.extend(unknown.flat_map(|reason| expert_messages(frame, reason)));
@@ -159,6 +196,11 @@ pub(crate) fn model_messages(
     dense: bool,
 ) -> Vec<String> {
     let mut lines = Vec::new();
+    if passes_are_unavailable(frame) && shown.load_state == LoadState::Loaded {
+        // The engine may have copied tensors to anonymous memory.
+        let message = "The map only shows the file: what is in RAM, and what is read from disk.";
+        lines.push(message.to_owned());
+    }
     if let (Some(index), several @ 2..) = (shown.position, shown.model_count) {
         let hint = key_hint(frame, "m to switch");
         lines.push(format!("Model {index} of {several}.{hint}"));
@@ -228,15 +270,11 @@ fn engine_message(frame: &FrameData) -> Option<String> {
     let recorded = frame.origin == Origin::Recording;
     // The passes of an unloaded model say nothing about what the engine is running now.
     let is_unloaded = shown.is_some_and(|shown| shown.load_state == LoadState::Unloaded);
-    let unavailable = match frame.sources.get(&Source::Tensors) {
-        Some(SourceState::Unavailable(reason)) if pass.is_none() || is_unloaded => {
-            Some(match reason {
-                Reason::NoFile if !recorded => no_tensors_message(reason),
-                reason => with_reason(frame, NO_TENSORS, reason),
-            })
-        }
-        _ => None,
-    };
+    let unavailable = no_tensors_reason(frame).filter(|_| pass.is_none() || is_unloaded);
+    let unavailable = unavailable.map(|reason| match reason {
+        Reason::NoFile if !recorded => no_tensors_message(reason),
+        reason => with_reason(frame, NO_TENSORS, reason),
+    });
     Some(match frame.engine.state {
         EngineState::Live => return pass.and_then(missing_end_message),
         EngineState::Waiting | EngineState::NoPasses | EngineState::NoModel
@@ -376,6 +414,9 @@ pub(crate) fn reason_text(reason: &Reason) -> String {
                 "unknown layout of the engine's data structures ({})",
                 escape(detail)
             )
+        }
+        Reason::UnsupportedEngine(detail) => {
+            format!("this engine is not supported ({})", escape(detail))
         }
         Reason::OtherFile(name) => {
             format!(

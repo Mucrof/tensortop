@@ -4,7 +4,9 @@
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use tt_model::{ReadPattern, Tensor};
-use tt_session::{Amount, Machine, Pass, PassEnd, PassKind, Residency, Stats, Usage, WorkingSet};
+use tt_session::{
+    Amount, BytesRead, Machine, Pass, PassEnd, PassKind, Residency, Stats, Usage, WorkingSet,
+};
 
 use crate::ColorSupport;
 use crate::canvas::{BOLD, Canvas, DIM, PLAIN, Segment, display_width, to_column, truncate};
@@ -49,6 +51,8 @@ pub(crate) struct Header<'a> {
     /// If the engine reads the whole model from GPU memory, a line about the memory of this machine
     /// replaces the lines about the disk and the last passes.
     pub machine: Option<&'a Machine>,
+    /// The passes of this engine can't be traced.
+    pub passes_unavailable: bool,
     /// Facts about all tensors, taken together.
     pub total: &'a Stats,
     pub colors: ColorSupport,
@@ -56,10 +60,14 @@ pub(crate) struct Header<'a> {
 }
 
 impl Header<'_> {
-    /// Number of lines. It only depends on where the tensors are, so the map doesn't move from pass
-    /// to pass.
+    /// Number of lines. It only depends on the engine and on where the tensors are, so the map
+    /// doesn't move from pass to pass.
     pub(crate) fn rows(&self) -> u16 {
-        if self.is_on_gpu() { 2 } else { 3 }
+        if self.is_on_gpu() || self.passes_unavailable {
+            2
+        } else {
+            3
+        }
     }
 
     /// Whether the GPU holds everything except the embedding table, which llama.cpp always keeps in
@@ -86,7 +94,9 @@ impl Header<'_> {
             _ => {
                 self.draw_pass(canvas, row);
                 self.draw_disk(canvas, row + 1);
-                self.draw_last_passes(canvas, row + 2);
+                if !self.passes_unavailable {
+                    self.draw_last_passes(canvas, row + 2);
+                }
             }
         }
     }
@@ -101,8 +111,12 @@ impl Header<'_> {
     fn draw_pass(&self, canvas: &mut Canvas, row: u16) {
         let in_ram = Segment::at_end(self.in_ram());
         let Some(pass) = self.shown.pass else {
-            let no_value = Segment::at(VALUE_COLUMN, [Line::from("none yet")]);
-            let name = Segment::at(1, [Line::styled("pass", DIM)]);
+            let (name, no_value) = match self.passes_unavailable {
+                true => ("passes", "can't be traced"),
+                false => ("pass", "none yet"),
+            };
+            let no_value = Segment::at(VALUE_COLUMN, [Line::from(no_value)]);
+            let name = Segment::at(1, [Line::styled(name, DIM)]);
             return canvas.segments(row, self.width, &[name, no_value, in_ram], &[2]);
         };
         let parts = [
@@ -120,17 +134,29 @@ impl Header<'_> {
     }
 
     /// `from disk   100 MiB, 90 MiB of it used   ▁▂▂▃▃▇▄▆▂▃▂▄▂▂▄▇█▄▅▂▂▂▆▇▅▃▆▃▄▂▂▅▆█▄▄▃`
+    ///
+    /// There is one bar per pass. Without a pass, there is one bar per second, and the text contains
+    /// the rate.
     fn draw_disk(&self, canvas: &mut Canvas, row: u16) {
-        let Some(pass) = self.shown.pass else {
-            return;
-        };
         let end = self.width.saturating_sub(1);
+        // One amount per bar, latest first.
+        let (variants, read): (_, Vec<Option<u64>>) = match self.shown.pass {
+            Some(pass) => {
+                let read = |pass: &Pass| Some((self.shown.disk)(pass.number)?.model_bytes());
+                let passes = self.shown.up_to_shown().rev().take(usize::from(end));
+                let text = disk_text(pass, (self.shown.disk)(pass.number));
+                (text, passes.map(read).collect())
+            }
+            None => {
+                let reads = &self.shown.reads_by_second;
+                let bars = reads.iter().map(|read| Some(read.model));
+                (disk_rate_text(reads), bars.collect())
+            }
+        };
         let left = |text: &str, gap: u16| end.checked_sub(VALUE_COLUMN + display_width(text) + gap);
         let room = |text: &str| left(text, BARS_GAP).unwrap_or(0);
-        // There may be fewer passes than that.
-        let passes = self.shown.up_to_shown().take(usize::from(MIN_BARS));
-        let least = to_column(passes.count());
-        let variants = disk_text(pass, (self.shown.disk)(pass.number));
+        // There may be fewer bars than that.
+        let least = to_column(read.len()).min(MIN_BARS);
         let [full, short, shortest] = &variants;
         let text = if room(full) >= least {
             full
@@ -140,13 +166,7 @@ impl Header<'_> {
         } else {
             shortest
         };
-        let read: Vec<Option<u64>> = self
-            .shown
-            .up_to_shown()
-            .rev()
-            .take(usize::from(room(text)))
-            .map(|pass| Some((self.shown.disk)(pass.number)?.model_bytes()))
-            .collect();
+        let read = &read[..read.len().min(usize::from(room(text)))];
         let text = truncate(text, end.saturating_sub(VALUE_COLUMN));
         let mut parts = vec![
             Segment::at(
@@ -164,7 +184,7 @@ impl Header<'_> {
         } else if unused_cache.bytes() > 0 && read.iter().all(|read| *read == Some(0)) {
             parts.push(Segment::at_end(self.unused_cache(unused_cache)));
         } else {
-            let bars: String = bars(&read).chars().rev().collect();
+            let bars: String = bars(read).chars().rev().collect();
             let style = Style::new().fg(symbol_color(
                 DataLocation::Disk,
                 Brightness::Bright,
@@ -403,9 +423,8 @@ fn disk_text(pass: &Pass, read: Option<DiskReads>) -> [String; 3] {
         }
         Amount::AtLeast(used) => AT_LEAST.map(|least| used_text(least, used)),
     };
-    // Ignore small amounts. Every process reads a bit of its own files now and then.
     let other = read.other.other_bytes;
-    let [with_other, other] = if other > 0 && other >= model_bytes / 10 {
+    let [with_other, other] = if is_notable(other, model_bytes) {
         let other = bytes(other);
         [
             format!(", and {other} of other data"),
@@ -419,6 +438,51 @@ fn disk_text(pass: &Pass, read: Option<DiskReads>) -> [String; 3] {
         format!("{text}{short}{other}"),
         format!("{text}{other}"),
     ]
+}
+
+/// Whether to mention how much the engine read from other files or from swap. Every process reads
+/// a bit of its own files now and then.
+fn is_notable(other_bytes: u64, model_bytes: u64) -> bool {
+    other_bytes > 0 && other_bytes >= model_bytes / 10
+}
+
+/// What was read from disk without a pass, such as `35 MiB/s, 1.2 GiB in the last 60 s`. `reads`
+/// has one entry per second, latest first. Returns the same forms as [`disk_text`].
+fn disk_rate_text(reads: &[BytesRead]) -> [String; 3] {
+    let sum = |bytes: fn(&BytesRead) -> u64| -> u64 {
+        reads.iter().map(bytes).fold(0, u64::saturating_add)
+    };
+    let (model, other) = (sum(|read| read.model), sum(|read| read.other));
+    let with_other = match is_notable(other, model) {
+        true => format!(", and {} of other data", bytes(other)),
+        false => String::new(),
+    };
+    let per_second = |read_bytes| match read_bytes {
+        0 => "0 B/s".to_owned(),
+        _ => format!("{}/s", bytes(read_bytes)),
+    };
+    match reads {
+        [] => ["unknown"; 3].map(str::to_owned),
+        // The first second isn't over yet, so there is no rate.
+        [_] => {
+            let text = format!("{} so far", bytes(model));
+            let full = format!("{text}{with_other}");
+            [full.clone(), full, text]
+        }
+        [latest, ..] => {
+            let rate = per_second(latest.model);
+            let total = format!("{} in the last {} s{with_other}", bytes(model), reads.len());
+            let full = match model {
+                0 => total,
+                _ => format!("{rate}, {total}"),
+            };
+            let short = match is_notable(latest.other, latest.model) {
+                true => format!("{rate}, {} of other data", per_second(latest.other)),
+                false => rate.clone(),
+            };
+            [full, short, rate]
+        }
+    }
 }
 
 /// Names all passes that share these disk reads. Empty if there is only one.
@@ -484,6 +548,48 @@ mod tests {
         assert_eq!(bars(&read), " ▁▄█?");
         assert_eq!(bars(&[Some(0), Some(0)]), "  ");
         assert_eq!(bars(&[Some(u64::MAX)]), "█");
+    }
+
+    #[test]
+    fn disk_rate_is_shown_with_the_total() {
+        const MIB: u64 = 1 << 20;
+        let reads = |reads: &[(u64, u64)]| {
+            let reads = reads.iter().map(|(model, other)| BytesRead {
+                model: model * MIB,
+                other: other * MIB,
+            });
+            disk_rate_text(&reads.collect::<Vec<_>>())
+        };
+        assert_eq!(reads(&[]), ["unknown"; 3]);
+        assert_eq!(reads(&[(9, 0)]), ["9 MiB so far"; 3]);
+        assert_eq!(
+            reads(&[(9, 0), (12, 0), (0, 0)]),
+            ["9 MiB/s, 21 MiB in the last 3 s", "9 MiB/s", "9 MiB/s"]
+        );
+        assert_eq!(
+            reads(&[(0, 0), (12, 1)]),
+            ["0 B/s, 12 MiB in the last 2 s", "0 B/s", "0 B/s"]
+        );
+        assert_eq!(
+            reads(&[(0, 0), (0, 0)]),
+            ["0 in the last 2 s", "0 B/s", "0 B/s"]
+        );
+        assert_eq!(
+            reads(&[(9, 5), (12, 3)]),
+            [
+                "9 MiB/s, 21 MiB in the last 2 s, and 8 MiB of other data",
+                "9 MiB/s, 5 MiB/s of other data",
+                "9 MiB/s"
+            ]
+        );
+        assert_eq!(
+            reads(&[(0, 5)]),
+            [
+                "0 so far, and 5 MiB of other data",
+                "0 so far, and 5 MiB of other data",
+                "0 so far"
+            ]
+        );
     }
 
     /// "None of it used" means that the reads were useless. It must not be shown for a pass whose
