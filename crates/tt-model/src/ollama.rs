@@ -10,11 +10,21 @@
 
 /// The architectures that have the tensor, its name in the file, and its name in the engine. The
 /// names don't include the layer.
-const RENAMED: [(&[&str], &str, &str); 13] = [
-    (&["gptoss"], "attn_out.weight", "attn_output.weight"),
+const RENAMED: [(&[&str], &str, &str); 15] = [
+    (
+        &["gptoss", "glmocr"],
+        "attn_out.weight",
+        "attn_output.weight",
+    ),
     (&["gptoss"], "attn_out.bias", "attn_output.bias"),
     (&["gptoss"], "attn_sinks", "attn_sinks.weight"),
     (&["gptoss"], "ffn_norm.weight", "post_attention_norm.weight"),
+    (
+        &["glmocr"],
+        "post_attn_norm.weight",
+        "post_attention_norm.weight",
+    ),
+    (&["glmocr"], "post_ffn_norm.weight", "post_ffw_norm.weight"),
     (
         &["gemma4"],
         "ffn_gate_inp.per_expert_scale",
@@ -45,7 +55,7 @@ const RENAMED: [(&[&str], &str, &str); 13] = [
 
 /// Start of the names of tensors that don't belong to the text model: the encoders for images and
 /// audio, the projector after them, and MTP layers. No text model of llama.cpp has such names.
-const OTHER_PARTS: [&str; 5] = ["v.", "mm.", "a.", "s.", "mtp."];
+const OTHER_PARTS: [&str; 6] = ["v.", "mm.", "a.", "s.", "mtp.", "model.vision_tower."];
 
 /// Returns the name of this tensor in the engine if it differs from the one in the file.
 pub(crate) fn renamed(architecture: &str, name: &str) -> Option<String> {

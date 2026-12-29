@@ -264,6 +264,16 @@ fn renamed_tensors_are_found_by_both_names() {
             "blk.7.ffn_norm.weight",
             "blk.7.post_attention_norm.weight",
         ),
+        (
+            "glmocr",
+            "blk.7.attn_out.weight",
+            "blk.7.attn_output.weight",
+        ),
+        (
+            "glmocr",
+            "blk.7.post_ffn_norm.weight",
+            "blk.7.post_ffw_norm.weight",
+        ),
         ("qwen35moe", "blk.7.ssm_dt", "blk.7.ssm_dt.bias"),
         ("gemma3", "dense.1.weight", "dense_3.weight"),
         // The name is only changed for some architectures.
@@ -294,10 +304,11 @@ fn renamed_tensors_are_found_by_both_names() {
 /// Some of Ollama's files contain an encoder for images as well.
 #[test]
 fn encoder_is_only_used_if_the_file_contains_nothing_else() {
-    let encoder: TensorSpec = ("v.blk.0.attn_k.weight", F32, &[64, 64]);
+    let names = ["v.blk.0.attn_k.weight", "model.vision_tower.std_bias"];
+    let encoder = names.map(|name| -> TensorSpec { (name, F32, &[64, 64]) });
     let output: TensorSpec = ("output.weight", F32, &[64, 96]);
-    for (architecture, encoder_bytes) in [("mistral3", 0), ("clip", 64 * 256)] {
-        let model = model(architecture, &[output, encoder]);
+    for (architecture, encoder_bytes) in [("gemma4", 0), ("clip", 2 * 64 * 256)] {
+        let model = model(architecture, &[output, encoder[0], encoder[1]]);
         assert_eq!(
             model.one_token_reads().total_bytes(),
             96 * 256 + encoder_bytes
