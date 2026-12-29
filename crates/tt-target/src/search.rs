@@ -59,6 +59,9 @@ pub struct SearchRequest {
     /// Tensors that llama.cpp doesn't load by default. They are reported if found, but the search
     /// doesn't continue just for them.
     pub optional: Vec<TensorKey>,
+    /// Tensors that the engine may have created from several required ones. They are optional too,
+    /// and ignored if the engine keeps the structs of the parts.
+    pub merged: Vec<TensorKey>,
 }
 
 pub struct Searcher<'a> {
@@ -78,7 +81,12 @@ impl Searcher<'_> {
             return Some(Vec::new());
         };
         let missing: HashSet<TensorKey> = request.required.into_iter().collect();
-        let wanted: HashSet<TensorKey> = missing.iter().cloned().chain(request.optional).collect();
+        let mut wanted = missing.clone();
+        wanted.extend(request.optional);
+        // A merged tensor and its parts overlap, and `without_leftovers` would remove all of them.
+        if !self.layout.variant.keeps_merged_parts {
+            wanted.extend(request.merged);
+        }
         let types: BTreeSet<u32> = wanted.iter().map(|key| key.ty).collect();
         let mut scan = Scan {
             searcher: self,
@@ -310,7 +318,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        ggml::{LLAMA_CPP, Operations, tensor},
+        ggml::{LLAMA_CPP, Operations, Variant, tensor},
         system::FreshMemory,
     };
 
@@ -324,6 +332,12 @@ mod tests {
     /// A buffer struct in the data section, which is a private mapping of the program's file.
     static IN_PROGRAM_FILE: [AtomicU64; BUFFER_BYTES / 8] =
         [const { AtomicU64::new(1) }; BUFFER_BYTES / 8];
+    /// Like ik_llama.cpp, but with the offsets that these tests use.
+    static KEEPS_PARTS: Variant = Variant {
+        keeps_merged_parts: true,
+        tensor_bytes: TENSOR_BYTES..=TENSOR_BYTES,
+        ..LLAMA_CPP
+    };
     /// These tests scan the memory of the test process, including memory that another test has just
     /// freed, so they can't run at the same time.
     static SERIAL: Mutex<()> = Mutex::new(());
@@ -414,6 +428,7 @@ mod tests {
         let request = SearchRequest {
             required: keys(required),
             optional: keys(optional),
+            merged: Vec::new(),
         };
         searcher(&AtomicBool::new(false)).search(request).unwrap()
     }
@@ -545,6 +560,42 @@ mod tests {
             .map(|weight| (weight.name.as_str(), weight.is_repacked))
             .collect();
         assert_eq!(found, [("plain", false), ("fast", true)]);
+    }
+
+    /// ik_llama.cpp keeps the structs of the parts, so they are found instead of the merged tensor.
+    #[test]
+    fn merged_tensor_is_only_searched_if_its_parts_have_no_structs() {
+        // The merged tensor and its first part have the same size here.
+        const TENSORS: [(&str, u64); 3] = [("merged", 0), ("part", 0), ("other", 64)];
+        let _serial = SERIAL.lock();
+        let mut memory = Memory::new(2);
+        let (buffer, data) = (memory.address(0), memory.address(512));
+        memory.buffer(0, (data, 128));
+        let mut found = |variant: &'static Variant, count: usize| {
+            let from = TENSORS.len() - count;
+            for (index, (name, offset)) in TENSORS.into_iter().enumerate() {
+                let at = PAGE + index * TENSOR_BYTES;
+                memory.weight(at, name, buffer, data.plus(offset));
+                // Remove the struct of the part if the engine doesn't have it.
+                let has_struct = index == 0 || index >= from;
+                memory.write_u64(at + tensor::BUFFER, if has_struct { buffer.0 } else { 0 });
+            }
+            let cancelled = AtomicBool::new(false);
+            let mut searcher = searcher(&cancelled);
+            searcher.layout.variant = variant;
+            let request = SearchRequest {
+                required: keys(&["part", "other"]),
+                merged: keys(&["merged"]),
+                ..SearchRequest::default()
+            };
+            let found = searcher.search(request).unwrap();
+            names(&found)
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(found(&LLAMA_CPP, 1), ["merged", "other"]);
+        assert_eq!(found(&KEEPS_PARTS, 2), ["part", "other"]);
     }
 
     /// The engine has loaded models before. The buffer struct of the current one is at the address

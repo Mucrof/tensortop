@@ -53,15 +53,17 @@ pub struct Variant {
     pub compute_flag: Option<u32>,
     /// Name of the graph input that lists the tokens whose logits are requested.
     pub output_ids: &'static [u8],
+    /// Whether the parts of a merged tensor still have a struct each, as views of the merged one.
+    pub keeps_merged_parts: bool,
     /// The probe that reports the experts, and the function where it is attached.
     pub expert_probe: (Probe, &'static str),
     /// Offsets of `free_buffer` and `get_base` in `ggml_backend_buffer`. The first one is null if
     /// the memory belongs to something else, for example a file mapping.
     pub buffer_functions: [usize; 2],
     /// Reads the field `view_src`: a function, and the part of the instruction before the offset.
-    view_accessor: (&'static str, &'static [u8]),
+    pub view_accessor: (&'static str, &'static [u8]),
     /// Shown as the version if the library doesn't report one.
-    name: Option<&'static str>,
+    pub name: Option<&'static str>,
 }
 
 /// ENGINE(llama.cpp b13710): ggml/include/ggml.h struct ggml_tensor, enum ggml_tensor_flag,
@@ -84,6 +86,8 @@ pub static LLAMA_CPP: Variant = Variant {
     leafs: 40,
     compute_flag: Some(16),
     output_ids: b"out_ids",
+    // Only Ollama's build merges tensors, while it reads them from the file.
+    keeps_merged_parts: false,
     expert_probe: (Probe::RowLookup, "ggml_compute_forward_get_rows"),
     buffer_functions: [0, 8],
     // cmpq $0,0xe8(%rdi): checks whether view_src is null.
@@ -111,6 +115,7 @@ pub static IK_LLAMA_CPP: Variant = Variant {
     leafs: 48,
     compute_flag: None,
     output_ids: b"inp_out_ids",
+    keeps_merged_parts: true,
     expert_probe: (Probe::ExpertMatrix, "iqk_mul_mat_moe"),
     // The struct begins with `get_name`.
     buffer_functions: [8, 16],

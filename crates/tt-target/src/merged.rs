@@ -13,7 +13,7 @@ use std::borrow::Cow;
 
 use tt_model::{Model, TensorId};
 
-use crate::{memory::Address, raw_struct::Weight};
+use crate::{ggml::type_before_repacking, memory::Address, raw_struct::Weight, search::TensorKey};
 
 /// Names of the merged tensors, and their parts in the order in which they are in memory.
 const MERGED: [(&str, &[&str]); 4] = [
@@ -24,6 +24,9 @@ const MERGED: [(&str, &[&str]); 4] = [
     // Used if the type of the value matrix is different.
     ("attn_qk", &["attn_q", "attn_k"]),
 ];
+
+/// Architectures whose files Ollama changes like this, and the tensor that it creates in a layer.
+const MERGED_BY_OLLAMA: [(&str, &str); 2] = [("gemma4", "ffn_gate_up_exps"), ("glmocr", "ffn_up")];
 
 /// Returns the tensors of the model file that this weight contains, each with its own name, size
 /// and address. That is usually just the tensor with the same name. The result is empty if the file
@@ -64,6 +67,32 @@ fn split<'a>(weight: &Weight, model: &Model) -> Option<Vec<(TensorId, Cow<'a, We
         }
         (end - weight.data.0 == weight.size_bytes).then_some(split)
     })
+}
+
+/// Returns the merged tensors that are in memory after Ollama has loaded this file. Another engine
+/// loads the parts instead.
+pub fn merged_by_ollama(model: &Model) -> Vec<TensorKey> {
+    let architecture = model.table().architecture.as_str();
+    let created = MERGED_BY_OLLAMA.iter().find(|(of, _)| *of == architecture);
+    let rule = created.and_then(|(_, name)| MERGED.iter().find(|(merged, _)| merged == name));
+    let Some((merged, parts)) = rule else {
+        return Vec::new();
+    };
+    let merge = |layer: u32| {
+        let name = |tensor: &str| format!("blk.{layer}.{tensor}.weight");
+        let parts = parts
+            .iter()
+            .map(|part| model.tensor(model.find(&name(part))?));
+        let parts: Vec<_> = parts.collect::<Option<_>>()?;
+        let sizes = parts.iter().map(|part| part.range.len_bytes());
+        Some(TensorKey {
+            name: name(merged),
+            ty: type_before_repacking(parts.first()?.ty.0),
+            size_bytes: sizes.sum(),
+        })
+    };
+    let layers = model.layers().iter();
+    layers.filter_map(|layer| merge(layer.number)).collect()
 }
 
 #[cfg(test)]
@@ -137,5 +166,27 @@ mod tests {
         // The caller compares the size and doesn't accept this one.
         assert_eq!(parts(UP, 96, &model), [part(UP, 96, 1000)]);
         assert_eq!(parts(GATE, 128, &model), [part(GATE, 128, 1000)]);
+    }
+
+    #[test]
+    fn tensors_merged_by_ollama_depend_on_the_architecture() {
+        let tensors = [
+            ("blk.0.ffn_gate.weight", 64),
+            ("blk.0.ffn_up.weight", 64),
+            ("blk.0.ffn_gate_exps.weight", 96),
+            ("blk.0.ffn_up_exps.weight", 96),
+            // Not merged, because the other part is missing.
+            ("blk.1.ffn_up.weight", 64),
+            ("blk.1.ffn_up_exps.weight", 96),
+        ];
+        let merged = |architecture| {
+            let keys = merged_by_ollama(&model(architecture, &tensors)).into_iter();
+            keys.map(|key| (key.name, key.size_bytes))
+                .collect::<Vec<_>>()
+        };
+        let experts = ("blk.0.ffn_gate_up_exps.weight".to_owned(), 192);
+        assert_eq!(merged("gemma4"), [experts]);
+        assert_eq!(merged("glmocr"), [("blk.0.ffn_up.weight".to_owned(), 128)]);
+        assert_eq!(merged("llama"), []);
     }
 }

@@ -5,6 +5,7 @@
 //! loaded.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     mem,
     sync::{Arc, mpsc::Sender},
@@ -29,7 +30,7 @@ use crate::{
     graph::{Graph, WeightChanges, WeightId},
     load_state::{Check, LoadTracker},
     memory::{Address, Mappings, Process},
-    merged::tensors_in,
+    merged::{merged_by_ollama, tensors_in},
     ram::RamTracker,
     raw_struct::Weight,
     search::{SearchRequest, TensorKey},
@@ -370,18 +371,21 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         // complete set shows which model a buffer belongs to.
         let models = self
             .loaded_models()
-            .map(|(on_disk, _)| &self.files.models[on_disk]);
+            .map(|(on_disk, _)| &self.files.models[on_disk].model);
         let mut request = SearchRequest::default();
-        for (_, tensor) in models.flat_map(|model| model.model.tensors()) {
-            let keys = match tensor.skipped {
-                true => &mut request.optional,
-                false => &mut request.required,
-            };
-            keys.push(TensorKey {
-                name: tensor.engine_name().to_owned(),
-                ty: type_before_repacking(tensor.ty.0),
-                size_bytes: tensor.range.len_bytes(),
-            });
+        for model in models {
+            for (_, tensor) in model.tensors() {
+                let keys = match tensor.skipped {
+                    true => &mut request.optional,
+                    false => &mut request.required,
+                };
+                keys.push(TensorKey {
+                    name: tensor.engine_name().to_owned(),
+                    ty: type_before_repacking(tensor.ty.0),
+                    size_bytes: tensor.range.len_bytes(),
+                });
+            }
+            request.merged.extend(merged_by_ollama(model));
         }
         // Sending only fails during shutdown, when the receiver is gone.
         let _ = search.send(request);
@@ -407,10 +411,10 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         for weights in buffers {
             if let Some(on_disk) = self.model_of(&weights) {
                 let locations = found.entry(on_disk).or_default();
-                locations.extend(weights.into_iter().filter_map(|weight| {
-                    let (tensor, location) = self.find_tensor(&weight, on_disk)?;
-                    Some((tensor, location, weight))
-                }));
+                let tensors = weights
+                    .iter()
+                    .map(|weight| self.find_tensors(weight, on_disk));
+                locations.extend(tensors.flatten());
             }
         }
         let at = self.time(now_ns);
@@ -468,14 +472,22 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         (is_clear && best_match != (0, 0)).then_some(on_disk)
     }
 
-    /// Returns the matching tensor of this model and its location. Returns `None` if the model has
-    /// no such tensor, or if the data is in the model's file but at the wrong offset.
-    fn find_tensor(&self, weight: &Weight, on_disk: usize) -> Option<(TensorId, Location)> {
-        let model = &self.files.models[on_disk];
-        let tensor = model.model.find(&weight.name)?;
-        let is_it = matches_file(weight, &model.model, tensor) && !self.is_misplaced(weight, model);
-        let location = locate(weight, &self.maps, &self.files);
-        is_it.then(|| (tensor, self.location_of(weight, location, model)))
+    /// Returns the tensors of this model that the weight contains, usually one, with their
+    /// locations. Leaves out a tensor whose type or size differs from the model, or whose data is in
+    /// the model's file but at the wrong offset.
+    fn find_tensors(&self, weight: &Weight, on_disk: usize) -> Vec<(TensorId, Location, Weight)> {
+        let on_disk = &self.files.models[on_disk];
+        let find = |(tensor, weight): (TensorId, Cow<'_, Weight>)| {
+            let is_it = matches_file(&weight, &on_disk.model, tensor);
+            if !is_it || self.is_misplaced(&weight, on_disk) {
+                return None;
+            }
+            let location = locate(&weight, &self.maps, &self.files);
+            let location = self.location_of(&weight, location, on_disk);
+            Some((tensor, location, weight.into_owned()))
+        };
+        let tensors = tensors_in(weight, &on_disk.model).into_iter();
+        tensors.filter_map(find).collect()
     }
 
     /// The engine's memory mappings at the last check.
@@ -2650,7 +2662,7 @@ mod tests {
                 };
                 let expected = SearchRequest {
                     required: vec![key],
-                    optional: Vec::new(),
+                    ..SearchRequest::default()
                 };
                 assert_eq!(request, expected);
                 addresses.push(second);
@@ -2707,6 +2719,49 @@ mod tests {
         let keys = searches.try_recv().unwrap().required;
         let has = |name: &str| keys.iter().any(|key| key.name == name);
         assert!(has("blk.0.attn_output.weight") && !has("blk.0.attn_out.weight"));
+    }
+
+    /// The search finds one tensor that contains two tensors of the file.
+    #[test]
+    fn location_of_a_merged_tensor_applies_to_all_its_parts() {
+        const NAMES: [&str; 2] = ["blk.0.ffn_gate.weight", "blk.0.ffn_up.weight"];
+        let test_model = TestModel::new("dense", "merged-search");
+        let mut files = Files::new(Process::current(), &test_model.generated.files).unwrap();
+        // The names in a GLM-OCR file, whose matrices Ollama merges.
+        let mut table = files.models[0].model.table().clone();
+        table.architecture = "glmocr".to_owned();
+        files.models[0].model = Model::new(table).unwrap();
+        let [gate, up] = NAMES.map(|name| files.models[0].model.find(name).unwrap());
+        let size_bytes = NAMES.iter().map(|name| test_model.weight(name).size_bytes);
+        let size_bytes = size_bytes.sum();
+        let memory = vec![0_u8; usize::try_from(size_bytes).unwrap()];
+        let merged = Weight {
+            size_bytes,
+            data: Address(u64::try_from(memory.as_ptr().addr()).unwrap()),
+            ..test_model.weight(NAMES[1])
+        };
+
+        let (search, searches) = channel();
+        let mut observations = Vec::new();
+        let reporter = Reporter::new(Process::current(), files, 0, |observation| {
+            observations.push(observation)
+        });
+        let mut reporter = reporter.with_search(search);
+        reporter.start(start(&[Source::Tensors]), 0);
+        reporter.search_if_due(0);
+        let request = searches.try_recv().unwrap();
+        let key = TensorKey {
+            name: NAMES[1].to_owned(),
+            ty: merged.ty,
+            size_bytes,
+        };
+        assert!(request.merged.contains(&key) && !request.required.contains(&key));
+        reporter.maps = reporter.process.mappings().unwrap();
+        reporter.report_locations(vec![vec![merged]], 0);
+        drop(reporter);
+        let mut expected = vec![(gate, Location::Copied), (up, Location::Copied)];
+        expected.sort_unstable_by_key(|(tensor, _)| *tensor);
+        assert_eq!(found_locations(&observations)[0].tensors, expected);
     }
 
     #[test]
