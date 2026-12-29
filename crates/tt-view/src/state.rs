@@ -118,6 +118,7 @@ const UNCERTAIN: &str = "Some of these disk reads may belong to other passes or 
 const UNCERTAIN_WITHOUT_PASS: &str = "Some of these disk reads may belong to other programs.";
 
 const NO_TENSORS: &str = "Tensor usage is unavailable";
+const NO_ACCESSES: &str = "Accessed tensors are unknown";
 
 /// Explains why tensor usage can't be observed, for commands that have no screen.
 pub fn no_tensors_message(reason: &Reason) -> String {
@@ -126,6 +127,42 @@ pub fn no_tensors_message(reason: &Reason) -> String {
         Reason::NoFile => "The model file was not found. Pass its path with --model.".to_owned(),
         reason => format!("{NO_TENSORS}: {}.", reason_text(reason)),
     }
+}
+
+/// The same for the accessed bits. Only needed if the user has enabled them.
+pub fn no_accesses_message(reason: &Reason) -> String {
+    format!("{NO_ACCESSES}: {}.", reason_text(reason))
+}
+
+/// Explains what a recording won't contain. The argument has the state of the sources at its start.
+pub fn recording_messages(sources: &[(Source, SourceState)]) -> Vec<String> {
+    let state = |wanted| {
+        let found = sources.iter().find(|(source, _)| *source == wanted);
+        found.map_or(&SourceState::Off, |(_, state)| state)
+    };
+    let mut messages = Vec::new();
+    let accessed = state(Source::Accessed);
+    if let SourceState::Unavailable(reason) = state(Source::Tensors) {
+        let tensors = no_tensors_message(reason);
+        let file = "which parts of the model file are in RAM and what is read from disk";
+        messages.push(match accessed {
+            SourceState::Working => format!(
+                "{tensors} The recording will show which tensors and experts the engine accesses, \
+                 {file}."
+            ),
+            SourceState::Off => format!(
+                "{tensors} The recording will only show {file}. Use --accessed-bits to also \
+                 record which tensors the engine accesses."
+            ),
+            SourceState::Unavailable(_) => {
+                format!("{tensors} The recording will only show {file}.")
+            }
+        });
+    }
+    if let SourceState::Unavailable(reason) = accessed {
+        messages.push(no_accesses_message(reason));
+    }
+    messages
 }
 
 /// The kernel's default read-ahead, which applies unless a disk has its own setting.
@@ -266,8 +303,10 @@ fn access_messages(frame: &FrameData, accessed: &Accessed, total: &Stats) -> Vec
         ));
     }
     if total.disk.is_some_and(|disk| disk.evicted_bytes > 0) {
-        let message = "The kernel evicts pages of the model, so some accesses may be missing.";
-        lines.push(message.to_owned());
+        lines.push(
+            "The kernel evicts pages of the model, so accesses may be missing or unknown."
+                .to_owned(),
+        );
     }
     lines
 }
@@ -289,15 +328,15 @@ fn source_messages(frame: &FrameData) -> Vec<String> {
         _ => None,
     };
     let [ram, disk, accessed] = [Source::Ram, Source::Disk, Source::Accessed].map(reason);
-    let say = |detail: &str, reason| with_reason(frame, &format!("{detail} unknown"), reason);
+    let say = |message: &str, reason| with_reason(frame, message, reason);
     // Only if the user has enabled this source. Otherwise it's off.
-    let accessed = accessed.map(|reason| say("Accessed tensors are", reason));
+    let accessed = accessed.map(|reason| say(NO_ACCESSES, reason));
     if let Some(reason) = ram.filter(|_| ram == disk) {
-        let both = say("RAM usage and disk reads are", reason);
+        let both = say("RAM usage and disk reads are unknown", reason);
         return [both].into_iter().chain(accessed).collect();
     }
-    let ram = ram.map(|reason| say("RAM usage is", reason));
-    let disk = disk.map(|reason| say("Disk reads are", reason));
+    let ram = ram.map(|reason| say("RAM usage is unknown", reason));
+    let disk = disk.map(|reason| say("Disk reads are unknown", reason));
     ram.into_iter().chain(disk).chain(accessed).collect()
 }
 

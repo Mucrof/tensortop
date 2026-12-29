@@ -95,13 +95,16 @@ pub fn select_for_tracing(args: &TraceArgs) -> anyhow::Result<(u32, Engine)> {
     Ok((pid, engine))
 }
 
-/// Applies `--no-experts` and `--text`. The error says why the text can't be read. The engine can
-/// still be traced without it.
+/// Applies the tracing options. The error says why the text can't be read. The engine can still be
+/// traced without it.
 pub fn apply_options(options: TraceOptions, engine: Engine) -> (Engine, Result<(), Error>) {
     let mut engine = match options.no_experts {
         true => engine.without_experts(),
         false => engine,
     };
+    if options.accessed_bits {
+        engine = engine.with_accessed_bits();
+    }
     let text = match options.text {
         true => engine.enable_text(),
         false => Ok(()),

@@ -7,7 +7,7 @@
 mod pty;
 mod recording;
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -20,7 +20,7 @@ use pty::{TIMEOUT, Terminal, test_dir, wait_until};
 use rustix::pipe::fcntl_setpipe_size;
 use tt_fixtures::{Mapper, Routed, Server, is_ik_llama_cpp, routed};
 use tt_model::Tensor;
-use tt_session::{CallId, Observation, PassEnded};
+use tt_session::{CallId, Observation, PassEnded, PieceList};
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_tensortop");
 
@@ -284,16 +284,79 @@ fn root_recording_without_passes_says_what_it_contains() {
     );
     assert!(!dir.join("recording").exists());
 
-    let recording = Recording::start(&dir, &[&pid]);
-    process.exit().unwrap();
-    let (status, output_text) = recording.wait_for_exit();
-    assert_eq!(status.code(), Some(0));
-    let expected = format!(
-        "Tensor usage is unavailable: this engine is not supported ({reason}). The recording will \
-         only show which parts of the model file are in RAM and what is read from disk.\n\
-         Recorded 0 passes to recording.\n"
-    );
-    assert_eq!(output_text, expected);
+    let _lock = tt_fixtures::lock_idle_page_tracking().unwrap();
+    let file = "which parts of the model file are in RAM and what is read from disk";
+    let mut process = Some(process);
+    for (options, contents) in [
+        (
+            &[][..],
+            format!(
+                "only show {file}. Use --accessed-bits to also record which tensors the engine \
+                 accesses."
+            ),
+        ),
+        (
+            &["--accessed-bits"],
+            format!("show which tensors and experts the engine accesses, {file}."),
+        ),
+    ] {
+        let process = process
+            .take()
+            .unwrap_or_else(|| Mapper::start(&model.file, &[]).unwrap());
+        let pid = process.pid().to_string();
+        let recording = Recording::start(&dir, &[options, &[&pid]].concat());
+        process.exit().unwrap();
+        let (status, output_text) = recording.wait_for_exit();
+        assert_eq!(status.code(), Some(0));
+        let expected = format!(
+            "Tensor usage is unavailable: this engine is not supported ({reason}). The recording \
+             will {contents}\nRecorded 0 passes to recording.\n"
+        );
+        assert_eq!(output_text, expected);
+        fs::remove_file(dir.join("recording")).unwrap();
+    }
+}
+
+/// The program maps a model file, but doesn't contain ggml. It reads a single tensor.
+#[test]
+#[ignore = "needs root"]
+fn root_accessed_tensor_is_shown_and_recorded() {
+    let _lock = tt_fixtures::lock_idle_page_tracking().unwrap();
+    let dir = test_dir("accessed_bits");
+    let routed = routed(&dir, 6).unwrap();
+    let model = tt_model::open(&routed.file).unwrap();
+    let file = File::open(&routed.file).unwrap();
+    // The kernel skips pages that are being written to disk when it clears accessed bits.
+    file.sync_all().unwrap();
+    let mut process = Mapper::start(&routed.file, &[]).unwrap();
+    process.read(0, file.metadata().unwrap().len()).unwrap();
+
+    let pid = process.pid().to_string();
+    let arguments = ["attach", &pid, "--accessed-bits", "--record", "recording"];
+    let mut terminal = Terminal::start(&dir, &[&[PROGRAM], &arguments[..]].concat());
+    terminal.wait_for_text(" ACCESSED BITS");
+    let matrix = model.find("blk.1.attn_k.weight").unwrap();
+    let range = model.tensor(matrix).unwrap().range;
+    wait_until("the access", || {
+        process.flush().unwrap();
+        process.read(range.start, range.end).unwrap();
+        terminal.contents().text().contains("   1 · ·█·· ········")
+    });
+    terminal.press("q");
+    assert_eq!(terminal.wait_for_exit().status, "0");
+
+    let recorded = recording::read(&dir);
+    let windows = recorded.iter().filter_map(|observation| match observation {
+        Observation::Accessed(window) => Some(&window.accessed),
+        _ => None,
+    });
+    let accessed: Vec<_> = windows
+        .filter(|list| **list != PieceList::default())
+        .collect();
+    assert!(!accessed.is_empty());
+    for list in accessed {
+        assert_eq!((&list.tensors, list.experts.len()), (&vec![matrix], 0));
+    }
 }
 
 /// Without CAP_CHOWN, changing the owner fails as it does on a file system without owners.

@@ -58,7 +58,7 @@ pub(crate) fn draw_page(canvas: &mut Canvas, frame: &FrameData) {
         };
         let (state, more) = match state {
             SourceState::Working => ("yes", source_text(source, frame, total.as_ref())),
-            SourceState::Off => ("off", "Not enabled.".to_owned()),
+            SourceState::Off => ("off", off_text(source, frame).to_owned()),
             SourceState::Unavailable(reason) => {
                 ("no", format!("{}.", capitalize(&reason_text(reason))))
             }
@@ -111,6 +111,14 @@ impl PageWriter<'_> {
             }
             self.row = self.row.saturating_add(1);
         }
+    }
+}
+
+fn off_text(source: Source, frame: &FrameData) -> &'static str {
+    let would_help = source == Source::Accessed && passes_are_unavailable(frame);
+    match would_help && frame.origin == Origin::Live {
+        true => "Not enabled. --accessed-bits shows which tensors this engine accesses.",
+        false => "Not enabled.",
     }
 }
 

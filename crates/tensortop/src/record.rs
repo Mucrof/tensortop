@@ -15,8 +15,8 @@ use signal_hook::iterator::Signals;
 use tt_session::recording::Writer;
 use tt_session::{CallId, Observation, Source, SourceState};
 use tt_target::StopSignal;
-use tt_view::no_tensors_message;
 use tt_view::terminal::ExitReason;
+use tt_view::{no_accesses_message, no_tensors_message, recording_messages};
 
 use crate::engines::{Until, reason, select_for_tracing, trace, tracing_error};
 use crate::message;
@@ -133,11 +133,12 @@ pub fn record(
                     for message in messages {
                         message::print_message(&message);
                     }
-                    if let Some(message) = unavailable.as_ref().filter(|_| most_passes.is_none()) {
-                        message::print_message(&format!(
-                            "{message} The recording will only show which parts of the model file \
-                             are in RAM and what is read from disk."
-                        ));
+                    // If the requested number of passes can't be reached, the recording ends with
+                    // an error message.
+                    if unavailable.is_none() || most_passes.is_none() {
+                        for message in recording_messages(&start.sources) {
+                            message::print_message(&message);
+                        }
                     }
                 }
                 Observation::SourceChanged {
@@ -150,6 +151,11 @@ pub fn record(
                         message::print_message(message);
                     }
                 }
+                Observation::SourceChanged {
+                    source: Source::Accessed,
+                    state: SourceState::Unavailable(reason),
+                    ..
+                } => message::print_message(&no_accesses_message(reason)),
                 _ => {}
             }
             if passes.includes(&observation) {

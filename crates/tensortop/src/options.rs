@@ -177,6 +177,15 @@ pub struct TraceOptions {
     /// processes several requests in parallel, their text is mixed.
     #[arg(long, conflicts_with = "no_experts", verbatim_doc_comment)]
     pub text: bool,
+
+    /// Also check which tensors and experts are accessed
+    ///
+    /// Useful for engines whose passes can't be traced. Four times a second,
+    /// tensortop checks one page of each tensor and expert and clears its
+    /// accessed bit. This is off by default because it slows the engine down
+    /// slightly and can influence which pages the kernel evicts.
+    #[arg(long, verbatim_doc_comment)]
+    pub accessed_bits: bool,
 }
 
 /// Selects one of the running engines.

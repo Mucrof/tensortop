@@ -253,7 +253,7 @@ it can't determine are shown as unknown. It never guesses.
 | llama.cpp or Ollama with the whole model on a GPU | as listed in the compute graph | no | only that they are on the GPU | only while loading |
 | llama.cpp with a MoE model that doesn't fit on the GPU. By default it keeps the experts of some layers on the CPU | yes | in these layers, while generating | for these experts | for these experts |
 | llama.cpp with `--cpu-moe` (all experts on the CPU, everything else on the GPU) | yes | while generating | for the experts | for the experts, with `--load-mode mmap` |
-| Any other program that maps a GGUF file, and llama.cpp without symbols | no | no | only the file, not copies of its tensors | yes, per second instead of per pass |
+| Any other program that maps a GGUF file, and llama.cpp without symbols | with [`--accessed-bits`](#engines-whose-passes-cant-be-traced) | with `--accessed-bits` | only the file, not copies of its tensors | yes, per second instead of per pass |
 
 The rows without a GPU are tested: llama.cpp with four builds (built from source,
 statically linked, the official release, and the Ubuntu package), ik_llama.cpp
@@ -265,15 +265,51 @@ Other GPU drivers have not been examined.
 An engine that runs from an AppImage works too. If it is statically linked, it
 counts as an engine without symbols.
 
+### Engines whose passes can't be traced
+
+For an engine in the last row, the map normally only shows which parts of the
+model file are in RAM. With `--accessed-bits`, it also shows which tensors and
+experts the engine accesses:
+
+    sudo ./tensortop attach --accessed-bits PID
+
+The CPU sets a bit in the page table when it accesses a page. Four times a
+second, tensortop checks this bit for one page of each tensor and expert, and
+then clears it. So the map shows what was accessed in the last quarter of a
+second, instead of what a pass used.
+
+If the map shows an access, there was one. We compared the results with the
+traced passes of OLMoE in llama.cpp, and in 457,000 checks of unused experts,
+none was reported as accessed. But tensortop doesn't find every access:
+
+- **It only checks the mapped file, not copies.** With default options on x86,
+  llama.cpp repacks most 4-bit tensors and then only reads the copies. A message
+  below the map says how much of the model was never accessed. Start llama.cpp
+  with `--no-repack` to avoid the copies.
+- **A huge page can contain several experts**, but it has only one bit. The map
+  then shows them as unknown. The kernel uses huge pages of 2 MiB for a file if
+  the disk had a large read-ahead when the file was read. With the default of
+  128 KiB, 97 % of the used experts were found, and with 8 MiB only 11 %. `cat
+  /sys/block/sda/queue/read_ahead_kb` prints the value for the disk `sda`.
+- **If the model doesn't fit into RAM**, the kernel clears the bits as well, and
+  evicts pages before tensortop has checked them. With 2.5 GiB of RAM for the
+  3.9 GiB of OLMoE, 4 % of the used experts were missed and 26 % were unknown.
+
+This needs a kernel with idle page tracking. Ubuntu, Fedora and Arch Linux have
+it, Debian and openSUSE don't, and `tensortop doctor` checks it. The option is
+off by default because it made the engine about 1.5 % slower, and because the
+kernel uses the same bits to decide which pages to evict.
+
 ## Limitations
 
 - **Passes can only be traced in engines based on ggml**, the library of
   llama.cpp. tensortop finds its functions by their symbols, and a statically
   linked engine loses them if it is stripped. For such an engine, and for any
   other program that maps a GGUF file, the map shows which parts of the file are
-  in RAM and what is read from disk, but not what is used. `tensortop` only lists
-  these programs if their name contains `llama` or `ggml`, but you can attach to
-  any of them by name or PID.
+  in RAM and what is read from disk, but not what a pass uses. `--accessed-bits`
+  is a [partial replacement](#engines-whose-passes-cant-be-traced). `tensortop`
+  only lists these programs if their name contains `llama` or `ggml`, but you can
+  attach to any of them by name or PID.
 - **No GPU memory accesses.** AMD's driver has no interface to monitor them. If
   the GPU computes the experts, tensortop can't tell which ones were used. With
   `--cpu-moe`, llama.cpp computes the experts on the CPU and everything else on

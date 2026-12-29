@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use ratatui::{buffer::Buffer, style::Color};
 use synthetic::{ONE_TOKEN, PassParams, Scene, models, scenes};
 use tt_session::{EngineState, Location, PassKind, Reason, Source, SourceState};
-use tt_view::{ColorSupport, Origin, Page, ViewSettings, draw};
+use tt_view::{ColorSupport, Origin, Page, ViewSettings, draw, recording_messages};
 
 /// The bars for the amounts of disk reads.
 const BARS: &str = "▁▂▃▄▅▆▇█";
@@ -661,7 +661,7 @@ fn missing_and_unknown_accesses_are_explained() {
         messages(&scenes::accessed_huge_pages()),
         [
             "Experts or tensors in the same page can't be told apart. Press s for details.",
-            "The kernel evicts pages of the model, so some accesses may be missing.",
+            "The kernel evicts pages of the model, so accesses may be missing or unknown.",
             untraceable,
             "The disk read-ahead is 8 MiB. The default is 128 KiB.",
         ]
@@ -707,6 +707,73 @@ fn accessed_bits_are_described_on_the_sources_page() {
     let message = "Accessed tensors are unknown: this kernel has no idle page tracking.";
     assert!(messages(&scene).iter().any(|line| line == message));
     assert_eq!(status(&scene).0, "FILE ONLY");
+}
+
+/// `tensortop record` prints these messages.
+#[test]
+fn recording_messages_say_what_is_missing() {
+    let engine = SourceState::Unavailable(Reason::UnsupportedEngine("it has no symbols".into()));
+    let kernel = SourceState::Unavailable(Reason::KernelLacks("idle page tracking".into()));
+    let tensors = "Tensor usage is unavailable: this engine is not supported (it has no symbols).";
+    let file = "which parts of the model file are in RAM and what is read from disk";
+    let no_accesses = "Accessed tensors are unknown: this kernel has no idle page tracking.";
+    for (tensor_state, access_state, expected) in [
+        (SourceState::Working, SourceState::Off, vec![]),
+        (SourceState::Working, SourceState::Working, vec![]),
+        (
+            SourceState::Working,
+            kernel.clone(),
+            vec![no_accesses.to_owned()],
+        ),
+        (
+            engine.clone(),
+            SourceState::Off,
+            vec![format!(
+                "{tensors} The recording will only show {file}. Use --accessed-bits to also record \
+                 which tensors the engine accesses."
+            )],
+        ),
+        (
+            engine.clone(),
+            SourceState::Working,
+            vec![format!(
+                "{tensors} The recording will show which tensors and experts the engine accesses, \
+                 {file}."
+            )],
+        ),
+        (
+            engine,
+            kernel,
+            vec![
+                format!("{tensors} The recording will only show {file}."),
+                no_accesses.to_owned(),
+            ],
+        ),
+    ] {
+        let sources = [
+            (Source::Tensors, tensor_state),
+            (Source::Accessed, access_state),
+        ];
+        assert_eq!(recording_messages(&sources), expected);
+    }
+}
+
+/// It's too late for a recording, and unnecessary if the passes can be traced.
+#[test]
+fn accessed_bits_option_is_only_mentioned_if_it_would_help() {
+    let mut untraceable = scenes::file_only();
+    let mut recorded = scenes::file_only();
+    recorded.origin = Origin::Recording;
+    let mut traced = scenes::low_memory();
+    for scene in [&mut untraceable, &mut recorded, &mut traced] {
+        scene.sources.insert(Source::Accessed, SourceState::Off);
+    }
+    let option = "--accessed-bits shows which tensors this engine accesses.";
+    for (scene, more) in [(&untraceable, option), (&recorded, ""), (&traced, "")] {
+        let expected = format!("accessed off Not enabled. {more} lost").replace("  ", " ");
+        let text = sources_text(scene);
+        assert!(text.contains(&expected), "{text}");
+    }
 }
 
 /// Before the first pass of any engine, the disk reads are shown per second.
