@@ -68,8 +68,12 @@ pub fn page(engines: &[RunningEngine], visibility: Visibility) -> String {
             Visibility::Some => "No engine was found.",
         };
         lines.push(nothing.to_owned());
-        let known = "tensortop supports llama.cpp and programs that use it.";
-        lines.push(known.to_owned());
+        let known = [
+            "tensortop supports llama.cpp and programs that use it.",
+            "Ollama starts its engine with the first request. To wait for it, run",
+            "\"sudo tensortop attach ollama\".",
+        ];
+        lines.extend(known.map(str::to_owned));
     } else {
         lines.push("Running engines:".to_owned());
         lines.push(String::new());
@@ -163,7 +167,9 @@ Run "sudo tensortop attach 9417" to trace the first one.
         let own = "Run \"sudo tensortop\" to include the engines of other users.\n";
         let some =
             "Some processes can't be inspected, even as root. This is normal\nin a container.\n";
-        let supported = "tensortop supports llama.cpp and programs that use it.\n";
+        let supported = "tensortop supports llama.cpp and programs that use it.\n\
+                         Ollama starts its engine with the first request. To wait for it, run\n\
+                         \"sudo tensortop attach ollama\".\n";
         assert_eq!(hints(&[&one, &with_two_ggml], Visibility::All), attach);
         assert_eq!(hints(&[&one], Visibility::Own), [attach, own].concat());
         assert_eq!(hints(&[&with_two_ggml], Visibility::Some), some);
