@@ -62,7 +62,7 @@ const TYPES: [(u32, &str, u64, u64); 37] = [
 /// one, as it does for unknown types.
 // ENGINE(ik_llama.cpp 34eb4f67): ggml/include/ggml.h enum ggml_type
 // ENGINE(ik_llama.cpp 34eb4f67): src/llama-quantize.cpp llama_model_quantize_internal
-const IK_TYPES: [(u32, &str); 60] = [
+const IK_TYPES: [(u32, &str); 66] = [
     (133, "Q6_0"),
     (134, "IQ1_BN"),
     (135, "IQ2_BN"),
@@ -86,6 +86,12 @@ const IK_TYPES: [(u32, &str); 60] = [
     (159, "Q1_0_G128_R8"),
     (160, "PQ2_0_R8"),
     (161, "PTQ1_0_R8"),
+    (162, "TQK6"),
+    (163, "TQK7"),
+    (164, "TQ2_T"),
+    (165, "TQP5"),
+    (166, "TQP6"),
+    (167, "TQP7"),
     (168, "NVFP4_KS"),
     (171, "IQ4_NT"),
     (172, "IQ3_NT"),
@@ -125,6 +131,18 @@ const IK_TYPES: [(u32, &str); 60] = [
     (399, "Q8_K_R8"),
 ];
 
+/// Numbers of the trellis types in the files of Agention's fork, and in the memory of ik_llama.cpp,
+/// which uses the first numbers for other types.
+// ENGINE(ik_llama.cpp 34eb4f67): ggml/src/ggml.c gguf_init_from_file
+const AGENTION_TYPES: [(u32, u32); 6] = [
+    (144, 164),
+    (145, 162),
+    (146, 163),
+    (147, 165),
+    (148, 166),
+    (149, 167),
+];
+
 impl TensorType {
     pub(crate) const Q4_0: TensorType = TensorType(2);
     pub(crate) const Q4_K: TensorType = TensorType(12);
@@ -138,6 +156,13 @@ impl TensorType {
             let (_, name) = IK_TYPES.iter().find(|(number, _)| *number == self.0)?;
             Some(name)
         })
+    }
+
+    /// Returns the type that has this number in a file with Agention's trellis types.
+    pub(crate) fn from_agention(number: u32) -> TensorType {
+        let mut table = AGENTION_TYPES.iter();
+        let found = table.find(|(in_file, _)| *in_file == number);
+        TensorType(found.map_or(number, |(_, in_engine)| *in_engine))
     }
 
     /// Block size of the type. `None` if the type is unknown or only used by ik_llama.cpp.

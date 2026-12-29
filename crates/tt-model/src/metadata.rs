@@ -57,9 +57,12 @@ const MAX_KEPT_ENTRIES: usize = 64;
 /// Minimum size of a key-value pair: length of the key, type of the value and a one-byte value.
 pub(crate) const MIN_ENTRY_BYTES: u64 = 8 + 4 + 1;
 
+/// Only in files with the trellis types of Agention, see `TensorType::from_agention`.
+pub(crate) const TRELLIS_KEY: &str = "agention.trellis.state_bits";
+
 /// Returns whether a key is kept. Every key that is looked up in [`Metadata`] must be listed here.
 fn is_needed(key: &str) -> bool {
-    const KEYS: [&str; 8] = [
+    const KEYS: [&str; 9] = [
         "general.alignment",
         "general.architecture",
         "general.file_type",
@@ -68,6 +71,7 @@ fn is_needed(key: &str) -> bool {
         "split.no",
         "split.count",
         "split.tensors.count",
+        TRELLIS_KEY,
     ];
     // The prefix of these keys is the architecture. It may still be unknown, because
     // `general.architecture` can be anywhere in the metadata.

@@ -7,7 +7,7 @@ use std::io::{Read, Seek};
 
 use crate::error::escape_name;
 use crate::input::Input;
-use crate::metadata::{MAX_STRING_BYTES, MIN_ENTRY_BYTES, Metadata};
+use crate::metadata::{MAX_STRING_BYTES, MIN_ENTRY_BYTES, Metadata, TRELLIS_KEY};
 use crate::tensor_type::rows;
 use crate::{Error, FileIndex, TableEntry, TensorType};
 
@@ -41,9 +41,14 @@ pub(crate) fn read<R: Read + Seek>(from: R, size_bytes: u64) -> Result<Header, E
     let mut input = Input::new(from, size_bytes);
     let Counts { tensors, metadata } = begin(&mut input)?;
     let metadata = Metadata::read(&mut input, metadata)?;
+    let is_from_agention = metadata.number(TRELLIS_KEY)?.is_some();
     let mut infos = Vec::new();
     for _ in 0..tensors {
-        infos.push(TensorInfo::read(&mut input)?);
+        let mut info = TensorInfo::read(&mut input)?;
+        if is_from_agention {
+            info.ty = TensorType::from_agention(info.ty.0);
+        }
+        infos.push(info);
     }
     let tensors = locate_tensors(infos, data_start(&metadata, input.position())?, size_bytes)?;
     Ok(Header { metadata, tensors })

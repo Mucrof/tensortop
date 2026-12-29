@@ -219,6 +219,34 @@ fn size_of_unknown_type_is_derived_from_the_next_offset() {
     );
 }
 
+/// The files of Agention's fork use some type numbers for other types than ik_llama.cpp does. A
+/// metadata key distinguishes them.
+#[test]
+fn trellis_types_are_recognized_by_a_metadata_key() {
+    let path = common::directory("trellis").join("model.gguf");
+    let names: Vec<String> = (143..151).map(|ty: u32| ty.to_string()).collect();
+    let info = |(ty, name)| -> TensorInfo { (name, &[128], ty, u64::from(ty - 143) * 64) };
+    let tensors: Vec<TensorInfo> = (143_u32..)
+        .zip(names.iter().map(String::as_str))
+        .map(info)
+        .collect();
+    let types = |metadata: &[Vec<u8>]| {
+        write(&path, metadata, &tensors, 8 * 64);
+        let model = open(&path).unwrap();
+        let types = model.tensors().map(|(_, tensor)| tensor.ty.to_string());
+        types.collect::<Vec<_>>()
+    };
+    let ik_llama_cpp = [
+        "PTQ1_0", "IQ4_KS", "IQ2_KS", "IQ4_KSS", "type 147", "type 148", "type 149", "type 150",
+    ];
+    assert_eq!(types(&[]), ik_llama_cpp);
+    let agention = [
+        "PTQ1_0", "TQ2_T", "TQK6", "TQK7", "TQP5", "TQP6", "TQP7", "type 150",
+    ];
+    let key = u32_entry("agention.trellis.state_bits", 15);
+    assert_eq!(types(&[key]), agention);
+}
+
 #[test]
 fn invalid_metadata_value_is_named_in_the_error() {
     let path = common::directory("settings").join("model.gguf");
