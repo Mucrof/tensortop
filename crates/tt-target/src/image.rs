@@ -92,11 +92,11 @@ pub fn images(process: Process, maps: &Mappings) -> (Vec<Image>, Option<String>)
     (found, limit_error)
 }
 
-/// Adds the functions in the program's `.symtab` whose names start with `prefix`.
+/// Adds the functions in the program's `.symtab` whose names start with one of `prefixes`.
 pub fn add_symtab_functions(
     process: Process,
     images: &mut [Image],
-    prefix: &str,
+    prefixes: &[&str],
 ) -> io::Result<()> {
     let link = process.file("exe");
     // If the file was deleted, this link and `maps` both have " (deleted)" at the end of the path,
@@ -106,7 +106,7 @@ pub fn add_symtab_functions(
     let is_it = |image: &&mut Image| path.as_os_str() == image.path.as_str();
     if let Some(program) = images.iter_mut().find(is_it) {
         let bias = program.bias;
-        let found = functions(&open_file(&link)?, prefix)?;
+        let found = functions(&open_file(&link)?, prefixes)?;
         let in_memory = |(name, address)| (name, Address(address).plus(bias));
         program.symtab = found.into_iter().map(in_memory).collect();
     }
@@ -186,9 +186,9 @@ impl Image {
     }
 }
 
-/// Returns the functions in `.symtab` whose names start with `prefix`, with their addresses in
-/// the file. The list is empty if the file was stripped.
-fn functions(file: &File, prefix: &str) -> io::Result<Vec<(String, u64)>> {
+/// Returns the functions in `.symtab` whose names start with one of `prefixes`, with their
+/// addresses in the file. The list is empty if the file was stripped.
+fn functions(file: &File, prefixes: &[&str]) -> io::Result<Vec<(String, u64)>> {
     // An engine's symbol tables have a few MB, its names are shorter than 256 bytes, and a few
     // thousand of them match. Much larger values can only come from a broken or crafted file.
     const MAX_BYTES: u64 = 1 << 26;
@@ -219,7 +219,8 @@ fn functions(file: &File, prefix: &str) -> io::Result<Vec<(String, u64)>> {
     let function = |symbol: &[u8; 24]| {
         let start = usize::try_from(number(symbol, 0, 4)).ok()?;
         let name = names.get(start..)?;
-        if !is_function(symbol) || !name.starts_with(prefix.as_bytes()) {
+        let has_prefix = |prefix: &&str| name.starts_with(prefix.as_bytes());
+        if !is_function(symbol) || !prefixes.iter().any(has_prefix) {
             return None;
         }
         let name = &name[..name.len().min(MAX_NAME_BYTES)];
@@ -317,7 +318,7 @@ mod tests {
         };
         assert_eq!(images.iter().find_map(name_of_it), None);
         // Mangled Rust names start with an underscore.
-        add_symtab_functions(process, &mut images, "_").unwrap();
+        add_symtab_functions(process, &mut images, &["missing_", "_"]).unwrap();
         let (program, name) = images
             .iter()
             .find_map(|image| Some((image, name_of_it(image)?)))
@@ -415,7 +416,7 @@ mod tests {
             fs::write(&path, bytes).unwrap();
             let file = File::open(&path).unwrap();
             fs::remove_file(path).unwrap();
-            functions(&file, "")
+            functions(&file, &[""])
         };
         assert!(parse(b"").is_err());
         // No section headers.

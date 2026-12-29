@@ -25,6 +25,9 @@ use crate::{
 pub const COMPUTE_FUNCTION: &str = "ggml_backend_sched_graph_compute_async";
 /// Resets a scheduler. Called before a new graph is built.
 const RESET_FUNCTION: &str = "ggml_backend_sched_reset";
+/// Start of the names of all functions that we look up. The ones with `iqk_` only exist in
+/// ik_llama.cpp.
+const FUNCTION_PREFIXES: [&str; 2] = ["ggml_", "iqk_"];
 
 /// Locations of the probes that are attached from the start.
 pub struct ProbeLocations {
@@ -88,7 +91,7 @@ pub fn find_images(process: Process, maps: &Mappings) -> (Vec<Image>, Option<Str
     let (mut images, limit_error) = images(process, maps);
     if engine_images(process, &images).is_empty() {
         // If the program's file can't be read, no probe could be attached to it either.
-        let _ = add_symtab_functions(process, &mut images, "ggml_");
+        let _ = add_symtab_functions(process, &mut images, &FUNCTION_PREFIXES);
     }
     (images, limit_error)
 }
@@ -221,9 +224,20 @@ mod tests {
     use tt_fixtures::{Server, routed};
 
     use super::*;
+    use crate::ggml::{IK_LLAMA_CPP, LLAMA_CPP};
 
     fn open_error(pid: u32) -> Option<Error> {
         Engine::open(pid, &[]).err()
+    }
+
+    /// Otherwise the function isn't found in a statically linked engine.
+    #[test]
+    fn expert_functions_have_one_of_the_searched_prefixes() {
+        for variant in [&LLAMA_CPP, &IK_LLAMA_CPP] {
+            let (_, function) = variant.expert_probe;
+            let mut prefixes = FUNCTION_PREFIXES.iter();
+            assert!(prefixes.any(|p| function.starts_with(p)), "{function}");
+        }
     }
 
     #[test]
