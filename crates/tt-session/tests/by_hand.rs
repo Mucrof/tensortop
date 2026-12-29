@@ -208,6 +208,35 @@ fn bytes_without_any_access_are_counted_since_the_load() {
     assert_eq!(accessed.never_seen_bytes, ALL_BUT_TABLE);
 }
 
+/// It's uncertain when an unknown engine has finished loading a model, so the model counts as loaded
+/// from the start. Until the end of the load, the engine reads tensors that it only copies.
+#[test]
+fn accesses_before_the_end_of_a_load_are_ignored() {
+    let start = START.replace(r#""disk":"working""#, r#""accessed":"working""#);
+    let mut session = session_after(&[&start, MODEL]);
+    let window = |start: u64, end: u64, tensors: &str| {
+        format!(
+            r#"{{"accessed":1,"from":{start},"at":{end},"tensors":[{tensors}],"experts":[],"unchecked":[]}}"#
+        )
+    };
+    let all = |session: &Session| session.accessed(THIS_PASS, &whole_model());
+    play(&mut session, &window(1000, 2000, "1,3"));
+    assert_eq!(all(&session).unwrap().accessed_bytes, 1024 + 256);
+    play(&mut session, r#"{"model_loaded":1,"at":2500}"#);
+    assert_eq!(all(&session), None);
+    // This window began before the end of the load.
+    play(&mut session, &window(2000, 3000, "1,3"));
+    assert_eq!(all(&session), None);
+    play(&mut session, &window(3000, 4000, "3"));
+    let accessed = all(&session).unwrap();
+    assert_eq!(accessed.accessed_bytes, 256);
+    assert_eq!(accessed.never_seen_bytes, accessed.not_seen_bytes);
+    // An invalid window is still an error.
+    play(&mut session, r#"{"model_loaded":1,"at":5000}"#);
+    let invalid = from_line(&window(4000, 5000, "99")).unwrap().unwrap();
+    assert!(session.observe(invalid).is_err());
+}
+
 #[test]
 fn accessed_window_with_unknown_or_repeated_pieces_is_rejected() {
     let window = |rest: &str| format!(r#"{{"accessed":1,"from":2000,"at":5000,{rest}}}"#);

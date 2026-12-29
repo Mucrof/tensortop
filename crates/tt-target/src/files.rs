@@ -454,7 +454,7 @@ pub struct Files {
     /// that is there now isn't the one that the engine uses.
     engine_paths: HashSet<String>,
     /// `stat_id` IDs of the files that the engine had open at the last scan.
-    open_files: HashSet<FileId>,
+    pub open_files: HashSet<FileId>,
     /// Like `open_files`, without those that the engine keeps open while the model is loaded.
     pub loading_files: HashSet<FileId>,
     /// Whether a mapped file counts as loaded even if it is still open. llama.cpp closes a file when

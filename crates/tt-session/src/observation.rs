@@ -47,7 +47,9 @@ pub enum Observation {
         model: ModelId,
         at: Time,
     },
-    /// Loading has finished. Redundant if a pass of the model has already begun.
+    /// Loading has finished. Redundant if a pass of the model has already begun. A model that counts
+    /// as loaded can be reported again, because it's uncertain when an unknown engine has finished
+    /// loading it.
     ModelLoaded {
         model: ModelId,
         at: Time,
@@ -382,7 +384,7 @@ pub struct TableTraffic {
 ///
 /// No access was seen to whatever isn't listed. That doesn't prove that it wasn't used: the engine
 /// may read a copy, and the CPU doesn't set the bit of a page while it still has the page table
-/// entry in its TLB.
+/// entry in its TLB. The session ignores a window that began before the model was loaded.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct AccessedWindow {
     pub model: ModelId,

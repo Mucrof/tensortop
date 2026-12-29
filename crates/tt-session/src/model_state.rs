@@ -136,6 +136,8 @@ pub(crate) struct ModelState {
     /// The latest time window in which accessed bits were checked. `None` until the first one after
     /// a load.
     pub accessed: Option<AccessedState>,
+    /// When the engine had last finished loading the model.
+    pub loaded_at: Time,
 }
 
 /// Time of recent passes, used to determine whether the engine is active.
@@ -220,6 +222,7 @@ impl ModelState {
             history_start: 0,
             pass_activity: None,
             accessed: None,
+            loaded_at: Time(0),
         }
     }
 
@@ -320,6 +323,12 @@ impl ModelState {
         self.pass_activity = None;
         self.accessed = None;
         self.forget_locations(line);
+    }
+
+    /// Handles the end of a load. The accesses until then don't show what a pass uses, because
+    /// llama.cpp reads every tensor that it repacks.
+    pub(crate) fn finish_load(&mut self, at: Time) {
+        (self.loaded_at, self.accessed) = (at, None);
     }
 
     /// Discards the current locations of the tensors. The passes so far keep theirs.

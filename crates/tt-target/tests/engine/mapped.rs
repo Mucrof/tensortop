@@ -142,8 +142,18 @@ fn root_accessed_tensors_and_experts_are_reported() {
         }
         // The first one can have started before the accesses.
         wait_for_windows(2);
+        // llama.cpp does this when it has loaded a model, so the accesses until now don't count.
+        process.close_file().unwrap();
+        let is_loaded = |one: &Observation| matches!(one, Observation::ModelLoaded { .. });
+        wait_until(log, |all| all.iter().any(is_loaded));
+        wait_for_windows(2);
         process.exit().unwrap();
     });
+    let session = session(&trace);
+    let all: Vec<Piece> = model.tensors().map(|(id, _)| Piece::Tensor(id)).collect();
+    let after_load = session.accessed(ModelId(1), &all).unwrap();
+    assert_eq!(after_load.accessed_bytes, 0);
+    assert_eq!(after_load.never_seen_bytes, after_load.not_seen_bytes);
 
     let (mut accessed, mut shared) = (Pieces::default(), Pieces::default());
     for observation in &trace.all {
@@ -172,8 +182,7 @@ fn root_accessed_tensors_and_experts_are_reported() {
     };
     assert_eq!(accessed, pieces(matrix, [0, 8]));
     assert_eq!(shared, pieces(norm, [1, 9]));
-    let sources = session(&trace).sources().clone();
-    assert_eq!(sources[&Source::Accessed], SourceState::Working);
+    assert_eq!(session.sources()[&Source::Accessed], SourceState::Working);
 }
 
 /// For example, a Python program can read the metadata of a model before it loads llama.cpp.

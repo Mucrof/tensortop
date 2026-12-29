@@ -536,8 +536,10 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         for on_disk in 0..self.files.models.len() {
             let model = &self.files.models[on_disk];
             let known = self.models.get(&on_disk);
+            let is_open = model.is_open_in(&self.files.loading_files);
             let check = Check {
-                is_open: model.is_open_in(&self.files.loading_files),
+                is_open,
+                may_stay_open: !is_open && model.is_open_in(&self.files.open_files),
                 is_mapped: model.is_mapped(&self.maps),
                 fits_in_memory: own_bytes >= model.min_copied_bytes(),
                 tensors_in_place: known.and_then(|reported| {
@@ -1473,7 +1475,7 @@ mod tests {
         sync::mpsc::channel,
     };
 
-    use tt_fixtures::GeneratedModel;
+    use tt_fixtures::{GeneratedModel, Mapper};
     use tt_model::{PageSize, Piece};
     use tt_probe::{FileEvents, PageWord};
     use tt_session::{PassNumber, Session, TableTraffic};
@@ -3113,6 +3115,28 @@ mod tests {
         );
         let expected = [(1, "found", 0), (1, "loading", 50), (1, "loaded", 300)];
         assert_eq!((changes, pause), (expected.to_vec(), CHECK_INTERVAL));
+    }
+
+    /// A program without ggml may keep the file open, so its model counts as loaded from the start.
+    #[test]
+    fn model_is_reported_as_loaded_when_an_unknown_engine_closes_its_file() {
+        let dir = Directory::new("closes");
+        let path = tt_fixtures::model(&dir.0, "dense").unwrap().files[0].clone();
+        let mut engine = Mapper::start(&path, &[]).unwrap();
+        let process = Process(i32::try_from(engine.pid()).unwrap());
+        let mut files = Files::new(process, &[]).unwrap();
+        files.may_stay_open = true;
+        let observations = RefCell::new(Vec::new());
+        let report = |observation| observations.borrow_mut().push(observation);
+        let mut reporter = Reporter::new(process, files, 0, report);
+        for second in 0..5 {
+            if second == 2 {
+                engine.close_file().unwrap();
+            }
+            reporter.poll(|| second * 1_000_000_000);
+        }
+        let expected = [(1, "found", 0), (1, "loaded", 2_000_000_000)];
+        assert_eq!(load_changes(&observations.borrow()), expected);
     }
 
     /// The shell uses far less memory than the model needs, so it can't have a copy.

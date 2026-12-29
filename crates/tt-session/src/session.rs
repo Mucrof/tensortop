@@ -174,6 +174,9 @@ impl Session {
                 if load_state != LoadState::Loaded {
                     self.set_load_state(line, model, LoadState::Loaded, at);
                 }
+                if let Some(model) = self.models.get_mut(&model) {
+                    model.finish_load(at);
+                }
                 at
             }
             Observation::ModelUnloaded { model, at } => {
@@ -537,7 +540,11 @@ impl Session {
             return Err("accesses to a model that is not loaded".into());
         }
         let previous = model.accessed.as_ref();
-        model.accessed = Some(AccessedState::new(recorded, previous, &model.layout)?);
+        let latest = AccessedState::new(recorded, previous, &model.layout)?;
+        // Otherwise, the engine was still loading the model when this window began.
+        if recorded.start >= model.loaded_at {
+            model.accessed = Some(latest);
+        }
         Ok(recorded.end)
     }
 

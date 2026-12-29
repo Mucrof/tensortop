@@ -91,7 +91,9 @@
 //!
 //! The model counts as loaded unless a `model_loading` line follows. `model_loading` means that the
 //! engine has started to load the model, and `model_loaded` that it's done. A `begin` line implies
-//! that the model of the pass is loaded, so `model_loaded` can come late or be missing.
+//! that the model of the pass is loaded, so `model_loaded` can come late or be missing. It can also
+//! come without a `model_loading` line, if it only turned out later that the engine was still
+//! loading the model.
 //! `model_gone` means that the engine has unloaded the model, which a server does after some time
 //! without requests. If it loads the model again, the model keeps its number, its graphs and its
 //! passes. This only applies to the last 16 models that were unloaded. Any other model gets a new
@@ -217,7 +219,8 @@
 //! An `accessed` line shows what the CPU accessed between `from` and `at`, according to the
 //! accessed bits in the engine's page tables. It's only written for a loaded model, and only if the
 //! user has enabled this source. A window has nothing to do with passes: it can contain several of
-//! them or a part of one.
+//! them or a part of one. If it began before the last `model_loaded` line of the model, it doesn't
+//! show what the engine uses, because llama.cpp reads a tensor to repack it.
 //!
 //! Each tensor and each expert is checked with a single page of the file. `tensors` and `experts`
 //! list those that were accessed. An entry `[tensor, expert numbers]` contains one tensor of the

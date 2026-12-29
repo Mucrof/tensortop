@@ -20,6 +20,8 @@ const ABANDONED_AFTER_NS: u64 = 1_000_000_000;
 pub struct Check {
     /// One of its files is open.
     pub is_open: bool,
+    /// One of its files is open, but the engine may keep it open while the model is loaded.
+    pub may_stay_open: bool,
     /// One of its files is mapped.
     pub is_mapped: bool,
     /// The engine uses enough anonymous memory to have a copy of the model.
@@ -42,6 +44,9 @@ pub struct LoadTracker {
     /// When the files of a loading model were found closed. `None` if one is open or the model
     /// isn't loading.
     closed_ns: Option<u64>,
+    /// Set if the model counts as loaded, but one of its files has been open since then. The engine
+    /// may still be loading it.
+    may_be_loading: bool,
 }
 
 impl LoadTracker {
@@ -60,6 +65,7 @@ impl LoadTracker {
 
     /// Sets the state if something other than a check has shown it, such as a pass.
     pub fn set(&mut self, load_state: LoadState) {
+        self.may_be_loading &= self.state == Some(load_state);
         (self.state, self.closed_ns) = (Some(load_state), None);
     }
 
@@ -69,10 +75,12 @@ impl LoadTracker {
         self.closed_ns.is_some()
     }
 
-    /// Updates the state from the result of a check. Returns the changes in order.
+    /// Updates the state from the result of a check. Returns the changes in order. `Loaded` can be
+    /// returned again if the engine has only finished loading the model now.
     pub fn update(&mut self, now: Check, at_ns: u64) -> &'static [LoadState] {
         use LoadState::{Loaded, Loading, Unloaded};
         let before = self.last_check.replace(now).unwrap_or(now);
+        let was_loaded = self.state == Some(Loaded);
         let states: &[LoadState] = match self.state {
             None if now.is_open => &[Loading],
             None if now.is_mapped || now.fits_in_memory && !self.is_late => &[],
@@ -94,6 +102,7 @@ impl LoadTracker {
                     // The engine can also open the file of a loaded model, for example to read the
                     // header.
                     (true, true) if !is_certain && !before.is_open => &[Loading],
+                    (true, false) if self.may_be_loading && !now.may_stay_open => &[Loaded],
                     (true, _) => &[],
                     (false, true) => &[Loading],
                     // It was unloaded and loaded again since the last check.
@@ -124,6 +133,8 @@ impl LoadTracker {
             Some(last) => self.set(*last),
             None => self.state = Some(self.state()),
         }
+        self.may_be_loading |= !was_loaded && self.state == Some(Loaded);
+        self.may_be_loading &= now.may_stay_open;
         states
     }
 }
@@ -136,6 +147,7 @@ mod tests {
 
     const NOTHING: Check = Check {
         is_open: false,
+        may_stay_open: false,
         is_mapped: false,
         fits_in_memory: false,
         tensors_in_place: None,
@@ -159,6 +171,10 @@ mod tests {
         let checks = checks.iter().zip(0..).enumerate();
         let changes = checks.flat_map(|(index, (check, i))| {
             let states = tracker.update(*check, 50_000_000 * i);
+            // The reporter sets each state again when it reports it.
+            states
+                .iter()
+                .for_each(|load_state| tracker.set(*load_state));
             states.iter().map(move |load_state| (index, *load_state))
         });
         changes.collect()
@@ -260,6 +276,32 @@ mod tests {
             ..ROOM
         };
         assert_eq!(changes(&[ROOM, read]), [(1, Loading)]);
+    }
+
+    /// llama.cpp closes the file when it has loaded the model, but an unknown program can keep it
+    /// open. So its model counts as loaded once it's mapped, and is reported again if the program
+    /// closes the file.
+    #[test]
+    fn closing_the_file_of_a_mapped_model_ends_its_load() {
+        let open = Check {
+            may_stay_open: true,
+            ..MAPPED
+        };
+        assert_eq!(changes(&[open, open, MAPPED, MAPPED]), [(2, Loaded)]);
+        assert_eq!(changes(&[open, open, open]), []);
+        let from_begin = [NOTHING, OPEN, open, open, open, MAPPED, MAPPED];
+        assert_eq!(
+            changes(&from_begin),
+            [(0, Unloaded), (1, Loading), (3, Loaded), (5, Loaded)]
+        );
+        // The file of a loaded model is opened again, for example to read the header.
+        assert_eq!(changes(&[MAPPED, open, open, MAPPED]), []);
+        assert_eq!(changes(&[open, MAPPED, open, MAPPED]), [(1, Loaded)]);
+        // The model was unloaded in the meantime.
+        assert_eq!(
+            changes(&[open, NOTHING, MAPPED]),
+            [(1, Unloaded), (2, Loaded)]
+        );
     }
 
     /// A server that offers many models reads the header of each one.

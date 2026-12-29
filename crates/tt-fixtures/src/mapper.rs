@@ -14,8 +14,8 @@ use std::{
 /// - `flush` flushes the TLB, and adds new pages to the LRU lists.
 /// - `load PATH` loads a library.
 /// - `start` runs the program from the other arguments as a child process.
-///
-/// The file stays open, as with Python's `mmap` module.
+/// - `close` closes the file, as llama.cpp does when it has loaded the model. Until then the file
+///   stays open, as with Python's `mmap` module.
 const PROGRAM: &str = r#"
     #define _GNU_SOURCE
     #include <dlfcn.h>
@@ -82,6 +82,8 @@ const PROGRAM: &str = r#"
                 if (!dlopen(path, RTLD_NOW)) return 1;
             } else if (!strcmp(line, "start\n") && count > 2) {
                 if (!fork()) run(arguments + 2);
+            } else if (!strcmp(line, "close\n")) {
+                if (close(file)) return 1;
             } else {
                 return 1;
             }
@@ -89,7 +91,7 @@ const PROGRAM: &str = r#"
     }
 "#;
 
-/// A process without ggml that has mapped a model file and keeps it open. It is killed on drop.
+/// A process without ggml that has mapped a model file. It is killed on drop.
 #[derive(Debug)]
 pub struct Mapper {
     process: Child,
@@ -148,6 +150,11 @@ impl Mapper {
     /// Starts the child process. It is killed when this process exits.
     pub fn start_child(&mut self) -> Result<()> {
         self.run("start")
+    }
+
+    /// Closes the file. It stays mapped.
+    pub fn close_file(&mut self) -> Result<()> {
+        self.run("close")
     }
 
     /// Makes the process exit and waits for it.

@@ -43,6 +43,8 @@ pub struct ReferenceSession {
     ends: BTreeMap<CallId, (usize, PassEnded)>,
     intervals: Vec<(usize, DiskInterval)>,
     accessed_windows: Vec<(usize, AccessedWindow)>,
+    /// All reports that a model was loaded, even if it was loaded before.
+    finished_loads: Vec<(usize, ModelId, Time)>,
     counters: Vec<ProcessCounters>,
     source_changes: Vec<(Source, SourceState)>,
     exited_at: Option<Time>,
@@ -129,6 +131,7 @@ impl ReferenceSession {
             }
             Observation::ModelLoaded { model, at } => {
                 self.set_load_state(model, LoadState::Loaded, at);
+                self.finished_loads.push((line, model, at));
                 time = at;
             }
             Observation::ModelUnloaded { model, at } => {
@@ -1586,11 +1589,24 @@ impl ReferenceSession {
         last.is_some_and(|(_, state)| *state == SourceState::Working)
     }
 
+    /// Returns the windows that were reported after the last load of the model had finished, and
+    /// that didn't begin before that.
+    fn windows_since_load(&self, model: ModelId) -> Vec<&AccessedWindow> {
+        let mut loads = self.finished_loads.iter().rev();
+        let last = loads.find(|(_, id, _)| *id == model);
+        let (loaded_line, loaded_at) = last.map_or((0, Time(0)), |(line, _, at)| (*line, *at));
+        let from = self.last_unload(model, usize::MAX).0.max(loaded_line);
+        let windows = self.accessed_windows.iter();
+        let windows = windows.filter(|(line, window)| window.model == model && *line > from);
+        let windows = windows.map(|(_, window)| window);
+        windows.filter(|window| window.start >= loaded_at).collect()
+    }
+
     /// Looks up every tensor and expert that overlaps the pieces in the lists of the last window.
     pub fn accessed(&self, model: ModelId, pieces: &[Piece]) -> Option<Accessed> {
-        let mut windows = self.accessed_windows.iter().rev();
-        let (line, window) = windows.find(|(_, window)| window.model == model)?;
-        if !self.is_working(Source::Accessed) || self.last_unload(model, usize::MAX).0 > *line {
+        let of_load = self.windows_since_load(model);
+        let window = *of_load.last()?;
+        if !self.is_working(Source::Accessed) {
             return None;
         }
         let info = self.model(model)?;
@@ -1599,10 +1615,6 @@ impl ReferenceSession {
             end: window.end,
             ..Accessed::default()
         };
-        let loaded = self.last_unload(model, usize::MAX).0;
-        let of_load = self.accessed_windows.iter();
-        let of_load = of_load.filter(|(line, window)| window.model == model && *line > loaded);
-        let of_load: Vec<&AccessedWindow> = of_load.map(|(_, window)| window).collect();
         for (tensor, ranges) in self.query_ranges(info, pieces) {
             let set_of = |tensor| info.tensor(tensor).and_then(|tensor| tensor.expert_set);
             // Whether any window lists the tensor or any expert of its set, except as not mapped.
