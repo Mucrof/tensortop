@@ -445,8 +445,10 @@ fn root_adding_files_during_reads_loses_no_events() {
                     while read.load(SeqCst) < number * TURN + TURN / 2 {
                         pause();
                     }
-                    pages.add_files(&[file.mapping]).unwrap();
-                    added.store(number + 1, SeqCst);
+                    let result = pages.add_files(&[file.mapping]);
+                    // The other thread waits for this number, also if adding the file fails.
+                    added.store(if result.is_ok() { number + 1 } else { u64::MAX }, SeqCst);
+                    result.unwrap();
                     // The page that is being read right now may have been too early.
                     read.load(SeqCst) + 1
                 };
