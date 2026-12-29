@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime};
 
 use pty::{TIMEOUT, Terminal, test_dir, wait_until};
 use rustix::pipe::fcntl_setpipe_size;
-use tt_fixtures::{Routed, Server, routed};
+use tt_fixtures::{Routed, Server, is_ik_llama_cpp, routed};
 use tt_model::Tensor;
 use tt_session::{CallId, Observation, PassEnded};
 
@@ -735,9 +735,14 @@ const TITLES: &str = "name type bytes in RAM read from";
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_show_prints_the_same_table_for_idle_and_busy_engines() {
+    // By default, ik_llama.cpp doesn't repack tensors.
+    let by_default = match is_ik_llama_cpp().unwrap() {
+        true => "file",
+        false => "repacked",
+    };
     // Load options, and the resulting location of the expert tensors and of the other tensors.
     let cases = [
-        (&[][..], "repacked", "file"),
+        (&[][..], by_default, "file"),
         (&["--no-repack"], "file", "file"),
         (&["--load-mode", "none"], "repacked", "copied"),
     ];

@@ -6,7 +6,7 @@
 //! 16 dimensions to two experts and slightly prefers one of them. The experts write only to
 //! dimensions after the first 16, so a layer has no influence on the routing in the layers after
 //! it. The output matrix gives the most weight to what layer 0 has written: the next token is the
-//! preferred expert of layer 0.
+//! preferred expert of layer 0. So the model only generates tokens below 16.
 
 use std::fs;
 use std::io;
@@ -229,9 +229,13 @@ fn bytes(layers: u32) -> io::Result<Vec<u8>> {
             "qwen3moe.expert_feed_forward_length",
             Value::u32(u32::try_from(EXPERT_WIDTH).unwrap_or(0)),
         ),
-        // This tokenizer can't tokenize text, so requests have to contain token IDs.
-        ("tokenizer.ggml.model", Value::string("test")),
+        // The vocabulary can't tokenize text, so requests have to contain token IDs.
+        ("tokenizer.ggml.model", Value::string("llama")),
         ("tokenizer.ggml.tokens", Value::array(&tokens)),
+        // The model never generates these tokens. By default, 0 to 2 would be the special ones.
+        ("tokenizer.ggml.unknown_token_id", Value::u32(TOKENS - 3)),
+        ("tokenizer.ggml.bos_token_id", Value::u32(TOKENS - 2)),
+        ("tokenizer.ggml.eos_token_id", Value::u32(TOKENS - 1)),
     ];
     let count = |count: usize| u64::try_from(count).map_err(io::Error::other);
     let mut file = gguf::header(gguf::VERSION, count(tensors.len())?, count(keys.len())?);

@@ -298,15 +298,16 @@ fn root_experts_are_reported_without_repacking() {
     trace_a_known_model(&["--no-repack"], 512, 20);
 }
 
-/// A prompt that is longer than the micro-batch size takes several passes.
-#[test]
-#[ignore = "needs root and the engine"]
-fn root_text_of_each_pass_is_reported() {
-    let routed = model("words");
+/// Lets the engine process a prompt that is longer than the micro-batch size and generate 40
+/// tokens. Checks the experts, and returns the tokens of each pass and the reported texts.
+fn trace_a_long_prompt(name: &str, has_text: bool) -> (Vec<Vec<u32>>, Vec<Option<String>>) {
+    let routed = model(name);
     let server = Server::start(&routed.file, &["-ub", "300"], &[]).unwrap();
     let prompt: Vec<u32> = (0..700).map(|i| i * 7 % 128).collect();
     let mut engine = engine(&server);
-    engine.enable_text().unwrap();
+    if has_text {
+        engine.enable_text().unwrap();
+    }
     let trace = trace(&server, vec![engine], || {
         assert!(server.complete(&prompt, 40).unwrap());
     })
@@ -318,18 +319,33 @@ fn root_text_of_each_pass_is_reported() {
         token = routed.next(token);
         passes.push(vec![token]);
     }
-    let text = |tokens: &Vec<u32>| tokens.iter().map(|t| format!("tok_{t}")).collect();
-    let expected: Vec<Option<String>> = passes.iter().map(|pass| Some(text(pass))).collect();
     let reported = trace.passes();
     let reported: Vec<_> = reported.iter().map(|(.., end)| end.unwrap()).collect();
-    let texts: Vec<_> = reported.iter().map(|end| end.text.clone()).collect();
-    assert_eq!(texts, expected);
-    // Experts are reported as usual. Logits are only needed at the end of the prompt, so the last
-    // layer isn't computed in the passes before that.
+    assert_eq!(reported.len(), passes.len());
+    // Logits are only needed at the end of the prompt, so the last layer isn't computed in the
+    // passes before that.
     for (index, (end, tokens)) in reported.iter().zip(&passes).enumerate() {
         let layers = if index < 2 { 5 } else { 6 };
         assert_eq!(end.experts, expected_experts(&routed, tokens)[..layers]);
     }
+    let texts = reported.iter().map(|end| end.text.clone()).collect();
+    (passes, texts)
+}
+
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_prompt_longer_than_the_micro_batch_takes_several_passes() {
+    let (_, texts) = trace_a_long_prompt("long", false);
+    assert!(texts.iter().all(Option::is_none));
+}
+
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_text_of_each_pass_is_reported() {
+    let (passes, texts) = trace_a_long_prompt("words", true);
+    let text = |tokens: &Vec<u32>| tokens.iter().map(|t| format!("tok_{t}")).collect();
+    let expected: Vec<Option<String>> = passes.iter().map(|pass| Some(text(pass))).collect();
+    assert_eq!(texts, expected);
 }
 
 /// Two traces don't disturb each other, even if one of them runs without experts.

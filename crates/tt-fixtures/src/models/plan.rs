@@ -66,7 +66,7 @@ pub(super) fn plan(
 }
 
 /// Metadata that llama.cpp requires for every model, plus `more` keys of this architecture. The
-/// tokenizer "test" only needs a list of tokens.
+/// tokenizer "llama" only needs a list of tokens.
 // ENGINE(llama.cpp b13710): src/llama-model.cpp load_hparams
 // ENGINE(llama.cpp b13710): src/llama-vocab.cpp llama_vocab::impl::load
 pub(super) fn required_metadata(
@@ -84,7 +84,7 @@ pub(super) fn required_metadata(
             Value::string(architecture),
         ),
         ("general.type".to_owned(), Value::string("model")),
-        ("tokenizer.ggml.model".to_owned(), Value::string("test")),
+        ("tokenizer.ggml.model".to_owned(), Value::string("llama")),
         ("tokenizer.ggml.tokens".to_owned(), Value::array(&tokens)),
     ];
     let architectures = [

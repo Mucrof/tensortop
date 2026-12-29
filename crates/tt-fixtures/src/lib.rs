@@ -22,7 +22,7 @@ pub use malformed::{malformed_files, valid_file};
 pub use models::{model, models};
 pub use recordings::recordings;
 pub use routed::{Routed, routed};
-pub use server::{Client, Server, server_command};
+pub use server::{Client, Server, is_ik_llama_cpp, server_command};
 
 /// Row of the map in which a tensor is shown.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

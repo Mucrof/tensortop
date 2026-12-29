@@ -6,7 +6,10 @@ use std::{
     os::unix::{fs::FileExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -25,25 +28,71 @@ pub struct Client {
     port: u16,
 }
 
+/// Returns the path of the llama-server in the directory `TENSORTOP_ENGINE_DIR`.
+fn server_path() -> Result<PathBuf> {
+    let engine = std::env::var_os("TENSORTOP_ENGINE_DIR")
+        .ok_or_else(|| Error::other("TENSORTOP_ENGINE_DIR is not set"))?;
+    Ok(PathBuf::from(engine).join("llama-server"))
+}
+
 /// Returns the program and the options of a llama-server that isn't running yet, and a client for
 /// it. The program is in the directory `TENSORTOP_ENGINE_DIR`.
 pub fn server_command() -> Result<(PathBuf, Vec<String>, Client)> {
-    let engine = std::env::var_os("TENSORTOP_ENGINE_DIR")
-        .ok_or_else(|| Error::other("TENSORTOP_ENGINE_DIR is not set"))?;
     // Binding port 0 and closing the socket again gives us a port that is currently free.
     let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
     let options = ["-t", "2", "-c", "4096", "-np", "1", "--port"];
     let mut options: Vec<String> = options.map(str::to_owned).to_vec();
     options.push(port.to_string());
-    let program = PathBuf::from(engine).join("llama-server");
-    Ok((program, options, Client { port }))
+    if is_ik_llama_cpp()? {
+        // Otherwise the server writes the file llama.log into the current directory.
+        options.push("--log-disable".to_owned());
+    }
+    Ok((server_path()?, options, Client { port }))
+}
+
+/// Returns whether the engine in `TENSORTOP_ENGINE_DIR` is ik_llama.cpp. It has no `--load-mode`,
+/// and it only repacks tensors if it is told to.
+/// ENGINE(ik_llama.cpp 34eb4f67): common/common.cpp gpt_params_find_arg
+pub fn is_ik_llama_cpp() -> Result<bool> {
+    static KNOWN: OnceLock<bool> = OnceLock::new();
+    if let Some(known) = KNOWN.get() {
+        return Ok(*known);
+    }
+    let help = Command::new(server_path()?).arg("--help").output()?;
+    let has_load_modes = String::from_utf8_lossy(&help.stdout).contains("--load-mode");
+    Ok(*KNOWN.get_or_init(|| !has_load_modes))
+}
+
+/// Translates the options about loading a model for ik_llama.cpp.
+fn translated<'a>(options: &[&'a str]) -> Result<Vec<&'a str>> {
+    if !is_ik_llama_cpp()? {
+        return Ok(options.to_vec());
+    }
+    let mut translated = Vec::new();
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        match *option {
+            "--no-repack" => {}
+            "--load-mode" => match options.next() {
+                Some(&"mmap") => {}
+                // Repacks the tensors after copying them. llama.cpp does this by default.
+                Some(&"none") => translated.push("--run-time-repack"),
+                other => {
+                    let reason = format!("this engine has no load mode {other:?}");
+                    return Err(Error::other(reason));
+                }
+            },
+            other => translated.push(other),
+        }
+    }
+    Ok(translated)
 }
 
 impl Server {
     /// Starts the llama-server in the directory `TENSORTOP_ENGINE_DIR` and waits until it accepts
     /// requests.
     pub fn start(model: &Path, options: &[&str], variables: &[(&str, &str)]) -> Result<Server> {
-        let variables = variables.iter().copied();
+        let (options, variables) = (translated(options)?, variables.iter().copied());
         Server::run(|server| server.arg("-m").arg(model).args(options).envs(variables))
     }
 
@@ -51,6 +100,7 @@ impl Server {
     /// command line. Its path can then only be found while the server has the file open or mapped.
     pub fn start_unnamed(model: &Path, options: &[&str]) -> Result<Server> {
         // ENGINE(llama.cpp b13710): common/arg.cpp LLAMA_ARG_MODEL
+        let options = translated(options)?;
         Server::run(|server| server.env("LLAMA_ARG_MODEL", model).args(options))
     }
 
@@ -79,8 +129,14 @@ impl Server {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let program = with(&mut program).spawn()?;
-        let server = Server { program, client };
-        server.wait_until_ready()?;
+        let mut server = Server { program, client };
+        let started = Instant::now();
+        while !client.is_ready() {
+            if let Some(status) = server.program.try_wait()? {
+                return Err(Error::other(format!("llama-server failed: {status}")));
+            }
+            wait_since(started)?;
+        }
         Ok(server)
     }
 
@@ -92,7 +148,6 @@ impl Server {
     /// breakpoint of a uprobe. Needs root, because it reads `/proc/PID/mem`.
     pub fn modified_code(&self) -> Result<Vec<String>> {
         let own = |name: &str| format!("/proc/{}/{name}", self.pid());
-        let program = fs::read_link(own("exe"))?;
         let memory = File::open(own("mem"))?;
         let number = |text: &str| u64::from_str_radix(text, 16).map_err(Error::other);
         let (mut changed, mut compared) = (Vec::new(), 0);
@@ -101,9 +156,11 @@ impl Server {
             let [range, mode, offset, _, _, path] = parts[..] else {
                 continue;
             };
-            // llama.cpp's shared libraries are in the same directory as the program. A static build
-            // has none.
-            if !mode.contains('x') || Path::new(path).parent() != program.parent() {
+            // The names of the engine's libraries are the same in every build, but their
+            // directories aren't. A static build has none.
+            let name = Path::new(path).file_name().unwrap_or_default();
+            let name = name.to_string_lossy();
+            if !mode.contains('x') || !(name.contains("llama") || name.contains("ggml")) {
                 continue;
             }
             let (start, end) = range.split_once('-').unwrap_or_default();
@@ -113,10 +170,14 @@ impl Server {
             // The last page of a mapping can extend past the end of the file.
             let mut in_file = vec![0; in_memory.len()];
             let bytes = File::open(path)?.read_at(&mut in_file, number(offset)?)?;
+            compared += 1;
+            // Comparing the bytes one by one takes a second in a debug build.
+            if in_memory[..bytes] == in_file[..bytes] {
+                continue;
+            }
             let differs = |at: &usize| in_memory[*at] != in_file[*at];
             let describe = |at| format!("{path} at {at:#x}: {:#x}", in_memory[at]);
             changed.extend((0..bytes).filter(differs).map(describe));
-            compared += 1;
         }
         if compared == 0 {
             return Err(Error::other(
@@ -135,15 +196,22 @@ impl Deref for Server {
     }
 }
 
+/// Sleeps until the next check of a server that was started at this time. Returns an error if it
+/// takes too long.
+fn wait_since(started: Instant) -> Result<()> {
+    if started.elapsed() > Duration::from_secs(20) {
+        return Err(Error::other("llama-server did not start within 20 seconds"));
+    }
+    thread::sleep(Duration::from_millis(50));
+    Ok(())
+}
+
 impl Client {
     /// Waits until the server accepts requests.
     pub fn wait_until_ready(&self) -> Result<()> {
         let started = Instant::now();
         while !self.is_ready() {
-            if started.elapsed() > Duration::from_secs(20) {
-                return Err(Error::other("llama-server did not start within 20 seconds"));
-            }
-            thread::sleep(Duration::from_millis(50));
+            wait_since(started)?;
         }
         Ok(())
     }

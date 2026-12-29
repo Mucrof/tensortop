@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tt_fixtures::Server;
+use tt_fixtures::{Server, is_ik_llama_cpp};
 use tt_model::{Piece, TensorId};
 use tt_session::{Location, Observation, Session};
 use tt_target::StopSignal;
@@ -15,10 +15,10 @@ use tt_target::StopSignal;
 use crate::{engine, model, pages::assert_same_as_kernel, trace};
 
 /// Load options that lead to different tensor locations: file and repacked copies, only the file,
-/// and only copies.
+/// and only copies. ik_llama.cpp doesn't repack by default, so the first two are the same there.
 const LOAD_OPTIONS: [&[&str]; 3] = [&[], &["--no-repack"], &["--load-mode", "none"]];
 
-/// Traces an idle engine until `is_enough` returns true, or for `longest`.
+/// Traces an idle engine until `has_enough` returns true or the time is over.
 fn trace_until(
     server: &Server,
     timeout: Duration,
@@ -62,7 +62,8 @@ fn root_memory_search_finds_the_same_locations_as_the_compute_graph() {
         let routed = model(&format!("idle-{index}"));
         let server = Server::start(&routed.file, options, &[]).unwrap();
         let start = Instant::now();
-        let has_copies = !options.contains(&"--no-repack");
+        let repacks = options.is_empty() && !is_ik_llama_cpp().unwrap();
+        let has_copies = repacks || options.contains(&"none");
         let (mut has_locations, mut has_ram) = (false, false);
         let observations = trace_until(&server, Duration::from_secs(10), |observation| {
             match observation {

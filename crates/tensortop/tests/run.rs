@@ -104,7 +104,7 @@ fn root_run_traces_the_engine_and_stops_it_at_the_end() {
     let output = fs::metadata(dir.join("output")).unwrap();
     assert_eq!((output.uid(), output.mode() & 0o777), (user(), 0o600));
     let output = fs::read_to_string(dir.join("output")).unwrap();
-    assert!(output.contains("listening on"), "{output}");
+    assert!(output.contains("listening"), "{output}");
     let all = recording::read(&dir);
     let pid = |observation: &Observation| match observation {
         Observation::Start(start) => Some(start.target.as_ref()?.pid.to_string()),
@@ -170,7 +170,7 @@ fn root_run_reports_why_the_engine_has_failed() {
     let text = terminal.final_contents().text();
     for expected in [
         "Last output of llama-server:\n",
-        "failed to load model, 'missing.gguf'\n",
+        "'missing.gguf'\n",
         "\nllama-server exited with status 1 before it loaded a model.\nthe end",
     ] {
         assert!(text.contains(expected), "{text}");
