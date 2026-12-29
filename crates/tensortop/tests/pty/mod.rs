@@ -50,8 +50,12 @@ impl Terminal {
             quoted.join(" ")
         );
         fs::write(dir.join("commands"), shell).unwrap();
-        let mut script = Command::new("script")
+        // A shell without job control starts background commands with SIGINT ignored. If the tests
+        // run in such a command, a signal would be lost until the program has set its handler.
+        let mut script = Command::new("env")
             .args([
+                "--default-signal=INT",
+                "script",
                 "--quiet",
                 "--flush",
                 "--command",
