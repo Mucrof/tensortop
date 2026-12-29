@@ -73,6 +73,16 @@ pub fn huge_page_bytes() -> Option<u64> {
     size.ok()?.trim_end().parse().ok()
 }
 
+/// Number of pages that the kernel maps if a process accesses a page of a file that it hasn't mapped
+/// yet: this page and the cached ones around it.
+/// KERNEL(7.0, 7.4): mm/memory.c fault_around_pages, fault_around_bytes_get
+pub fn prefaulted_pages(page_bytes: u64) -> u64 {
+    // debugfs contains the current setting, but it isn't mounted on every system.
+    let bytes = std::fs::read_to_string("/sys/kernel/debug/fault_around_bytes");
+    let bytes = bytes.ok().and_then(|bytes| bytes.trim_end().parse().ok());
+    bytes.unwrap_or(65536) / page_bytes
+}
+
 /// Clock ticks per second. `/proc/PID/stat` contains times in this unit.
 fn ticks_per_second() -> Option<u64> {
     // SAFETY: the call takes an integer and returns one.

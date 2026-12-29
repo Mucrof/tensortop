@@ -18,7 +18,7 @@ use std::{
     process::{self, Command},
 };
 
-use tt_probe::{MappedPage, PageTables};
+use tt_probe::{MappedPage, PageEntry, PageTables};
 
 const PAGE: usize = 4096;
 const HUGE_PAGE: usize = 512 * PAGE;
@@ -67,10 +67,14 @@ impl Memory {
     /// KERNEL(7.0, 7.4): mm/mprotect.c `mprotect_folio_pte_batch`
     fn flush_tlb(&self) {
         for mode in [libc::PROT_NONE, libc::PROT_READ] {
-            // SAFETY: no other thread uses the mapping, and it's readable again at the end.
-            let result = unsafe { libc::mprotect(self.start, self.pages * PAGE, mode) };
-            assert_eq!(result, 0);
+            self.protect(mode);
         }
+    }
+
+    fn protect(&self, mode: i32) {
+        // SAFETY: no other thread uses the mapping, and the tests only read it if that is allowed.
+        let result = unsafe { libc::mprotect(self.start, self.pages * PAGE, mode) };
+        assert_eq!(result, 0);
     }
 
     fn address(&self, page: usize) -> u64 {
@@ -106,8 +110,9 @@ fn own_pid() -> i32 {
 
 /// Returns how all pages of the memory are mapped. All of them have to be in RAM.
 fn mapped(tables: &PageTables, memory: &Memory) -> Vec<MappedPage> {
-    let entries = tables.read(own_pid(), &memory.addresses()).unwrap();
-    entries.unwrap().into_iter().map(Option::unwrap).collect()
+    let read = tables.read(own_pid(), &memory.addresses()).unwrap();
+    let entries = read.unwrap().entries.into_iter();
+    entries.map(|entry| entry.mapped().unwrap()).collect()
 }
 
 fn accessed(pages: &[MappedPage]) -> Vec<usize> {
@@ -179,8 +184,9 @@ fn root_accessed_bits_show_which_pages_were_read() {
     let memory = Memory::map(Some(&file_with_pages("accessed", PAGES)), PAGES);
     // With this advice, the kernel reads single pages from disk, so each folio has one page.
     memory.advise(0, PAGES, libc::MADV_RANDOM);
-    let entries = tables.read(own_pid(), &memory.addresses()).unwrap();
-    assert_eq!(entries, Some(vec![None; PAGES]), "nothing was read yet");
+    let read = tables.read(own_pid(), &memory.addresses()).unwrap();
+    let expected = vec![PageEntry::Empty; PAGES];
+    assert_eq!(read.unwrap().entries, expected, "nothing was read yet");
 
     (0..PAGES).for_each(|page| memory.read(page));
     let pages = mapped(&tables, &memory);
@@ -191,6 +197,7 @@ fn root_accessed_bits_show_which_pages_were_read() {
             entry_pages: 1,
             frame: page.frame,
             folio: page.frame,
+            folio_pages: 1,
             accessed: true,
         };
         assert_eq!(*page, expected);
@@ -212,7 +219,7 @@ fn root_accessed_bits_show_which_pages_were_read() {
 /// smaller than that.
 #[test]
 #[ignore = "needs root"]
-fn root_first_page_of_a_folio_is_found() {
+fn root_first_page_and_size_of_a_folio_are_found() {
     const PAGES: usize = 500;
     // KERNEL(7.0, 7.4): include/uapi/linux/kernel-page-flags.h KPF_COMPOUND_TAIL
     const TAIL: u64 = 1 << 16;
@@ -229,8 +236,9 @@ fn root_first_page_of_a_folio_is_found() {
     let pages = mapped(&tables, &memory);
     for (page, frame) in pages.iter().zip(memory.frames()) {
         let first = (0..=frame).rev().find(|frame| !is_tail(*frame)).unwrap();
+        let next = (first + 1..).find(|frame| !is_tail(*frame)).unwrap();
         assert_eq!((page.entry_pages, page.frame), (1, frame));
-        assert_eq!(page.folio, first);
+        assert_eq!((page.folio, page.folio_pages), (first, next - first));
     }
     // All pages of a folio lose their accessed bits together.
     add_new_pages_to_lru_list();
@@ -263,6 +271,7 @@ fn root_huge_page_has_one_entry_for_all_of_its_pages() {
         };
         assert_eq!(page.entry_pages, entry_pages, "page {index}");
         assert_eq!((page.frame, page.folio), (frames[index], folio));
+        assert_eq!(page.folio_pages, entry_pages);
     }
     add_new_pages_to_lru_list();
     clear_accessed_bits(&pages);
@@ -271,6 +280,35 @@ fn root_huge_page_has_one_entry_for_all_of_its_pages() {
     memory.read(first + 100);
     let expected: Vec<usize> = huge.collect();
     assert_eq!(accessed(&mapped(&tables, &memory)), expected);
+}
+
+/// The kernel flushes the TLB when it removes an entry, but not when it creates one.
+#[test]
+#[ignore = "needs root"]
+fn root_removed_entry_increases_the_number_of_flushes() {
+    let tables = PageTables::load().unwrap();
+    let memory = Memory::map(Some(&file_with_pages("flushes", 2)), 2);
+    let addresses = memory.addresses();
+    let read = || tables.read(own_pid(), &addresses).unwrap().unwrap();
+    let is_mapped = |entry: &PageEntry| entry.mapped().is_some();
+
+    let first = read();
+    assert_eq!(first.entries, [PageEntry::Empty; 2]);
+    (0..2).for_each(|page| memory.read(page));
+    let mapped = read();
+    assert!(mapped.entries.iter().all(is_mapped));
+    assert_eq!(mapped.flushes_after, first.flushes_before);
+
+    memory.advise(1, 1, libc::MADV_DONTNEED);
+    let removed = read();
+    assert_eq!(removed.entries, [mapped.entries[0], PageEntry::Empty]);
+    assert!(removed.flushes_after > mapped.flushes_before);
+
+    // Without any access rights, the entry stays there, but the CPU can't use it.
+    memory.protect(libc::PROT_NONE);
+    assert_eq!(read().entries, [PageEntry::Suspended, PageEntry::Empty]);
+    memory.protect(libc::PROT_READ);
+    assert_eq!(read().entries, removed.entries);
 }
 
 #[test]

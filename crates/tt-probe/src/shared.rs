@@ -78,17 +78,21 @@ pub struct QueryResult {
 }
 
 #[repr(C)]
-pub struct PageEntry {
+pub struct RawEntry {
     pub address: AtomicU64,
     pub pages: AtomicU64,
+    pub empty: AtomicU64,
     pub frame: AtomicU64,
     pub folio: AtomicU64,
+    pub folio_pages: AtomicU64,
     pub accessed: AtomicU64,
 }
 
 #[repr(C)]
-pub struct PageEntries {
-    pub entries: [PageEntry; MAX_ADDRESSES],
+pub struct RawEntries {
+    pub flushes_before: AtomicU64,
+    pub flushes_after: AtomicU64,
+    pub entries: [RawEntry; MAX_ADDRESSES],
 }
 
 // SAFETY: all fields are `AtomicU64` or arrays of it.
@@ -101,8 +105,8 @@ unsafe impl Words for DirtyBlocks {}
 unsafe impl Words for PageCounts {}
 // SAFETY: as above.
 unsafe impl Words for QueryResult {}
-// SAFETY: its only field is an array of a struct that consists of `AtomicU64`.
-unsafe impl Words for PageEntries {}
+// SAFETY: its fields are `AtomicU64` and an array of a struct that consists of `AtomicU64`.
+unsafe impl Words for RawEntries {}
 
 /// The values of a BPF array map, mapped into this process.
 pub struct Shared<T> {

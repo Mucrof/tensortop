@@ -413,8 +413,9 @@ pub enum UncheckedReason {
     RemovedEntry,
     /// The page table entry was accessed, but it also covers other tensors or experts.
     SharedEntry,
-    /// The accessed bit is set, but maybe not because of an access in the window: the page was
-    /// mapped or moved, and the bit of a new entry is already set, or it was set from the start.
+    /// The accessed bit is set, but maybe not because of an access to this tensor or expert in the
+    /// window. The page table entry can be a new one that an access to a neighbor has created, or
+    /// the bit was already set before.
     Changed,
     /// The engine hasn't mapped this part of the file, so it may use a copy.
     NotMapped,

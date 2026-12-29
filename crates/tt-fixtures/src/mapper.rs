@@ -14,6 +14,8 @@ use std::{
 /// - `unmap OFFSET` removes the page table entry of one page, as the kernel does when it evicts the
 ///   page. The next access maps it again.
 /// - `flush` flushes the TLB, and adds new pages to the LRU lists.
+/// - `fill` reads many other pages, which replace those of the file in the TLB. This isn't a TLB
+///   flush by the kernel.
 /// - `load PATH` loads a library.
 /// - `start` runs the program from the other arguments as a child process.
 /// - `close` closes the file, as llama.cpp does when it has loaded the model. Until then the file
@@ -62,6 +64,22 @@ const PROGRAM: &str = r#"
         return sched_setaffinity(0, sizeof all, &all) || munmap(other, size);
     }
 
+    static int fill(void) {
+        /* Eight times as many as the TLB of any current CPU can hold. They are all mapped to the
+         * same page of zeros. */
+        enum { PAGES = 32768 };
+        static volatile const char * other;
+        size_t size = sysconf(_SC_PAGESIZE);
+        if (!other) {
+            int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+            other = mmap(0, PAGES * size, PROT_READ, flags, -1, 0);
+            if (other == MAP_FAILED) return 1;
+            madvise((void *) other, PAGES * size, MADV_NOHUGEPAGE);
+        }
+        for (size_t page = 0; page < PAGES; page++) other[page * size];
+        return 0;
+    }
+
     int main(int count, char ** arguments) {
         struct stat info;
         int file = open(arguments[1], O_RDONLY);
@@ -83,6 +101,8 @@ const PROGRAM: &str = r#"
                 if (madvise((void *) (data + start), size, MADV_DONTNEED)) return 1;
             } else if (!strcmp(line, "flush\n")) {
                 if (flush()) return 1;
+            } else if (!strcmp(line, "fill\n")) {
+                if (fill()) return 1;
             } else if (sscanf(line, "load %4095[^\n]", path) == 1) {
                 if (!dlopen(path, RTLD_NOW)) return 1;
             } else if (!strcmp(line, "start\n") && count > 2) {
@@ -152,6 +172,12 @@ impl Mapper {
     /// the next access to a page sets its bit.
     pub fn flush(&mut self) -> Result<()> {
         self.run("flush")
+    }
+
+    /// Makes sure that the next access to a page of the file sets its accessed bit, like
+    /// [`Mapper::flush`], but the kernel doesn't flush the TLB.
+    pub fn fill_tlb(&mut self) -> Result<()> {
+        self.run("fill")
     }
 
     pub fn load_library(&mut self, library: &Path) -> Result<()> {

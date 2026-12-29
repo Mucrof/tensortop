@@ -330,6 +330,7 @@ fn root_accessed_tensor_is_shown_and_recorded() {
     file.sync_all().unwrap();
     let mut process = Mapper::start(&routed.file, &[]).unwrap();
     process.read(0, file.metadata().unwrap().len()).unwrap();
+    process.flush().unwrap();
 
     let pid = process.pid().to_string();
     let arguments = ["attach", &pid, "--accessed-bits", "--record", "recording"];
@@ -338,7 +339,7 @@ fn root_accessed_tensor_is_shown_and_recorded() {
     let matrix = model.find("blk.1.attn_k.weight").unwrap();
     let range = model.tensor(matrix).unwrap().range;
     wait_until("the access", || {
-        process.flush().unwrap();
+        process.fill_tlb().unwrap();
         process.read(range.start, range.end).unwrap();
         terminal.contents().text().contains("   1 · ·█·· ········")
     });

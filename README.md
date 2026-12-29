@@ -279,7 +279,7 @@ then clears it. So the map shows what was accessed in the last quarter of a
 second, instead of what a pass used.
 
 If the map shows an access, there was one. We compared the results with the
-traced passes of OLMoE in llama.cpp, and in 457,000 checks of unused experts,
+traced passes of OLMoE in llama.cpp, and in 403,000 checks of unused experts,
 none was reported as accessed. But tensortop doesn't find every access:
 
 - **It only checks the mapped file, not copies.** With default options on x86,
@@ -289,11 +289,12 @@ none was reported as accessed. But tensortop doesn't find every access:
 - **A huge page can contain several experts**, but it has only one bit. The map
   then shows them as unknown. The kernel uses huge pages of 2 MiB for a file if
   the disk had a large read-ahead when the file was read. With the default of
-  128 KiB, 97 % of the used experts were found, and with 8 MiB only 11 %. `cat
-  /sys/block/sda/queue/read_ahead_kb` prints the value for the disk `sda`.
-- **If the model doesn't fit into RAM**, the kernel clears the bits as well, and
-  evicts pages before tensortop has checked them. With 2.5 GiB of RAM for the
-  3.9 GiB of OLMoE, 4 % of the used experts were missed and 26 % were unknown.
+  128 KiB, all used experts were found, and with 8 MiB between 1 and 18 %,
+  depending on the run. `cat /sys/block/sda/queue/read_ahead_kb` prints the value
+  for the disk `sda`.
+- **If the model doesn't fit into RAM**, the kernel clears the bits as well. With
+  2.5 GiB of RAM for the 3.9 GiB of OLMoE, 95 % of the used experts were found and
+  5 % were missed. Small tensors, such as norms, are mostly unknown in this case.
 
 This needs a kernel with idle page tracking. Ubuntu, Fedora and Arch Linux have
 it, Debian and openSUSE don't, and `tensortop doctor` checks it. The option is

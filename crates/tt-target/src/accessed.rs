@@ -2,8 +2,9 @@
 //! page tables. This also works for engines whose passes can't be traced.
 //!
 //! The CPU sets this bit when it loads a page table entry into its TLB. In each round, a separate
-//! thread reads the bits of the selected pages and clears those that are set. Pages whose bit is
-//! set again in the next round were accessed in the meantime.
+//! thread reads the bits of the selected pages and clears those that are set. If a bit is set again
+//! in the next round, the page was accessed in the meantime, or the kernel has removed the entry and
+//! created it again. [`PageInEngine::access_between`] distinguishes the two.
 
 use std::{
     collections::BTreeMap,
@@ -15,12 +16,12 @@ use std::{
 };
 
 use tt_model::PageRange;
-use tt_probe::{MappedPage, PageTables};
+use tt_probe::{MappedPage, PageEntries, PageEntry, PageTables};
 use tt_session::{Reason, UncheckedReason};
 
 use crate::{
     memory::{Address, FileId, Mappings, Process},
-    system::now_ns,
+    system::{now_ns, prefaulted_pages},
     trace::probe_error_reason,
 };
 
@@ -139,7 +140,9 @@ impl IdleBitmap {
 /// How the pages are mapped at the end of a round, after the bits were cleared.
 struct Baseline {
     targets: Vec<Target>,
-    entries: Vec<Option<MappedPage>>,
+    entries: Vec<PageEntry>,
+    /// [`PageEntries::flushes_before`] of the query that read the entries.
+    flushes: u64,
     at_ns: u64,
 }
 
@@ -149,6 +152,8 @@ type Target = (usize, u64);
 pub struct AccessChecker {
     process: Process,
     page_bytes: u64,
+    /// See [`system::prefaulted_pages`].
+    prefaulted_pages: u64,
     page_tables: PageTables,
     bitmap: IdleBitmap,
     /// Set once the page frame numbers of the eBPF program were compared with those of the kernel.
@@ -164,6 +169,7 @@ impl AccessChecker {
         Ok(AccessChecker {
             process,
             page_bytes,
+            prefaulted_pages: prefaulted_pages(page_bytes),
             page_tables,
             bitmap: IdleBitmap::open()?,
             is_verified: false,
@@ -216,7 +222,7 @@ impl AccessChecker {
         let targets = find_targets(request, &maps, self.page_bytes);
         // All accesses before this time are found.
         let end_ns = now_ns();
-        let Some(mut entries) = self.read(&targets)? else {
+        let Some(mut now) = self.read(&targets)? else {
             return Ok((None, None));
         };
         let is_verified = self.verify(&targets)?;
@@ -225,19 +231,20 @@ impl AccessChecker {
             request: request.id,
             start_ns: last.at_ns,
             end_ns,
-            accesses: self.compare(request, &last, &entries),
+            accesses: self.compare(request, &last, &now),
         });
-        self.clear(&targets, &mut entries)?;
+        self.clear(&targets, &mut now.entries)?;
         let baseline = Baseline {
             targets,
-            entries,
+            entries: now.entries,
+            flushes: now.flushes_before,
             at_ns: now_ns(),
         };
         Ok((window, Some(baseline)))
     }
 
     /// Returns the page table entries at these addresses, or `None` if the process has exited.
-    fn read(&self, targets: &[Target]) -> Result<Option<Vec<Option<MappedPage>>>, Reason> {
+    fn read(&self, targets: &[Target]) -> Result<Option<PageEntries>, Reason> {
         let addresses: Vec<u64> = targets.iter().map(|(_, address)| *address).collect();
         let entries = self.page_tables.read(self.process.0, &addresses);
         let entries = entries.map_err(|error| probe_error_reason(&error))?;
@@ -250,20 +257,20 @@ impl AccessChecker {
 
     /// Clears the accessed bits that are set in `entries`, and replaces these entries by the ones
     /// after that. If a bit can't be cleared, it stays set there.
-    fn clear(&self, targets: &[Target], entries: &mut [Option<MappedPage>]) -> Result<(), Reason> {
-        let is_accessed = |entry: Option<MappedPage>| entry.is_some_and(|entry| entry.accessed);
+    fn clear(&self, targets: &[Target], entries: &mut [PageEntry]) -> Result<(), Reason> {
+        let is_accessed = |entry: PageEntry| entry.mapped().is_some_and(|page| page.accessed);
         let accessed: Vec<usize> = (0..entries.len())
             .filter(|index| is_accessed(entries[*index]))
             .collect();
         for batch in accessed.chunks(BATCH) {
             let mut left = batch.to_vec();
             for _ in 0..MAX_ATTEMPTS {
-                let folios = left.iter().filter_map(|index| entries[*index]);
-                self.bitmap.clear(folios.map(|entry| entry.folio));
+                let pages = left.iter().filter_map(|index| entries[*index].mapped());
+                self.bitmap.clear(pages.map(|page| page.folio));
                 let again: Vec<Target> = left.iter().map(|index| targets[*index]).collect();
-                let again = self.read(&again)?;
+                let again = self.read(&again)?.map(|read| read.entries);
                 // If the process has exited, nothing is mapped anymore.
-                let again = again.unwrap_or_else(|| vec![None; left.len()]);
+                let again = again.unwrap_or_else(|| vec![PageEntry::Empty; left.len()]);
                 for (index, entry) in left.iter().zip(again) {
                     entries[*index] = entry;
                 }
@@ -281,17 +288,21 @@ impl AccessChecker {
         &self,
         request: &CheckRequest,
         last: &Baseline,
-        now: &[Option<MappedPage>],
+        now: &PageEntries,
     ) -> Vec<PageAccess> {
         let mut accesses: Vec<Option<PageAccess>> = vec![None; request.pages.len()];
-        let entries = last.targets.iter().zip(last.entries.iter().zip(now));
+        let has_removals = now.flushes_after != last.flushes;
+        let entries = last
+            .targets
+            .iter()
+            .zip(last.entries.iter().zip(&now.entries));
         for ((index, address), (before, after)) in entries {
-            let page = &request.pages[*index];
-            let is_own = |entry_pages| {
-                let pages_before = address / self.page_bytes % entry_pages;
-                is_covered_by_own_pages(page, pages_before, entry_pages)
+            let page = PageInEngine {
+                checked: request.pages[*index],
+                number: address / self.page_bytes,
+                prefaulted_pages: self.prefaulted_pages,
             };
-            let access = access_between(*before, *after, is_own);
+            let access = page.access_between(*before, *after, has_removals);
             accesses[*index] = accesses[*index].max(Some(access));
         }
         let not_mapped = PageAccess::Unknown(UncheckedReason::NotMapped);
@@ -322,10 +333,10 @@ impl AccessChecker {
         if !frames.is_empty() && frames.iter().all(|frame| *frame == 0) {
             return Err(Reason::NeedsRoot);
         }
-        let entries = self.read(&mapped)?.unwrap_or_default();
+        let entries = self.read(&mapped)?.map_or(Vec::new(), |read| read.entries);
         let mut is_wrong = false;
         for ((target, expected), entry) in mapped.iter().zip(&frames).zip(&entries) {
-            if entry.is_some_and(|entry| entry.frame == *expected) {
+            if entry.mapped().is_some_and(|page| page.frame == *expected) {
                 self.is_verified = true;
                 return Ok(true);
             }
@@ -344,12 +355,14 @@ impl AccessChecker {
     pub fn test(&mut self, written: &[Address]) -> Result<bool, Reason> {
         let targets: Vec<Target> = written.iter().map(|address| (0, address.0)).collect();
         let is_verified = self.verify(&targets)?;
-        let before = self.read(&targets)?.unwrap_or_default();
+        let before = self.read(&targets)?.map_or(Vec::new(), |read| read.entries);
         let mut after = before.clone();
         self.clear(&targets, &mut after)?;
         let mut entries = before.iter().zip(&after);
         let has_worked = entries.any(|entries| match entries {
-            (Some(before), Some(after)) => before.accessed && !after.accessed,
+            (PageEntry::Mapped(before), PageEntry::Mapped(after)) => {
+                before.accessed && !after.accessed
+            }
             _ => false,
         });
         Ok(is_verified && has_worked)
@@ -404,47 +417,91 @@ fn find_targets(request: &CheckRequest, maps: &Mappings, page_bytes: u64) -> Vec
     targets
 }
 
-/// Whether a page table entry only maps pages that belong to the same tensor or expert.
-/// `pages_before` is the number of pages that it maps before this one.
-fn is_covered_by_own_pages(page: &CheckedPage, pages_before: u64, entry_pages: u64) -> bool {
-    let first = page.page.checked_sub(pages_before);
-    first.is_some_and(|first| page.own.start <= first && first + entry_pages <= page.own.end)
+/// A checked page at one of its addresses in the engine.
+struct PageInEngine {
+    checked: CheckedPage,
+    /// Page number in the address space.
+    number: u64,
+    /// See [`system::prefaulted_pages`].
+    prefaulted_pages: u64,
 }
 
-/// Decides from the entries of a page at the start and at the end of a window whether the page was
-/// accessed in between. `is_own` returns whether an entry with this number of pages only maps pages
-/// of the same tensor or expert.
-fn access_between(
-    before: Option<MappedPage>,
-    after: Option<MappedPage>,
-    is_own: impl Fn(u64) -> bool,
-) -> PageAccess {
-    let changed = PageAccess::Unknown(UncheckedReason::Changed);
-    let removed = PageAccess::Unknown(UncheckedReason::RemovedEntry);
-    let (before, after) = match (before, after) {
-        (None, None) => return PageAccess::NotSeen,
-        (Some(before), None) if !before.accessed => return removed,
-        (Some(before), Some(after)) => (before, after),
-        // The bit of a new entry is already set, even if only a neighbor of the page was accessed.
-        _ => return changed,
-    };
-    // A bit that couldn't be cleared doesn't show when the page was accessed.
-    if before.accessed {
-        return changed;
+impl PageInEngine {
+    /// Returns whether a range belongs to the same tensor or expert as this page. It has `count`
+    /// pages, and `pages_before` of them are before this page.
+    fn is_own_range(&self, pages_before: u64, count: u64) -> bool {
+        let CheckedPage { page, own, .. } = self.checked;
+        let first = page.checked_sub(pages_before);
+        first.is_some_and(|first| own.start <= first && first + count <= own.end)
     }
-    // The kernel has moved the page. If the CPU has the L1TF bug, the new entry is always clear,
-    // because the entry that the kernel uses during the move has no space for the bit.
-    // KERNEL(7.0, 7.4): include/linux/swapops.h migration_entry_supports_ad
-    if before.frame != after.frame {
-        return if after.accessed { changed } else { removed };
+
+    /// Returns whether a page table entry only maps pages of the same tensor or expert.
+    fn is_own_entry(&self, entry_pages: u64) -> bool {
+        self.is_own_range(self.number % entry_pages, entry_pages)
     }
-    match after.accessed {
-        false => PageAccess::NotSeen,
-        // The kernel has replaced the entries of single pages by one for a huge page.
-        true if after.entry_pages > before.entry_pages => changed,
-        // If the kernel splits a huge page, every page inherits its bit. So the larger entry counts.
-        true if is_own(before.entry_pages) => PageAccess::Accessed,
-        true => PageAccess::Unknown(UncheckedReason::SharedEntry),
+
+    /// Returns whether an entry that was created for this page proves that the engine has accessed
+    /// the same tensor or expert.
+    ///
+    /// On x86, the accessed bit of a new entry is already set. An access to another page creates it
+    /// as well: the kernel maps the cached pages around that page, and a folio that contains one of
+    /// them is mapped completely.
+    /// KERNEL(7.0, 7.4): mm/memory.c do_fault_around, finish_fault, set_pte_range, mm/filemap.c
+    /// filemap_map_folio_range
+    fn is_own_fault(&self, page: MappedPage) -> bool {
+        let around = self.prefaulted_pages.saturating_sub(1);
+        let pages_before = page.frame.saturating_sub(page.folio);
+        self.is_own_range(pages_before + around, page.folio_pages + 2 * around)
+    }
+
+    /// Decides from the entries of this page at the start and at the end of a window whether the
+    /// tensor or expert was accessed in between. `has_removals` is set if the kernel may have
+    /// removed entries in the meantime. Then they can have been created again.
+    fn access_between(
+        &self,
+        before: PageEntry,
+        after: PageEntry,
+        has_removals: bool,
+    ) -> PageAccess {
+        use PageEntry::{Empty, Mapped, Suspended};
+        let changed = PageAccess::Unknown(UncheckedReason::Changed);
+        let removed = PageAccess::Unknown(UncheckedReason::RemovedEntry);
+        let after = match (before, after) {
+            (Empty, Empty) => return PageAccess::NotSeen,
+            // A bit that couldn't be cleared doesn't show when the page was accessed.
+            (Mapped(before), _) if before.accessed => return changed,
+            (Suspended, _) | (Empty, Suspended) => return changed,
+            (Mapped(_), Empty | Suspended) => return removed,
+            (Empty | Mapped(_), Mapped(after)) => after,
+        };
+        if let Mapped(before) = before {
+            if !after.accessed {
+                // If the kernel has moved the page and the CPU has the L1TF bug, the new entry is
+                // always clear, because the entry that the kernel uses during the move has no space
+                // for the bit.
+                // KERNEL(7.0, 7.4): include/linux/swapops.h migration_entry_supports_ad
+                return match before.frame == after.frame {
+                    true => PageAccess::NotSeen,
+                    false => removed,
+                };
+            }
+            // If the kernel splits a huge page, every page inherits its bit. So the larger entry
+            // counts.
+            if !self.is_own_entry(before.entry_pages) {
+                return PageAccess::Unknown(UncheckedReason::SharedEntry);
+            }
+            let accessed = MappedPage {
+                accessed: true,
+                ..before
+            };
+            if !has_removals && after == accessed {
+                return PageAccess::Accessed;
+            }
+        }
+        match self.is_own_fault(after) {
+            true => PageAccess::Accessed,
+            false => changed,
+        }
     }
 }
 
@@ -455,6 +512,8 @@ mod tests {
     use super::*;
     use crate::{files::tests::Directory, system};
 
+    const NOT_SEEN: PageAccess = PageAccess::NotSeen;
+    const ACCESSED: PageAccess = PageAccess::Accessed;
     const NOT_MAPPED: PageAccess = PageAccess::Unknown(UncheckedReason::NotMapped);
     const CHANGED: PageAccess = PageAccess::Unknown(UncheckedReason::Changed);
     const REMOVED: PageAccess = PageAccess::Unknown(UncheckedReason::RemovedEntry);
@@ -507,60 +566,110 @@ mod tests {
         assert_eq!(find_targets(&request, &maps, 4096), expected);
     }
 
-    #[test]
-    fn access_is_only_certain_if_the_entry_belongs_to_one_piece() {
-        let entry = |entry_pages, frame, accessed| {
-            let folio = 0;
-            Some(MappedPage {
-                entry_pages,
-                frame,
-                folio,
-                accessed,
-            })
-        };
-        // The page is number 1000 in the file, and its tensor has the pages 512 to 1535. So a huge
-        // page of 512 pages belongs to it, and one of 1,024 pages doesn't.
-        let own = page(0, 1000, [512, 1536]);
-        let between = |before, after| {
-            access_between(before, after, |pages| {
-                is_covered_by_own_pages(&own, 1000 % pages, pages)
-            })
-        };
-        let (clear, set) = (entry(1, 7, false), entry(1, 7, true));
-        let huge = |accessed| entry(512, 7, accessed);
-        let larger = |accessed| entry(1024, 7, accessed);
-        for (before, after, expected) in [
-            (None, None, PageAccess::NotSeen),
-            (clear, clear, PageAccess::NotSeen),
-            (clear, set, PageAccess::Accessed),
-            (huge(false), huge(false), PageAccess::NotSeen),
-            (huge(false), huge(true), PageAccess::Accessed),
-            // Nothing in a huge page was accessed, so the page wasn't either.
-            (larger(false), larger(false), PageAccess::NotSeen),
-            (larger(false), larger(true), SHARED),
-            // A huge page was split, and the small entries have inherited its bit.
-            (huge(false), set, PageAccess::Accessed),
-            (larger(false), set, SHARED),
-            // The page was mapped or evicted.
-            (None, set, CHANGED),
-            (clear, None, REMOVED),
-            // Its content was moved to another page frame.
-            (clear, entry(1, 8, true), CHANGED),
-            (clear, entry(1, 8, false), REMOVED),
-            // Small entries were replaced by one for a huge page.
-            (clear, huge(true), CHANGED),
-            // The bit couldn't be cleared.
-            (set, set, CHANGED),
-            (set, None, CHANGED),
-        ] {
-            assert_eq!(between(before, after), expected, "{before:?}, {after:?}");
-        }
-        // A small tensor never has an entry of its own.
-        let small = |pages| is_covered_by_own_pages(&page(0, 7, [8, 8]), 0, pages);
-        assert!(!small(1));
+    /// Returns an entry for page 1000 of a file. The page is in one of several blocks of 1,024 page
+    /// frames.
+    fn mapped(entry_pages: u64, block: u64, folio_pages: u64, accessed: bool) -> PageEntry {
+        let frame = 1000 + 1024 * block;
+        PageEntry::Mapped(MappedPage {
+            entry_pages,
+            frame,
+            folio: frame - frame % folio_pages,
+            folio_pages,
+            accessed,
+        })
     }
 
-    /// The process reads the pages that the test tells it to, and flushes its TLB before that.
+    /// The tensor of page 1000 has the pages from 512 to 1535. So a huge page with 512 pages belongs
+    /// to it, and one with 1,024 pages doesn't.
+    #[test]
+    fn access_is_only_certain_if_the_entries_prove_it() {
+        use PageEntry::{Empty, Suspended};
+        let tensor = PageInEngine {
+            checked: page(0, 1000, [512, 1536]),
+            number: 1000,
+            prefaulted_pages: 16,
+        };
+        let small = |accessed| mapped(1, 1, 1, accessed);
+        let huge = |accessed| mapped(512, 1, 512, accessed);
+        let larger = |accessed| mapped(1024, 1, 1024, accessed);
+        let moved = |accessed| mapped(1, 2, 1, accessed);
+        for (before, after, expected) in [
+            (Empty, Empty, NOT_SEEN),
+            (small(false), small(false), NOT_SEEN),
+            (small(false), small(true), ACCESSED),
+            (huge(false), huge(false), NOT_SEEN),
+            (huge(false), huge(true), ACCESSED),
+            // Nothing in a huge page was accessed, so the page wasn't either.
+            (larger(false), larger(false), NOT_SEEN),
+            (larger(false), larger(true), SHARED),
+            // The engine has mapped the page.
+            (Empty, small(true), ACCESSED),
+            (Empty, huge(true), CHANGED),
+            // The bit couldn't be cleared, or it belongs to an older access.
+            (small(true), small(true), CHANGED),
+            (Suspended, small(true), CHANGED),
+        ] {
+            let access = tensor.access_between(before, after, false);
+            assert_eq!(access, expected, "{before:?}, {after:?}");
+        }
+        for (before, after, expected) in [
+            (small(false), small(false), NOT_SEEN),
+            // Even if the entry is a new one, only an access to the tensor can have created it.
+            (small(false), small(true), ACCESSED),
+            // The tensor begins with this folio, so an access to the page before it can have created
+            // the entry as well.
+            (huge(false), huge(true), CHANGED),
+            (small(false), huge(true), CHANGED),
+            (small(false), mapped(1, 1, 512, true), CHANGED),
+            // A huge page was split, and the small entries have inherited its bit.
+            (huge(false), small(true), ACCESSED),
+            (larger(false), small(true), SHARED),
+            // The page was moved to another page frame, or evicted and read again.
+            (small(false), moved(true), ACCESSED),
+            (small(false), moved(false), REMOVED),
+            (small(false), Empty, REMOVED),
+            (small(false), Suspended, REMOVED),
+            (small(true), moved(true), CHANGED),
+            (small(true), Empty, CHANGED),
+            (Suspended, Empty, CHANGED),
+            (Empty, Suspended, CHANGED),
+        ] {
+            let access = tensor.access_between(before, after, true);
+            assert_eq!(access, expected, "{before:?}, {after:?}, removals");
+        }
+    }
+
+    /// The kernel maps up to 15 pages before and after a page or its folio at the same time.
+    #[test]
+    fn new_entry_proves_an_access_if_all_pages_around_it_belong_to_the_tensor() {
+        for (own, folio_pages, prefaulted_pages, expected) in [
+            ([985, 1016], 1, 16, ACCESSED),
+            ([986, 1016], 1, 16, CHANGED),
+            ([985, 1015], 1, 16, CHANGED),
+            // The folio has the pages from 992 to 1023.
+            ([977, 1039], 32, 16, ACCESSED),
+            ([978, 1039], 32, 16, CHANGED),
+            ([977, 1038], 32, 16, CHANGED),
+            // The kernel only maps single pages.
+            ([1000, 1001], 1, 1, ACCESSED),
+            // A small tensor that has no page for itself.
+            ([1000, 1000], 1, 1, CHANGED),
+        ] {
+            let tensor = PageInEngine {
+                checked: page(0, 1000, own),
+                number: 1000,
+                prefaulted_pages,
+            };
+            let after = mapped(1, 1, folio_pages, true);
+            let access = tensor.access_between(PageEntry::Empty, after, false);
+            assert_eq!(
+                access, expected,
+                "{own:?}, {folio_pages}, {prefaulted_pages}"
+            );
+        }
+    }
+
+    /// The process reads the pages that the test tells it to.
     #[test]
     #[ignore = "needs root"]
     fn root_accessed_pages_of_a_process_are_found() {
@@ -587,12 +696,17 @@ mod tests {
         let expected = "exclusive use of idle page tracking: another tensortop is using it";
         assert_eq!(second, Reason::KernelRejected(expected.to_owned()));
 
-        // Every 100th page. The last one is past the end of the file.
-        let pages: Vec<CheckedPage> = (0..=30).map(|n| page(0, 100 * n, [0, PAGES])).collect();
+        // Every 100th page. The last one is past the end of the file. Page 1500 belongs to a large
+        // tensor, and each of the others is a tensor of one page.
+        let own = |number| match number {
+            1500 => [0, PAGES],
+            _ => [number, number + 1],
+        };
+        let pages = (0..=30).map(|n| page(0, 100 * n, own(100 * n)));
         let request = CheckRequest {
             id: 5,
             files: vec![mapping.file.clone()],
-            pages,
+            pages: pages.collect(),
         };
         // Nothing was read yet, so there is no entry to compare with `pagemap`.
         let (window, baseline) = checker.round(&request, None).unwrap();
@@ -615,48 +729,54 @@ mod tests {
         };
         read(&mut process, 0, PAGES);
         process.flush().unwrap();
+        process.fill_tlb().unwrap();
         let (_, mut baseline) = checker.round(&request, None).unwrap();
         assert!(checker.is_verified);
-        let results = |of: &dyn Fn(usize) -> PageAccess| -> Vec<PageAccess> {
-            let access = |index| if index == 30 { NOT_MAPPED } else { of(index) };
-            (0..=30).map(access).collect()
-        };
-        for (first, end, expected) in [
-            (0, 1, vec![0]),
-            (100, 101, vec![1]),
-            // No page that is checked.
-            (101, 200, vec![]),
-            (0, 0, vec![]),
-            (1000, 1301, vec![10, 11, 12, 13]),
-            (0, PAGES, (0..30).collect()),
-        ] {
-            process.flush().unwrap();
-            read(&mut process, first, end);
+        // Checks one window. `expected` has the results that aren't `NotSeen`.
+        let mut check = |checker: &mut AccessChecker, expected: &[(usize, PageAccess)]| {
             let window;
-            (window, baseline) = checker.round(&request, baseline).unwrap();
+            (window, baseline) = checker.round(&request, baseline.take()).unwrap();
             let window = window.unwrap();
             assert_eq!(window.request, 5);
             assert!(window.start_ns < window.end_ns);
-            let expected = results(&|index| match expected.contains(&index) {
-                true => PageAccess::Accessed,
-                false => PageAccess::NotSeen,
-            });
-            assert_eq!(window.accesses, expected, "pages {first} to {end}");
-        }
-        // The entry of page 200 is removed, as during an eviction, and then the page is read again.
-        for expected in [REMOVED, CHANGED] {
-            match expected {
-                REMOVED => process.unmap_page(200 * page_bytes).unwrap(),
-                _ => read(&mut process, 200, 201),
+            let mut accesses = vec![NOT_SEEN; 31];
+            accesses[30] = NOT_MAPPED;
+            for (index, access) in expected {
+                accesses[*index] = *access;
             }
-            let window;
-            (window, baseline) = checker.round(&request, baseline).unwrap();
-            let expected = results(&|index| match index {
-                2 => expected,
-                _ => PageAccess::NotSeen,
-            });
-            assert_eq!(window.unwrap().accesses, expected);
+            assert_eq!(window.accesses, accesses);
+        };
+        for (first, end, expected) in [
+            (0, 1, 0..1),
+            (100, 101, 1..2),
+            // No page that is checked.
+            (101, 200, 0..0),
+            (0, 0, 0..0),
+            (1000, 1301, 10..14),
+            (0, PAGES, 0..30),
+        ] {
+            process.fill_tlb().unwrap();
+            read(&mut process, first, end);
+            let expected = expected.map(|index| (index, ACCESSED));
+            check(&mut checker, &expected.collect::<Vec<_>>());
         }
+
+        // The entry of page 200 is removed, as during an eviction, and then the page is read again.
+        process.unmap_page(200 * page_bytes).unwrap();
+        check(&mut checker, &[(2, REMOVED)]);
+        read(&mut process, 200, 201);
+        check(&mut checker, &[(2, CHANGED)]);
+        // The entries of two pages are removed, and only the second page is read again. This creates
+        // both entries.
+        process.flush().unwrap();
+        check(&mut checker, &[]);
+        for first in [200, 1500] {
+            for page in [first, first + 1] {
+                process.unmap_page(page * page_bytes).unwrap();
+            }
+            read(&mut process, first + 1, first + 2);
+        }
+        check(&mut checker, &[(2, CHANGED), (15, ACCESSED)]);
         process.exit().unwrap();
         let (window, baseline) = checker.round(&request, baseline).unwrap();
         assert!(window.is_none() && baseline.is_none());

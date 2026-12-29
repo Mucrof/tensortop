@@ -10,7 +10,7 @@ use libbpf_rs::{Object, ObjectBuilder};
 
 use crate::{
     load::{Error, open_map, rejected, run_program},
-    shared::{MAX_ADDRESSES, PageEntries, PageEntry, Shared},
+    shared::{MAX_ADDRESSES, RawEntries, RawEntry, Shared},
 };
 
 static PROGRAMS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/page_table.o"));
@@ -25,27 +25,65 @@ pub struct MappedPage {
     pub frame: u64,
     /// Page frame number of the first page of its folio.
     pub folio: u64,
+    /// Number of pages of its folio.
+    pub folio_pages: u64,
     /// The CPU has loaded the entry since the bit was last cleared.
     pub accessed: bool,
 }
 
-impl MappedPage {
-    fn new(entry: &PageEntry) -> Option<MappedPage> {
-        let page = MappedPage {
-            entry_pages: entry.pages.load(Relaxed),
-            frame: entry.frame.load(Relaxed),
-            folio: entry.folio.load(Relaxed),
-            accessed: entry.accessed.load(Relaxed) != 0,
-        };
-        (page.entry_pages > 0).then_some(page)
+/// What the page table of a process contains for an address.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PageEntry {
+    /// The process hasn't accessed the page yet, or the kernel has removed the entry.
+    Empty,
+    /// The CPU can't use the entry at the moment, for example because the kernel is moving the page.
+    /// It can return with the accessed bit that it had before.
+    Suspended,
+    Mapped(MappedPage),
+}
+
+impl PageEntry {
+    fn new(entry: &RawEntry) -> PageEntry {
+        if entry.empty.load(Relaxed) != 0 {
+            return PageEntry::Empty;
+        }
+        match entry.pages.load(Relaxed) {
+            0 => PageEntry::Suspended,
+            entry_pages => PageEntry::Mapped(MappedPage {
+                entry_pages,
+                frame: entry.frame.load(Relaxed),
+                folio: entry.folio.load(Relaxed),
+                folio_pages: entry.folio_pages.load(Relaxed),
+                accessed: entry.accessed.load(Relaxed) != 0,
+            }),
+        }
     }
+
+    pub fn mapped(self) -> Option<MappedPage> {
+        match self {
+            PageEntry::Mapped(page) => Some(page),
+            PageEntry::Empty | PageEntry::Suspended => None,
+        }
+    }
+}
+
+/// The page table entries of a process for a list of addresses.
+#[derive(PartialEq, Eq, Debug)]
+pub struct PageEntries {
+    pub entries: Vec<PageEntry>,
+    /// Number of TLB flushes of the process before the first entry was read. The kernel flushes the
+    /// TLB whenever it removes an entry. So if `flushes_after` of a later query has the same value,
+    /// no entry was removed in between.
+    pub flushes_before: u64,
+    /// The same number after the last entry was read.
+    pub flushes_after: u64,
 }
 
 /// The eBPF program that reads the page tables. Only works on x86-64.
 pub struct PageTables {
     programs: Object,
     /// Only one query can run at a time.
-    entries: Mutex<Shared<PageEntries>>,
+    entries: Mutex<Shared<RawEntries>>,
 }
 
 impl PageTables {
@@ -60,23 +98,21 @@ impl PageTables {
         })
     }
 
-    /// Returns how the pages at these addresses are mapped. An entry is `None` if the process hasn't
-    /// mapped the page yet or if the page isn't in RAM. Returns `None` if the process has exited.
+    /// Reads the entries for these addresses. Returns `None` if the process has exited.
     ///
     /// Older kernels, such as 6.12, look up `pid` in the initial PID namespace. In a container, the
     /// answer is then about a different process, or there is none. The kernel can change the tables
     /// at the same time, so in rare cases an entry is wrong.
-    pub fn read(
-        &self,
-        pid: i32,
-        addresses: &[u64],
-    ) -> Result<Option<Vec<Option<MappedPage>>>, Error> {
-        let entries = self.entries.lock();
-        let entries = entries.unwrap_or_else(PoisonError::into_inner);
-        let entries = &entries[0].entries;
-        let mut pages = Vec::with_capacity(addresses.len());
+    pub fn read(&self, pid: i32, addresses: &[u64]) -> Result<Option<PageEntries>, Error> {
+        let shared = self.entries.lock();
+        let shared = &shared.unwrap_or_else(PoisonError::into_inner)[0];
+        let mut read = PageEntries {
+            entries: Vec::with_capacity(addresses.len()),
+            flushes_before: 0,
+            flushes_after: 0,
+        };
         for chunk in addresses.chunks(MAX_ADDRESSES) {
-            for (entry, address) in entries.iter().zip(chunk) {
+            for (entry, address) in shared.entries.iter().zip(chunk) {
                 entry.address.store(*address, Relaxed);
             }
             let arguments = [i64::from(pid).cast_unsigned(), chunk.len() as u64];
@@ -96,8 +132,13 @@ impl PageTables {
                     });
                 }
             }
-            pages.extend(entries[..chunk.len()].iter().map(MappedPage::new));
+            if read.entries.is_empty() {
+                read.flushes_before = shared.flushes_before.load(Relaxed);
+            }
+            read.flushes_after = shared.flushes_after.load(Relaxed);
+            let entries = &shared.entries[..chunk.len()];
+            read.entries.extend(entries.iter().map(PageEntry::new));
         }
-        Ok(Some(pages))
+        Ok(Some(read))
     }
 }

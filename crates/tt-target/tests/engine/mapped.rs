@@ -136,7 +136,7 @@ fn root_accessed_tensors_and_experts_are_reported() {
             wait_until(log, |all| window_count(all) >= before + count);
         };
         wait_for_windows(1);
-        process.flush().unwrap();
+        process.fill_tlb().unwrap();
         for range in &ranges {
             process.read(range.start, range.end).unwrap();
         }

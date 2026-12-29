@@ -96,7 +96,7 @@ static __always_inline bool is_tail_page(__u64 frame)
  * doesn't check the loops again for every possible value. "volatile" keeps the compiler from
  * holding a value in a register. */
 static __u64 top_table, entry;
-static volatile __u64 table, folio;
+static volatile __u64 table, folio, folio_pages;
 static volatile __u32 shift;
 
 /*
@@ -116,16 +116,19 @@ __noinline int read_entry(struct tt_page_entries *entries, __u32 index)
 	if (!entries)
 		return 0;
 	result = &entries->entry[index & (TT_MAX_ADDRESSES - 1)];
-	result->pages = result->frame = result->folio = result->accessed = 0;
+	result->pages = result->empty = result->frame = 0;
+	result->folio = result->folio_pages = result->accessed = 0;
 	table = top_table;
 	shift = top_shift;
 	entry = 0;
 	bpf_for(i, 0, MAX_LEVELS) {
 		__u64 slot = result->address >> shift & ((1 << TABLE_SHIFT) - 1);
 
-		if (bpf_probe_read_kernel(&entry, sizeof(entry), (void *)(table + slot * 8)) ||
-		    !(entry & IS_PRESENT) ||
-		    (entry & address_bits) >> PAGE_SHIFT >= frame_count)
+		if (bpf_probe_read_kernel(&entry, sizeof(entry), (void *)(table + slot * 8)))
+			return 0;
+		if (!entry)
+			result->empty = 1;
+		if (!(entry & IS_PRESENT) || (entry & address_bits) >> PAGE_SHIFT >= frame_count)
 			return 0;
 		if (shift <= PAGE_SHIFT || entry & IS_HUGE_PAGE)
 			break;
@@ -147,6 +150,15 @@ __noinline int read_entry(struct tt_page_entries *entries, __u32 index)
 		folio &= folio - 1;
 	}
 	result->folio = folio;
+	/* For the same reason, the page after a folio is never a tail page. The folio has at least as
+	 * many pages as the entry. */
+	folio_pages = pages;
+	bpf_for(i, 0, 32) {
+		if (!is_tail_page(folio + folio_pages))
+			break;
+		folio_pages <<= 1;
+	}
+	result->folio_pages = folio_pages;
 	return 0;
 }
 
@@ -158,7 +170,7 @@ int read_page_table(struct tt_page_table_request *request)
 	struct tt_page_entries *entries;
 	struct mm_struct *mm = 0;
 	struct task_struct *task;
-	__u32 key = 0;
+	__u32 key = 0, pending = 0;
 	int i, error;
 
 	entries = bpf_map_lookup_elem(&page_entries, &key);
@@ -178,8 +190,19 @@ int read_page_table(struct tt_page_table_request *request)
 	error = bpf_core_read(&mm, sizeof(mm), &task->mm) || !mm ||
 		bpf_core_read(&top_table, sizeof(top_table), &mm->pgd);
 	if (!error) {
+		/* The kernel raises this number whenever it removes entries. When it unmaps a
+		 * range, it only does so after it has released the lock of the table, so another
+		 * thread can already have created an entry again.
+		 * KERNEL(7.0, 7.4): arch/x86/include/asm/tlbflush.h inc_mm_tlb_gen,
+		 * mm/mmu_gather.c tlb_gather_mmu */
+		bpf_core_read(&entries->flushes_before, sizeof(__u64),
+			      &mm->context.tlb_gen.counter);
 		bpf_for(i, 0, (int)request->count)
 			read_entry(entries, i);
+		bpf_core_read(&pending, sizeof(pending), &mm->tlb_flush_pending.counter);
+		bpf_core_read(&entries->flushes_after, sizeof(__u64),
+			      &mm->context.tlb_gen.counter);
+		entries->flushes_after += pending;
 	}
 	bpf_rcu_read_unlock();
 	bpf_task_release(task);

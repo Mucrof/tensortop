@@ -95,9 +95,25 @@ struct vm_area_struct {
 	struct file *vm_file;
 };
 
+/* KERNEL(7.0, 7.4): include/linux/types.h atomic_t, atomic64_t */
+typedef struct {
+	int counter;
+} atomic_t;
+
+typedef struct {
+	__s64 counter;
+} atomic64_t;
+
+/* KERNEL(7.0, 7.4): arch/x86/include/asm/mmu.h mm_context_t */
+typedef struct {
+	atomic64_t tlb_gen;
+} mm_context_t;
+
 /* The path from a process to its top page table. */
 struct mm_struct {
 	void *pgd;
+	atomic_t tlb_flush_pending;
+	mm_context_t context;
 };
 
 struct task_struct {
