@@ -286,7 +286,7 @@ fn key(source: Source) -> String {
         Source::Experts => "experts",
         Source::Ram => "ram",
         Source::Disk => "disk",
-        Source::Accessed => "touched",
+        Source::Accessed => "accessed",
         Source::Text => "text",
     };
     key.to_owned()

@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use tt_model::{Model, TensorId};
 
+use crate::accessed::AccessedState;
 use crate::graph::{COPY, EXPERTS, Graph, ROWS, SCAN_ONLY, WHOLE, location_bits};
 use crate::history::{History, Line};
 use crate::intervals::{Interval, Intervals, PassId, UnlistedActivity};
@@ -132,6 +133,9 @@ pub(crate) struct ModelState {
     pub history_start: Line,
     /// Recent pass activity. `None` until the first pass after a load.
     pub pass_activity: Option<PassActivity>,
+    /// The latest time window in which accessed bits were checked. `None` until the first one after
+    /// a load.
+    pub accessed: Option<AccessedState>,
 }
 
 /// Time of recent passes, used to determine whether the engine is active.
@@ -215,6 +219,7 @@ impl ModelState {
             replaced_bytes: 0,
             history_start: 0,
             pass_activity: None,
+            accessed: None,
         }
     }
 
@@ -313,6 +318,7 @@ impl ModelState {
         // The copies were freed, and the next load can put the tensors somewhere else.
         self.unloaded_at = (line, at);
         self.pass_activity = None;
+        self.accessed = None;
         self.forget_locations(line);
     }
 

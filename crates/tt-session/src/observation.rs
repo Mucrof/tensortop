@@ -63,6 +63,7 @@ pub enum Observation {
     PassBegan(PassBegan),
     PassEnded(PassEnded),
     Disk(DiskInterval),
+    Accessed(AccessedWindow),
     Counters(ProcessCounters),
     /// Number of observations of a source that were lost since the last such report.
     Lost {
@@ -134,7 +135,9 @@ pub enum Source {
     Ram,
     /// Which pages are read from disk and evicted.
     Disk,
-    /// Which memory the CPU accessed.
+    /// Which tensors and experts the CPU accessed in each time window, according to the accessed
+    /// bits in the engine's page tables. Off by default because the bits have to be cleared, which
+    /// slows the engine down slightly.
     Accessed,
     /// The text of the tokens in each pass. Off by default because it can be private.
     Text,
@@ -371,6 +374,45 @@ pub struct TableTraffic {
     pub tensor: TensorId,
     pub read_bytes: u64,
     pub evicted_bytes: u64,
+}
+
+/// Which tensors and experts of a loaded model the CPU accessed in a time window, according to the
+/// accessed bits in the engine's page tables. Each of them was checked with a single page of the
+/// file.
+///
+/// No access was seen to whatever isn't listed. That doesn't prove that it wasn't used: the engine
+/// may read a copy, and the CPU doesn't set the bit of a page while it still has the page table
+/// entry in its TLB.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct AccessedWindow {
+    pub model: ModelId,
+    pub start: Time,
+    pub end: Time,
+    pub accessed: PieceList,
+    /// The pieces for which it's unknown whether they were accessed.
+    pub unchecked: Vec<(UncheckedReason, PieceList)>,
+}
+
+/// Some of the tensors and experts of a model.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub struct PieceList {
+    pub tensors: Vec<TensorId>,
+    /// The numbers of experts, together with any tensor of their set.
+    pub experts: Vec<(TensorId, Vec<u32>)>,
+}
+
+/// Why the accessed bits don't show whether a tensor or expert was accessed.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum UncheckedReason {
+    /// Its accessed pages would reveal the text, so an embedding table is never checked.
+    RowsRevealText,
+    /// The page table entry was accessed, but it also covers other tensors or experts.
+    SharedEntry,
+    /// The page was mapped, evicted or moved during the window. The accessed bit of a new entry is
+    /// already set.
+    Changed,
+    /// The engine hasn't mapped this part of the file, so it may use a copy.
+    NotMapped,
 }
 
 /// Counters of the process since it started, sampled once a second.

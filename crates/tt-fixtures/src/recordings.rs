@@ -10,6 +10,7 @@ use crate::event::{
 };
 use crate::{ExpectedEngineState, ExpectedSourceState, Part, SyntheticRecording};
 
+mod accessed;
 mod builder;
 mod contexts;
 mod example;
@@ -54,6 +55,7 @@ fn scenarios() -> Vec<Scenario> {
         contexts::contexts(),
         contexts::smaller(),
         contexts::back(),
+        accessed::accessed(),
         example::example(),
     ]
 }
@@ -81,13 +83,13 @@ struct Header {
 }
 
 /// The sources, in the order in which they are reported.
-const SOURCES: [&str; 6] = ["tensors", "experts", "ram", "disk", "touched", "text"];
+const SOURCES: [&str; 6] = ["tensors", "experts", "ram", "disk", "accessed", "text"];
 
 impl Header {
     /// A header without date and machine. All sources that are on by default work.
     fn default_header() -> Header {
         let state = |source| match source {
-            "touched" | "text" => ExpectedSourceState::Off,
+            "accessed" | "text" => ExpectedSourceState::Off,
             _ => ExpectedSourceState::Working,
         };
         Header {

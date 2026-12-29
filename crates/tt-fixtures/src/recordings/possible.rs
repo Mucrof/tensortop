@@ -6,7 +6,8 @@ use std::ops::Range;
 
 use super::scenarios;
 use crate::event::{
-    Access, Begin, DiskInterval, End, Event, Graph, Location, Model, PageRun, RamSnapshot, Tensor,
+    Access, AccessedWindow, Begin, DiskInterval, End, Event, Graph, Location, Model, PageRun,
+    RamSnapshot, Tensor,
 };
 use crate::{ExpectedSourceState, UnknownReason};
 
@@ -83,6 +84,8 @@ struct ReplayState<'a> {
     uncertain: BTreeMap<u64, BTreeSet<usize>>,
     /// Pages that were read although they were already in RAM.
     reread: Vec<Page>,
+    /// End of the last window in which accessed bits were checked.
+    window_end: u64,
     has_exited: bool,
 }
 
@@ -179,6 +182,10 @@ impl<'a> ReplayState<'a> {
             Event::Disk(disk) => {
                 self.clock(disk.at)?;
                 self.check_interval(disk)?;
+            }
+            Event::Accessed(window) => {
+                self.clock(window.at)?;
+                self.check_accessed_window(window)?;
             }
             Event::Counters {
                 at,
@@ -392,6 +399,34 @@ impl<'a> ReplayState<'a> {
             bytes.is_multiple_of(PAGE) && bytes <= all_bytes,
             "impossible number of hidden bytes",
         )
+    }
+
+    fn check_accessed_window(&mut self, window: &AccessedWindow) -> Result<(), String> {
+        let model = self.loaded_model(window.model)?;
+        let is_loaded = !self.loading.contains(&window.model);
+        ensure(is_loaded, "a window while the model is being loaded")?;
+        ensure(
+            self.window_end <= window.from && window.from <= window.at,
+            "a window that overlaps the previous one",
+        )?;
+        self.window_end = window.at;
+        let unchecked = window.unchecked.iter();
+        let unchecked = unchecked.map(|(reason, pieces)| (*reason, pieces));
+        for (reason, pieces) in unchecked.chain([("", &window.accessed)]) {
+            for tensor in &pieces.tensors {
+                let tensor = model.tensors.get(*tensor).ok_or("no such tensor")?;
+                ensure(tensor.experts.is_none(), "an expert tensor as a whole")?;
+                let is_table = tensor.name == "token_embd.weight";
+                let is_reason = reason == "rows_are_text";
+                ensure(is_table == is_reason, "a checked embedding table")?;
+            }
+            for (tensor, experts) in &pieces.experts {
+                let tensor = model.tensors.get(*tensor).ok_or("no such tensor")?;
+                let is_known = |expert: &u32| Some(*expert) < tensor.experts;
+                ensure(experts.iter().all(is_known), "no such expert")?;
+            }
+        }
+        Ok(())
     }
 
     fn check_interval(&mut self, disk: &DiskInterval) -> Result<(), String> {

@@ -198,7 +198,7 @@ pub(super) fn models() -> Scenario {
 /// source isn't listed, so it's off.
 fn complete_header() -> Header {
     let mut head = Header::header_with_text();
-    head.sources.retain(|(source, _)| *source != "touched");
+    head.sources.retain(|(source, _)| *source != "accessed");
     // An unknown source, as a later version might add one.
     head.sources.push(("weather", ExpectedSourceState::Working));
     Header {

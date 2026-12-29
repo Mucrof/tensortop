@@ -6,10 +6,10 @@ use tt_model::{
     TensorTable, TensorType,
 };
 use tt_session::{
-    Access, CallId, ComputeGraph, CopyRange, DiskInterval, ExpertSelection, FoundLocations,
-    GraphId, Location, ModelId, Observation, PageRun, PassBegan, PassEnded, ProcessCounters,
-    RamSnapshot, Read, Reason, SchedulerId, Source, SourceState, Start, TableBytes, TableRows,
-    TableTraffic, Time, UsedExperts,
+    Access, AccessedWindow, CallId, ComputeGraph, CopyRange, DiskInterval, ExpertSelection,
+    FoundLocations, GraphId, Location, ModelId, Observation, PageRun, PassBegan, PassEnded,
+    PieceList, ProcessCounters, RamSnapshot, Read, Reason, SchedulerId, Source, SourceState, Start,
+    TableBytes, TableRows, TableTraffic, Time, UncheckedReason, UsedExperts,
 };
 
 /// Pseudorandom numbers (SplitMix64).
@@ -122,6 +122,7 @@ impl Generator {
             sources: vec![
                 (Source::Tensors, SourceState::Working),
                 (Source::Disk, SourceState::Working),
+                (Source::Accessed, SourceState::Working),
             ],
         })
     }
@@ -160,6 +161,7 @@ impl Generator {
                 at: Time(self.now),
             },
             93 => self.source_change(),
+            94..=96 => self.accessed_window(),
             _ => self.counters(),
         };
         if self.random.one_in(15) {
@@ -615,6 +617,52 @@ impl Generator {
         })
     }
 
+    /// Returns a window with random results. Sometimes the model isn't loaded, which is an error.
+    fn accessed_window(&mut self) -> Observation {
+        let index = self.any_model();
+        let random = &mut self.random;
+        let model = &self.models[index];
+        let lists = [
+            UncheckedReason::RowsRevealText,
+            UncheckedReason::SharedEntry,
+            UncheckedReason::Changed,
+            UncheckedReason::NotMapped,
+        ];
+        let mut unchecked: Vec<(UncheckedReason, PieceList)> =
+            lists.map(|reason| (reason, PieceList::default())).to_vec();
+        let mut accessed = PieceList::default();
+        // Selects one of the lists, or none if no access was seen.
+        let mut select =
+            |random: &mut Random, add: &mut dyn FnMut(&mut PieceList)| match random.below(9) {
+                0..=2 => add(&mut accessed),
+                3..=5 => add(&mut unchecked[usize::try_from(random.below(4)).unwrap()].1),
+                _ => {}
+            };
+        for (tensor, info) in model.model.tensors() {
+            // The tensors of an expert set are normally checked by expert.
+            if info.expert_set.is_none() || random.one_in(9) {
+                select(random, &mut |list| list.tensors.push(tensor));
+            }
+        }
+        for set in model.model.expert_sets() {
+            for expert in 0..set.experts {
+                let tensor = *random.pick(&set.tensors);
+                select(random, &mut |list| match list.experts.last_mut() {
+                    Some((last, experts)) if *last == tensor => experts.push(expert),
+                    _ => list.experts.push((tensor, vec![expert])),
+                });
+            }
+        }
+        let start = self.now.saturating_sub(random.below(2_000_000_000));
+        Observation::Accessed(AccessedWindow {
+            model: model.id,
+            start: Time(start),
+            end: Time(self.now),
+            accessed,
+            unchecked,
+        })
+    }
+
     /// Returns a change in the load state of a random model.
     fn load_state(&mut self) -> Observation {
         let index = self.any_model();
@@ -637,12 +685,12 @@ impl Generator {
         })
     }
 
-    /// Usually the disk source, and it works most of the time.
+    /// Usually one of the sources that the queries depend on, and it works most of the time.
     fn source_change(&mut self) -> Observation {
         let random = &mut self.random;
         let is_working = !random.one_in(3);
         Observation::SourceChanged {
-            source: *random.pick(&[Source::Disk, Source::Disk, Source::Ram]),
+            source: *random.pick(&[Source::Disk, Source::Accessed, Source::Ram]),
             state: match is_working {
                 true => SourceState::Working,
                 false => SourceState::Unavailable(random.pick(&REASONS).clone()),
@@ -699,6 +747,19 @@ impl Generator {
                     .read
                     .push(run(random.below_u32(3), 1 << 60, (1 << 60) + 9)),
                 _ => interval.evicted.push(run(random.below_u32(3), 3, 1 << 60)),
+            },
+            Observation::Accessed(window) => match random.below(4) {
+                0 => window.model.0 = random.below_u32(5),
+                1 => window.start.0 = window.end.0 + random.below(2),
+                2 => {
+                    let tensor = TensorId(random.below_u32(12));
+                    window.accessed.tensors.push(tensor);
+                }
+                _ => {
+                    let (tensor, expert) = (random.below_u32(12), random.below_u32(90));
+                    let experts = &mut window.accessed.experts;
+                    experts.push((TensorId(tensor), vec![expert]));
+                }
             },
             Observation::Ram(ram) => match random.below(3) {
                 0 => ram.pages.push(run(0, 9, 2)),

@@ -8,13 +8,14 @@ use tt_model::{
 };
 
 use super::json::Json;
-use super::to_line::source_word;
+use super::to_line::{source_word, unchecked_word};
 use super::{LineError, VERSION};
 use crate::{
-    Access, CallId, ComputeGraph, CopyRange, DiskInterval, EngineInfo, ExpertSelection,
-    FoundLocations, GraphId, Location, Machine, ModelId, Observation, PageRun, PassBegan,
-    PassEnded, ProcessCounters, RamSnapshot, Read, Reason, SchedulerId, Source, SourceState, Start,
-    TableBytes, TableRows, TableTraffic, Target, Time, UsedExperts,
+    Access, AccessedWindow, CallId, ComputeGraph, CopyRange, DiskInterval, EngineInfo,
+    ExpertSelection, FoundLocations, GraphId, Location, Machine, ModelId, Observation, PageRun,
+    PassBegan, PassEnded, PieceList, ProcessCounters, RamSnapshot, Read, Reason, SchedulerId,
+    Source, SourceState, Start, TableBytes, TableRows, TableTraffic, Target, Time, UncheckedReason,
+    UsedExperts,
 };
 
 type Result<T> = std::result::Result<T, LineError>;
@@ -33,6 +34,7 @@ pub fn from_line(line: &str) -> Result<Option<Observation>> {
         "begin" => read_begin(&mut json).map(Observation::PassBegan),
         "pass" => read_end(&mut json).map(Observation::PassEnded),
         "disk" => read_interval(&mut json).map(Observation::Disk),
+        "accessed" => read_accessed_window(&mut json).map(Observation::Accessed),
         "alive" => read_counters(&mut json).map(Observation::Counters),
         "lost" => read_lost(&mut json),
         "source" => read_source_change(&mut json),
@@ -545,6 +547,68 @@ fn read_table_traffic(json: &mut Json) -> Result<TableTraffic> {
         read_bytes,
         evicted_bytes,
     })
+}
+
+fn read_accessed_window(json: &mut Json) -> Result<AccessedWindow> {
+    let (mut model, mut start, mut end) = (None, None, None);
+    let (mut tensors, mut experts, mut unchecked) = (None, None, None);
+    json.object(|json, key| {
+        match key {
+            "accessed" => model = Some(ModelId(json.small()?)),
+            "from" => start = Some(Time(json.number()?)),
+            "at" => end = Some(Time(json.number()?)),
+            "tensors" => tensors = Some(read_tensors(json)?),
+            "experts" => experts = Some(json.list(read_expert_list)?),
+            "unchecked" => unchecked = Some(json.list(read_unchecked)?),
+            _ => json.skip()?,
+        }
+        Ok(())
+    })?;
+    Ok(AccessedWindow {
+        model: need(model, "accessed")?,
+        start: need(start, "from")?,
+        end: need(end, "at")?,
+        accessed: PieceList {
+            tensors: need(tensors, "tensors")?,
+            experts: need(experts, "experts")?,
+        },
+        unchecked: need(unchecked, "unchecked")?,
+    })
+}
+
+fn read_tensors(json: &mut Json) -> Result<Vec<TensorId>> {
+    json.list(|json| Ok(TensorId(json.small()?)))
+}
+
+/// Reads a tensor and some experts of its set.
+fn read_expert_list(json: &mut Json) -> Result<(TensorId, Vec<u32>)> {
+    json.open()?;
+    let tensor = TensorId(json.small()?);
+    json.comma()?;
+    let experts = json.list(Json::small)?;
+    json.close()?;
+    Ok((tensor, experts))
+}
+
+fn read_unchecked(json: &mut Json) -> Result<(UncheckedReason, PieceList)> {
+    const ALL: [UncheckedReason; 4] = [
+        UncheckedReason::RowsRevealText,
+        UncheckedReason::SharedEntry,
+        UncheckedReason::Changed,
+        UncheckedReason::NotMapped,
+    ];
+    json.open()?;
+    let named = |word: &str| {
+        ALL.into_iter()
+            .find(|reason| unchecked_word(*reason) == word)
+    };
+    let reason = json.word(named)?;
+    json.comma()?;
+    let tensors = read_tensors(json)?;
+    json.comma()?;
+    let experts = json.list(read_expert_list)?;
+    json.close()?;
+    Ok((reason, PieceList { tensors, experts }))
 }
 
 fn read_counters(json: &mut Json) -> Result<ProcessCounters> {

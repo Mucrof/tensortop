@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use tt_model::{Model, PageSize, Piece};
 
+use crate::accessed::AccessedState;
 use crate::engine::{IDLE_TIMEOUT_NS, ProcessActivity, engine_state};
 use crate::graph::Graph;
 use crate::history::Line;
@@ -20,10 +21,10 @@ use crate::numbers::index;
 use crate::passes::{IncompleteSets, PassRecord, PassResult, Passes};
 use crate::run_usage::RunUsage;
 use crate::{
-    Amount, BytesRead, CallId, ComputeGraph, DiskActivity, DiskInterval, Engine, EngineState,
-    GraphId, GraphMatch, LoadState, ModelId, Observation, Pass, PassBegan, PassEnd, PassEnded,
-    PassKind, PassNumber, RamSnapshot, SchedulerId, Source, SourceState, Start, Stats, Time,
-    UnattributedReads, Usage, UseCount, WorkingSet,
+    Accessed, AccessedWindow, Amount, BytesRead, CallId, ComputeGraph, DiskActivity, DiskInterval,
+    Engine, EngineState, GraphId, GraphMatch, LoadState, ModelId, Observation, Pass, PassBegan,
+    PassEnd, PassEnded, PassKind, PassNumber, RamSnapshot, SchedulerId, Source, SourceState, Start,
+    Stats, Time, UnattributedReads, Usage, UseCount, WorkingSet,
 };
 
 /// Error for an observation that contradicts earlier ones, such as the end of a pass that never
@@ -201,6 +202,7 @@ impl Session {
             Observation::PassBegan(pass) => self.begin_pass(line, &pass)?,
             Observation::PassEnded(pass) => self.end_pass(line, pass)?,
             Observation::Disk(interval) => self.add_interval(line, &interval)?,
+            Observation::Accessed(window) => self.add_accessed_window(&window)?,
             Observation::Counters(counters) => {
                 self.activity.update(counters);
                 self.check_running_passes();
@@ -523,6 +525,21 @@ impl Session {
         Ok(recorded.end)
     }
 
+    fn add_accessed_window(
+        &mut self,
+        recorded: &AccessedWindow,
+    ) -> Result<Time, InvalidObservation> {
+        let model = self
+            .models
+            .get_mut(&recorded.model)
+            .ok_or("unknown model")?;
+        if model.load_state != LoadState::Loaded {
+            return Err("accesses to a model that is not loaded".into());
+        }
+        model.accessed = Some(AccessedState::new(recorded, &model.layout)?);
+        Ok(recorded.end)
+    }
+
     /// Finds the pass that a compute call belongs to, and its model.
     fn find_pass(&self, call: CallId) -> Option<(ModelId, PassId)> {
         self.models.iter().find_map(|(model, state)| {
@@ -606,6 +623,7 @@ impl Session {
             Observation::Ram(ram) => (ram.model, ram.at),
             Observation::PassBegan(pass) => (self.graphs.get(&pass.graph)?.model, pass.at),
             Observation::Disk(interval) => (interval.model, interval.end),
+            Observation::Accessed(window) => (window.model, window.end),
             _ => return None,
         };
         if !self.dropped_models.contains(&model) {
@@ -781,10 +799,10 @@ impl Session {
         })
     }
 
-    /// Whether disk reads are being traced. If that has stopped, the latest interval says nothing
-    /// about the present.
-    fn is_disk_traced(&self) -> bool {
-        self.sources.get(&Source::Disk) == Some(&SourceState::Working)
+    /// Whether a source works. If it has stopped, its latest observation says nothing about the
+    /// present.
+    fn is_working(&self, source: Source) -> bool {
+        self.sources.get(&source) == Some(&SourceState::Working)
     }
 
     /// What was read from disk in the last `duration_ns` nanoseconds before the end of the latest
@@ -796,7 +814,8 @@ impl Session {
         duration_ns: u64,
         pieces: &[Piece],
     ) -> Option<DiskActivity> {
-        let state = self.models.get(&model).filter(|_| self.is_disk_traced())?;
+        let model = self.models.get(&model);
+        let state = model.filter(|_| self.is_working(Source::Disk))?;
         let query = Query::new(&state.model, &state.layout, pieces);
         state.latest_reads(duration_ns, &query)
     }
@@ -806,7 +825,8 @@ impl Session {
     /// was found in this time, and the last one can then be incomplete. There are none if disk
     /// reads aren't traced.
     pub fn reads_by_time(&self, model: ModelId, slice_ns: u64, count: usize) -> Vec<BytesRead> {
-        let Some(state) = self.models.get(&model).filter(|_| self.is_disk_traced()) else {
+        let model = self.models.get(&model);
+        let Some(state) = model.filter(|_| self.is_working(Source::Disk)) else {
             return Vec::new();
         };
         let all: Vec<Piece> = state
@@ -816,6 +836,16 @@ impl Session {
             .collect();
         let whole_model = Query::new(&state.model, &state.layout, &all);
         state.reads_by_time(slice_ns.max(1), count, &whole_model)
+    }
+
+    /// What the CPU accessed in the latest time window, no matter whether passes were traced in it.
+    /// `None` if there hasn't been a window since the model was loaded, or if the accessed bits
+    /// aren't checked.
+    pub fn accessed(&self, model: ModelId, pieces: &[Piece]) -> Option<Accessed> {
+        let model = self.models.get(&model);
+        let state = model.filter(|_| self.is_working(Source::Accessed))?;
+        let query = Query::new(&state.model, &state.layout, pieces);
+        Some(state.accessed.as_ref()?.accessed(&query, &state.layout))
     }
 
     /// The model after the latest observation, together with its latest pass, which may still be

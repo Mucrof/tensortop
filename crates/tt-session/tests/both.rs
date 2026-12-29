@@ -244,6 +244,12 @@ impl Pair {
         };
         self.compare(model, pass, &pieces);
         self.compare_reads_by_time(model, &pieces);
+        assert_eq!(
+            self.fast.accessed(model, &pieces),
+            self.model.accessed(model, &pieces),
+            "{}, {model:?}, {pieces:?}",
+            self.label
+        );
     }
 
     /// Compares what was read from disk since the last pass of a model.
@@ -411,7 +417,7 @@ fn fast_and_slow_agree_on_main_scheduler() {
 /// the slow implementation can't tell when that happens.
 #[test]
 fn fast_and_slow_agree_when_passes_are_dropped() {
-    let forgotten: u64 = (101..114).map(|seed| play(seed, 300, 40_000)).sum();
+    let forgotten: u64 = (101..121).map(|seed| play(seed, 300, 40_000)).sum();
     assert!(forgotten > 100, "only {forgotten} passes were dropped");
 }
 

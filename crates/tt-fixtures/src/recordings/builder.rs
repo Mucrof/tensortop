@@ -1,8 +1,8 @@
 //! Builds a story line by line, and keeps track of the time and the number of compute calls.
 
 use crate::event::{
-    Begin, DiskInterval, End, Event, FoundLocations, Graph, Location, Model, RamSnapshot,
-    UsedExperts,
+    AccessedWindow, Begin, DiskInterval, End, Event, FoundLocations, Graph, Location, Model,
+    RamSnapshot, UsedExperts,
 };
 use crate::{EngineActivity, ExpectedEngineState, ExpectedSourceState, UnknownReason};
 
@@ -22,6 +22,8 @@ pub(super) struct RecordingBuilder {
     pub call_count: u64,
     /// End of the last pass that has an end event.
     last_pass_end: u64,
+    /// End of the last window in which accessed bits were checked.
+    last_window_end: u64,
 }
 
 impl RecordingBuilder {
@@ -32,6 +34,7 @@ impl RecordingBuilder {
             at: 0,
             call_count: 0,
             last_pass_end: 0,
+            last_window_end: 0,
         }
     }
 
@@ -170,6 +173,14 @@ impl RecordingBuilder {
     pub(super) fn disk(&mut self, disk: DiskInterval) {
         let at = self.now();
         self.events.push(Event::Disk(DiskInterval { at, ..disk }));
+    }
+
+    /// Adds a window from the end of the previous one until now.
+    pub(super) fn accessed(&mut self, window: AccessedWindow) {
+        let at = self.now();
+        let from = std::mem::replace(&mut self.last_window_end, at);
+        self.events
+            .push(Event::Accessed(AccessedWindow { from, at, ..window }));
     }
 
     /// Advances the clock until the current interval ends without a new pass.

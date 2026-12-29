@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use tt_model::{Piece, SetId};
 use tt_session::recording::{ReadError, Reader, VERSION, Writer, from_line, to_line};
-use tt_session::{Observation, PassNumber, Session};
+use tt_session::{Observation, PassNumber, Session, Source, SourceState};
 
 /// The observations of all fixture recordings.
 fn recordings() -> Vec<(String, Vec<Observation>)> {
@@ -111,6 +111,9 @@ fn damaged(line: &str, next: &mut impl FnMut(usize) -> usize) -> String {
 fn run_queries(session: &Session) {
     session.engine();
     for id in session.models() {
+        let all = session.model(id).unwrap().tensors();
+        let all: Vec<Piece> = all.map(|(id, _)| Piece::Tensor(id)).collect();
+        session.accessed(id, &all);
         let model = session.model(id).unwrap();
         let mut pieces: Vec<Piece> = model.tensors().map(|(id, _)| Piece::Tensor(id)).collect();
         for (set, info) in (0..).zip(model.expert_sets()) {
@@ -258,6 +261,17 @@ fn earlier_format_versions_are_accepted_and_later_ones_rejected() {
     }
 }
 
+/// In version 1, the source of the accessed bits has a different name. It was always off.
+#[test]
+fn version_1_recording_has_no_accessed_source() {
+    let mut session = Session::new(1 << 20);
+    let start = r#"{"tensortop":1,"version":"0.1.0","page":4096,"sources":{"disk":"working","touched":"off"}}"#;
+    session.observe(from_line(start).unwrap().unwrap()).unwrap();
+    let state = |source| session.sources().get(&source);
+    assert_eq!(state(Source::Disk), Some(&SourceState::Working));
+    assert_eq!(state(Source::Accessed), Some(&SourceState::Off));
+}
+
 /// Returns the example lines from the documentation of the format, in order.
 fn examples() -> Vec<String> {
     let description = include_str!("../src/recording.rs");
@@ -303,5 +317,5 @@ fn documented_examples_are_valid() {
             panic!("{line}: {error}");
         }
     }
-    assert_eq!(kinds.len(), 15, "every kind of line needs an example");
+    assert_eq!(kinds.len(), 16, "every kind of line needs an example");
 }

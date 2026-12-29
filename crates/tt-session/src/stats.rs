@@ -186,6 +186,25 @@ pub struct BytesRead {
     pub other: u64,
 }
 
+/// What the CPU accessed in the latest time window, according to the accessed bits. A tensor or
+/// expert is checked with a single page, so all of its bytes count the same.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Accessed {
+    pub start: Time,
+    pub end: Time,
+    pub accessed_bytes: u64,
+    /// Bytes to which no access was seen. They may have been used anyway, see
+    /// [`AccessedWindow`](crate::AccessedWindow).
+    pub not_seen_bytes: u64,
+    /// Bytes of embedding tables, which are never checked. The other three fields also contain
+    /// bytes for which it's unknown whether they were accessed, see
+    /// [`UncheckedReason`](crate::UncheckedReason).
+    pub table_bytes: u64,
+    pub shared_bytes: u64,
+    pub changed_bytes: u64,
+    pub not_mapped_bytes: u64,
+}
+
 /// Everything about a set of pieces of the model, as of one pass.
 ///
 /// For an embedding table, it's never reported which rows were used, are in RAM or were read from

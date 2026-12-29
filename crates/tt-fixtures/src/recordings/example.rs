@@ -492,7 +492,7 @@ pub(super) fn example() -> Scenario {
     show.recording.disk(interval);
     show.swap_bytes = 16384 + 32768;
     show.recording.source(
-        "touched",
+        "accessed",
         ExpectedSourceState::Unavailable(UnknownReason::KernelLacks(
             "idle page tracking".to_owned(),
         )),

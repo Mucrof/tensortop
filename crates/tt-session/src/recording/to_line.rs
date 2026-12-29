@@ -6,9 +6,9 @@ use tt_model::TensorTable;
 
 use super::VERSION;
 use crate::{
-    Access, ComputeGraph, DiskInterval, EngineInfo, FoundLocations, Location, Machine, Observation,
-    PageRun, PassBegan, PassEnded, ProcessCounters, RamSnapshot, Reason, Source, SourceState,
-    Start, Target, UsedExperts,
+    Access, AccessedWindow, ComputeGraph, DiskInterval, EngineInfo, FoundLocations, Location,
+    Machine, Observation, PageRun, PassBegan, PassEnded, PieceList, ProcessCounters, RamSnapshot,
+    Reason, Source, SourceState, Start, Target, UncheckedReason, UsedExperts,
 };
 
 /// Returns the line for an observation, without a line break.
@@ -47,6 +47,7 @@ pub fn to_line(observation: &Observation) -> String {
         Observation::PassBegan(pass) => write_begin(&mut line, pass),
         Observation::PassEnded(pass) => write_end(&mut line, pass),
         Observation::Disk(interval) => write_interval(&mut line, interval),
+        Observation::Accessed(window) => write_accessed_window(&mut line, window),
         Observation::Counters(counters) => write_counters(&mut line, counters),
         Observation::Lost { source, count, at } => {
             line.word("lost", source_word(*source));
@@ -231,6 +232,33 @@ fn write_interval(line: &mut Object, interval: &DiskInterval) {
     }
 }
 
+fn write_accessed_window(line: &mut Object, window: &AccessedWindow) {
+    line.number("accessed", window.model.0);
+    line.number("from", window.start.0);
+    line.number("at", window.end.0);
+    push_tensors(line.key("tensors"), &window.accessed);
+    push_experts(line.key("experts"), &window.accessed);
+    line.list("unchecked", &window.unchecked, |text, (reason, pieces)| {
+        push(text, format_args!("[\"{}\",", unchecked_word(*reason)));
+        push_tensors(text, pieces);
+        text.push(',');
+        push_experts(text, pieces);
+        text.push(']');
+    });
+}
+
+fn push_tensors(text: &mut String, pieces: &PieceList) {
+    push_list(text, &pieces.tensors, |text, tensor| push(text, tensor.0));
+}
+
+fn push_experts(text: &mut String, pieces: &PieceList) {
+    push_list(text, &pieces.experts, |text, (tensor, experts)| {
+        push(text, format_args!("[{},", tensor.0));
+        push_list(text, experts, |text, expert| push(text, expert));
+        text.push(']');
+    });
+}
+
 fn write_counters(line: &mut Object, counters: &ProcessCounters) {
     line.number("alive", counters.at.0);
     line.number("cpu", counters.cpu_ns);
@@ -300,8 +328,17 @@ pub(super) fn source_word(source: Source) -> &'static str {
         Source::Experts => "experts",
         Source::Ram => "ram",
         Source::Disk => "disk",
-        Source::Accessed => "touched",
+        Source::Accessed => "accessed",
         Source::Text => "text",
+    }
+}
+
+pub(super) fn unchecked_word(reason: UncheckedReason) -> &'static str {
+    match reason {
+        UncheckedReason::RowsRevealText => "rows_are_text",
+        UncheckedReason::SharedEntry => "shared",
+        UncheckedReason::Changed => "changed",
+        UncheckedReason::NotMapped => "not_mapped",
     }
 }
 

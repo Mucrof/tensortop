@@ -26,6 +26,7 @@ pub(crate) enum Event {
     End(End),
     Ram(RamSnapshot),
     Disk(DiskInterval),
+    Accessed(AccessedWindow),
     Counters {
         at: u64,
         cpu_ns: u64,
@@ -192,6 +193,24 @@ pub(crate) struct DiskInterval {
     pub uncertain: bool,
 }
 
+/// What the CPU accessed in a time window.
+#[derive(Clone, Debug)]
+pub(crate) struct AccessedWindow {
+    pub model: u32,
+    pub from: u64,
+    pub at: u64,
+    pub accessed: PieceList,
+    /// What couldn't be checked, and why. The reasons are the words of the recording format.
+    pub unchecked: Vec<(&'static str, PieceList)>,
+}
+
+#[derive(Clone, Default, Debug)]
+pub(crate) struct PieceList {
+    pub tensors: Vec<usize>,
+    /// Expert numbers, together with a tensor of their set.
+    pub experts: Vec<(usize, Vec<u32>)>,
+}
+
 /// Consecutive pages that are cached in folios of the same size.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct PageRun {
@@ -241,6 +260,7 @@ impl Event {
             Event::End(end) => end.line(),
             Event::Ram(ram) => ram.line(),
             Event::Disk(disk) => disk.line(),
+            Event::Accessed(window) => window.line(),
             Event::Counters {
                 at,
                 cpu_ns,
@@ -403,6 +423,40 @@ impl DiskInterval {
             } else {
                 ""
             },
+        )
+    }
+}
+
+impl AccessedWindow {
+    /// A window in which nothing was accessed.
+    pub(crate) fn of(model: u32) -> AccessedWindow {
+        AccessedWindow {
+            model,
+            from: 0,
+            at: 0,
+            accessed: PieceList::default(),
+            unchecked: Vec::new(),
+        }
+    }
+
+    fn line(&self) -> String {
+        let experts = |pieces: &PieceList| {
+            array(&pieces.experts, |(tensor, experts)| {
+                format!("[{tensor},{}]", array(experts, u32::to_string))
+            })
+        };
+        format!(
+            r#"{{"accessed":{},"from":{},"at":{},"tensors":{},"experts":{},"unchecked":{}}}"#,
+            self.model,
+            self.from,
+            self.at,
+            array(&self.accessed.tensors, usize::to_string),
+            experts(&self.accessed),
+            array(&self.unchecked, |(reason, pieces)| format!(
+                r#"["{reason}",{},{}]"#,
+                array(&pieces.tensors, usize::to_string),
+                experts(pieces),
+            )),
         )
     }
 }

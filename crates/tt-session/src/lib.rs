@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+mod accessed;
 mod disk;
 mod engine;
 mod graph;
@@ -27,15 +28,16 @@ mod stats;
 mod usage;
 
 pub use observation::{
-    Access, CallId, ComputeGraph, CopyRange, DiskInterval, EngineInfo, ExpertSelection,
-    FoundLocations, GraphId, Location, Machine, ModelId, Observation, PageRun, PassBegan,
-    PassEnded, ProcessCounters, RamSnapshot, Read, Reason, SchedulerId, Source, SourceState, Start,
-    TableBytes, TableRows, TableTraffic, Target, Time, UsedExperts,
+    Access, AccessedWindow, CallId, ComputeGraph, CopyRange, DiskInterval, EngineInfo,
+    ExpertSelection, FoundLocations, GraphId, Location, Machine, ModelId, Observation, PageRun,
+    PassBegan, PassEnded, PieceList, ProcessCounters, RamSnapshot, Read, Reason, SchedulerId,
+    Source, SourceState, Start, TableBytes, TableRows, TableTraffic, Target, Time, UncheckedReason,
+    UsedExperts,
 };
 pub use run_usage::RunUsage;
 pub use session::{InvalidObservation, MAX_UNLOADED_MODELS, ModelView, PassRange, Session};
 pub use stats::{
-    Amount, BytesByLocation, BytesRead, DiskActivity, Engine, EngineState, GraphMatch, LoadState,
-    Pass, PassEnd, PassKind, PassNumber, PredictedReads, Residency, Stats, UnattributedReads,
-    Usage, UseCount, WindowSize, WorkingSet,
+    Accessed, Amount, BytesByLocation, BytesRead, DiskActivity, Engine, EngineState, GraphMatch,
+    LoadState, Pass, PassEnd, PassKind, PassNumber, PredictedReads, Residency, Stats,
+    UnattributedReads, Usage, UseCount, WindowSize, WorkingSet,
 };

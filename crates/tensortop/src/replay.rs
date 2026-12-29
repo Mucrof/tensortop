@@ -197,6 +197,7 @@ impl<R: Read> Player<R> {
                 None => self.now,
             },
             Observation::Disk(interval) => interval.end,
+            Observation::Accessed(window) => window.end,
             Observation::Counters(counters) => counters.at,
         }
     }

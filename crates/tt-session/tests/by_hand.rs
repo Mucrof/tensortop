@@ -5,8 +5,8 @@
 use tt_model::{Piece, SetId, TensorId};
 use tt_session::recording::from_line;
 use tt_session::{
-    Amount, BytesRead, DiskActivity, EngineState, LoadState, ModelId, PassEnd, PassNumber, Session,
-    Time,
+    Accessed, Amount, BytesRead, DiskActivity, EngineState, LoadState, ModelId, PassEnd,
+    PassNumber, Session, Time,
 };
 
 const START: &str = r#"{"tensortop":1,"version":"0.1.0","page":4096,"sources":{"tensors":"working","experts":"working","ram":"working","disk":"working"}}"#;
@@ -79,6 +79,148 @@ fn graph_locations_take_precedence_over_memory_search() {
             session.observe(observation.unwrap().unwrap()).is_err(),
             "{without}"
         );
+    }
+}
+
+/// The window lists the router and expert 0 as accessed. The norm shares a page table entry with
+/// expert 3, so both are uncertain, and no access was seen to experts 1 and 2.
+#[test]
+fn accessed_bytes_are_divided_by_result() {
+    const WINDOW: &str = r#"{"accessed":1,"from":2000,"at":5000,"tensors":[1],"experts":[[2,[0]]],"unchecked":[["rows_are_text",[0],[]],["shared",[3],[[2,[3]]]]]}"#;
+    let accessed = |session: &Session, pieces: &[Piece]| session.accessed(THIS_PASS, pieces);
+    let at = Accessed {
+        start: Time(2000),
+        end: Time(5000),
+        ..Accessed::default()
+    };
+    let expert = |expert| Piece::Expert {
+        set: SetId(0),
+        expert,
+    };
+    let start = START.replace(r#""disk":"working""#, r#""accessed":"working""#);
+    let mut session = session_after(&[&start, MODEL]);
+    assert_eq!(accessed(&session, &whole_model()), None);
+    play(&mut session, WINDOW);
+    let all = Accessed {
+        accessed_bytes: 1024 + 8192,
+        not_seen_bytes: 2 * 8192,
+        table_bytes: 32768,
+        shared_bytes: 256 + 8192,
+        ..at
+    };
+    assert_eq!(accessed(&session, &whole_model()), Some(all));
+    // Half of expert 0, and a quarter of expert 1.
+    let bytes = Piece::Bytes {
+        tensor: TensorId(2),
+        start: 4096,
+        end: 10240,
+    };
+    let of_two = Accessed {
+        accessed_bytes: 4096,
+        not_seen_bytes: 2048,
+        ..at
+    };
+    assert_eq!(accessed(&session, &[bytes]), Some(of_two));
+
+    // Only the latest window counts. An expert can be named by any reason.
+    play(
+        &mut session,
+        r#"{"accessed":1,"from":5000,"at":9000,"tensors":[],"experts":[],"unchecked":[["changed",[],[[2,[1]]]],["not_mapped",[],[[2,[2]]]]]}"#,
+    );
+    let at = Accessed {
+        start: Time(5000),
+        end: Time(9000),
+        ..Accessed::default()
+    };
+    for (number, expected) in [
+        (
+            0,
+            Accessed {
+                not_seen_bytes: 8192,
+                ..at
+            },
+        ),
+        (
+            1,
+            Accessed {
+                changed_bytes: 8192,
+                ..at
+            },
+        ),
+        (
+            2,
+            Accessed {
+                not_mapped_bytes: 8192,
+                ..at
+            },
+        ),
+    ] {
+        assert_eq!(accessed(&session, &[expert(number)]), Some(expected));
+    }
+
+    // If the source fails, its last window says nothing about the present.
+    let failed = r#"{"source":"accessed","state":{"why":"needs_root"},"at":9500}"#;
+    play(&mut session, failed);
+    assert_eq!(accessed(&session, &whole_model()), None);
+    let works = r#"{"source":"accessed","state":"working","at":9600}"#;
+    play(&mut session, works);
+    assert!(accessed(&session, &whole_model()).is_some());
+    // The engine can map a reloaded model somewhere else.
+    play(&mut session, r#"{"model_loading":1,"at":10000}"#);
+    assert_eq!(accessed(&session, &whole_model()), None);
+    play(&mut session, r#"{"model_loaded":1,"at":11000}"#);
+    assert_eq!(accessed(&session, &whole_model()), None);
+}
+
+#[test]
+fn accessed_window_with_unknown_or_repeated_pieces_is_rejected() {
+    let window = |rest: &str| format!(r#"{{"accessed":1,"from":2000,"at":5000,{rest}}}"#);
+    let mut session = session_after(&[START, MODEL]);
+    for (wrong, reason) in [
+        (
+            window(r#""tensors":[4],"experts":[],"unchecked":[]"#),
+            "unknown tensor",
+        ),
+        (
+            window(r#""tensors":[],"experts":[[4,[0]]],"unchecked":[]"#),
+            "unknown tensor",
+        ),
+        (
+            window(r#""tensors":[],"experts":[[1,[0]]],"unchecked":[]"#),
+            "not an expert tensor",
+        ),
+        (
+            window(r#""tensors":[],"experts":[[2,[4]]],"unchecked":[]"#),
+            "invalid expert numbers",
+        ),
+        (
+            window(r#""tensors":[1],"experts":[],"unchecked":[["shared",[1],[]]]"#),
+            "a tensor or expert is listed twice",
+        ),
+        (
+            window(r#""tensors":[],"experts":[[2,[3]],[2,[3]]],"unchecked":[]"#),
+            "a tensor or expert is listed twice",
+        ),
+        (
+            r#"{"accessed":1,"from":2,"at":1,"tensors":[],"experts":[],"unchecked":[]}"#.to_owned(),
+            "the time window ends before it starts",
+        ),
+        (
+            r#"{"accessed":2,"from":1,"at":2,"tensors":[],"experts":[],"unchecked":[]}"#.to_owned(),
+            "unknown model",
+        ),
+    ] {
+        let observation = from_line(&wrong).unwrap().unwrap();
+        let error = session.observe(observation).unwrap_err();
+        assert_eq!(error.to_string(), reason, "{wrong}");
+    }
+    let valid = window(r#""tensors":[],"experts":[],"unchecked":[]"#);
+    play(&mut session, &valid);
+    for without in ["model_loading", "model_gone"] {
+        play(&mut session, &format!(r#"{{"{without}":1,"at":6000}}"#));
+        let error = session.observe(from_line(&valid).unwrap().unwrap());
+        let error = error.unwrap_err().to_string();
+        assert_eq!(error, "accesses to a model that is not loaded");
     }
 }
 

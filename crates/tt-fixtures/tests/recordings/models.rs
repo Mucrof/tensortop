@@ -100,7 +100,7 @@ fn final_state_covers_only_loaded_model() {
     let sources =
         ["tensors", "experts", "ram", "disk"].map(|source| (source, ExpectedSourceState::Working));
     let others = [
-        ("touched", ExpectedSourceState::Off),
+        ("accessed", ExpectedSourceState::Off),
         ("text", ExpectedSourceState::Working),
     ];
     let expected = sources.into_iter().chain(others);

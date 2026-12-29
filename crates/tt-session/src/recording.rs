@@ -26,15 +26,16 @@
 //!  "machine":{"kernel":"7.0.0","processor":"a name","memory":137438953472,"gpu":0},
 //!  "target":{"program":"llama-server","pid":4711},
 //!  "engine":{"name":"llama.cpp","version":"b13710","options":[["--threads","7"],["--api-key"]]},
-//!  "sources":{"tensors":"working","experts":{"why":"on_gpu"},"ram":"working","disk":"working","touched":"off",
-//!  "text":"working"}}
+//!  "sources":{"tensors":"working","experts":{"why":"on_gpu"},"ram":"working","disk":"working",
+//!  "accessed":"working","text":"working"}}
 //! ```
 //!
 //! (Long lines are wrapped in this description. In a file, each of them is a single line.)
 //! `tensortop` is the format version. Version 1 is the same, except that it doesn't have the reason
-//! `unsupported_engine`. `date`, `machine`, `target` and `engine` are optional.
-//! `made_up` is only present if the data is synthetic and not a measurement. An option is listed
-//! without a value if it has none, or if the value was left out because it could be private.
+//! `unsupported_engine`, and that the source `accessed` is named `touched` and always off. `date`,
+//! `machine`, `target` and `engine` are optional. `made_up` is only present if the data is synthetic
+//! and not a measurement. An option is listed without a value if it has none, or if the value was
+//! left out because it could be private.
 //!
 //! A recording can contain several engines, because some programs start a separate engine for each
 //! model and stop it after some time without requests. The part of each engine begins with a start
@@ -205,6 +206,35 @@
 //! line only recorded the total. How much of such a tensor is in RAM follows from its first and
 //! last page and the total of the others. For a part of it that's unknown, unless all or none of
 //! the others are in RAM.
+//!
+//! ## Accessed tensors and experts
+//!
+//! ```json
+//! {"accessed":1,"from":51700000000,"at":51950000000,"tensors":[1],"experts":[[2,[0,3]]],
+//!  "unchecked":[["rows_are_text",[0],[]],["shared",[3],[]],["changed",[],[[2,[1]]]]]}
+//! ```
+//!
+//! An `accessed` line shows what the CPU accessed between `from` and `at`, according to the
+//! accessed bits in the engine's page tables. It's only written for a loaded model, and only if the
+//! user has enabled this source. A window has nothing to do with passes: it can contain several of
+//! them or a part of one.
+//!
+//! Each tensor and each expert is checked with a single page of the file. `tensors` and `experts`
+//! list those that were accessed. An entry `[tensor, expert numbers]` contains one tensor of the
+//! expert set and stands for all of them, because an expert is only checked in one tensor of its
+//! set. `unchecked` lists those for which it's unknown whether they were accessed, with one entry
+//! `[reason, tensors, experts]` per reason:
+//!
+//! | reason | Meaning |
+//! |---|---|
+//! | `rows_are_text` | an embedding table, whose accessed pages would reveal the text |
+//! | `shared` | the page table entry was accessed, but it also covers other tensors or experts |
+//! | `changed` | the page was mapped, evicted or moved between `from` and `at` |
+//! | `not_mapped` | the engine hasn't mapped this part of the file, so it may use a copy |
+//!
+//! No access was seen to anything that isn't listed. It may have been used nevertheless: the engine
+//! can read a copy, and the CPU doesn't set the accessed bit while it still has the page table
+//! entry in its TLB.
 //!
 //! ## Other lines
 //!

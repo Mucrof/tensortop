@@ -7,11 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use tt_model::{Model, Piece, TensorId};
 
 use tt_session::{
-    Access, Amount, BytesByLocation, BytesRead, CallId, ComputeGraph, DiskActivity, DiskInterval,
-    Engine, EngineState, FoundLocations, GraphId, GraphMatch, LoadState, Location, ModelId,
-    Observation, PageRun, Pass, PassBegan, PassEnd, PassEnded, PassKind, PassNumber,
-    ProcessCounters, RamSnapshot, Read, Reason, Residency, SchedulerId, Source, SourceState, Start,
-    Stats, TableTraffic, Time, UnattributedReads, Usage, UseCount, UsedExperts, WorkingSet,
+    Access, Accessed, AccessedWindow, Amount, BytesByLocation, BytesRead, CallId, ComputeGraph,
+    DiskActivity, DiskInterval, Engine, EngineState, FoundLocations, GraphId, GraphMatch,
+    LoadState, Location, ModelId, Observation, PageRun, Pass, PassBegan, PassEnd, PassEnded,
+    PassKind, PassNumber, PieceList, ProcessCounters, RamSnapshot, Read, Reason, Residency,
+    SchedulerId, Source, SourceState, Start, Stats, TableTraffic, Time, UnattributedReads,
+    UncheckedReason, Usage, UseCount, UsedExperts, WorkingSet,
 };
 
 const IDLE_TIMEOUT_NS: u64 = 3_000_000_000;
@@ -41,6 +42,7 @@ pub struct ReferenceSession {
     main_contexts: Vec<(usize, ContextOfModel)>,
     ends: BTreeMap<CallId, (usize, PassEnded)>,
     intervals: Vec<(usize, DiskInterval)>,
+    accessed_windows: Vec<(usize, AccessedWindow)>,
     counters: Vec<ProcessCounters>,
     source_changes: Vec<(Source, SourceState)>,
     exited_at: Option<Time>,
@@ -170,6 +172,10 @@ impl ReferenceSession {
                 time = interval.end;
                 self.intervals.push((line, interval));
             }
+            Observation::Accessed(window) => {
+                time = window.end;
+                self.accessed_windows.push((line, window));
+            }
             Observation::Counters(counters) => {
                 time = counters.at;
                 self.counters.push(counters);
@@ -239,6 +245,7 @@ impl ReferenceSession {
             Observation::PassBegan(pass) => self.check_begin(pass),
             Observation::PassEnded(pass) => self.check_end(pass),
             Observation::Disk(interval) => self.check_interval(interval),
+            Observation::Accessed(window) => self.check_accessed_window(window),
             Observation::TargetExited { .. } => match self.exited_at {
                 Some(_) => Err("the engine ended twice".to_owned()),
                 None => Ok(()),
@@ -426,6 +433,41 @@ impl ReferenceSession {
             }
         }
         Ok(())
+    }
+
+    fn check_accessed_window(&self, window: &AccessedWindow) -> Result<(), String> {
+        let model = self.existing_model(window.model)?;
+        if self.load_state(window.model) != Some(LoadState::Loaded) || window.start > window.end {
+            return Err("the model isn't loaded, or the time is wrong".to_owned());
+        }
+        let unchecked = window.unchecked.iter().map(|(_, pieces)| pieces);
+        // Every tensor and expert that is listed. An expert is identified by its number and by the
+        // first tensor of its set.
+        let mut listed: Vec<(TensorId, Option<u32>)> = Vec::new();
+        for pieces in unchecked.chain([&window.accessed]) {
+            listed.extend(pieces.tensors.iter().map(|tensor| (*tensor, None)));
+            for (tensor, experts) in &pieces.experts {
+                let set = model.tensor(*tensor).and_then(|tensor| tensor.expert_set);
+                let set = set.and_then(|set| model.expert_set(set));
+                let set = set.ok_or("the tensor has no experts")?;
+                if experts.iter().any(|expert| *expert >= set.experts) {
+                    return Err("the set has no such expert".to_owned());
+                }
+                let first = set.tensors[0];
+                listed.extend(experts.iter().map(|expert| (first, Some(*expert))));
+            }
+        }
+        if listed
+            .iter()
+            .any(|(tensor, _)| model.tensor(*tensor).is_none())
+        {
+            return Err("unknown tensor".to_owned());
+        }
+        let different: BTreeSet<_> = listed.iter().collect();
+        match different.len() == listed.len() {
+            true => Ok(()),
+            false => Err("listed twice".to_owned()),
+        }
     }
 
     // Models, schedulers and passes.
@@ -1537,12 +1579,63 @@ impl ReferenceSession {
         intervals.iter().all(|(line, ..)| *line > oldest_line)
     }
 
-    fn is_disk_traced(&self) -> bool {
+    fn is_working(&self, wanted: Source) -> bool {
         let start = self.start.as_ref().map(|start| &start.sources);
-        let states = start.into_iter().flatten().chain(&self.source_changes);
-        let mut disk = states.filter(|(source, _)| *source == Source::Disk);
-        let last = disk.next_back();
+        let mut states = start.into_iter().flatten().chain(&self.source_changes);
+        let last = states.rfind(|(source, _)| *source == wanted);
         last.is_some_and(|(_, state)| *state == SourceState::Working)
+    }
+
+    /// Looks up every tensor and expert that overlaps the pieces in the lists of the last window.
+    pub fn accessed(&self, model: ModelId, pieces: &[Piece]) -> Option<Accessed> {
+        let mut windows = self.accessed_windows.iter().rev();
+        let (line, window) = windows.find(|(_, window)| window.model == model)?;
+        if !self.is_working(Source::Accessed) || self.last_unload(model, usize::MAX).0 > *line {
+            return None;
+        }
+        let info = self.model(model)?;
+        let mut sum = Accessed {
+            start: window.start,
+            end: window.end,
+            ..Accessed::default()
+        };
+        for (tensor, ranges) in self.query_ranges(info, pieces) {
+            let set_of = |tensor| info.tensor(tensor).and_then(|tensor| tensor.expert_set);
+            // Returns whether a list contains the tensor or, if `expert` is set, the expert.
+            let contains = |list: &PieceList, expert: Option<u64>| match expert {
+                None => list.tensors.contains(&tensor),
+                Some(expert) => list.experts.iter().any(|(other, experts)| {
+                    let mut experts = experts.iter().map(|expert| u64::from(*expert));
+                    set_of(*other) == set_of(tensor) && experts.any(|other| other == expert)
+                }),
+            };
+            let mut add = |expert: Option<u64>, bytes: u64| {
+                let mut unchecked = window.unchecked.iter();
+                let unchecked = unchecked.find(|(_, pieces)| contains(pieces, expert));
+                let sum = match unchecked.map(|(reason, _)| reason) {
+                    _ if contains(&window.accessed, expert) => &mut sum.accessed_bytes,
+                    None => &mut sum.not_seen_bytes,
+                    Some(UncheckedReason::RowsRevealText) => &mut sum.table_bytes,
+                    Some(UncheckedReason::SharedEntry) => &mut sum.shared_bytes,
+                    Some(UncheckedReason::Changed) => &mut sum.changed_bytes,
+                    Some(UncheckedReason::NotMapped) => &mut sum.not_mapped_bytes,
+                };
+                *sum += bytes;
+            };
+            let unchecked = window.unchecked.iter().map(|(_, pieces)| pieces);
+            let mut lists = unchecked.chain([&window.accessed]);
+            if set_of(tensor).is_none() || lists.any(|list| contains(list, None)) {
+                add(None, total_length(&ranges));
+                continue;
+            }
+            let experts = expert_count(info, tensor);
+            let slice = size_of(info, tensor)? / experts;
+            for expert in 0..experts {
+                let own = [(expert * slice, (expert + 1) * slice)];
+                add(Some(expert), overlap_length(&ranges, &own));
+            }
+        }
+        Some(sum)
     }
 
     /// Returns the end of the latest disk interval of a model.
@@ -1560,7 +1653,7 @@ impl ReferenceSession {
     ) -> Option<DiskActivity> {
         let until = self
             .last_interval_end(model)
-            .filter(|_| self.is_disk_traced())?;
+            .filter(|_| self.is_working(Source::Disk))?;
         let is_recent = |(_, began, interval): &(usize, u64, &DiskInterval)| {
             let sum = u128::from(*began) + u128::from(interval.end.0);
             interval.end.0 == until || u128::from(until) - sum / 2 < u128::from(duration_ns)
@@ -1582,7 +1675,7 @@ impl ReferenceSession {
     }
 
     pub fn reads_by_time(&self, model: ModelId, slice_ns: u64, count: usize) -> Vec<BytesRead> {
-        if !self.is_disk_traced() {
+        if !self.is_working(Source::Disk) {
             return Vec::new();
         }
         let info = self.model(model).expect("the model exists");
