@@ -95,8 +95,14 @@ struct vm_area_struct {
 	struct file *vm_file;
 };
 
+/* The path from a process to its top page table. */
+struct mm_struct {
+	void *pgd;
+};
+
 struct task_struct {
 	int pid;
+	struct mm_struct *mm;
 };
 
 /* KERNEL(7.0, 7.4): include/linux/mm_types.h struct folio, memdesc_flags_t */
@@ -110,14 +116,18 @@ struct folio {
 	unsigned long index;
 };
 
-/* KERNEL(7.0, 7.4): include/linux/mm_types.h. Only its size matters. */
+/* KERNEL(7.4): include/linux/mm_types.h struct page */
 struct page {
-	unsigned long flags;
+	unsigned long compound_info;
 };
 
-/* KERNEL(6.12): include/linux/mm_types.h struct folio.
- * There the field is a plain integer. libbpf ignores the part of a type name that starts with three
- * underscores. */
+/* KERNEL(6.12, 7.0): the field has another name there. libbpf ignores the part of a type name that
+ * starts with three underscores. */
+struct page___compound_head {
+	unsigned long compound_head;
+};
+
+/* KERNEL(6.12): include/linux/mm_types.h struct folio. There the field is a plain integer. */
 struct folio___plain_flags {
 	unsigned long flags;
 };

@@ -31,7 +31,8 @@ fn main() {
     };
     let built = builder("engine")
         .build_and_generate(out.join("engine.skel.rs"))
-        .and_then(|()| builder("pages").build());
+        .and_then(|()| builder("pages").build())
+        .and_then(|()| builder("page_table").build());
     if let Err(error) = built {
         // Compiler errors have several lines, but cargo::error only takes one.
         for line in format!("cannot compile the eBPF programs: {error:?}").lines() {

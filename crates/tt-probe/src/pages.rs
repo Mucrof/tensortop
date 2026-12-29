@@ -29,10 +29,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use libbpf_rs::{MapCore, MapHandle, Object, ObjectBuilder, ProgramInput, ProgramMut};
+use libbpf_rs::{MapHandle, Object, ObjectBuilder, ProgramMut};
 
 use crate::{
-    load::{AttachedProbe, Error, EventReader, Programs, detach_all, rejected},
+    load::{
+        AttachedProbe, Error, EventReader, Programs, detach_all, map_error, open_map, rejected,
+        run_program,
+    },
     shared::{
         AddedPages, BLOCK_WORDS, Block, DirtyBlocks, Intervals, PageCounts, QueryResult, Shared,
     },
@@ -146,25 +149,11 @@ impl FileGroup {
             result.map_err(rejected("the size of a page cache map"))?;
         }
         let programs = open.load().map_err(rejected("the page cache programs"))?;
-        let map = |name: &str| {
-            let map = programs.maps().find(|map| map.name() == name);
-            map.ok_or(io::Error::from(io::ErrorKind::NotFound))
-        };
         let mut group = FileGroup {
-            blocks: map("blocks")
-                .and_then(|map| Shared::new(&map))
-                .map_err(map_error)?,
-            dirty_blocks: map("dirty_blocks")
-                .and_then(|map| Shared::new(&map))
-                .map_err(map_error)?,
-            counts: map("page_counts")
-                .and_then(|map| Shared::new(&map))
-                .map_err(map_error)?,
-            query_result: Mutex::new(
-                map("query_result")
-                    .and_then(|map| Shared::new(&map))
-                    .map_err(map_error)?,
-            ),
+            blocks: open_map(&programs, "blocks")?,
+            dirty_blocks: open_map(&programs, "dirty_blocks")?,
+            counts: open_map(&programs, "page_counts")?,
+            query_result: Mutex::new(open_map(&programs, "query_result")?),
             files: Vec::new(),
             programs,
         };
@@ -178,24 +167,6 @@ impl FileGroup {
 
     fn program(&self, name: &str) -> Option<ProgramMut<'_>> {
         self.programs.progs_mut().find(|p| p.name() == name)
-    }
-
-    /// Runs one of the syscall programs and returns its result. The kernel doesn't skip other
-    /// programs while it runs.
-    fn run_program(&self, name: &str, arguments: &mut [u8]) -> Result<i32, Error> {
-        let unavailable = || Error::Rejected {
-            subject: "a syscall program",
-            reason: name.to_owned(),
-            log: String::new(),
-        };
-        let input = ProgramInput {
-            context_in: Some(arguments),
-            ..ProgramInput::default()
-        };
-        let program = self.program(name).ok_or_else(unavailable)?;
-        let output = program.test_run(input);
-        let output = output.map_err(rejected("a syscall program"))?;
-        Ok(output.return_value.cast_signed())
     }
 
     /// Registers a file with the programs. Its events go to the given blocks.
@@ -231,7 +202,7 @@ impl FileGroup {
         // The lookup fails if another of our threads holds the lock of our address space, so retry.
         for _ in 0..100 {
             let mut arguments = words.map(u64::to_ne_bytes);
-            let error_code = self.run_program(name, arguments.as_flattened_mut())?;
+            let error_code = run_program(&self.programs, name, arguments.as_flattened_mut())?;
             if error_code == 0 {
                 return Ok(arguments.map(u64::from_ne_bytes));
             }
@@ -314,10 +285,6 @@ impl FileGroup {
         }
         Ok(all)
     }
-}
-
-fn map_error(error: io::Error) -> Error {
-    rejected("mapping an eBPF map")(error.into())
 }
 
 /// The attached page cache programs. Dropping this detaches them.
@@ -436,7 +403,7 @@ impl PageProbes {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let mut arguments = [file.address_space, block].map(u64::to_ne_bytes);
-        if group.run_program("query_pages", arguments.as_flattened_mut())? != 0 {
+        if run_program(&group.programs, "query_pages", arguments.as_flattened_mut())? != 0 {
             return Err(not_read("unsupported layout"));
         }
         let copy = |words: &[AtomicU64; BLOCK_WORDS]| words.each_ref().map(|w| w.load(Relaxed));

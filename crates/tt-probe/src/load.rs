@@ -7,6 +7,7 @@
 //! uprobe_unregister_nosync then leaves the breakpoint in place
 
 use std::{
+    io,
     mem::MaybeUninit,
     os::fd::{AsFd, BorrowedFd},
     path::Path,
@@ -18,14 +19,15 @@ use std::{
 };
 
 use libbpf_rs::{
-    AsRawLibbpf, Link, MapHandle, PrintLevel, RingBuffer, RingBufferBuilder, UprobeOpts,
-    libbpf_sys,
+    AsRawLibbpf, Link, MapCore, MapHandle, Object, PrintLevel, ProgramInput, RingBuffer,
+    RingBufferBuilder, UprobeOpts, libbpf_sys,
     skel::{OpenSkel, SkelBuilder},
 };
 
 use crate::{
     event::{self, Event},
     programs::{EngineSkel, EngineSkelBuilder},
+    shared::{Shared, Words},
 };
 
 /// Why the eBPF programs couldn't be used.
@@ -85,6 +87,39 @@ pub(crate) fn rejected(subject: &'static str) -> impl Fn(libbpf_rs::Error) -> Er
             log,
         }
     }
+}
+
+pub(crate) fn map_error(error: io::Error) -> Error {
+    rejected("mapping an eBPF map")(error.into())
+}
+
+/// Maps the values of an array map into this process.
+pub(crate) fn open_map<T: Words>(programs: &Object, name: &str) -> Result<Shared<T>, Error> {
+    let map = programs.maps().find(|map| map.name() == name);
+    let map = map.ok_or(io::Error::from(io::ErrorKind::NotFound));
+    map.and_then(|map| Shared::new(&map)).map_err(map_error)
+}
+
+/// Runs one of the syscall programs and returns its result. The kernel doesn't skip other programs
+/// while it runs.
+pub(crate) fn run_program(
+    programs: &Object,
+    name: &str,
+    arguments: &mut [u8],
+) -> Result<i32, Error> {
+    let unavailable = || Error::Rejected {
+        subject: "a syscall program",
+        reason: name.to_owned(),
+        log: String::new(),
+    };
+    let input = ProgramInput {
+        context_in: Some(arguments),
+        ..ProgramInput::default()
+    };
+    let program = programs.progs_mut().find(|program| program.name() == name);
+    let output = program.ok_or_else(unavailable)?.test_run(input);
+    let output = output.map_err(rejected("a syscall program"))?;
+    Ok(output.return_value.cast_signed())
 }
 
 /// Byte offsets of the fields of `ggml_tensor` in this engine.

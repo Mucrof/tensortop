@@ -1,5 +1,5 @@
-//! Memory that the eBPF programs share with this process. The layout has to match `intervals.h`
-//! and `pages.h` in `src/bpf`.
+//! Memory that the eBPF programs share with this process. The layout has to match `intervals.h`,
+//! `pages.h` and `page_table.h` in `src/bpf`.
 //!
 //! It is accessed through mmap, because the kernel skips tracepoint programs on a CPU that is
 //! executing a map syscall.
@@ -13,6 +13,10 @@ use libbpf_rs::MapCore;
 /// Number of 64-bit words that hold one bit for each page of a block. Has to match `TT_BLOCK_WORDS`
 /// in `pages.h`.
 pub const BLOCK_WORDS: usize = 64;
+
+/// Maximum number of addresses in one query of a page table. Has to match `TT_MAX_ADDRESSES` in
+/// `page_table.h`.
+pub const MAX_ADDRESSES: usize = 512;
 
 /// # Safety
 /// The type must consist only of [`AtomicU64`]. Then every bit pattern is valid, and the memory may
@@ -73,6 +77,20 @@ pub struct QueryResult {
     pub folio_starts: [AtomicU64; BLOCK_WORDS],
 }
 
+#[repr(C)]
+pub struct PageEntry {
+    pub address: AtomicU64,
+    pub pages: AtomicU64,
+    pub frame: AtomicU64,
+    pub folio: AtomicU64,
+    pub accessed: AtomicU64,
+}
+
+#[repr(C)]
+pub struct PageEntries {
+    pub entries: [PageEntry; MAX_ADDRESSES],
+}
+
 // SAFETY: all fields are `AtomicU64` or arrays of it.
 unsafe impl Words for Intervals {}
 // SAFETY: as above.
@@ -83,6 +101,8 @@ unsafe impl Words for DirtyBlocks {}
 unsafe impl Words for PageCounts {}
 // SAFETY: as above.
 unsafe impl Words for QueryResult {}
+// SAFETY: its only field is an array of a struct that consists of `AtomicU64`.
+unsafe impl Words for PageEntries {}
 
 /// The values of a BPF array map, mapped into this process.
 pub struct Shared<T> {
