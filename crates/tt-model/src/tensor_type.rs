@@ -57,6 +57,74 @@ const TYPES: [(u32, &str, u64, u64); 37] = [
     (143, "PTQ1_0", 128, 28),
 ];
 
+/// Number and name of the types that only ik_llama.cpp stores in files. Some of them have additional
+/// bytes in each row, so the reader takes the size of such a tensor from the position of the next
+/// one, as it does for unknown types.
+// ENGINE(ik_llama.cpp 34eb4f67): ggml/include/ggml.h enum ggml_type
+// ENGINE(ik_llama.cpp 34eb4f67): src/llama-quantize.cpp llama_model_quantize_internal
+const IK_TYPES: [(u32, &str); 60] = [
+    (133, "Q6_0"),
+    (134, "IQ1_BN"),
+    (135, "IQ2_BN"),
+    (137, "IQ2_K"),
+    (138, "IQ3_K"),
+    (139, "IQ4_K"),
+    (140, "IQ5_K"),
+    (141, "IQ6_K"),
+    (142, "PQ2_0"),
+    (144, "IQ4_KS"),
+    (145, "IQ2_KS"),
+    (146, "IQ4_KSS"),
+    (151, "Q8_KV"),
+    (152, "IQ5_KS"),
+    (153, "IQ2_KT"),
+    (154, "IQ3_KT"),
+    (155, "IQ4_KT"),
+    (156, "IQ3_KS"),
+    (157, "IQ2_KL"),
+    (158, "IQ1_KT"),
+    (159, "Q1_0_G128_R8"),
+    (160, "PQ2_0_R8"),
+    (161, "PTQ1_0_R8"),
+    (168, "NVFP4_KS"),
+    (171, "IQ4_NT"),
+    (172, "IQ3_NT"),
+    (202, "Q4_0_R8"),
+    (206, "Q5_0_R4"),
+    (208, "Q8_0_R8"),
+    (210, "Q2_K_R4"),
+    (211, "Q3_K_R4"),
+    (212, "Q4_K_R4"),
+    (213, "Q5_K_R4"),
+    (214, "Q6_K_R4"),
+    (216, "IQ2_XXS_R4"),
+    (217, "IQ2_XS_R4"),
+    (218, "IQ3_XXS_R4"),
+    (219, "IQ1_S_R4"),
+    (220, "IQ4_NL_R4"),
+    (221, "IQ3_S_R4"),
+    (222, "IQ2_S_R4"),
+    (223, "IQ4_XS_R8"),
+    (229, "IQ1_M_R4"),
+    (230, "BF16_R16"),
+    (233, "Q6_0_R4"),
+    (335, "IQ2_BN_R4"),
+    (337, "IQ2_K_R4"),
+    (338, "IQ3_K_R4"),
+    (339, "IQ4_K_R4"),
+    (340, "IQ5_K_R4"),
+    (344, "IQ4_KS_R4"),
+    (345, "IQ4_KS_R16"),
+    (346, "IQ3_KS_R16"),
+    (347, "IQ5_KS_R16"),
+    (352, "IQ5_KS_R4"),
+    (353, "MXFP4_R8"),
+    (354, "Q2_0_R8"),
+    (397, "Q8_K_R16"),
+    (398, "Q8_KV_R8"),
+    (399, "Q8_K_R8"),
+];
+
 impl TensorType {
     pub(crate) const Q4_0: TensorType = TensorType(2);
     pub(crate) const Q4_K: TensorType = TensorType(12);
@@ -65,10 +133,14 @@ impl TensorType {
 
     /// Name of the type, such as `Q4_K`. `None` if the type is unknown.
     pub fn name(self) -> Option<&'static str> {
-        self.info().map(|(_, name, _, _)| name)
+        let name = self.info().map(|(_, name, _, _)| name);
+        name.or_else(|| {
+            let (_, name) = IK_TYPES.iter().find(|(number, _)| *number == self.0)?;
+            Some(name)
+        })
     }
 
-    /// Block size of the type. `None` if the type is unknown.
+    /// Block size of the type. `None` if the type is unknown or only used by ik_llama.cpp.
     pub fn block(self) -> Option<Block> {
         self.info()
             .map(|(_, _, elements, bytes)| Block { elements, bytes })
@@ -149,6 +221,7 @@ mod tests {
         assert_eq!(TensorType(44).to_string(), "type 44");
         assert_eq!(TensorType(44).size_bytes(&[256]), None);
         assert_eq!(TensorType(4).name(), None);
+        assert_eq!(TensorType(339).to_string(), "IQ4_K_R4");
         assert_eq!(format!("{:>6}|", TensorType(0)), "   F32|");
     }
 }

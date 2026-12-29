@@ -43,10 +43,36 @@ const FILE_TYPES: [(u64, &str); 38] = [
     (143, "PTQ1_0"),
 ];
 
+/// The quantizations that ik_llama.cpp adds, without the variants for repacked tensors.
+// ENGINE(ik_llama.cpp 34eb4f67): include/llama.h enum llama_ftype
+const IK_FILE_TYPES: [(u64, &str); 20] = [
+    (135, "Q6_0"),
+    (136, "IQ1_BN"),
+    (137, "IQ2_BN"),
+    (138, "IQ2_K"),
+    (139, "IQ3_K"),
+    (140, "IQ4_K"),
+    (141, "IQ5_K"),
+    (142, "IQ6_K"),
+    (145, "IQ4_KS"),
+    (146, "IQ3_KL"),
+    (147, "IQ2_KS"),
+    (148, "IQ4_KSS"),
+    (149, "Q8_KV"),
+    (150, "IQ5_KS"),
+    (151, "IQ2_KT"),
+    (152, "IQ3_KT"),
+    (153, "IQ4_KT"),
+    (154, "IQ3_KS"),
+    (155, "IQ2_KL"),
+    (156, "IQ1_KT"),
+];
+
 /// Appends the quantization to the name of a model, unless the name already contains it.
 pub(crate) fn title(name: &str, file_type: Option<u64>) -> String {
     let kind = FILE_TYPES
         .iter()
+        .chain(&IK_FILE_TYPES)
         .find(|(number, _)| Some(*number) == file_type)
         .map(|(_, kind)| *kind);
     match kind {
@@ -63,6 +89,7 @@ mod tests {
     fn quantization_is_appended_unless_already_in_name() {
         assert_eq!(title("OLMoE-1B-7B", Some(15)), "OLMoE-1B-7B Q4_K_M");
         assert_eq!(title("Tiny q4_k_m", Some(15)), "Tiny q4_k_m");
+        assert_eq!(title("Tiny", Some(145)), "Tiny IQ4_KS");
         assert_eq!(title("Tiny", Some(1000)), "Tiny");
         assert_eq!(title("Tiny", None), "Tiny");
     }
