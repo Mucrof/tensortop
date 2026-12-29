@@ -201,8 +201,8 @@ fn root_next_engine_can_be_one_that_reloads_its_model() {
         false
     };
     thread::scope(|scope| {
-        // Loading only takes a few milliseconds, so several attempts can be necessary.
-        let request = (0..5).find_map(|_| {
+        // Loading only takes a few milliseconds, so many attempts can be necessary on a busy machine.
+        let request = (0..30).find_map(|_| {
             server.wait_until_asleep().unwrap();
             let request = scope.spawn(|| server.complete(&[1, 2, 3], 1).unwrap());
             stop_while_loading(&request).then_some(request)
