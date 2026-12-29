@@ -14,10 +14,11 @@ fn engine_loads_exactly_the_models_marked_loadable() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut unexpected = Vec::new();
     for generated in tt_fixtures::models(&dir).unwrap() {
+        // These models can't tokenize text. Without a prompt, the engine starts with the BOS token.
         let run = Command::new(Path::new(&engine).join("llama-completion"))
             .arg("-m")
             .arg(&generated.files[0])
-            .args(["-p", "some text", "-n", "2", "-t", "2", "-c", "64"])
+            .args(["-p", "", "-n", "2", "-t", "2", "-c", "64"])
             .args(["-no-cnv", "--temp", "0"])
             .stdin(Stdio::null())
             .output()
