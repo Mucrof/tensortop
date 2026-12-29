@@ -40,6 +40,14 @@ expect_used = "deny"
 # Enough for backtraces with function names and line numbers. Full debug info would make the build
 # directory much larger.
 debug = "line-tables-only"
+# Many tests of the session and the screen do a lot of computation. Optimized, they need a fifth of
+# the CPU time.
+opt-level = 1
+
+# These crates take longest to compile, and their tests mostly wait for other processes.
+[profile.dev.package]
+tt-target.opt-level = 0
+tensortop.opt-level = 0
 
 [profile.release]
 # An overflow should crash the program instead of producing wrong numbers.
