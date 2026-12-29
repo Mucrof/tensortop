@@ -3,7 +3,7 @@
 //! Repacking interleaves the rows of a quantized matrix for faster CPU kernels. The result is a
 //! copy in anonymous memory, and the original in the model file is no longer read.
 
-use crate::kind::TensorName;
+use crate::kind::{TensorName, has_unused_output};
 use crate::{Model, ReadPattern, Tensor, TensorId, TensorType};
 
 /// Types that are repacked on a CPU with AVX2. With AVX-512, `Q2_K` is repacked too.
@@ -44,6 +44,16 @@ impl Model {
         // ENGINE(llama.cpp b13710): ggml/src/ggml-cpu/repack.cpp extra_buffer_type::supports_op
         // ENGINE(llama.cpp b13710): src/llama-quant.cpp tensor_allows_quantization
         let dimensions = match tensor.read_pattern {
+            // Without an output tensor, these models load the embedding table a second time as an
+            // output matrix. That copy is repacked although no pass uses it.
+            // ENGINE(llama.cpp b13710): src/llama-model-loader.cpp llama_model_loader::create_tensor
+            ReadPattern::ByRow { .. }
+                if has_unused_output(architecture)
+                    && tensor.name == "token_embd.weight"
+                    && self.find("output.weight").is_none() =>
+            {
+                2
+            }
             ReadPattern::ByRow { .. } => return false,
             // Without an output tensor, most models load the embedding table a second time as the
             // output matrix, and that copy is repacked. BitNet uses the embedding table itself.

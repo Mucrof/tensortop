@@ -101,7 +101,16 @@ fn only_matmul_weights_of_supported_types_are_repacked() {
 #[test]
 fn embedding_table_is_repacked_if_it_is_also_the_output_matrix() {
     let tokens: TensorSpec = ("token_embd.weight", Q4_0, &[64, 96]);
-    let table = [("llama", 1), ("bitnet", 0), ("bert", 0), ("clip", 0)];
+    let table = [
+        ("llama", 1),
+        ("bitnet", 0),
+        ("bert", 0),
+        ("clip", 0),
+        // These load the output matrix too, but never use it.
+        ("gemma-embedding", 1),
+        ("llama-embed", 1),
+        ("t5encoder", 1),
+    ];
     for (architecture, expected) in table {
         let model = model(architecture, &[tokens]);
         assert_eq!(model.repacked_at_load().count(), expected, "{architecture}");
@@ -114,13 +123,16 @@ fn embedding_table_is_read_whole_only_if_used_for_logits() {
     let output: TensorSpec = ("output.weight", F32, &[64, 96]);
     let by_row = ReadPattern::ByRow { rows: 96 };
     let both = ReadPattern::ByRowAndWhole { rows: 96 };
-    let table: [(&str, &[TensorSpec], ReadPattern, u64); 5] = [
+    let table: [(&str, &[TensorSpec], ReadPattern, u64); 8] = [
         ("llama", &[tokens, output], by_row, 256 + 96 * 256),
         ("llama", &[tokens], both, 96 * 256),
         ("unheard-of", &[tokens], both, 96 * 256),
         // Embedding models don't compute logits.
         ("bert", &[tokens], by_row, 256),
         ("nomic-bert-moe", &[tokens], by_row, 256),
+        ("gemma-embedding", &[tokens], by_row, 256),
+        ("llama-embed", &[tokens], by_row, 256),
+        ("t5encoder", &[tokens], by_row, 256),
     ];
     for (architecture, tensors, expected, token_bytes) in table {
         let model = model(architecture, tensors);

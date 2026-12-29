@@ -181,12 +181,23 @@ fn has_decision_head(architecture: &str) -> bool {
     ["clef", "clef-omni", "clef2"].contains(&architecture)
 }
 
+/// Returns whether llama.cpp loads an output matrix for this architecture but never uses it. These
+/// are embedding models whose code is derived from a model that generates text.
+// ENGINE(llama.cpp b13710): src/models/gemma-embedding.cpp llama_model_gemma_embedding::graph
+// ENGINE(llama.cpp b13710): src/models/llama.cpp llama_model_llama::graph
+// ENGINE(llama.cpp b13710): src/models/t5.cpp llama_model_t5::graph
+pub(crate) fn has_unused_output(architecture: &str) -> bool {
+    ["gemma-embedding", "llama-embed", "t5encoder"].contains(&architecture)
+}
+
 /// Returns whether a model of this architecture computes its logits with the embedding table if it
-/// has no output matrix. Embedding models (BERT and its variants) and models with a decision head
-/// don't compute logits at all.
+/// has no output matrix. Embedding models, such as BERT and its variants, and models with a
+/// decision head don't compute logits at all.
 // ENGINE(llama.cpp b13710): src/models/bert.cpp load_arch_tensors
 pub(crate) fn has_tied_output(architecture: &str) -> bool {
-    !architecture.contains("bert") && !has_decision_head(architecture)
+    !architecture.contains("bert")
+        && !has_unused_output(architecture)
+        && !has_decision_head(architecture)
 }
 
 /// Returns the role of a tensor. `shape` must not have trailing dimensions of length 1.
