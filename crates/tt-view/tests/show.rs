@@ -67,7 +67,7 @@ fn unknown_values_are_explained() {
             "idle",
             "Tensors with the location \"unknown\" were not used",
         ),
-        ("locations", "1 tensor is not loaded by default"),
+        ("locations", "1 tensor is not used by default"),
     ];
     for (label, expected) in cases {
         let recording = recordings()

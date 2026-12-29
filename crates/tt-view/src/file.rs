@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use ratatui::buffer::Buffer;
 use ratatui::text::Line;
-use tt_model::{Layer, Model, Piece, ReadPattern, TensorId, TensorType};
+use tt_model::{Layer, Model, Piece, ReadPattern, TensorType};
 
 use crate::canvas::{BOLD, Canvas, DIM, PLAIN, Segment, truncate, wrap};
 use crate::footer::{Footer, Hint, common_hints, layer_hints};
@@ -343,24 +343,36 @@ fn repacking_text(model: &Model) -> String {
     }
 }
 
-/// Returns a message if the file contains tensors that the engine doesn't load by default.
+/// Returns a message if the file contains tensors that a pass doesn't use by default.
 fn skipped_text(model: &Model) -> Option<String> {
-    let skipped = || model.tensors().filter(|(_, tensor)| tensor.skipped);
-    let sum: u64 = skipped().map(|(_, tensor)| tensor.range.len_bytes()).sum();
-    let mut layers: Vec<u32> = skipped().filter_map(|(_, tensor)| tensor.layer).collect();
-    layers.dedup();
-    let names = |id: &TensorId| table_name(model, *id);
-    let label = match layers.as_slice() {
-        _ if sum == 0 => return None,
-        [] => enumerate(&skipped().map(|(id, _)| names(&id)).collect::<Vec<_>>()),
-        [one] => format!("layer {one}"),
-        several => {
-            let numbers: Vec<String> = several.iter().map(u32::to_string).collect();
-            format!("layers {}", enumerate(&numbers))
+    let (mut layers, mut others, mut sum) = (Vec::new(), Vec::new(), 0);
+    for (id, tensor) in model.tensors().filter(|(_, tensor)| tensor.skipped) {
+        sum += tensor.range.len_bytes();
+        match tensor.layer {
+            Some(layer) => layers.push(layer),
+            None => others.push(table_name(model, id)),
         }
+    }
+    if sum == 0 {
+        return None;
+    }
+    layers.dedup();
+    let numbers: Vec<String> = layers.iter().map(u32::to_string).collect();
+    let mut labels = match numbers.as_slice() {
+        [] => Vec::new(),
+        [one] => vec![format!("layer {one}")],
+        several => vec![format!("layers {}", enumerate(several))],
     };
+    // An encoder for images can have hundreds of tensors.
+    if others.len() > 3 {
+        let more = others.len() - 1;
+        others.truncate(1);
+        others.push(format!("{more} other tensors"));
+    }
+    labels.append(&mut others);
     Some(format!(
-        "By default, llama.cpp does not load {label} ({} of the file).",
+        "By default, a pass does not use {} ({} of the file).",
+        enumerate(&labels),
         bytes(sum)
     ))
 }

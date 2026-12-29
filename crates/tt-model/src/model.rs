@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use crate::error::escape_name;
 use crate::header::check_count;
 use crate::kind::{ExpertFamily, TensorName, family, has_tied_output, is_mtp_tensor, never_loaded};
+use crate::ollama::is_outside_text_model;
 use crate::{
     ByteRange, Error, ModelFile, ReadPattern, SetId, Tensor, TensorId, TensorKind, TensorTable,
 };
@@ -117,7 +118,12 @@ impl Model {
                 Tensor::new(entry, range, &table.architecture, is_tied_output)
             })
             .collect();
-        mark_skipped(&mut tensors);
+        for (id, tensor) in (0..).map(TensorId).zip(&tensors) {
+            // If the file has a tensor with this name, the name belongs to that one.
+            let name = tensor.engine_name().to_owned();
+            by_name.entry(name).or_insert(id);
+        }
+        mark_skipped(&mut tensors, &table.architecture);
         let expert_sets = group_experts(&mut tensors, &table);
         let layers = group_layers(&tensors, &expert_sets);
         Ok(Model {
@@ -157,6 +163,7 @@ impl Model {
         self.tensors.get(usize::try_from(id.0).ok()?)
     }
 
+    /// Finds a tensor by its name in the file or in the engine.
     pub fn find(&self, name: &str) -> Option<TensorId> {
         self.by_name.get(name).copied()
     }
@@ -226,21 +233,23 @@ impl Model {
     }
 }
 
-/// Marks the tensors that llama.cpp doesn't load with default options.
+/// Marks the tensors that a pass doesn't use with default options.
 // ENGINE(llama.cpp b13710): src/llama-model-loader.cpp llama_model_loader::create_tensor
-fn mark_skipped(tensors: &mut [Tensor]) {
+fn mark_skipped(tensors: &mut [Tensor], architecture: &str) {
     // MTP layers come after all other layers and are not loaded by default. If a file has no other
     // layers, it is a draft model, and then they are loaded.
     let first = tensors.iter().filter_map(|tensor| tensor.layer).min();
     let first_mtp_layer = tensors
         .iter()
-        .filter(|tensor| is_mtp_tensor(TensorName::parse(&tensor.name)))
+        .filter(|tensor| is_mtp_tensor(TensorName::parse(tensor.engine_name())))
         .filter_map(|tensor| tensor.layer)
         .min()
         .filter(|layer| Some(*layer) != first);
     for tensor in tensors {
         let is_mtp = first_mtp_layer.is_some_and(|first| tensor.layer >= Some(first));
-        tensor.skipped = is_mtp || never_loaded(TensorName::parse(&tensor.name).base);
+        tensor.skipped = is_mtp
+            || is_outside_text_model(architecture, &tensor.name)
+            || never_loaded(TensorName::parse(tensor.engine_name()).base);
     }
 }
 
@@ -252,7 +261,7 @@ fn group_experts(tensors: &mut [Tensor], table: &TensorTable) -> Vec<ExpertSet> 
         let ReadPattern::ByExpert { experts } = tensor.read_pattern else {
             continue;
         };
-        let Some(family) = family(TensorName::parse(&tensor.name).base) else {
+        let Some(family) = family(TensorName::parse(tensor.engine_name()).base) else {
             continue;
         };
         let index = *known

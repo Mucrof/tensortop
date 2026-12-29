@@ -378,7 +378,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
                 false => &mut request.required,
             };
             keys.push(TensorKey {
-                name: tensor.name.clone(),
+                name: tensor.engine_name().to_owned(),
                 ty: type_before_repacking(tensor.ty.0),
                 size_bytes: tensor.range.len_bytes(),
             });
@@ -1476,7 +1476,7 @@ mod tests {
             is_repacked: false,
             experts: 1,
         };
-        let weights = || vec![weight("a.weight"), weight("b.weight")];
+        let weights = || vec![weight("output.weight"), weight("b.weight")];
         let files = Files::new(shell.process(), &[]).unwrap();
         let mut observations = Vec::new();
         let mut reporter = Reporter::new(shell.process(), files, 1000, |observation| {
@@ -1521,7 +1521,7 @@ mod tests {
         sparse_model(&path, 4096);
         let mut shell = Shell::new(&[]);
         let weight = Weight {
-            name: "a.weight".to_owned(),
+            name: "output.weight".to_owned(),
             ty: 0,
             size_bytes: 4096,
             data: Address(0),
@@ -1649,7 +1649,7 @@ mod tests {
         let reporter = Reporter::new(shell.process(), files, 1000, |_| {});
         let mut reporter = reporter.with_ram(ram, &tracer);
         let weight = Weight {
-            name: "a.weight".to_owned(),
+            name: "output.weight".to_owned(),
             ty: 0,
             size_bytes: 4096,
             data: Address(0),
@@ -2571,7 +2571,7 @@ mod tests {
 
     /// Writes a sparse model file with a single tensor of this size.
     fn sparse_model(path: &Path, tensor_bytes: u64) {
-        sparse_model_with(path, &[("a.weight", tensor_bytes)]);
+        sparse_model_with(path, &[("output.weight", tensor_bytes)]);
     }
 
     /// Like `sparse_model`, with these tensors one after the other. Sizes must be multiples of 32.
@@ -2608,7 +2608,7 @@ mod tests {
             .find(|mapping| mapping.path == "[heap]")
             .unwrap();
         Weight {
-            name: "a.weight".to_owned(),
+            name: "output.weight".to_owned(),
             ty: 0,
             size_bytes: 64,
             data: heap.start,
@@ -2644,7 +2644,7 @@ mod tests {
             reporter.poll(|| now_ns);
             for request in searches.try_iter() {
                 let key = TensorKey {
-                    name: "a.weight".to_owned(),
+                    name: "output.weight".to_owned(),
                     ty: 0,
                     size_bytes: 64,
                 };
@@ -2692,6 +2692,21 @@ mod tests {
         assert!(!expected(false).is_empty());
         assert_eq!(names(request.required), expected(true));
         assert_eq!(names(request.optional), expected(false));
+    }
+
+    #[test]
+    fn search_uses_the_names_in_the_engine() {
+        let dir = Directory::new("engine-names");
+        let generated = tt_fixtures::model(&dir.0, "ollama-format").unwrap();
+        let files = Files::new(Process::current(), &generated.files).unwrap();
+        let (search, searches) = channel();
+        let reporter = Reporter::new(Process::current(), files, 0, |_| {});
+        let mut reporter = reporter.with_search(search);
+        reporter.start(start(&[Source::Tensors]), 0);
+        reporter.search_if_due(0);
+        let keys = searches.try_recv().unwrap().required;
+        let has = |name: &str| keys.iter().any(|key| key.name == name);
+        assert!(has("blk.0.attn_output.weight") && !has("blk.0.attn_out.weight"));
     }
 
     #[test]
@@ -2947,7 +2962,7 @@ mod tests {
         let files = Files::new(shell.process(), &[]).unwrap();
         // The location of the tensor is unknown.
         let weight = Weight {
-            name: "a.weight".to_owned(),
+            name: "output.weight".to_owned(),
             ty: 0,
             size_bytes: tensor_bytes,
             data: Address(0),

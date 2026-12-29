@@ -14,6 +14,7 @@ mod input;
 mod kind;
 mod metadata;
 mod model;
+mod ollama;
 mod pages;
 mod read;
 mod repack;

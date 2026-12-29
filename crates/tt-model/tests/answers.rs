@@ -254,6 +254,57 @@ fn mtp_layers_are_skipped_unless_the_file_has_no_others() {
     }
 }
 
+/// Ollama's build of llama.cpp renames some tensors of the files in its older format.
+#[test]
+fn renamed_tensors_are_found_by_both_names() {
+    let table = [
+        ("gptoss", "blk.7.attn_sinks", "blk.7.attn_sinks.weight"),
+        (
+            "gptoss",
+            "blk.7.ffn_norm.weight",
+            "blk.7.post_attention_norm.weight",
+        ),
+        ("qwen35moe", "blk.7.ssm_dt", "blk.7.ssm_dt.bias"),
+        ("gemma3", "dense.1.weight", "dense_3.weight"),
+        // The name is only changed for some architectures.
+        ("llama", "blk.7.ffn_norm.weight", "blk.7.ffn_norm.weight"),
+    ];
+    for (architecture, name, engine_name) in table {
+        let model = model(architecture, &[(name, F32, &[64])]);
+        let (id, tensor) = model.tensors().next().unwrap();
+        assert_eq!(
+            (tensor.name.as_str(), tensor.engine_name()),
+            (name, engine_name)
+        );
+        assert_eq!(
+            [name, engine_name].map(|name| model.find(name)),
+            [Some(id); 2]
+        );
+    }
+    // If the file contains the other name as well, it belongs to the tensor with that name.
+    let tensors: [TensorSpec; 2] = [
+        ("blk.0.attn_sinks", F32, &[4]),
+        ("blk.0.attn_sinks.weight", F32, &[4]),
+    ];
+    let model = model("gptoss", &tensors);
+    let found = tensors.map(|(name, ..)| model.find(name).unwrap().0);
+    assert_eq!(found, [0, 1]);
+}
+
+/// Some of Ollama's files contain an encoder for images as well.
+#[test]
+fn encoder_is_only_used_if_the_file_contains_nothing_else() {
+    let encoder: TensorSpec = ("v.blk.0.attn_k.weight", F32, &[64, 64]);
+    let output: TensorSpec = ("output.weight", F32, &[64, 96]);
+    for (architecture, encoder_bytes) in [("mistral3", 0), ("clip", 64 * 256)] {
+        let model = model(architecture, &[output, encoder]);
+        assert_eq!(
+            model.one_token_reads().total_bytes(),
+            96 * 256 + encoder_bytes
+        );
+    }
+}
+
 /// A table can also come from a recording, which is untrusted input like a model file.
 #[test]
 fn inconsistent_tables_are_rejected() {

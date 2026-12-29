@@ -54,7 +54,7 @@ impl Model {
         };
         !tensor.skipped
             && REPACKED_TYPES.contains(&tensor.ty)
-            && TensorName::parse(&tensor.name).suffix == "weight"
+            && TensorName::parse(tensor.engine_name()).suffix == "weight"
             && tensor.shape.len() == dimensions
             && tensor.shape[1].is_multiple_of(INTERLEAVED_ROWS)
     }

@@ -213,7 +213,7 @@ pub fn explain_unknown_values(session: &Session) -> Vec<String> {
     match not_loaded.count() {
         0 => {}
         count => messages.push(format!(
-            "{} not loaded by default, for example because of an MTP layer.",
+            "{} not used by default. Examples are MTP layers and image encoders.",
             plural(count as u64, "tensor is", "tensors are")
         )),
     }

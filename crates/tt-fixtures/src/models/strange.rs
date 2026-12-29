@@ -1,6 +1,7 @@
 //! Files that llama.cpp can't load as a model, but that a reader must be able to open.
 
 use super::dense::dense;
+use super::experts::expert_biases;
 use super::plan::{Layer, ModelPlan, TOKENS, Tensor, WIDTH, non_layer_tensor, plan};
 use crate::gguf::Type::{self, F32, Q8_0};
 use crate::gguf::Value;
@@ -17,6 +18,38 @@ pub(super) fn unknown_type() -> ModelPlan {
         }
     }
     plan
+}
+
+/// The model `expert-biases` in the format of Ollama's former engine. Some tensors have other names,
+/// and the file also contains an encoder for images. Ollama's build of llama.cpp can load it.
+// ENGINE(ollama 0.40.26): llama/compat/llama-ollama-compat.cpp handle_gptoss
+pub(super) fn ollama_format() -> ModelPlan {
+    let mut model = expert_biases("ollama-format");
+    model.architecture = "gptoss";
+    model.is_loadable = false;
+    for (key, value) in &mut model.metadata {
+        *key = key.replace("gpt-oss.", "gptoss.");
+        if key == "general.architecture" {
+            *value = Value::string("gptoss");
+        }
+    }
+    for tensor in &mut model.tensors {
+        let changes = [
+            (".attn_output.", ".attn_out."),
+            (".attn_sinks.weight", ".attn_sinks"),
+            (".post_attention_norm.", ".ffn_norm."),
+        ];
+        for (name, old_name) in changes {
+            tensor.name = tensor.name.replace(name, old_name);
+        }
+    }
+    for name in ["v.blk.0.attn_k.weight", "mm.0.weight"] {
+        model.tensors.push(Tensor {
+            is_loaded: false,
+            ..non_layer_tensor(name, F32, &[WIDTH, WIDTH], MapPosition::Small)
+        });
+    }
+    model
 }
 
 /// Unknown tensor names in a file with an unknown architecture. It has an embedding table but no

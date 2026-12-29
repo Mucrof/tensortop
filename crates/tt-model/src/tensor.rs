@@ -1,6 +1,7 @@
 //! A tensor, and the byte ranges of its expert slices and rows.
 
 use crate::kind::{TensorName, kind};
+use crate::ollama::renamed;
 use crate::tensor_type::rows;
 use crate::{ByteRange, ReadPattern, SetId, TableEntry, TensorKind, TensorType};
 
@@ -18,9 +19,11 @@ pub struct Tensor {
     pub read_pattern: ReadPattern,
     /// The expert set of a stacked expert tensor.
     pub expert_set: Option<SetId>,
-    /// Set if llama.cpp doesn't load the tensor with default options, because it belongs to an MTP
-    /// layer or because no operation uses it.
+    /// Set if a pass doesn't use the tensor with default options, because it belongs to an MTP layer
+    /// or to an encoder for images or audio, or because no operation uses it.
     pub skipped: bool,
+    /// Name in the engine, if it differs from the one in the file. See [`Tensor::engine_name`].
+    pub renamed: Option<String>,
 }
 
 impl Tensor {
@@ -32,7 +35,8 @@ impl Tensor {
         architecture: &str,
         is_tied_output: bool,
     ) -> Tensor {
-        let name = TensorName::parse(&entry.name);
+        let renamed = renamed(architecture, &entry.name);
+        let name = TensorName::parse(renamed.as_ref().unwrap_or(&entry.name));
         let shape = without_ones(&entry.shape);
         let kind = kind(name, &shape, architecture);
         let size = range.len_bytes();
@@ -58,7 +62,13 @@ impl Tensor {
             read_pattern: read_pattern.unwrap_or(ReadPattern::Whole),
             expert_set: None,
             skipped: false,
+            renamed,
         }
+    }
+
+    /// Returns the name of the tensor in the engine. This is almost always the one in the file.
+    pub fn engine_name(&self) -> &str {
+        self.renamed.as_ref().unwrap_or(&self.name)
     }
 
     /// Returns the bytes from `start` to `end`, relative to the start of the tensor. The range is

@@ -1,10 +1,12 @@
-//! Tensors that ik_llama.cpp merges while it loads a model.
+//! Tensors that an engine merges while it loads a model.
 //!
-//! Its options `--merge-up-gate-experts` and `--merge-qkv` combine matrices that are always used
-//! together. The compute graph then contains the merged tensor, which isn't in the model file, so
-//! it has to be split into the tensors of the file again.
+//! The options `--merge-up-gate-experts` and `--merge-qkv` of ik_llama.cpp combine matrices that are
+//! always used together. Ollama does the same with the experts in older files of Gemma 4. The
+//! compute graph then contains the merged tensor, which isn't in the model file, so it has to be
+//! split into the tensors of the file again.
 //!
 //! ENGINE(ik_llama.cpp 34eb4f67): src/llama-load-tensors.cpp merge_up_gate_exps, merge_qkv
+//! ENGINE(ollama 0.40.26): llama/compat/llama-ollama-compat.cpp register_gemma4_moe_gate_up_load
 
 use std::borrow::Cow;
 

@@ -13,7 +13,7 @@ use std::path::Path;
 use ratatui::buffer::Buffer;
 use synthetic::{ONE_TOKEN, Scene, models, scenes};
 use tt_fixtures::{GeneratedModel, MapPosition, Row};
-use tt_model::{Model, PageSize};
+use tt_model::{FileIndex, Model, ModelFile, PageSize, TableEntry, TensorTable, TensorType};
 use tt_session::{ModelId, Observation, Session, Start, Time};
 use tt_view::{ColorSupport, FileScreen, Key, Origin, Page, Screen, ViewSettings, draw};
 
@@ -155,6 +155,60 @@ fn number_of_layers_with_experts_is_worded_correctly() {
         single += usize::from(head.contains(" experts in one layer"));
     }
     assert!(single > 0);
+}
+
+/// Returns a model with one layer, followed by MTP layers and a projector for images. A pass only
+/// uses the first layer. Each tensor has 4 KiB.
+fn with_skipped_tensors(mtp_layers: u32, projector_tensors: u32) -> Model {
+    let mut names = vec!["blk.0.attn_q.weight".to_owned()];
+    names.extend((1..=mtp_layers).map(|layer| format!("blk.{layer}.nextn.enorm.weight")));
+    names.extend((0..projector_tensors).map(|number| format!("mm.{number}.weight")));
+    let file = ModelFile {
+        name: "skipped.gguf".to_owned(),
+        size_bytes: 4096 * u64::try_from(names.len()).unwrap(),
+    };
+    let entries = names
+        .into_iter()
+        .zip(0..)
+        .map(|(name, position)| TableEntry {
+            name,
+            ty: TensorType(0),
+            shape: vec![1024],
+            file: FileIndex(0),
+            offset_bytes: position * 4096,
+            size_bytes: 4096,
+        });
+    Model::new(TensorTable {
+        name: "Skipped".to_owned(),
+        architecture: "llama".to_owned(),
+        files: vec![file],
+        entries: entries.collect(),
+        experts_used: Vec::new(),
+        value_experts_used: Vec::new(),
+    })
+    .unwrap()
+}
+
+/// An encoder for images can have hundreds of tensors, so only a few are listed by name.
+#[test]
+fn skipped_tensors_are_summarized() {
+    let start = "By default, a pass does not use";
+    for (mtp_layers, projector_tensors, skipped, size) in [
+        (0, 0, "", ""),
+        (1, 0, "layer 1", "4 KiB"),
+        (2, 0, "layers 1 and 2", "8 KiB"),
+        (0, 3, "mm.0, mm.1 and mm.2", "12 KiB"),
+        (0, 5, "mm.0 and 4 other tensors", "20 KiB"),
+        (1, 5, "layer 1, mm.0 and 4 other tensors", "24 KiB"),
+    ] {
+        let model = with_skipped_tensors(mtp_layers, projector_tensors);
+        let drawn = rows(&FileScreen::new(ColorSupport::None).draw_full(&model, 120));
+        let messages: Vec<&str> = drawn.iter().map(|row| row.trim()).collect();
+        let message = messages.iter().find(|row| row.starts_with(start));
+        let expected = format!("{start} {skipped} ({size} of the file).");
+        let expected = (!skipped.is_empty()).then_some(expected);
+        assert_eq!(message.map(|row| (*row).to_owned()), expected);
+    }
 }
 
 /// The smallest window has the least space, and each scene shows different messages.

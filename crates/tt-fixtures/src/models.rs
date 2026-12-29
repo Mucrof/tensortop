@@ -16,7 +16,7 @@ use dense::{dense, every_metadata_type, tied_embeddings};
 use experts::{expert_biases, experts, experts_per_layer, many_experts, two_expert_sets};
 use latent::{shared_experts, skipped_layer};
 use plan::ModelPlan;
-use strange::{adapter, hostile_names, unknown_names, unknown_type};
+use strange::{adapter, hostile_names, ollama_format, unknown_names, unknown_type};
 
 /// Writes all models to `dir`, which must exist.
 pub fn models(dir: &Path) -> io::Result<Vec<GeneratedModel>> {
@@ -92,6 +92,7 @@ fn plans() -> Vec<ModelPlan> {
             is_loadable: false,
             ..dense("scattered", 3, 128)
         },
+        ollama_format(),
         unknown_type(),
         unknown_names(),
         hostile_names(),
