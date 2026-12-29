@@ -4,9 +4,9 @@ tensortop shows which parts of a model llama.cpp uses for each token, live in
 the terminal, and whether they are in RAM or have to be read from disk. It
 attaches to a running, unmodified engine.
 
-**Status: early development.** It works with llama.cpp running on the CPU of an
-x86-64 Linux machine. There is no release yet, and GPU offloading and Ollama are
-untested.
+**Status: early development.** It works with llama.cpp, Ollama and ik_llama.cpp
+running on the CPU of an x86-64 Linux machine. There is no release yet, and GPU
+offloading is untested.
 
 ## What it shows
 
@@ -195,9 +195,10 @@ need neither root nor an engine. `sudo` removes most environment variables, so
 specify those of the engine after it: `sudo CUDA_VISIBLE_DEVICES=0 ./tensortop
 run ...`.
 
-The llama.cpp router starts one engine per model. Attach to the router, and
-tensortop switches to the engine that is working. If a server unloads its model
-while it is idle and loads it again later, the map keeps its history.
+Ollama and the llama.cpp router start one engine per model. Attach to `ollama` or
+to the router, and tensortop switches to the engine that is working. If a server
+unloads its model while it is idle and loads it again later, the map keeps its
+history.
 
 Recordings only contain text if you use `--text`. Keep them private in any case:
 part of a conversation can be reconstructed from the experts it used.
@@ -225,15 +226,17 @@ it can't determine are shown as unknown. It never guesses.
 |---|---|---|---|---|
 | llama.cpp on the CPU with `--no-repack` | yes | yes | yes | yes |
 | llama.cpp on the CPU with default options (x86) | yes | yes | yes, but about three quarters of a 4-bit model are repacked copies | yes, for the rest |
+| ik_llama.cpp on the CPU | yes | yes | yes | yes, but with `-rtr` only while loading |
 | Ollama 0.30 or newer without a GPU | yes | yes | yes, but almost everything is a copy | only while loading |
 | llama.cpp or Ollama with the whole model on a GPU | as listed in the compute graph | no | only that they are on the GPU | only while loading |
 | llama.cpp with a MoE model that doesn't fit on the GPU. By default it keeps the experts of some layers on the CPU | yes | in these layers, while generating | for these experts | for these experts |
 | llama.cpp with `--cpu-moe` (all experts on the CPU, everything else on the GPU) | yes | while generating | for the experts | for the experts, with `--load-mode mmap` |
 
-The first two rows are tested with four builds of llama.cpp: built from source,
-statically linked, the official release, and the Ubuntu package. The other rows
-are based on the source code of llama.cpp, Ollama and AMD's driver. Other GPU
-drivers have not been examined.
+The rows without a GPU are tested: llama.cpp with four builds (built from source,
+statically linked, the official release, and the Ubuntu package), ik_llama.cpp
+with commit 34eb4f67, and Ollama with version 0.40.26. The rows with a GPU are
+based on the source code of llama.cpp, Ollama and AMD's driver. Other GPU drivers
+have not been examined.
 
 ## Limitations
 
@@ -256,6 +259,11 @@ drivers have not been examined.
   (`--moe-cache-mib`, for machines with a GPU) uses direct I/O when RAM is
   short. So does Ollama with AMD's ROCm on integrated GPUs while it loads a
   model.
+- **The start of a load is missing with Ollama.** It starts a new process for each
+  model, and tensortop first has to find it. In a test with a model of 0.8 GB,
+  the first 20 % of the disk reads were missing. With very small models, the
+  first passes can be missing too.
+- **No text with ik_llama.cpp.** `--text` isn't available there.
 - **Parallel requests are not separated.** A server can process several requests
   in one pass. The map is correct for the pass, but not for a single request.
 - **A file system that doesn't respond can block the search for engines.** To
@@ -279,11 +287,12 @@ above takes 53 ms when it is completely in RAM. Tracing made no measurable
 difference, most likely less than 0.7 %. The overhead per pass is about the same
 on a faster machine, so its share is larger there. For a model with 48 MoE
 layers it was 0.46 ms per pass, most of it for tracing the experts.
-`--no-experts` reduces that to 0.1 ms.
+`--no-experts` reduces that to 0.1 ms. All of this was measured with llama.cpp.
+The overhead with ik_llama.cpp is unknown.
 
 ## Next steps
 
-1. **Observe**: test with real GPUs and with Ollama.
+1. **Observe**: test with real GPUs.
 2. **Measure**: how fast an engine runs with less RAM than its model needs.
 3. **Act**: share the results with the developers of the engines.
 
