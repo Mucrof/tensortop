@@ -78,7 +78,7 @@ impl ExpertProbe<'_> {
     ) -> bool {
         let is_mapped =
             |(library, _): &(Mapping, AttachedProbe)| maps.at(library.start) == Some(library);
-        let code = code_mappings(maps);
+        let code = maps.code();
         if code == self.searched_code || self.probe.as_ref().is_some_and(is_mapped) {
             return false;
         }
@@ -97,7 +97,7 @@ impl ExpertProbe<'_> {
             }
             // The engine has unloaded a library since `maps` was read. It can load the same one
             // again at the same address, so the next search must not be skipped.
-            if code_mappings(&now) != self.searched_code {
+            if now.code() != self.searched_code {
                 self.searched_code.clear();
             }
         }
@@ -111,12 +111,6 @@ impl ExpertProbe<'_> {
     pub fn into_probe(self) -> Option<AttachedProbe> {
         self.probe.map(|(_, probe)| probe)
     }
-}
-
-/// The mappings that contain the code of the program and its libraries.
-fn code_mappings(maps: &Mappings) -> Vec<Mapping> {
-    let is_code = |mapping: &&Mapping| mapping.executable && mapping.file.is_some();
-    maps.iter().filter(is_code).cloned().collect()
 }
 
 fn find(

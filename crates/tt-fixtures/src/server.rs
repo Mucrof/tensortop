@@ -28,11 +28,16 @@ pub struct Client {
     port: u16,
 }
 
+/// Returns the directory with the engine for the tests, which is set in `TENSORTOP_ENGINE_DIR`.
+pub fn engine_directory() -> Result<PathBuf> {
+    let engine = std::env::var_os("TENSORTOP_ENGINE_DIR");
+    let engine = engine.ok_or_else(|| Error::other("TENSORTOP_ENGINE_DIR is not set"))?;
+    Ok(PathBuf::from(engine))
+}
+
 /// Returns the path of the llama-server in the directory `TENSORTOP_ENGINE_DIR`.
 fn server_path() -> Result<PathBuf> {
-    let engine = std::env::var_os("TENSORTOP_ENGINE_DIR")
-        .ok_or_else(|| Error::other("TENSORTOP_ENGINE_DIR is not set"))?;
-    Ok(PathBuf::from(engine).join("llama-server"))
+    Ok(engine_directory()?.join("llama-server"))
 }
 
 /// Returns the program and the options of a llama-server that isn't running yet, and a client for

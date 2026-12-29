@@ -4,6 +4,7 @@
 
 use std::{
     collections::HashMap,
+    mem,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -11,17 +12,22 @@ use std::{
 use crate::{
     Engine,
     find::{ProcessEntry, select_processes},
-    memory::Process,
+    memory::{Mapping, Process},
     system,
 };
 
-/// Why an engine is idle.
+/// Why an engine may be replaced by another one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum IdleReason {
     /// It never had a model, or has unloaded it.
     NoModel,
     /// No pass has started or ended for a second.
     Idle,
+    /// Its passes can't be traced, so it's unknown whether it's idle.
+    NoPasses {
+        /// Whether it has a model or is loading one.
+        has_model: bool,
+    },
 }
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -75,6 +81,11 @@ pub struct EngineSearch {
     last_scan: Option<(Instant, Duration)>,
     /// Whether any of the selected processes was running at the last scan.
     any_running: bool,
+    /// The traced process if its passes can't be traced, with the code that it had mapped at the
+    /// last check.
+    untraceable: Option<(u32, Vec<Mapping>)>,
+    /// Whether ggml was already searched in this code.
+    is_code_searched: bool,
 }
 
 impl EngineSearch {
@@ -93,11 +104,13 @@ impl EngineSearch {
             called_since: now,
             last_scan: None,
             any_running: true,
+            untraceable: None,
+            is_code_searched: false,
         }
     }
 
-    /// Whether the user selected exactly this process by PID, so that it's never replaced by
-    /// another.
+    /// Whether the user selected exactly this process by PID. As long as its passes can be traced,
+    /// it's never replaced by another one.
     fn is_selected_pid(&self, pid: u32) -> bool {
         let numbered = self.selected_process.as_ref();
         numbered.is_some_and(|(process, _)| u32::try_from(process.0) == Ok(pid))
@@ -125,15 +138,25 @@ impl EngineSearch {
     ///
     /// An engine that has a model is only replaced if the user selected several processes, by name
     /// or by their parent process. An engine whose passes can't be traced never replaces another
-    /// one.
+    /// one. If the current engine is of this kind, every other selected one is better, even a child
+    /// of the only selected process, which may be a program that starts engines. The same process
+    /// is returned again if its passes can be traced now, because it has loaded ggml.
     ///
     /// The error is the time to wait before the next call.
     pub fn poll(&mut self, traced: Option<(u32, IdleReason)>) -> Result<(u32, Engine), Duration> {
         let now = Instant::now();
-        let idle = traced.filter(|(_, reason)| *reason == IdleReason::Idle);
-        let idle = idle.map(|(pid, _)| pid);
-        if idle.is_some_and(|pid| self.selector.is_none() || self.is_selected_pid(pid)) {
-            return Err(SECOND);
+        let has_selector = self.selector.is_some();
+        let (mut idle, mut untraceable) = (None, None);
+        match traced {
+            Some((pid, IdleReason::Idle)) if !has_selector || self.is_selected_pid(pid) => {
+                return Err(SECOND);
+            }
+            Some((pid, IdleReason::NoPasses { has_model: true })) if !has_selector => {
+                return self.reopen(pid).ok_or(SECOND);
+            }
+            Some((pid, IdleReason::Idle)) => idle = Some(pid),
+            Some((pid, IdleReason::NoPasses { .. })) => untraceable = Some(pid),
+            Some((_, IdleReason::NoModel)) | None => {}
         }
         // After a longer pause, the old CPU times are no longer meaningful.
         if now - self.last_call > SECOND {
@@ -157,6 +180,9 @@ impl EngineSearch {
             .filter(|next_scan| now < *next_scan);
         if let Some(next_scan) = early {
             return Err(FAST_SCAN_INTERVAL.min(next_scan - now));
+        }
+        if let Some(found) = untraceable.and_then(|pid| self.reopen(pid)) {
+            return Ok(found);
         }
 
         let all = select_processes(self.selector.as_deref());
@@ -214,6 +240,23 @@ impl EngineSearch {
         self.last_call = end;
         let found = found.map(|((_, (_, pid)), engine)| (pid, engine));
         found.ok_or(FAST_SCAN_INTERVAL)
+    }
+
+    /// Opens a process again whose passes couldn't be traced, if it has loaded other libraries since
+    /// then. Returns it if its passes can be traced now.
+    fn reopen(&mut self, pid: u32) -> Option<(u32, Engine)> {
+        let process = Process(i32::try_from(pid).ok()?);
+        let now = Some((pid, process.mappings().ok()?.code()));
+        if self.untraceable != now {
+            // It may still be loading libraries, so wait until the next check.
+            (self.untraceable, self.is_code_searched) = (now, false);
+            return None;
+        }
+        if mem::replace(&mut self.is_code_searched, true) {
+            return None;
+        }
+        let engine = Engine::open(pid, &self.models, true).ok()?;
+        engine.passes_error().is_none().then_some((pid, engine))
     }
 }
 

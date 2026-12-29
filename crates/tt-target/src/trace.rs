@@ -131,10 +131,10 @@ impl Engine {
         self.trace_or_leave(stop, report, |_| ControlFlow::Continue(SECOND))
     }
 
-    /// Like [`Engine::trace`], but the caller can also leave an idle engine, for example to trace
-    /// another one. `leave` is called while the engine is idle or has no model. It either ends the
-    /// trace or returns the delay until the next call. It may block for a while, because there is
-    /// nothing else to do meanwhile.
+    /// Like [`Engine::trace`], but the caller can also leave the engine, for example to trace another
+    /// one. `leave` is called while the engine is idle, has no model or can't be traced further than
+    /// its files. It either ends the trace or returns the delay until the next call. It may block
+    /// for a while, because there is nothing else to do meanwhile.
     pub fn trace_or_leave(
         self,
         stop: &StopSignal,
@@ -405,7 +405,13 @@ impl Engine {
                     }
                 }
                 if Instant::now() >= next_query {
-                    let pause = match reporter.idle_reason(now_ns()).map(&mut leave) {
+                    let idle_reason = match (reporter.idle_reason(now_ns()), &ggml) {
+                        (reason, Ok(_)) => reason,
+                        (reason, Err(_)) => Some(IdleReason::NoPasses {
+                            has_model: reason != Some(IdleReason::NoModel),
+                        }),
+                    };
+                    let pause = match idle_reason.map(&mut leave) {
                         Some(ControlFlow::Break(())) => break false,
                         Some(ControlFlow::Continue(pause)) => pause,
                         None => SECOND / 4,

@@ -267,7 +267,7 @@ fn root_recording_is_complete_after_a_signal_or_engine_exit() {
 fn root_recording_without_passes_says_what_it_contains() {
     let dir = test_dir("record_file_only");
     let model = routed(&dir, 6).unwrap();
-    let process = Mapper::start(&model.file).unwrap();
+    let process = Mapper::start(&model.file, &[]).unwrap();
     let pid = process.pid().to_string();
     let reason = "it has no symbols of ggml, llama.cpp's library";
 

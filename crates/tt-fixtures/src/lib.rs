@@ -25,7 +25,7 @@ pub use mapper::Mapper;
 pub use models::{model, models};
 pub use recordings::recordings;
 pub use routed::{Routed, routed};
-pub use server::{Client, Server, is_ik_llama_cpp, server_command};
+pub use server::{Client, Server, engine_directory, is_ik_llama_cpp, server_command};
 
 /// Row of the map in which a tensor is shown.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

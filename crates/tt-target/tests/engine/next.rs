@@ -13,30 +13,38 @@ use std::{
 
 use tt_fixtures::Server;
 use tt_session::Observation;
-use tt_target::{EngineSearch, IdleReason, StopSignal, find_engines};
+use tt_target::{Engine, EngineSearch, IdleReason, StopSignal, find_engines};
 
 use crate::{StopOnDrop, model};
 
 /// Normally enough time for three scans.
-const THREE_SCANS: Duration = Duration::from_secs(2);
+pub const THREE_SCANS: Duration = Duration::from_secs(2);
 /// How long to wait for an engine that has to be found. On a busy machine a scan can take more than
 /// 100 ms, and the next one is delayed by 20 times as long.
-const MAX_WAIT: Duration = Duration::from_secs(20);
+pub const MAX_WAIT: Duration = Duration::from_secs(20);
 
 /// Returns the engine that replaces the current one, or `None` if there is none within this time.
+pub fn next_engine(
+    next: &mut EngineSearch,
+    traced: Option<(u32, IdleReason)>,
+    timeout: Duration,
+) -> Option<(u32, Engine)> {
+    let begin = Instant::now();
+    while begin.elapsed() < timeout {
+        match next.poll(traced) {
+            Ok(found) => return Some(found),
+            Err(pause) => thread::sleep(pause),
+        }
+    }
+    None
+}
+
 fn next_pid(
     next: &mut EngineSearch,
     traced: Option<(u32, IdleReason)>,
     timeout: Duration,
 ) -> Option<u32> {
-    let begin = Instant::now();
-    while begin.elapsed() < timeout {
-        match next.poll(traced) {
-            Ok((pid, _)) => return Some(pid),
-            Err(pause) => thread::sleep(pause),
-        }
-    }
-    None
+    next_engine(next, traced, timeout).map(|(pid, _)| pid)
 }
 
 #[track_caller]

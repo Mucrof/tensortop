@@ -135,6 +135,12 @@ impl Mappings {
             .filter(|mapping| mapping.contains(address))
     }
 
+    /// The mappings that contain the code of the program and its libraries.
+    pub fn code(&self) -> Vec<Mapping> {
+        let is_code = |mapping: &&Mapping| mapping.executable && mapping.file.is_some();
+        self.iter().filter(is_code).cloned().collect()
+    }
+
     /// Returns the mappings from this index on.
     pub fn from(&self, index: usize) -> &[Mapping] {
         self.0.get(index..).unwrap_or_default()

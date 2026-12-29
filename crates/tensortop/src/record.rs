@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::io;
+use std::mem;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -105,6 +106,7 @@ pub fn record(
         begins.push("No model is loaded yet. It will be recorded as soon as it is.".to_owned());
     }
     let first = (pid, engine);
+    let mut traced_pid = None;
     let end = trace(
         args,
         first,
@@ -118,14 +120,18 @@ pub fn record(
                     let mut sources = start.sources.iter();
                     let tensors = sources.find(|(source, _)| *source == Source::Tensors);
                     unavailable = tensors.and_then(|(_, state)| tensors_unavailable(state));
-                    match &start.target {
-                        Some(target) if target.pid != pid => message::print_message(&format!(
-                            "Switched to process {}, which is working now.",
-                            target.pid
-                        )),
-                        _ => begins
-                            .iter()
-                            .for_each(|message| message::print_message(message)),
+                    let now = start.target.as_ref().map_or(pid, |target| target.pid);
+                    let messages = match traced_pid.replace(now) {
+                        None => mem::take(&mut begins),
+                        Some(before) if before == now => {
+                            vec!["It has loaded ggml, so its passes can be traced now.".to_owned()]
+                        }
+                        Some(_) => {
+                            vec![format!("Switched to process {now}, which is working now.")]
+                        }
+                    };
+                    for message in messages {
+                        message::print_message(&message);
                     }
                     if let Some(message) = unavailable.as_ref().filter(|_| most_passes.is_none()) {
                         message::print_message(&format!(
