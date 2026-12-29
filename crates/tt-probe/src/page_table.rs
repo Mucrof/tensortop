@@ -63,9 +63,9 @@ impl PageTables {
     /// Returns how the pages at these addresses are mapped. An entry is `None` if the process hasn't
     /// mapped the page yet or if the page isn't in RAM. Returns `None` if the process has exited.
     ///
-    /// `pid` has to be the PID in the initial PID namespace. If this process is in another one, the
-    /// answer is about a different process. The kernel can change the tables at the same time, so
-    /// in rare cases an entry is wrong.
+    /// Older kernels, such as 6.12, look up `pid` in the initial PID namespace. In a container, the
+    /// answer is then about a different process, or there is none. The kernel can change the tables
+    /// at the same time, so in rare cases an entry is wrong.
     pub fn read(
         &self,
         pid: i32,

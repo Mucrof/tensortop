@@ -9,6 +9,7 @@
 #![cfg(target_arch = "x86_64")]
 
 use std::{
+    env,
     fs::{self, File},
     hint::black_box,
     io::Write,
@@ -286,4 +287,22 @@ fn root_exited_process_has_no_page_table() {
     assert_eq!(tables.read(pid, &[0x1000]).unwrap(), None, "zombie");
     child.wait().unwrap();
     assert_eq!(tables.read(pid, &[0x1000]).unwrap(), None, "no process");
+}
+
+/// In a container, this process has a different PID than outside of it.
+#[test]
+#[ignore = "needs root"]
+fn root_pid_is_looked_up_in_our_namespace() {
+    let output = Command::new("unshare")
+        .args(["--pid", "--fork", "--mount-proc"])
+        .arg(env::current_exe().unwrap())
+        .args(["--ignored", "--exact"])
+        .arg("root_accessed_bits_show_which_pages_were_read")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Without this function, the PID is looked up outside of the container.
+    let symbols = fs::read_to_string("/proc/kallsyms").unwrap();
+    let is_supported = symbols.contains(" bpf_task_from_vpid\n");
+    assert_eq!(stdout.contains("1 passed"), is_supported, "{stdout}");
 }

@@ -12,7 +12,9 @@
 #include <bpf/bpf_core_read.h>
 #include "page_table.h"
 
-/* KERNEL(7.0, 7.4): kernel/bpf/helpers.c bpf_task_from_pid, bpf_task_release, bpf_rcu_read_lock */
+/* KERNEL(7.0, 7.4): kernel/bpf/helpers.c bpf_task_from_vpid, bpf_task_from_pid, bpf_task_release,
+ * bpf_rcu_read_lock */
+extern struct task_struct *bpf_task_from_vpid(__s32 vpid) __ksym __weak;
 extern struct task_struct *bpf_task_from_pid(__s32 pid) __ksym;
 extern void bpf_task_release(struct task_struct *task) __ksym;
 extern void bpf_rcu_read_lock(void) __ksym;
@@ -149,7 +151,7 @@ __noinline int read_entry(struct tt_page_entries *entries, __u32 index)
 }
 
 /* Called by user space. Returns -ESRCH if the process has exited, and -ENOENT if this kernel isn't
- * supported. The PID is the one in the initial PID namespace. */
+ * supported. */
 SEC("syscall")
 int read_page_table(struct tt_page_table_request *request)
 {
@@ -162,7 +164,12 @@ int read_page_table(struct tt_page_table_request *request)
 	entries = bpf_map_lookup_elem(&page_entries, &key);
 	if (!entries || find_tables())
 		return -ENOENT;
-	task = bpf_task_from_pid((__s32)request->pid);
+	/* The first one uses the PID namespace of the caller, the second one the initial namespace.
+	 * They only differ in a container. Linux 6.12 doesn't have the first one. */
+	if (bpf_ksym_exists(bpf_task_from_vpid))
+		task = bpf_task_from_vpid((__s32)request->pid);
+	else
+		task = bpf_task_from_pid((__s32)request->pid);
 	if (!task)
 		return -ESRCH;
 	/* The kernel frees page tables only after an RCU grace period, except for the top one.
