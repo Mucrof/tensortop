@@ -433,6 +433,13 @@ impl<'a> ReplayState<'a> {
         let model = self.model(disk.model)?;
         let read = self.check_pages(model, &disk.read)?;
         let evicted = self.check_pages(model, &disk.evicted)?;
+        let direct = self.check_pages(model, &disk.direct)?;
+        ensure(direct.is_disjoint(&read), "a page is in two lists of reads")?;
+        let mut direct_folios = disk.direct.iter().map(|run| run.folio_order);
+        ensure(
+            direct_folios.all(|order| order == 0),
+            "direct I/O with a folio",
+        )?;
         for call in &disk.calls {
             ensure(
                 self.begins.contains_key(call),
@@ -444,7 +451,7 @@ impl<'a> ReplayState<'a> {
         for call in &disk.calls {
             if self.graphs[&self.begins[call].graph].model == disk.model {
                 let available = self.available.entry(*call).or_insert_with(|| pages.clone());
-                available.extend(&read);
+                available.extend(read.union(&direct));
                 self.uncertain.entry(*call).or_default().extend(&counted);
             }
         }
@@ -461,8 +468,14 @@ impl<'a> ReplayState<'a> {
             *bytes = *bytes + read - evicted;
             self.check_total(model, *tensor, *bytes)?;
         }
+        for (tensor, bytes) in &disk.direct_tables {
+            ensure(*bytes > 0, "an empty entry")?;
+            self.check_total(model, *tensor, *bytes)?;
+        }
         self.memory.insert(disk.model, (pages, unlisted));
-        let has_reads = !read.is_empty() || disk.tables.iter().any(|(_, read, _)| *read > 0);
+        let has_cached_reads = disk.tables.iter().any(|(_, read, _)| *read > 0);
+        let has_direct_reads = !direct.is_empty() || !disk.direct_tables.is_empty();
+        let has_reads = !read.is_empty() || has_cached_reads || has_direct_reads;
         ensure(
             disk.reread_bytes == 0 || has_reads,
             "pages were read again, but none was read before",

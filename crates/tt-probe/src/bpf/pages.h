@@ -19,6 +19,7 @@ struct tt_page_bits {
 	__u64 read[TT_BLOCK_WORDS];         /* page was added in this interval */
 	__u64 evicted[TT_BLOCK_WORDS];      /* its last event in this interval was its removal */
 	__u64 folio_starts[TT_BLOCK_WORDS]; /* first page of a folio. Only valid if "read" is set */
+	__u64 direct[TT_BLOCK_WORDS];       /* page was read with direct I/O */
 };
 
 struct tt_block {
@@ -31,15 +32,22 @@ struct tt_dirty_blocks {
 	__u64 set[2];
 };
 
-/* Number of pages of a file that were added. A page that was evicted and read again in the same
- * interval counts twice. */
-struct tt_added_pages {
-	__u64 pages;
-	__u64 by_others; /* how many of them were added by a process other than the target */
+/* How much of a file was read. What was read twice in the same interval counts twice. */
+struct tt_read_counts {
+	__u64 added;            /* pages that were added to the page cache */
+	__u64 added_by_others;  /* how many of them by a process other than the target */
+	__u64 direct_bytes;     /* bytes that were read with direct I/O */
+	__u64 direct_by_others; /* how many of them by another process or asynchronously */
 };
 
 struct tt_page_counts {
-	struct tt_added_pages set[2];
+	struct tt_read_counts set[2];
+};
+
+/* A read with direct I/O that has begun. */
+struct tt_direct_read {
+	__u64 requested;   /* the bytes that were added to tt_intervals.direct_bytes */
+	__u64 done_before; /* bytes that earlier attempts of the same request have read */
 };
 
 /* State of a block's pages in the kernel's page cache. Filled by query_pages. */

@@ -1,5 +1,5 @@
-//! Traces which pages of some files the kernel reads into the page cache and evicts, interval by
-//! interval.
+//! Traces which pages of some files the kernel reads into the page cache and evicts, and which are
+//! read with direct I/O, interval by interval.
 //!
 //! [`Intervals::current`] counts through the states of the intervals:
 //!
@@ -37,15 +37,17 @@ use crate::{
         run_program,
     },
     shared::{
-        AddedPages, BLOCK_WORDS, Block, DirtyBlocks, Intervals, PageCounts, QueryResult, Shared,
+        BLOCK_WORDS, Block, DirtyBlocks, Intervals, PageCounts, QueryResult, ReadCounts, Shared,
     },
 };
 
 static PROGRAMS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pages.o"));
 
-const EVENTS: [&str; 2] = ["on_added", "on_removed"];
+const PAGE_CACHE_EVENTS: [&str; 2] = ["on_added", "on_removed"];
+/// Not available in all kernels.
+const DIRECT_IO_EVENTS: [&str; 2] = ["on_direct_read_begin", "on_direct_read_end"];
 
-/// Maximum number of times that files can be added. Each time takes 18 file descriptors, and the
+/// Maximum number of times that files can be added. Each time takes 25 file descriptors, and the
 /// usual limit per process is 1,024.
 const MAX_GROUPS: usize = 32;
 
@@ -68,9 +70,11 @@ pub struct PageWord {
     pub evicted: u64,
     /// First pages of folios. Only valid where `read` is set.
     pub folio_starts: u64,
+    /// Pages that were read with direct I/O, which doesn't change the page cache.
+    pub direct: u64,
 }
 
-/// Page cache events of one file.
+/// Page cache events and direct I/O of one file.
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub struct FileEvents {
     /// The words with events, in ascending order.
@@ -79,6 +83,11 @@ pub struct FileEvents {
     pub added: u64,
     /// How many of them were added by a process other than the target.
     pub added_by_others: u64,
+    /// Number of bytes that were read with direct I/O. What was read twice counts twice.
+    pub direct_bytes: u64,
+    /// How many of them were read by a process other than the target, or asynchronously. The kernel
+    /// doesn't report the process of an asynchronous read.
+    pub direct_by_others: u64,
 }
 
 /// The events of a finished interval.
@@ -249,17 +258,22 @@ impl FileGroup {
                     read: bits.read[word].swap(0, SeqCst),
                     evicted: bits.evicted[word].swap(0, SeqCst),
                     folio_starts: bits.folio_starts[word].load(Relaxed),
+                    direct: bits.direct[word].swap(0, SeqCst),
                 };
                 // Loads are cheaper than atomic swaps.
                 let any = |word: &usize| {
-                    bits.read[*word].load(Relaxed) | bits.evicted[*word].load(Relaxed) != 0
+                    let all = [&bits.read, &bits.evicted, &bits.direct];
+                    all.iter().any(|bits| bits[*word].load(Relaxed) != 0)
                 };
                 words.extend((0..BLOCK_WORDS).filter(any).map(word));
             }
+            let counts = &counts.set[set];
             FileEvents {
                 words,
-                added: counts.set[set].pages.swap(0, SeqCst),
-                added_by_others: counts.set[set].by_others.swap(0, SeqCst),
+                added: counts.added.swap(0, SeqCst),
+                added_by_others: counts.added_by_others.swap(0, SeqCst),
+                direct_bytes: counts.direct_bytes.swap(0, SeqCst),
+                direct_by_others: counts.direct_by_others.swap(0, SeqCst),
             }
         })
     }
@@ -268,7 +282,7 @@ impl FileGroup {
     /// KERNEL(7.0, 7.4): kernel/bpf/syscall.c `bpf_prog_show_fdinfo`
     fn skipped_events(&self) -> Result<u64, Error> {
         let mut all = 0;
-        for name in EVENTS {
+        for name in PAGE_CACHE_EVENTS.into_iter().chain(DIRECT_IO_EVENTS) {
             let fd = self.program(name).map(|p| p.as_fd().as_raw_fd());
             let text = fd.and_then(|fd| fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok());
             let skipped = text.as_deref().and_then(|text| {
@@ -319,10 +333,20 @@ impl PageProbes {
         // Publish the group before any event is recorded, so that the next interval that is
         // collected contains all of its events.
         let group = free.get_or_init(|| group);
-        for name in EVENTS {
+        let mut attach = |name| {
             let link = group.program(name).map(|program| program.attach());
-            let link = link.transpose().map_err(rejected("a page cache probe"))?;
-            attached.extend(link.map(AttachedProbe));
+            attached.extend(link.transpose()?.map(AttachedProbe));
+            Ok(())
+        };
+        for name in PAGE_CACHE_EVENTS {
+            attach(name).map_err(rejected("a page cache probe"))?;
+        }
+        for name in DIRECT_IO_EVENTS {
+            match attach(name) {
+                // The kernel has no such event. These reads are then missing in the intervals.
+                Err(error) if error.kind() == libbpf_rs::ErrorKind::NotFound => {}
+                result => result.map_err(rejected("a direct I/O probe"))?,
+            }
         }
         // From now on, compute calls end intervals.
         let _ = self.intervals[0]
@@ -437,13 +461,20 @@ impl PageProbes {
     /// Returns the number of pages that the target has added in intervals that haven't been
     /// collected yet. Right after collecting one, these are the pages added since its end.
     pub fn added_by_target(&self) -> u64 {
-        let in_set = |set: &AddedPages| {
-            set.pages
+        let in_set = |set: &ReadCounts| {
+            set.added
                 .load(SeqCst)
-                .saturating_sub(set.by_others.load(SeqCst))
+                .saturating_sub(set.added_by_others.load(SeqCst))
         };
         let counts = self.groups().flat_map(|group| group.counts.iter());
         counts.flat_map(|counts| &counts.set).map(in_set).sum()
+    }
+
+    /// Returns how many bytes of the files the target has read with direct I/O since tracing
+    /// started. A read that hasn't ended counts with the size of the request, so the result is
+    /// never lower than what the kernel has already counted for these reads in `/proc/PID/io`.
+    pub fn direct_bytes_by_target(&self) -> u64 {
+        self.intervals[0].direct_bytes.load(SeqCst)
     }
 
     /// Returns the number of events that weren't recorded since the start: those that a program
@@ -482,9 +513,9 @@ fn set_index(interval: u64) -> usize {
 }
 
 impl Programs<'_> {
-    /// Prepares page cache tracing. Pages that are added by processes other than `pid` are counted
+    /// Prepares page cache tracing. Pages that are read by processes other than `pid` are counted
     /// separately. Nothing is traced before [`PageProbes::add_files`] is called.
-    pub fn page_probes(&self, pid: i32) -> Result<PageProbes, Error> {
+    pub fn page_probes(&self, pid: i32, page_bytes: u64) -> Result<PageProbes, Error> {
         let map = self.intervals()?;
         let intervals: Shared<Intervals> = Shared::new(&map).map_err(map_error)?;
         let namespace = pid_in_own_namespace(pid)
@@ -493,6 +524,7 @@ impl Programs<'_> {
         intervals[0].target_pid.store(own_pid, SeqCst);
         intervals[0].pid_ns_device.store(device, SeqCst);
         intervals[0].pid_ns_inode.store(inode, SeqCst);
+        intervals[0].page_bytes.store(page_bytes, SeqCst);
         Ok(PageProbes {
             probes: Mutex::new(Vec::new()),
             groups: array::from_fn(|_| OnceLock::new()),

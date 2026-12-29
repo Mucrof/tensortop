@@ -386,6 +386,39 @@ fn reads_without_a_pass_are_divided_by_time() {
     assert_eq!(latest(&session, &whole_model()), Some(0));
 }
 
+/// The engine loads the model with direct I/O. It reads the first page of the experts, which also
+/// contains the gate, once more through the page cache.
+#[test]
+fn direct_io_counts_as_read_but_not_as_cached() {
+    let mut session = session_after(&[START, MODEL]);
+    for line in [
+        r#"{"ram":1,"at":0,"pages":[],"copies":[],"tables":[]}"#,
+        r#"{"disk":[],"at":1000000000,"model":1,"read":[],"gone":[],"tables":[],"direct":[[0,9,9,0]],"direct_tables":[[0,32768]]}"#,
+        r#"{"disk":[],"at":2000000000,"model":1,"read":[[0,9,1,0]],"gone":[],"tables":[],"direct":[[0,9,2,0]]}"#,
+    ] {
+        play(&mut session, line);
+    }
+    let read_bytes = |pieces: &[Piece]| {
+        let reads = session.latest_reads(THIS_PASS, 1_000_000_000, pieces);
+        reads.unwrap().read_bytes
+    };
+    let experts = [Piece::Tensor(TensorId(2))];
+    // Page 9 is in both lists, but it counts once.
+    assert_eq!(read_bytes(&whole_model()), 2 * 4096);
+    assert_eq!(read_bytes(&experts), 2 * 4096 - 1024);
+    let slices = session.reads_by_time(THIS_PASS, 1_000_000_000, 2);
+    let slices: Vec<u64> = slices.iter().map(|slice| slice.model).collect();
+    // The last page also contains 2816 bytes after the end of the model.
+    assert_eq!(slices, [2 * 4096, 17 * 4096 - 2816]);
+    let in_ram = |pieces: &[Piece]| {
+        let stats = session.current(THIS_PASS).unwrap().stats(pieces);
+        stats.locations.file.in_ram_bytes
+    };
+    assert_eq!(in_ram(&whole_model()), 4096);
+    assert_eq!(in_ram(&[Piece::Tensor(TensorId(0))]), 0);
+    assert_eq!(in_ram(&experts), 4096 - 1024);
+}
+
 /// A pass of five seconds with two intervals. The first one ends after three seconds, and the
 /// second one is reported after the next pass has begun.
 #[test]

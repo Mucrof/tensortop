@@ -784,10 +784,10 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         let Some(ram) = &mut self.ram else {
             return;
         };
-        let mut changes = ram.apply_interval(&interval);
+        let mut activity = ram.apply_interval(&interval);
         if !self.is_disk_available {
-            ram.mark_changed(&changes);
-            changes.clear();
+            ram.mark_changed(&activity);
+            activity.clear();
         }
         // If a compute call ended the interval, its timestamp can be older than the end of the
         // previous interval. Keep the times in order.
@@ -802,7 +802,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         let known = || passes().filter_map(|(call, model)| Some((call, model?)));
         let ran: Vec<(u64, ModelId)> = known().take(MAX_PASSES).collect();
         let unknown = has_unknown_calls || passes().count() > ran.len();
-        for (on_disk, changes) in changes.into_iter().enumerate() {
+        for (on_disk, activity) in activity.into_iter().enumerate() {
             // The interval ended before this model's files were traced, so having no events doesn't
             // mean that nothing was read.
             let traced_since_ns = self.files.models[on_disk].traced_since_ns;
@@ -812,18 +812,19 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             let Some(model) = self.models.get(&on_disk).map(|model| model.id) else {
                 continue;
             };
-            let has_read =
-                !changes.read.is_empty() || changes.tables.iter().any(|table| table.read_bytes > 0);
+            let uncertain = activity.has_reads() && (unknown || activity.by_others);
             (self.report)(Observation::Disk(DiskInterval {
                 model,
                 calls: ran.iter().map(|(call, _)| CallId(*call)).collect(),
                 end: at,
-                read: changes.read,
-                evicted: changes.evicted,
-                tables: changes.tables,
-                reread_bytes: changes.reread_bytes,
+                read: activity.read,
+                evicted: activity.evicted,
+                tables: activity.tables,
+                direct: activity.direct,
+                direct_tables: activity.direct_tables,
+                reread_bytes: activity.reread_bytes,
                 other_bytes,
-                uncertain: has_read && (unknown || changes.by_others),
+                uncertain,
             }));
         }
         // Later intervals can't refer to passes older than these.
@@ -1829,11 +1830,11 @@ mod tests {
                 words: vec![PageWord {
                     index: usize::try_from(page / 64).unwrap(),
                     read: 1 << (page % 64),
-                    evicted: 0,
                     folio_starts: 1 << (page % 64),
+                    ..PageWord::default()
                 }],
                 added: 1,
-                added_by_others: 0,
+                ..FileEvents::default()
             };
             all
         }
@@ -3544,6 +3545,7 @@ mod tests {
         let (queries, query_receiver) = channel();
         let ram = RamTracker::new(PageSize::new(4096).unwrap(), queries);
         let (table, query) = ("token_embd.weight", "blk.0.attn_q.weight");
+        let unused = "blk.1.attn_q.weight";
         let mut observations = Vec::new();
         let report = |observation| observations.push(observation);
         let reporter = Reporter::new(Process::current(), files, 1000, report);
@@ -3576,8 +3578,8 @@ mod tests {
             let word = |page: &u64| PageWord {
                 index: usize::try_from(page / 64).unwrap(),
                 read: 1 << (page % 64),
-                evicted: 0,
                 folio_starts: 1 << (page % 64),
+                ..PageWord::default()
             };
             Message::Interval {
                 pages: PageInterval {
@@ -3587,10 +3589,38 @@ mod tests {
                         // Every page was read twice.
                         added: 2 * read.len() as u64,
                         added_by_others,
+                        ..FileEvents::default()
                     }],
                     ..PageInterval::default()
                 },
                 calls: calls.to_vec(),
+                has_unknown_calls: false,
+                other_bytes: 512,
+            }
+        };
+        // The engine reads the first page of three tensors with direct I/O.
+        let direct = |ended_ns, direct_by_others| {
+            let word = |name: &str| {
+                let page = first_page(name);
+                PageWord {
+                    index: usize::try_from(page / 64).unwrap(),
+                    direct: 1 << (page % 64),
+                    ..PageWord::default()
+                }
+            };
+            let words = [table, query, unused].map(word);
+            Message::Interval {
+                pages: PageInterval {
+                    ended_ns,
+                    files: vec![FileEvents {
+                        words: words.to_vec(),
+                        direct_bytes: 3 * 4096,
+                        direct_by_others,
+                        ..FileEvents::default()
+                    }],
+                    ..PageInterval::default()
+                },
+                calls: Vec::new(),
                 has_unknown_calls: false,
                 other_bytes: 512,
             }
@@ -3626,6 +3656,8 @@ mod tests {
             begin_message(3, 2, &graph_reading(&[2])),
             interval(5500, 0, &[of_query], &[1, 3]),
             interval(6000, 1, &[], &[]),
+            direct(6100, 0),
+            direct(6200, 4096),
         ]);
         for message in messages {
             reporter.handle(message, 7000);
@@ -3673,8 +3705,27 @@ mod tests {
             (4000, vec![CallId(1)], vec![], vec![row], true),
             (4500, vec![CallId(1)], vec![of_query], vec![], true),
             (5000, vec![], vec![], vec![], false),
+            (5100, vec![], vec![], vec![], false),
+            (5200, vec![], vec![], vec![], true),
         ];
         assert_eq!(intervals, expected);
+        let direct_reads = observations
+            .iter()
+            .filter_map(|observation| match observation {
+                Observation::Disk(interval) if !interval.direct.is_empty() => {
+                    let pages = interval.direct.iter().map(|run| run.pages.start);
+                    let tables = interval.direct_tables.iter().map(|t| (t.tensor, t.bytes));
+                    Some((pages.collect(), tables.collect()))
+                }
+                _ => None,
+            });
+        // It's unknown how the unused tensor is read, so it may be an embedding table.
+        let totals = [table, unused].map(|name| (model.find(name).unwrap(), 4096));
+        let expected: (Vec<u64>, Vec<(TensorId, u64)>) = (vec![of_query], totals.to_vec());
+        assert_eq!(
+            direct_reads.collect::<Vec<_>>(),
+            [expected.clone(), expected]
+        );
 
         // Reported a second time once the graph shows that the query tensor isn't read by row.
         let in_ram = observations
@@ -3693,8 +3744,8 @@ mod tests {
                 .file
         };
         assert_eq!(
-            [file(table), file(query)].map(|residency| residency.in_ram_bytes),
-            [4096; 2]
+            [table, query, unused].map(|name| file(name).in_ram_bytes),
+            [4096, 4096, 0]
         );
     }
 

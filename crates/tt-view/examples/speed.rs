@@ -332,6 +332,8 @@ fn disk_reads(
         read,
         evicted,
         tables: Vec::new(),
+        direct: Vec::new(),
+        direct_tables: Vec::new(),
         reread_bytes: 0,
         other_bytes: 0,
         uncertain: false,

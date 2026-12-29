@@ -399,7 +399,7 @@ fn test_pages(
         address: mapped.address().0,
         pages: PAGES,
     }];
-    let pages = programs.page_probes(own_process().0)?;
+    let pages = programs.page_probes(own_process().0, page_bytes)?;
     pages.add_files(&files)?;
     // The counter of missed events must be readable, too.
     pages.lost_events()?;

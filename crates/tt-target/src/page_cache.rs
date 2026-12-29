@@ -1,5 +1,5 @@
 //! Tracks which pages of the model files are in the page cache. Page events update the state, and
-//! queries verify it.
+//! queries verify it. Reads with direct I/O are only passed on, because they don't change the state.
 //!
 //! A page counts as "in RAM" as soon as it is in the page cache, even if its data hasn't been read
 //! from disk yet, because that is when the kernel raises the event.
@@ -81,21 +81,31 @@ pub struct Comparison {
     pub changed_models: Vec<usize>,
 }
 
-/// Page cache changes of one model during an interval.
+/// Page cache changes and direct I/O of one model during an interval.
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
-pub struct CacheChanges {
+pub struct Activity {
     pub read: Vec<PageRun>,
     pub evicted: Vec<PageRun>,
     pub tables: Vec<TableTraffic>,
+    /// Pages that were read with direct I/O, and not through the page cache as well.
+    pub direct: Vec<PageRun>,
+    pub direct_tables: Vec<TableBytes>,
     /// Bytes of pages that were read more than once in the interval, without the first time.
     pub reread_bytes: u64,
-    /// Some of the pages were read by another process than the engine.
+    /// Some of the pages may have been read by another process than the engine.
     pub by_others: bool,
 }
 
-impl CacheChanges {
-    pub fn is_empty(&self) -> bool {
-        self.read.is_empty() && self.evicted.is_empty() && self.tables.is_empty()
+impl Activity {
+    /// Whether any page was added to the page cache or evicted.
+    pub fn has_changed_ram(&self) -> bool {
+        !self.read.is_empty() || !self.evicted.is_empty() || !self.tables.is_empty()
+    }
+
+    pub fn has_reads(&self) -> bool {
+        let mut tables = self.tables.iter();
+        let has_direct_reads = !self.direct.is_empty() || !self.direct_tables.is_empty();
+        !self.read.is_empty() || tables.any(|table| table.read_bytes > 0) || has_direct_reads
     }
 }
 
@@ -143,15 +153,9 @@ impl CachedFile {
     }
 
     /// Applies the events for 64 pages. Adds the bytes of unlisted pages that were read or evicted
-    /// to `table_traffic`, per tensor. `is_new` is set if all events are from after the start of
-    /// the running query.
-    fn apply(
-        &mut self,
-        word: &PageWord,
-        is_new: bool,
-        table_traffic: &mut Vec<TableTraffic>,
-        page_bytes: u64,
-    ) {
+    /// to the tables in `activity`, per tensor. `is_new` is set if all events are from after the
+    /// start of the running query.
+    fn apply(&mut self, word: &PageWord, is_new: bool, activity: &mut Activity, page_bytes: u64) {
         // Can't fail, because the eBPF map also consists of whole blocks.
         let Some(state) = self.words.get_mut(word.index) else {
             return;
@@ -166,7 +170,7 @@ impl CachedFile {
         if is_new {
             state.pending &= !(word.read | word.evicted);
         }
-        if (word.read | word.evicted) & state.unlisted == 0 {
+        if (word.read | word.evicted | word.direct) & state.unlisted == 0 {
             return;
         }
         let bytes = |pages: u64| u64::from(pages.count_ones()) * page_bytes;
@@ -182,6 +186,16 @@ impl CachedFile {
             .take_while(|i| i.pages.start < word_pages.end);
         for inner in inside.filter(|i| !i.listed) {
             let mask = page_mask(inner.pages, word.index);
+            let direct_bytes = bytes(only_direct(word) & mask);
+            if direct_bytes > 0 {
+                match activity.direct_tables.last_mut() {
+                    Some(last) if last.tensor == inner.tensor => last.bytes += direct_bytes,
+                    _ => activity.direct_tables.push(TableBytes {
+                        tensor: inner.tensor,
+                        bytes: direct_bytes,
+                    }),
+                }
+            }
             // A page that was evicted and read again counts in both numbers. If the previous state
             // of a page is unknown, only its events count.
             let read_bytes = bytes(word.read & mask);
@@ -191,15 +205,12 @@ impl CachedFile {
             if read_bytes == 0 && evicted_bytes == 0 {
                 continue;
             }
-            match table_traffic
-                .last_mut()
-                .filter(|last| last.tensor == inner.tensor)
-            {
-                Some(last) => {
+            match activity.tables.last_mut() {
+                Some(last) if last.tensor == inner.tensor => {
                     last.read_bytes += read_bytes;
                     last.evicted_bytes += evicted_bytes;
                 }
-                None => table_traffic.push(TableTraffic {
+                _ => activity.tables.push(TableTraffic {
                     tensor: inner.tensor,
                     read_bytes,
                     evicted_bytes,
@@ -241,6 +252,24 @@ impl CachedFile {
         }
         if let Some(folio) = folio {
             self.add_folio(folio, &mut runs);
+        }
+        runs
+    }
+
+    /// Groups the pages that were read with direct I/O into runs, without the unlisted pages. There
+    /// are no folios, so all runs have order 0.
+    fn direct_runs(&self, words: &[PageWord]) -> Vec<PageRun> {
+        let mut runs = Vec::new();
+        for word in words {
+            let mut rest = only_direct(word);
+            while rest != 0 {
+                let from = rest.trailing_zeros();
+                let count = (rest >> from).trailing_ones();
+                let start = first_page(word.index) + u64::from(from);
+                let end = (start + u64::from(count)).min(self.pages);
+                self.add_listed(start..end, 0, &mut runs);
+                rest &= u64::MAX.checked_shl(from + count).unwrap_or(0);
+            }
         }
         runs
     }
@@ -344,27 +373,31 @@ impl PageCache {
         }
     }
 
-    /// Applies the events of an interval and returns the changes for each model. `is_new` is set if
+    /// Applies the events of an interval and returns the activity of each model. `is_new` is set if
     /// the interval began after the start of the running query. `interval` doesn't contain files
     /// that were added after it was collected.
-    pub fn apply(&mut self, interval: &PageInterval, is_new: bool) -> Vec<CacheChanges> {
-        let mut all = vec![CacheChanges::default(); self.models];
+    pub fn apply(&mut self, interval: &PageInterval, is_new: bool) -> Vec<Activity> {
+        let mut all = vec![Activity::default(); self.models];
         for (file, taken) in self.files.iter_mut().zip(&interval.files) {
-            let (changes, words) = (&mut all[file.model], &taken.words);
-            changes.by_others |= taken.added_by_others > 0;
-            let distinct_pages: u32 = words.iter().map(|word| word.read.count_ones()).sum();
-            let reread_pages = taken.added.saturating_sub(distinct_pages.into());
-            changes.reread_bytes += reread_pages * self.page.bytes();
+            let (activity, words) = (&mut all[file.model], &taken.words);
+            activity.by_others |= taken.added_by_others > 0 || taken.direct_by_others > 0;
+            // A direct read can begin or end inside a page. The whole page is listed then, so this
+            // difference would be negative.
+            let read_bytes = taken.added * self.page.bytes() + taken.direct_bytes;
+            let listed = words.iter().map(|w| (w.read | w.direct).count_ones());
+            let listed_bytes = u64::from(listed.sum::<u32>()) * self.page.bytes();
+            activity.reread_bytes += read_bytes.saturating_sub(listed_bytes);
             for word in words {
-                file.apply(word, is_new, &mut changes.tables, self.page.bytes());
+                file.apply(word, is_new, activity, self.page.bytes());
             }
             // Evicted pages are reported with the folio size that they had before.
-            changes
+            activity
                 .read
                 .extend(file.runs(words.iter().map(|word| (word.index, word.read))));
-            changes
+            activity
                 .evicted
                 .extend(file.runs(words.iter().map(|word| (word.index, word.evicted))));
+            activity.direct.extend(file.direct_runs(words));
         }
         all
     }
@@ -470,6 +503,11 @@ fn index(number: u64) -> usize {
     usize::try_from(number).unwrap_or(usize::MAX)
 }
 
+/// Returns the pages that were read with direct I/O, and not through the page cache as well.
+fn only_direct(word: &PageWord) -> u64 {
+    word.direct & !word.read
+}
+
 /// Returns the number of the first page in a word.
 fn first_page(word: usize) -> u64 {
     word as u64 * 64
@@ -547,10 +585,11 @@ pub mod tests {
             read,
             evicted,
             folio_starts: first,
+            direct: 0,
         }
     }
 
-    fn apply(cache: &mut PageCache, words: &[PageWord]) -> CacheChanges {
+    fn apply(cache: &mut PageCache, words: &[PageWord]) -> Activity {
         let interval = PageInterval {
             files: vec![FileEvents {
                 words: words.to_vec(),
@@ -601,7 +640,7 @@ pub mod tests {
             files: vec![FileEvents {
                 words: vec![word(0, 0b1111, 0b1000, 1)],
                 added: 7,
-                added_by_others: 0,
+                ..FileEvents::default()
             }],
             ..PageInterval::default()
         };
@@ -609,6 +648,46 @@ pub mod tests {
         assert_eq!(tuples(&changes.read), [(0, 1, 2)]);
         assert_eq!(traffic(&changes.tables), [(TABLE, 3, 1)]);
         assert_eq!(changes.reread_bytes, 3 * PAGE);
+    }
+
+    /// Pages 0 to 3 and 60 to 72 are read with direct I/O. Page 2 is also read through the page
+    /// cache, and page 72 only in part.
+    #[test]
+    fn direct_reads_are_reported_without_changing_the_state() {
+        let mut cache = cache();
+        let direct = |at, direct, read| PageWord {
+            direct,
+            ..word(at, read, 0, read)
+        };
+        let interval = PageInterval {
+            files: vec![FileEvents {
+                words: vec![direct(0, 0b1111 | 0b1111 << 60, 0b100), direct(1, 0x1ff, 0)],
+                added: 1,
+                direct_bytes: 16 * PAGE + 512,
+                ..FileEvents::default()
+            }],
+            ..PageInterval::default()
+        };
+        let activity = cache.apply(&interval, true).remove(0);
+        assert_eq!(tuples(&activity.direct), [(0, 1, 0), (70, 71, 0)]);
+        let of_tables = page_counts(&activity.direct_tables);
+        assert_eq!(of_tables, [(TABLE, 12), (MATRIX, 2)]);
+        assert_eq!(traffic(&activity.tables), [(TABLE, 1, 0)]);
+        assert_eq!(tuples(&activity.read), []);
+        assert_eq!((activity.reread_bytes, activity.by_others), (512, false));
+        // Only the page that was read through the page cache is there.
+        let (pages, tables) = cache.in_ram(0);
+        assert_eq!(
+            (tuples(&pages), page_counts(&tables)),
+            (vec![], vec![(TABLE, 1)])
+        );
+
+        cache.set_listed(0, |_| true);
+        let activity = cache.apply(&interval, true).remove(0);
+        let all = [(0, 2, 0), (3, 4, 0), (60, 73, 0)];
+        assert_eq!(tuples(&activity.direct), all);
+        assert_eq!(activity.direct_tables, []);
+        assert!(activity.has_changed_ram() && activity.has_reads());
     }
 
     #[test]
@@ -773,7 +852,11 @@ pub mod tests {
         cache.set_listed(0, |_| true);
         cache.start_query();
         cache.clear(0);
-        assert!(apply(&mut cache, &[word(1, 0b10, 0, 0b10)]).is_empty());
+        let late = PageWord {
+            direct: 0b100,
+            ..word(1, 0b10, 0, 0b10)
+        };
+        assert_eq!(apply(&mut cache, &[late]), Activity::default());
         let result = cache.compare(&query_result(0b11, 0b11, 0b11, 0b11), true);
         assert_eq!(result, Comparison::default());
         assert_eq!(cache.in_ram(0), (Vec::new(), Vec::new()));
@@ -796,12 +879,11 @@ pub mod tests {
             files: vec![page(3)],
             ..PageInterval::default()
         };
-        let read = |changes: &[CacheChanges]| -> Vec<_> {
-            changes.iter().map(|m| tuples(&m.read)).collect()
-        };
+        let read =
+            |changes: &[Activity]| -> Vec<_> { changes.iter().map(|m| tuples(&m.read)).collect() };
         let changes = cache.apply(&interval, true);
         assert_eq!(read(&changes), [vec![(67, 68, 0)], vec![]]);
-        assert!(changes[1].is_empty());
+        assert_eq!(changes[1], Activity::default());
         // The same goes for the result of the running query.
         let result = cache.compare(&query_result(0b1001, 0b1001, 0b1001, 0b1001), false);
         assert_eq!((result.changed_models, result.retry), (vec![0], vec![]));

@@ -16,7 +16,7 @@ use tt_session::{Access, CopyRange, PageRun, Reason, TableBytes};
 
 use crate::{
     memory::Address,
-    page_cache::{BlockResult, CacheChanges, PageCache},
+    page_cache::{Activity, BlockResult, PageCache},
     query::{ByteOffsets, RamQuery, RamResult},
 };
 
@@ -405,8 +405,8 @@ impl RamTracker {
         }
     }
 
-    /// Applies the events of an interval. Returns the changes of each model.
-    pub fn apply_interval(&mut self, interval: &PageInterval) -> Vec<CacheChanges> {
+    /// Applies the events of an interval. Returns the activity of each model.
+    pub fn apply_interval(&mut self, interval: &PageInterval) -> Vec<Activity> {
         // An interval begins when the previous one ends.
         let is_new = self.last_interval_ns >= self.query_start_ns;
         self.last_interval_ns = interval.ended_ns;
@@ -414,9 +414,9 @@ impl RamTracker {
     }
 
     /// Marks the changed models for a complete report. Used if the interval itself isn't reported.
-    pub fn mark_changed(&mut self, changes: &[CacheChanges]) {
-        for (model, changes) in self.models.iter_mut().zip(changes) {
-            model.has_changes |= !changes.is_empty();
+    pub fn mark_changed(&mut self, activity: &[Activity]) {
+        for (model, activity) in self.models.iter_mut().zip(activity) {
+            model.has_changes |= activity.has_changed_ram();
         }
     }
 
@@ -773,8 +773,8 @@ mod tests {
         let word = PageWord {
             index: 0,
             read: 1 << 9,
-            evicted: 0,
             folio_starts: 1 << 9,
+            ..PageWord::default()
         };
         ram.apply_interval(&PageInterval {
             files: vec![FileEvents {
@@ -869,8 +869,8 @@ mod tests {
             words: vec![PageWord {
                 index: 0,
                 read: 1 << bit,
-                evicted: 0,
                 folio_starts: 1 << bit,
+                ..PageWord::default()
             }],
             ..FileEvents::default()
         };

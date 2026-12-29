@@ -31,7 +31,8 @@ pub(super) fn traffic(
     let mut look_ups = UnmatchedLookups::default();
     for interval in intervals {
         let mut moved = DiskTraffic::default();
-        let read: BTreeSet<Page> = interval.read.iter().flat_map(pages_of).collect();
+        let read = interval.read.iter().chain(&interval.direct);
+        let read: BTreeSet<Page> = read.flat_map(pages_of).collect();
         let evicted: BTreeSet<Page> = interval.evicted.iter().flat_map(pages_of).collect();
         // All passes that ran in this interval, because it's unknown for which of them a page was
         // read.
@@ -67,6 +68,14 @@ pub(super) fn traffic(
                     }
                     counted_bytes += read;
                     evicted_bytes += evicted;
+                }
+            }
+            for (tensor, bytes) in &interval.direct_tables {
+                if *tensor == query.index {
+                    if !query.is_whole() {
+                        return None;
+                    }
+                    counted_bytes += bytes;
                 }
             }
             read_bytes += counted_bytes;

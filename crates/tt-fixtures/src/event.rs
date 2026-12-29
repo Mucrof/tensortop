@@ -174,7 +174,7 @@ pub(crate) struct RamSnapshot {
     pub tables: Vec<(usize, u64)>,
 }
 
-/// Pages that were read from disk or evicted during one interval.
+/// What was read from disk or evicted during one interval.
 #[derive(Clone, Debug)]
 pub(crate) struct DiskInterval {
     pub calls: Vec<u64>,
@@ -185,8 +185,11 @@ pub(crate) struct DiskInterval {
     pub evicted: Vec<PageRun>,
     /// Tensors whose pages aren't listed, and how many bytes of those pages were read and evicted.
     pub tables: Vec<(usize, u64, u64)>,
-    /// Bytes of the model that were read in addition to these, because they were evicted and read
-    /// again.
+    /// Pages that were read with direct I/O, which doesn't load them into the page cache.
+    pub direct: Vec<PageRun>,
+    /// Tensors whose pages aren't listed, and how many bytes of those pages were read this way.
+    pub direct_tables: Vec<(usize, u64)>,
+    /// Bytes of the model that were read in addition to these, because they were read twice.
     pub reread_bytes: u64,
     /// What the engine itself read from elsewhere, such as another file.
     pub other_bytes: u64,
@@ -406,8 +409,12 @@ impl DiskInterval {
             0 => String::new(),
             _ => format!(r#","{key}":{bytes}"#),
         };
+        let list = |key: &str, list: String| match list.as_str() {
+            "[]" => String::new(),
+            _ => format!(r#","{key}":{list}"#),
+        };
         format!(
-            r#"{{"disk":{},"at":{},"model":{},"read":{},"gone":{},"tables":{}{}{}{}}}"#,
+            r#"{{"disk":{},"at":{},"model":{},"read":{},"gone":{},"tables":{}{}{}{}{}{}}}"#,
             array(&self.calls, u64::to_string),
             self.at,
             self.model,
@@ -416,6 +423,13 @@ impl DiskInterval {
             array(&self.tables, |(tensor, read, evicted)| format!(
                 "[{tensor},{read},{evicted}]"
             )),
+            list("direct", array(&self.direct, PageRun::text)),
+            list(
+                "direct_tables",
+                array(&self.direct_tables, |(tensor, bytes)| format!(
+                    "[{tensor},{bytes}]"
+                ))
+            ),
             number("again", self.reread_bytes),
             number("other", self.other_bytes),
             if self.uncertain {

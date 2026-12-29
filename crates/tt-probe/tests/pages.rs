@@ -1,5 +1,6 @@
-//! Tests the page cache programs with this process as the engine. In the middle of its own compute
-//! calls it reads and evicts pages chosen by the test, so the expected events are known.
+//! Tests the page cache and direct I/O programs with this process as the engine. In the middle of
+//! its own compute calls it reads and evicts pages chosen by the test, so the expected events are
+//! known.
 //!
 //! These tests need root: `./check --root`. After changing the eBPF programs, run them in a virtual
 //! machine first.
@@ -12,11 +13,12 @@ mod common;
 use std::{
     cell::RefCell,
     env,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     hint::black_box,
+    io,
     os::{
         fd::AsRawFd,
-        unix::fs::{FileExt, MetadataExt},
+        unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     },
     path::Path,
     process,
@@ -132,6 +134,57 @@ impl SparseFile {
         let mut bytes = vec![0; usize::try_from(pages * PAGE).unwrap()];
         self.file.read_exact_at(&mut bytes, page * PAGE).unwrap();
     }
+
+    /// Opens the file again. Its path has been deleted.
+    fn open_again(&self, options: &OpenOptions) -> File {
+        let path = format!("/proc/self/fd/{}", self.file.as_raw_fd());
+        options.open(path).unwrap()
+    }
+
+    /// Replaces the holes with data, so that reading the file reads from the disk, and shortens it to
+    /// this size.
+    fn fill(&self, bytes: u64) {
+        let file = self.open_again(OpenOptions::new().write(true));
+        let page: Vec<u8> = (0..PAGE).map(|byte| (byte % 251) as u8).collect();
+        for number in 0..self.mapping.pages {
+            file.write_all_at(&page, number * PAGE).unwrap();
+        }
+        file.set_len(bytes).unwrap();
+        file.sync_all().unwrap();
+        self.drop(0, self.mapping.pages);
+    }
+}
+
+/// Reads with direct I/O into new memory. Only the first pages of this memory are present, so the
+/// kernel has to allocate the others during the read. Returns the number of bytes.
+fn read_direct(file: &File, start: u64, bytes: u64, present_bytes: u64) -> io::Result<usize> {
+    let size = |bytes: u64| usize::try_from(bytes).unwrap();
+    let (any_address, mode) = (std::ptr::null_mut(), libc::PROT_READ | libc::PROT_WRITE);
+    let new = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+    // SAFETY: the kernel chooses the address.
+    let memory = unsafe { libc::mmap(any_address, size(bytes), mode, new, -1, 0) };
+    assert_ne!(memory, libc::MAP_FAILED);
+    // SAFETY: this is the start of the mapping from above.
+    let error_code =
+        unsafe { libc::madvise(memory, size(present_bytes), libc::MADV_POPULATE_WRITE) };
+    assert_eq!(error_code, 0);
+    let start = i64::try_from(start).unwrap();
+    // SAFETY: the kernel writes at most `bytes` bytes, and the mapping has that size.
+    let count = unsafe { libc::pread(file.as_raw_fd(), memory, size(bytes), start) };
+    let result = usize::try_from(count).map_err(|_| io::Error::last_os_error());
+    // SAFETY: there are no pointers into the mapping.
+    let error_code = unsafe { libc::munmap(memory, size(bytes)) };
+    assert_eq!(error_code, 0);
+    result
+}
+
+/// Returns how many bytes this process has read from disk.
+fn disk_reads() -> u64 {
+    let counters = fs::read_to_string("/proc/self/io").unwrap();
+    let line = counters
+        .lines()
+        .find_map(|line| line.strip_prefix("read_bytes: "));
+    line.unwrap().parse().unwrap()
 }
 
 #[inline(never)]
@@ -154,6 +207,7 @@ fn first_word(read: u64, evicted: u64) -> PageWord {
         read,
         evicted,
         folio_starts: read,
+        direct: 0,
     }
 }
 
@@ -162,11 +216,12 @@ fn in_file(words: Vec<PageWord>, added: u64, added_by_others: u64) -> FileEvents
         words,
         added,
         added_by_others,
+        ..FileEvents::default()
     }
 }
 
 fn trace(programs: &Programs<'_>, pid: i32, files: &[MappedFile]) -> PageProbes {
-    let pages = programs.page_probes(pid).unwrap();
+    let pages = programs.page_probes(pid, PAGE).unwrap();
     pages.add_files(files).unwrap();
     pages
 }
@@ -247,8 +302,8 @@ fn root_pages_are_recorded_in_the_interval_of_their_call() {
         let far = PageWord {
             index: 64,
             read: 2,
-            evicted: 0,
             folio_starts: 2,
+            ..PageWord::default()
         };
         assert_eq!(first.number, 1);
         assert_eq!(
@@ -307,7 +362,7 @@ fn root_files_added_later_are_traced() {
     let result = with_programs(FIELDS, TokenIds::Ignore, 1 << 16, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|_| {}).unwrap();
-        let pages = programs.page_probes(own_pid()).unwrap();
+        let pages = programs.page_probes(own_pid(), PAGE).unwrap();
         pages.end_interval(1);
         assert_eq!(take(&reader, &pages), None, "nothing is traced yet");
         assert!(pages.cached_pages(0, 0).is_err());
@@ -326,8 +381,8 @@ fn root_files_added_later_are_traced() {
         let far = PageWord {
             index: 64,
             read: 1,
-            evicted: 0,
             folio_starts: 1,
+            ..PageWord::default()
         };
         let expected = [
             vec![first_word(0b110, 0)],
@@ -424,7 +479,7 @@ fn root_adding_files_during_reads_loses_no_events() {
     let result = with_programs(FIELDS, TokenIds::Ignore, 1 << 16, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|_| {}).unwrap();
-        let pages = programs.page_probes(own_pid()).unwrap();
+        let pages = programs.page_probes(own_pid(), PAGE).unwrap();
         let mut taken: Vec<Vec<FileEvents>> = Vec::new();
         let since = thread::scope(|scope| {
             scope.spawn(|| {
@@ -546,10 +601,205 @@ fn root_folios_match_the_page_cache() {
     result.unwrap();
 }
 
+/// What was recorded while a step of a test ran.
+struct StepResult {
+    events: FileEvents,
+    /// Bytes that this process has read from disk, according to the kernel.
+    disk_bytes: u64,
+    /// Increase of `PageProbes::direct_bytes_by_target`.
+    direct_bytes: u64,
+}
+
+/// Runs each step in a separate interval, while tracing the process `pid`.
+fn trace_steps(file: &SparseFile, pid: i32, steps: &[&dyn Fn()]) -> Vec<StepResult> {
+    // Some kernels also count it if the code of this program is read from disk, so run everything
+    // once before.
+    steps.iter().for_each(|step| step());
+    disk_reads();
+    file.drop(0, file.mapping.pages);
+    let result = with_programs(FIELDS, TokenIds::Ignore, 1 << 16, |programs| {
+        let events = programs.events().unwrap();
+        let reader = events.reader(|_| {}).unwrap();
+        let pages = trace(programs, pid, &[file.mapping]);
+        let run = |(step, number): (&&dyn Fn(), u64)| {
+            let direct_before = pages.direct_bytes_by_target();
+            let before = disk_reads();
+            step();
+            let disk_bytes = disk_reads() - before;
+            let direct_bytes = pages.direct_bytes_by_target() - direct_before;
+            pages.end_interval(number);
+            StepResult {
+                events: take(&reader, &pages).unwrap().files.remove(0),
+                disk_bytes,
+                direct_bytes,
+            }
+        };
+        let results = steps.iter().zip(1..).map(run).collect();
+        assert_eq!(pages.lost_events().unwrap(), 0);
+        results
+    });
+    result.unwrap()
+}
+
+/// Checks what is recorded for direct reads of a file with 4,200 pages and 100 bytes. The expected
+/// number of bytes comes from the kernel's own counter. `present_halves` says how much of the
+/// destination is present: 0 for nothing, 2 for all of it. If `pid` isn't this process, all reads
+/// are those of another process than the target.
+fn assert_direct_reads_are_recorded(file: &SparseFile, present_halves: u64, pid: i32) {
+    let direct = file.open_again(OpenOptions::new().read(true).custom_flags(libc::O_DIRECT));
+    let read = |page: u64, pages: u64| {
+        let present = (pages * present_halves).div_ceil(2);
+        let bytes = read_direct(&direct, page * PAGE, pages * PAGE, present * PAGE).unwrap();
+        u64::try_from(bytes).unwrap()
+    };
+    // The first range crosses a word, and the last one a block.
+    let across_borders = || {
+        assert_eq!(read(60, 10), 10 * PAGE);
+        assert_eq!(read(60, 10), 10 * PAGE);
+        assert_eq!(read(4000, 199), 199 * PAGE);
+    };
+    let at_the_end = || {
+        assert_eq!(read(4199, 8), PAGE + 100);
+        assert_eq!(read(4201, 8), 0);
+    };
+    let cached_before = || {
+        file.read(3, 1);
+        assert_eq!(read(3, 1), PAGE);
+    };
+    let steps: [&dyn Fn(); 3] = [&across_borders, &at_the_end, &cached_before];
+    let results = trace_steps(file, pid, &steps);
+
+    let word = |index, direct| PageWord {
+        index,
+        direct,
+        ..PageWord::default()
+    };
+    let expected = [
+        FileEvents {
+            words: vec![
+                word(0, 0xf << 60),
+                word(1, 0x3f),
+                word(62, !0 << 32),
+                word(63, !0),
+                word(64, !0),
+                word(65, (1 << 39) - 1),
+            ],
+            direct_bytes: 219 * PAGE,
+            ..FileEvents::default()
+        },
+        // The disk reads all of the last page.
+        FileEvents {
+            words: vec![word(65, 0b11 << 39)],
+            direct_bytes: 2 * PAGE,
+            ..FileEvents::default()
+        },
+        FileEvents {
+            words: vec![PageWord {
+                direct: 0b1000,
+                ..first_word(0b1000, 0)
+            }],
+            added: 1,
+            direct_bytes: PAGE,
+            ..FileEvents::default()
+        },
+    ];
+    for (result, mut expected) in results.iter().zip(expected) {
+        let traced_bytes = expected.direct_bytes + expected.added * PAGE;
+        assert_eq!(result.disk_bytes, traced_bytes);
+        if pid == own_pid() {
+            assert_eq!(result.direct_bytes, expected.direct_bytes);
+        } else {
+            assert_eq!(result.direct_bytes, 0);
+            expected.added_by_others = expected.added;
+            expected.direct_by_others = expected.direct_bytes;
+        }
+        assert_eq!(result.events, expected);
+    }
+}
+
+#[test]
+#[ignore = "needs root"]
+fn root_direct_reads_are_recorded() {
+    let file = SparseFile::new("direct", 4201);
+    file.fill(4200 * PAGE + 100);
+    for present_halves in 0..=2 {
+        assert_direct_reads_are_recorded(&file, present_halves, own_pid());
+    }
+    assert_direct_reads_are_recorded(&file, 2, 1);
+
+    // Linux 7.4 doesn't report the end of a small read that fails, here because of the odd address.
+    let direct = file.open_again(OpenOptions::new().read(true).custom_flags(libc::O_DIRECT));
+    let after_a_failed_read = || {
+        let mut memory = vec![0; 2 * 4096];
+        let odd = 1 - memory.as_ptr().addr() % 2;
+        let error = direct.read_at(&mut memory[odd..odd + 4096], 0).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(read_direct(&direct, 0, PAGE, PAGE).unwrap(), 4096);
+    };
+    let result = trace_steps(&file, own_pid(), &[&after_a_failed_read]).remove(0);
+    assert_eq!((result.disk_bytes, result.direct_bytes), (PAGE, PAGE));
+    assert_eq!(result.events.direct_bytes, PAGE);
+}
+
 /// Runs a shell script.
 fn shell(lines: &str) -> bool {
     let mut shell = process::Command::new("sh");
     shell.args(["-ec", lines]).status().unwrap().success()
+}
+
+/// Creates files on a new btrfs file system with two subvolumes, `one` and `two`. Returns `None` if
+/// btrfs isn't available.
+fn on_btrfs<T>(name: &str, create: impl FnOnce() -> T) -> Option<T> {
+    if !shell("modprobe btrfs loop") {
+        println!("btrfs is not available, test skipped");
+        return None;
+    }
+    let dir = env!("CARGO_TARGET_TMPDIR");
+    assert!(shell(&format!(
+        "cd {dir}; truncate -s 120M {name}.image; mkfs.btrfs -q {name}.image; mkdir -p {name}
+         mount -o loop {name}.image {name}
+         btrfs -q subvolume create {name}/one; btrfs -q subvolume create {name}/two"
+    )));
+    let files = create();
+    // The lazy unmount completes when the last file is closed.
+    assert!(shell(&format!(
+        "cd {dir}; umount -l {name}; rm {name}.image; rmdir {name}"
+    )));
+    Some(files)
+}
+
+/// Btrfs doesn't allocate memory during a direct read. If only a part of the destination is present,
+/// it reads that part first, and then the rest. If nothing is present, it reads through the page
+/// cache.
+#[test]
+#[ignore = "needs root"]
+fn root_interrupted_direct_reads_of_btrfs_are_recorded_once() {
+    let file = on_btrfs("btrfs_direct", || {
+        let file = SparseFile::new("btrfs_direct/one/file", 4201);
+        file.fill(4200 * PAGE + 100);
+        file
+    });
+    let Some(file) = file else {
+        return;
+    };
+    for present_halves in 1..=2 {
+        assert_direct_reads_are_recorded(&file, present_halves, own_pid());
+    }
+    let direct = file.open_again(OpenOptions::new().read(true).custom_flags(libc::O_DIRECT));
+    let read = || {
+        let bytes = read_direct(&direct, 60 * PAGE, 10 * PAGE, 0).unwrap();
+        assert_eq!(bytes, 40_960);
+    };
+    let result = trace_steps(&file, own_pid(), &[&read]).remove(0);
+    let pages = |at: usize| {
+        let mut words = result.events.words.iter();
+        let word = words.find(|word| word.index == at).unwrap();
+        word.read | word.direct
+    };
+    assert_eq!((pages(0) >> 60, pages(1) & 0x3f), (0xf, 0x3f));
+    let traced_bytes = result.events.added * PAGE + result.events.direct_bytes;
+    assert_eq!(result.disk_bytes, traced_bytes);
+    assert_eq!(result.direct_bytes, result.events.direct_bytes);
 }
 
 /// On btrfs, the inode numbers of every subvolume start at 257, and page cache events don't contain
@@ -557,22 +807,12 @@ fn shell(lines: &str) -> bool {
 #[test]
 #[ignore = "needs root"]
 fn root_btrfs_files_with_the_same_inode_are_distinguished() {
-    if !shell("modprobe btrfs loop") {
-        println!("btrfs is not available, test skipped");
+    let files = on_btrfs("btrfs", || {
+        ["btrfs/one/file", "btrfs/two/file"].map(|name| SparseFile::new(name, 5000))
+    });
+    let Some([one, two]) = &files else {
         return;
-    }
-    let dir = env!("CARGO_TARGET_TMPDIR");
-    assert!(shell(&format!(
-        "cd {dir}; truncate -s 120M btrfs.image; mkfs.btrfs -q btrfs.image; mkdir -p btrfs
-         mount -o loop btrfs.image btrfs
-         btrfs -q subvolume create btrfs/one; btrfs -q subvolume create btrfs/two"
-    )));
-    let files = ["btrfs/one/file", "btrfs/two/file"].map(|name| SparseFile::new(name, 5000));
-    // The lazy unmount completes when the last file is closed.
-    assert!(shell(&format!(
-        "cd {dir}; umount -l btrfs; rm btrfs.image; rmdir btrfs"
-    )));
-    let [one, two] = &files;
+    };
     let number = |file: &SparseFile| file.file.metadata().unwrap().ino();
     assert_eq!(number(one), number(two));
 

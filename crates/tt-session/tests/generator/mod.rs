@@ -542,16 +542,19 @@ impl Generator {
             true => (Vec::new(), Vec::new()),
             false => (self.page_runs(index, 5), self.page_runs(index, 5)),
         };
+        let has_direct_reads = self.random.one_in(4);
+        let direct = match has_direct_reads {
+            true => self.page_runs(index, 5),
+            false => Vec::new(),
+        };
         // Sometimes list pages that must not be listed.
         let counted = match self.random.one_in(20) {
             true => &[],
             false => &self.models[index].totals_only[..],
         };
-        let (read, evicted) = (
-            Generator::without_pages(read, counted),
-            Generator::without_pages(evicted, counted),
-        );
-        let mut tables = Vec::new();
+        let [read, evicted, direct] =
+            [read, evicted, direct].map(|runs| Generator::without_pages(runs, counted));
+        let (mut tables, mut direct_tables) = (Vec::new(), Vec::new());
         for (tensor, bytes) in self.own_pages(index) {
             if self.random.one_in(5) {
                 tables.push(TableTraffic {
@@ -559,6 +562,10 @@ impl Generator {
                     read_bytes: self.random.below(bytes),
                     evicted_bytes: self.random.below(bytes),
                 });
+            }
+            if has_direct_reads && self.random.one_in(3) {
+                let bytes = self.random.below(bytes);
+                direct_tables.push(TableBytes { tensor, bytes });
             }
         }
         let random = &mut self.random;
@@ -581,6 +588,8 @@ impl Generator {
             read,
             evicted,
             tables,
+            direct,
+            direct_tables,
             reread_bytes: *random.pick(&[0, 0, 512, 8_192]),
             other_bytes: *random.pick(&[0, 0, 4_096, u64::MAX]),
             uncertain: random.one_in(5),

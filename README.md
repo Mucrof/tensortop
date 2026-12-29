@@ -237,6 +237,7 @@ functions that run the graph, and reads the graph from the engine's memory.
 
 **The kernel.** The page cache shows which parts of the file are in RAM, and
 probes on the page cache report every page that is read from disk or evicted.
+Direct I/O bypasses the page cache, so tensortop has separate probes for it.
 
 tensortop compares the tensors it finds in the engine with the model file before
 it shows anything. If they don't match, it says so and shows less. Values that
@@ -324,10 +325,12 @@ kernel uses the same bits to decide which pages to evict.
   `--no-repack` to see disk reads. Also, with default options the engine can't
   run at all if there is less RAM than the copies need, unless the system has
   swap.
-- **No reads that bypass the page cache.** llama.cpp's own expert cache
-  (`--moe-cache-mib`, for machines with a GPU) uses direct I/O when RAM is
-  short. So does Ollama with AMD's ROCm on integrated GPUs while it loads a
-  model.
+- **Direct I/O is only traced on file systems that report it**, such as ext4,
+  XFS, Btrfs and F2FS. On others, such as exFAT and NFS, these reads count as
+  "other data", because tensortop can't tell which tensors they belong to. This
+  affects llama.cpp with `--load-mode dio`, its expert cache (`--moe-cache-mib`,
+  for machines with a GPU) when RAM is short, and Ollama with AMD's ROCm on
+  integrated GPUs while it loads a model.
 - **The start of a load is missing with Ollama.** It starts a new process for each
   model, and tensortop first has to find it. In a test with a model of 0.8 GB,
   the first 20 % of the disk reads were missing. With very small models, the

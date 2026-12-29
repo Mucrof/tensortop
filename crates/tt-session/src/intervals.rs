@@ -1,4 +1,4 @@
-//! Page cache activity for the files of a model, by interval.
+//! Page cache activity and direct I/O for the files of a model, by interval.
 
 use std::collections::VecDeque;
 
@@ -13,12 +13,12 @@ pub(crate) struct Interval {
     pub began: Time,
     pub end: Time,
     pub uncertain: bool,
-    /// Page ranges in ascending order, without overlaps.
+    /// Page ranges in ascending order, without overlaps. `read` includes direct I/O.
     pub read: Box<[(u32, u32)]>,
     pub evicted: Box<[(u32, u32)]>,
-    /// Bytes that were read and evicted in unlisted pages, for each embedding table. Sorted by
-    /// tensor.
-    pub tables: Box<[UnlistedActivity]>,
+    /// What was read and evicted in unlisted pages, with the index of the embedding table. Sorted by
+    /// that index.
+    pub tables: Box<[(usize, UnlistedActivity)]>,
     /// Bytes that can't be assigned to a piece of the model.
     pub reread_bytes: u64,
     pub other_bytes: u64,
@@ -26,11 +26,13 @@ pub(crate) struct Interval {
     pub passes: Box<[PassId]>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub(crate) struct UnlistedActivity {
-    pub tensor: usize,
+    /// Bytes that were added to the page cache.
     pub read_bytes: u64,
     pub evicted_bytes: u64,
+    /// Bytes that were read with direct I/O.
+    pub direct_bytes: u64,
 }
 
 /// Identifies a pass by the index of its scheduler in the model and its index in that scheduler.

@@ -13,6 +13,7 @@ use crate::{ExpectedEngineState, ExpectedSourceState, Part, SyntheticRecording};
 mod accessed;
 mod builder;
 mod contexts;
+mod direct;
 mod example;
 mod first;
 mod folios;
@@ -56,6 +57,7 @@ fn scenarios() -> Vec<Scenario> {
         contexts::smaller(),
         contexts::back(),
         accessed::accessed(),
+        direct::direct(),
         example::example(),
     ]
 }
@@ -285,6 +287,8 @@ fn idle_interval(model: u32, calls: &[u64]) -> DiskInterval {
         read: Vec::new(),
         evicted: Vec::new(),
         tables: Vec::new(),
+        direct: Vec::new(),
+        direct_tables: Vec::new(),
         reread_bytes: 0,
         other_bytes: 0,
         uncertain: false,

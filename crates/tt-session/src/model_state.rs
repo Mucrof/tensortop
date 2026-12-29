@@ -556,6 +556,7 @@ impl ModelState {
     ) -> Result<(Interval, Vec<FolioRun>, Vec<FolioRun>), &'static str> {
         let read = self.folio_runs(&recorded.read)?;
         let evicted = self.folio_runs(&recorded.evicted)?;
+        let direct = self.folio_runs(&recorded.direct)?;
         let is_counted = |run: &FolioRun| {
             let next = self
                 .unlisted_pages
@@ -563,25 +564,29 @@ impl ModelState {
             let next = self.unlisted_pages.get(next);
             next.is_some_and(|(first, _)| *first < run.end)
         };
-        if read.iter().chain(&evicted).any(is_counted) {
+        if read.iter().chain(&evicted).chain(&direct).any(is_counted) {
             return Err("it lists pages of a tensor that may only have a total");
         }
         let mut tables: BTreeMap<usize, UnlistedActivity> = BTreeMap::new();
+        let add = |sum: &mut u64, bytes: u64| {
+            *sum = sum.saturating_add(bytes).min(MAX_INTERVAL_BYTES);
+        };
         for table in &recorded.tables {
-            let tensor = index(table.tensor.0);
-            if tensor >= self.layout.tensors.len() {
-                return Err("unknown tensor");
-            }
-            let activity = tables.entry(tensor).or_insert(UnlistedActivity {
-                tensor,
-                read_bytes: 0,
-                evicted_bytes: 0,
-            });
-            let sum = |one: u64, other: u64| one.saturating_add(other).min(MAX_INTERVAL_BYTES);
-            activity.read_bytes = sum(activity.read_bytes, table.read_bytes);
-            activity.evicted_bytes = sum(activity.evicted_bytes, table.evicted_bytes);
+            let activity = tables.entry(index(table.tensor.0)).or_default();
+            add(&mut activity.read_bytes, table.read_bytes);
+            add(&mut activity.evicted_bytes, table.evicted_bytes);
         }
-        tables.retain(|_, activity| activity.read_bytes > 0 || activity.evicted_bytes > 0);
+        for table in &recorded.direct_tables {
+            let activity = tables.entry(index(table.tensor.0)).or_default();
+            add(&mut activity.direct_bytes, table.bytes);
+        }
+        if tables
+            .keys()
+            .any(|tensor| *tensor >= self.layout.tensors.len())
+        {
+            return Err("unknown tensor");
+        }
+        tables.retain(|_, activity| *activity != UnlistedActivity::default());
         let began = self.last_interval_end.unwrap_or(self.found_at);
         if self.last_interval_end.is_some() && recorded.end < began {
             return Err("the interval ends before the previous one");
@@ -614,9 +619,9 @@ impl ModelState {
             began: began.min(recorded.end),
             end: recorded.end,
             uncertain: recorded.uncertain,
-            read: ranges_of(&read),
+            read: ranges_of(&merge_runs([&read[..], &direct].concat())),
             evicted: ranges_of(&evicted),
-            tables: tables.into_values().collect(),
+            tables: tables.into_iter().collect(),
             reread_bytes: recorded.reread_bytes,
             other_bytes: recorded.other_bytes,
             passes: passes.into(),
@@ -639,9 +644,9 @@ impl ModelState {
         let mut on_replaced = |block| old.push_back((line, Replaced::Block(block)));
         self.ram.change(line, read, true, &mut on_replaced);
         self.ram.change(line, evicted, false, &mut on_replaced);
-        for activity in &interval.tables {
-            let state = self.tensors.get_mut(activity.tensor);
-            let layout = self.layout.tensors.get(activity.tensor);
+        for (tensor, activity) in &interval.tables {
+            let state = self.tensors.get_mut(*tensor);
+            let layout = self.layout.tensors.get(*tensor);
             let (Some(state), Some(layout)) = (state, layout) else {
                 continue;
             };
@@ -650,8 +655,7 @@ impl ModelState {
             let bytes = bytes.min(layout.own_pages.1 - layout.own_pages.0);
             let after = OwnPages { bytes, ..before };
             if after != before && state.own_pages.set(line, after) {
-                self.replaced
-                    .push_back((line, Replaced::OwnPages(activity.tensor)));
+                self.replaced.push_back((line, Replaced::OwnPages(*tensor)));
             }
         }
         if self.is_redundant(&interval) {

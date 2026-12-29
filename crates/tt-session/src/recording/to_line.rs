@@ -8,7 +8,7 @@ use super::VERSION;
 use crate::{
     Access, AccessedWindow, ComputeGraph, DiskInterval, EngineInfo, FoundLocations, Location,
     Machine, Observation, PageRun, PassBegan, PassEnded, PieceList, ProcessCounters, RamSnapshot,
-    Reason, Source, SourceState, Start, Target, UncheckedReason, UsedExperts,
+    Reason, Source, SourceState, Start, TableBytes, Target, UncheckedReason, UsedExperts,
 };
 
 /// Returns the line for an observation, without a line break.
@@ -174,7 +174,11 @@ fn write_ram_snapshot(line: &mut Object, ram: &RamSnapshot) {
         let (tensor, start, end) = (copy.tensor.0, copy.start, copy.end);
         push(text, format_args!("[{tensor},{start},{end}]"));
     });
-    line.list("tables", &ram.tables, |text, table| {
+    write_table_bytes(line, "tables", &ram.tables);
+}
+
+fn write_table_bytes(line: &mut Object, key: &str, tables: &[TableBytes]) {
+    line.list(key, tables, |text, table| {
         push(text, format_args!("[{},{}]", table.tensor.0, table.bytes));
     });
 }
@@ -221,6 +225,12 @@ fn write_interval(line: &mut Object, interval: &DiskInterval) {
         let (tensor, read, evicted) = (table.tensor.0, table.read_bytes, table.evicted_bytes);
         push(text, format_args!("[{tensor},{read},{evicted}]"));
     });
+    if !interval.direct.is_empty() {
+        write_runs(line, "direct", &interval.direct);
+    }
+    if !interval.direct_tables.is_empty() {
+        write_table_bytes(line, "direct_tables", &interval.direct_tables);
+    }
     if interval.reread_bytes > 0 {
         line.number("again", interval.reread_bytes);
     }

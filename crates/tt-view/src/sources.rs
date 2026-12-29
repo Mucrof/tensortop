@@ -167,7 +167,7 @@ fn source_text(source: Source, frame: &FrameData, stats: Option<&Stats>) -> Stri
                     ))
                 )
             }
-            _ => "From the page cache events of the kernel.".to_owned(),
+            _ => "From the kernel's page cache and direct I/O events.".to_owned(),
         },
         Source::Accessed if passes_are_unavailable(frame) => accessed_text(frame, stats),
         Source::Accessed => "Checked, but not shown: the compute graph is more precise.".to_owned(),

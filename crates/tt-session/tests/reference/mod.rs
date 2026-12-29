@@ -409,6 +409,7 @@ impl ReferenceSession {
         }
         self.check_runs(model, &interval.read)?;
         self.check_runs(model, &interval.evicted)?;
+        self.check_runs(model, &interval.direct)?;
         let snapshots = self
             .snapshots
             .iter()
@@ -416,6 +417,7 @@ impl ReferenceSession {
         if let Some(snapshot_line) = snapshots.map(|(line, _)| *line).max() {
             let mut listed = self.pages(model, &interval.read);
             listed.extend(self.pages(model, &interval.evicted));
+            listed.extend(self.pages(model, &interval.direct));
             for tensor in self.totals_only_before(interval.model, model, snapshot_line) {
                 let bytes = model.tensor(tensor).expect("the tensor exists").range;
                 let lies_in_it = |page: u64| {
@@ -427,8 +429,10 @@ impl ReferenceSession {
                 }
             }
         }
-        for table in &interval.tables {
-            size_of(model, table.tensor).ok_or("unknown tensor")?;
+        let tables = interval.tables.iter().map(|table| table.tensor);
+        let direct_tables = interval.direct_tables.iter().map(|table| table.tensor);
+        for tensor in tables.chain(direct_tables) {
+            size_of(model, tensor).ok_or("unknown tensor")?;
         }
         for call in &interval.calls {
             if !self.begins.iter().any(|(_, begin)| begin.call == *call) {
@@ -1324,10 +1328,11 @@ impl ReferenceSession {
                 self.graph_of(begin).model == model && interval.calls.contains(&begin.call)
             };
             let passes: Vec<usize> = (0..self.begins.len()).filter(ran).collect();
-            let (read_pages, gone_pages) = (
+            let (mut read_pages, gone_pages) = (
                 self.pages(info, &interval.read),
                 self.pages(info, &interval.evicted),
             );
+            read_pages.extend(self.pages(info, &interval.direct));
             let mut moved = 0;
             for (tensor, ranges) in queried {
                 let range = info
@@ -1351,8 +1356,11 @@ impl ReferenceSession {
                         own_tables.fold(0, |sum: u64, table| sum.saturating_add(bytes(table)));
                     sum.min(MAX_INTERVAL_BYTES)
                 };
+                let direct = interval.direct_tables.iter();
+                let direct = direct.filter(|table| table.tensor == *tensor);
+                let direct = direct.fold(0, |sum: u64, table| sum.saturating_add(table.bytes));
                 let (hidden_read, hidden_evicted) = (
-                    unlisted(|table| table.read_bytes),
+                    unlisted(|table| table.read_bytes) + direct.min(MAX_INTERVAL_BYTES),
                     unlisted(|table| table.evicted_bytes),
                 );
                 if !whole && (hidden_read > 0 || hidden_evicted > 0) {

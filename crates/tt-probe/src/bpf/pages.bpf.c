@@ -1,6 +1,6 @@
 /*
- * Traces the page cache events of the model files. Each event sets bits for its pages in one of two
- * sets, see intervals.h.
+ * Traces the page cache events of the model files, and their reads with direct I/O, which bypass
+ * the page cache. Each event sets bits for its pages in one of two sets, see intervals.h.
  *
  * These programs are loaded after the engine probes and share the "intervals" map with them. Like
  * the probes, they use at most 48 bytes of stack, see build.rs.
@@ -49,6 +49,15 @@ struct {
 	__type(key, struct tt_file_id);
 	__type(value, struct tt_file);
 } files SEC(".maps");
+
+/* The reads with direct I/O that the target has begun, by thread. If a read ends without an event,
+ * its entry is replaced by the next read of the thread, or by those of other threads. */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 1024);
+	__type(key, __u64);
+	__type(value, struct tt_direct_read);
+} direct_reads SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -106,9 +115,9 @@ static __noinline void count_added(__u32 index, struct tt_intervals *state, __u6
 
 	if (!count)
 		return;
-	__sync_fetch_and_add(&count->set[interval & 1].pages, pages);
+	__sync_fetch_and_add(&count->set[interval & 1].added, pages);
 	if (!is_target(state))
-		__sync_fetch_and_add(&count->set[interval & 1].by_others, pages);
+		__sync_fetch_and_add(&count->set[interval & 1].added_by_others, pages);
 }
 
 static __noinline void mark_dirty(__u32 block, __u64 interval)
@@ -215,6 +224,161 @@ SEC("tp/filemap/mm_filemap_delete_from_page_cache")
 int on_removed(struct trace_event_raw_mm_filemap_op_page_cache *ctx)
 {
 	return handle_event(ctx, false);
+}
+
+/*
+ * Direct I/O has two events. The first one is reported before the kernel submits any I/O, and it
+ * contains the size of the request. How much was read is only known at the end: btrfs stops at the
+ * first page of the buffer that isn't in memory. If it has read something until then, it continues
+ * with another pair of events. Otherwise it reads through the page cache. So the pages are recorded
+ * at the end, and the first event is only used for tt_intervals.direct_bytes. Linux 7.4 doesn't
+ * report the end if a read of at most one block fails.
+ *
+ * File systems that don't use iomap, such as FAT and FUSE, have no such events. On btrfs, a file
+ * with the same inode number in another subvolume can't be distinguished here.
+ * KERNEL(7.0, 7.4): fs/iomap/direct-io.c __iomap_dio_rw, iomap_dio_complete
+ * KERNEL(7.4): fs/iomap/direct-io.c __iomap_dio_read_simple
+ * KERNEL(7.0, 7.4): fs/btrfs/direct-io.c btrfs_direct_read, btrfs_dio_iomap_end
+ */
+
+/* KERNEL(7.0, 7.4): include/linux/fs.h IOCB_WRITE */
+#define IOCB_WRITE (1 << 18)
+
+static __always_inline __u64 round_up(__u64 bytes, __u64 page_bytes)
+{
+	return (bytes + page_bytes - 1) & ~(page_bytes - 1);
+}
+
+SEC("tp/iomap/iomap_dio_rw_begin")
+int on_direct_read_begin(struct trace_event_raw_iomap_dio_rw_begin *ctx)
+{
+	__u64 thread = bpf_get_current_pid_tgid(), left, failed = 0;
+	struct tt_intervals *state = get_intervals();
+	struct tt_direct_read read, *last;
+	struct tt_file_id id;
+
+	/* These events exist since Linux 6.4, but an older kernel with backported BPF features can lack
+	 * them. The other programs must load there. */
+	if (!bpf_core_type_exists(struct trace_event_raw_iomap_dio_rw_begin))
+		return 0;
+	id.ino = ctx->ino;
+	id.dev = ctx->dev;
+	if (!state || !bpf_map_lookup_elem(&files, &id) || ctx->ki_flags & IOCB_WRITE ||
+	    ctx->pos >= ctx->isize || !is_target(state))
+		return 0;
+	/* The last block of the file is read completely. */
+	left = round_up(ctx->isize, state->page_bytes) - ctx->pos;
+	read.requested = ctx->count < left ? ctx->count : left;
+	read.done_before = ctx->done_before;
+	/* The end of an asynchronous read is reported in any thread. */
+	if (!ctx->aio) {
+		last = bpf_map_lookup_elem(&direct_reads, &thread);
+		if (last)
+			failed = last->requested;
+		bpf_map_update_elem(&direct_reads, &thread, &read, BPF_ANY);
+	}
+	add_ordered(&state->direct_bytes, read.requested - failed);
+	return 0;
+}
+
+static __noinline void record_direct_word(__u64 first_block, __u64 interval, __u32 word,
+					  __u64 pages)
+{
+	__u32 key = (__u32)first_block + word / TT_BLOCK_WORDS;
+	struct tt_block *block = bpf_map_lookup_elem(&blocks, &key);
+
+	if (!block)
+		return;
+	mark_dirty(key, interval);
+	__sync_fetch_and_or(&block->set[interval & 1].direct[word & (TT_BLOCK_WORDS - 1)], pages);
+}
+
+/* Records that the pages from "first" to "end" (exclusive) of a file were read. */
+static __noinline void record_direct_pages(__u64 first_block, __u64 interval, __u64 first,
+					   __u64 end)
+{
+	int word;
+
+	bpf_for(word, (int)(first / 64), (int)((end + 63) / 64)) {
+		__u64 pages = ~0ULL;
+
+		if (word == (int)(first / 64))
+			pages <<= first & 63;
+		if (word == (int)(end / 64))
+			pages &= (1ULL << (end & 63)) - 1;
+		record_direct_word(first_block, interval, word, pages);
+	}
+}
+
+static __noinline void count_direct(__u32 index, __u64 interval, __u64 bytes, bool by_target)
+{
+	struct tt_page_counts *count = bpf_map_lookup_elem(&page_counts, &index);
+
+	if (!count)
+		return;
+	__sync_fetch_and_add(&count->set[interval & 1].direct_bytes, bytes);
+	if (!by_target)
+		__sync_fetch_and_add(&count->set[interval & 1].direct_by_others, bytes);
+}
+
+/* Handles the end of a read by the target. "bytes" is its result, and "rest" is how much was read
+ * after the end of the file. Returns how many bytes were read since the last event. */
+static __noinline __u64 finish_direct_read(struct tt_intervals *state, __u64 bytes, __u64 rest)
+{
+	__u64 thread = bpf_get_current_pid_tgid(), requested = 0;
+	struct tt_direct_read *read = bpf_map_lookup_elem(&direct_reads, &thread);
+
+	/* There is no entry if the read began before it was traced. */
+	if (read) {
+		requested = read->requested;
+		/* The result contains what earlier attempts have read. */
+		bytes -= bytes < read->done_before ? bytes : read->done_before;
+		bpf_map_delete_elem(&direct_reads, &thread);
+	}
+	add_ordered(&state->direct_bytes, (bytes ? bytes + rest : 0) - requested);
+	return bytes;
+}
+
+SEC("tp/iomap/iomap_dio_complete")
+int on_direct_read_end(struct trace_event_raw_iomap_dio_complete *ctx)
+{
+	struct tt_intervals *state = get_intervals();
+	__u64 end, bytes, rest, interval;
+	struct tt_file_id id;
+	struct tt_file *file;
+	bool by_target;
+
+	if (!bpf_core_type_exists(struct trace_event_raw_iomap_dio_complete))
+		return 0;
+	id.ino = ctx->ino;
+	id.dev = ctx->dev;
+	file = bpf_map_lookup_elem(&files, &id);
+	if (!file || !state || ctx->ki_flags & IOCB_WRITE)
+		return 0;
+	end = ctx->pos;
+	bytes = ctx->ret;
+	if ((__s64)bytes <= 0)
+		bytes = 0;
+	/* The last block of the file is read completely. */
+	rest = end >= (__u64)ctx->isize ? round_up(end, state->page_bytes) - end : 0;
+	/* The current thread has nothing to do with an asynchronous read. */
+	by_target = !ctx->aio && is_target(state);
+	if (by_target)
+		bytes = finish_direct_read(state, bytes, rest);
+	if (!bytes)
+		return 0;
+	/* The file has grown since tracing started. */
+	if (end > file->blocks * TT_BLOCK_PAGES * state->page_bytes) {
+		__sync_fetch_and_add(&state->missed_events, 1);
+		return 0;
+	}
+	if (!begin_write(state, &interval))
+		return 0;
+	count_direct((__u32)file->index, interval, bytes + rest, by_target);
+	record_direct_pages(file->first_block, interval, (end - bytes) / state->page_bytes,
+			    round_up(end, state->page_bytes) / state->page_bytes);
+	end_write(state, interval);
+	return 0;
 }
 
 /* Results of the callback below. Only one request that uses them runs at a time. */

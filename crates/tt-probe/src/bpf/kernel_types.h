@@ -18,11 +18,16 @@ typedef __u16 __be16;
 typedef __u32 __be32;
 typedef __u32 __wsum;
 
-/* KERNEL(7.0, 7.4): include/uapi/linux/bpf.h enum bpf_map_type, BPF_NOEXIST, BPF_F_MMAPABLE,
- * BPF_RB_NO_WAKEUP, BPF_RB_FORCE_WAKEUP, BPF_RB_AVAIL_DATA, struct bpf_iter_num,
+/* KERNEL(7.0, 7.4): include/uapi/linux/bpf.h enum bpf_map_type, BPF_ANY, BPF_NOEXIST,
+ * BPF_F_MMAPABLE, BPF_RB_NO_WAKEUP, BPF_RB_FORCE_WAKEUP, BPF_RB_AVAIL_DATA, struct bpf_iter_num,
  * struct bpf_pidns_info */
-enum bpf_map_type { BPF_MAP_TYPE_HASH = 1, BPF_MAP_TYPE_ARRAY = 2, BPF_MAP_TYPE_RINGBUF = 27 };
-enum { BPF_NOEXIST = 1 };
+enum bpf_map_type {
+	BPF_MAP_TYPE_HASH = 1,
+	BPF_MAP_TYPE_ARRAY = 2,
+	BPF_MAP_TYPE_LRU_HASH = 9,
+	BPF_MAP_TYPE_RINGBUF = 27,
+};
+enum { BPF_ANY = 0, BPF_NOEXIST = 1 };
 enum { BPF_F_MMAPABLE = 1 << 10 };
 enum { BPF_RB_NO_WAKEUP = 1, BPF_RB_FORCE_WAKEUP = 2 };
 enum { BPF_RB_AVAIL_DATA = 0 };
@@ -54,6 +59,28 @@ struct trace_event_raw_mm_filemap_op_page_cache {
 	unsigned long index;
 	__u32 s_dev;
 	unsigned char order;
+};
+
+/* KERNEL(7.0, 7.4): fs/iomap/trace.h iomap_dio_rw_begin, iomap_dio_complete */
+struct trace_event_raw_iomap_dio_rw_begin {
+	__u32 dev;
+	unsigned long ino;
+	__s64 isize;
+	__s64 pos;
+	unsigned long count;
+	unsigned long done_before;
+	int ki_flags;
+	bool aio;
+};
+
+struct trace_event_raw_iomap_dio_complete {
+	__u32 dev;
+	unsigned long ino;
+	__s64 isize;
+	__s64 pos;
+	int ki_flags;
+	bool aio;
+	__s64 ret;
 };
 
 /* KERNEL(7.0, 7.4): include/linux/xarray.h. The index of a file's cached pages. */

@@ -505,6 +505,7 @@ fn read_table_rows(json: &mut Json) -> Result<TableRows> {
 fn read_interval(json: &mut Json) -> Result<DiskInterval> {
     let (mut calls, mut at, mut model) = (None, None, None);
     let (mut read, mut evicted, mut tables) = (None, None, None);
+    let (mut direct, mut direct_tables) = (Vec::new(), Vec::new());
     let (mut reread_bytes, mut other_bytes, mut uncertain) = (0, 0, false);
     json.object(|json, key| {
         match key {
@@ -514,6 +515,8 @@ fn read_interval(json: &mut Json) -> Result<DiskInterval> {
             "read" => read = Some(json.list(read_page_run)?),
             "gone" => evicted = Some(json.list(read_page_run)?),
             "tables" => tables = Some(json.list(read_table_traffic)?),
+            "direct" => direct = json.list(read_page_run)?,
+            "direct_tables" => direct_tables = json.list(read_table_bytes)?,
             "again" => reread_bytes = json.number()?,
             "other" => other_bytes = json.number()?,
             "uncertain" => uncertain = json.boolean()?,
@@ -528,6 +531,8 @@ fn read_interval(json: &mut Json) -> Result<DiskInterval> {
         read: need(read, "read")?,
         evicted: need(evicted, "gone")?,
         tables: need(tables, "tables")?,
+        direct,
+        direct_tables,
         reread_bytes,
         other_bytes,
         uncertain,

@@ -32,10 +32,10 @@
 //!
 //! (Long lines are wrapped in this description. In a file, each of them is a single line.)
 //! `tensortop` is the format version. Version 1 is the same, except that it doesn't have the reason
-//! `unsupported_engine`, and that the source `accessed` is named `touched` and always off. `date`,
-//! `machine`, `target` and `engine` are optional. `made_up` is only present if the data is synthetic
-//! and not a measurement. An option is listed without a value if it has none, or if the value was
-//! left out because it could be private.
+//! `unsupported_engine`, that the source `accessed` is named `touched` and always off, and that
+//! `other` in a `disk` line includes direct I/O. `date`, `machine`, `target` and `engine` are
+//! optional. `made_up` is only present if the data is synthetic and not a measurement. An option is
+//! listed without a value if it has none, or if the value was left out because it could be private.
 //!
 //! A recording can contain several engines, because some programs start a separate engine for each
 //! model and stop it after some time without requests. The part of each engine begins with a start
@@ -151,6 +151,8 @@
 //! {"disk":[1842],"at":51634000000,"model":1,"read":[[0,12,4,2]],"gone":[[0,9,3,2]],"tables":[[0,0,4096]],
 //!  "again":8192,"other":12288}
 //! {"disk":[],"at":51640000000,"model":1,"read":[[0,16,2,1]],"gone":[],"tables":[],"uncertain":true}
+//! {"disk":[],"at":51650000000,"model":1,"read":[],"gone":[],"tables":[],"direct":[[0,9,3,0]],
+//!  "direct_tables":[[0,8192]]}
 //! ```
 //!
 //! A `ram` line is a snapshot of everything of a model that is in RAM: pages of its files, byte
@@ -180,13 +182,17 @@
 //! some of the data may have been read for something else: by another process, or by a pass that
 //! isn't in the recording because its events were lost or its graph doesn't match any model.
 //!
+//! `direct` and `direct_tables` are missing if they are empty. `direct` contains the pages that were
+//! read with direct I/O. It bypasses the page cache, so it doesn't change what is in RAM, and `unit`
+//! is 0. A page that is in `read` isn't listed here again.
+//!
 //! Two numbers can follow the lists. They are 0 if missing. `again` is the size of the pages that
-//! were evicted and read again within the interval, counting every read after the first. The lists
+//! were read more than once within the interval, counting every read after the first. The lists
 //! contain such a page only once, so it's unknown which pages these were. What a pass read of the
-//! model is the sum of the pages in `read`, the bytes read in `tables`, and `again`. `other` is the
-//! number of bytes that the engine itself read from other places during the interval, such as swap
-//! or another file. It isn't part of that sum. If an interval has lines for several models, `other`
-//! is repeated in each of them.
+//! model is the sum of the pages in `read` and `direct`, the bytes read in `tables` and
+//! `direct_tables`, and `again`. `other` is the number of bytes that the engine itself read from
+//! other places during the interval, such as swap or another file. It isn't part of that sum. If an
+//! interval has lines for several models, `other` is repeated in each of them.
 //!
 //! Every interval of a pass has a line, even if nothing happened. Without one, it's unknown what
 //! the pass read. A long pass has several intervals. The start of a pass ends the previous
@@ -200,7 +206,8 @@
 //! is listed and doesn't count here. In a `ram` line, an entry is `[tensor, bytes in RAM]`. In a
 //! `disk` line, it's `[tensor, bytes read, bytes evicted]`: the bytes in RAM before the interval,
 //! plus the bytes read, minus the bytes evicted, are the bytes in RAM after it. A page that was
-//! evicted and read again within an interval counts in both numbers.
+//! evicted and read again within an interval counts in both numbers. In `direct_tables`, an entry is
+//! `[tensor, bytes read with direct I/O]`.
 //!
 //! Each `ram` line determines for which tensors only the total size is recorded, based on the
 //! `list` lines before it. This holds until the next `ram` line, even if there is another `list`

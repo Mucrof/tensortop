@@ -31,7 +31,11 @@ struct tt_intervals {
 	__u64 target_pid;
 	__u64 pid_ns_device;
 	__u64 pid_ns_inode;
-	__u64 padding[3];
+	__u64 page_bytes; /* page size, set by user space */
+	/* Bytes of the traced files that the target has read with direct I/O. A read that hasn't
+	 * ended counts with the size of the request, so this is never too low. */
+	__u64 direct_bytes;
+	__u64 padding;
 	struct tt_interval_set sets[2];
 };
 

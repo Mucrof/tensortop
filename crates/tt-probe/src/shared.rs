@@ -37,7 +37,9 @@ pub struct Intervals {
     pub target_pid: AtomicU64,
     pub pid_ns_device: AtomicU64,
     pub pid_ns_inode: AtomicU64,
-    padding: [AtomicU64; 3],
+    pub page_bytes: AtomicU64,
+    pub direct_bytes: AtomicU64,
+    padding: AtomicU64,
     pub sets: [IntervalSet; 2],
 }
 
@@ -46,6 +48,7 @@ pub struct PageBits {
     pub read: [AtomicU64; BLOCK_WORDS],
     pub evicted: [AtomicU64; BLOCK_WORDS],
     pub folio_starts: [AtomicU64; BLOCK_WORDS],
+    pub direct: [AtomicU64; BLOCK_WORDS],
 }
 
 #[repr(C)]
@@ -60,14 +63,16 @@ pub struct DirtyBlocks {
 }
 
 #[repr(C)]
-pub struct AddedPages {
-    pub pages: AtomicU64,
-    pub by_others: AtomicU64,
+pub struct ReadCounts {
+    pub added: AtomicU64,
+    pub added_by_others: AtomicU64,
+    pub direct_bytes: AtomicU64,
+    pub direct_by_others: AtomicU64,
 }
 
 #[repr(C)]
 pub struct PageCounts {
-    pub set: [AddedPages; 2],
+    pub set: [ReadCounts; 2],
 }
 
 #[repr(C)]

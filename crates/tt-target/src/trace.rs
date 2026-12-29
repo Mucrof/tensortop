@@ -223,12 +223,14 @@ impl Engine {
             Some(Err(reason)) => SourceState::Unavailable(reason.clone()),
         };
         let checker = checker.and_then(Result::ok);
-        let pages = programs.page_probes(process.0).and_then(|pages| {
-            trace_page_cache(&pages, &mut files.models, page_bytes)?;
-            // Page events can't be trusted without the number of lost ones.
-            pages.lost_events()?;
-            Ok(pages)
-        });
+        let pages = programs
+            .page_probes(process.0, page_bytes)
+            .and_then(|pages| {
+                trace_page_cache(&pages, &mut files.models, page_bytes)?;
+                // Page events can't be trusted without the number of lost ones.
+                pages.lost_events()?;
+                Ok(pages)
+            });
         let (ram, disk) = match &pages {
             Err(error) => {
                 let missing = SourceState::Unavailable(probe_error_reason(error));

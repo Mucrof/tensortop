@@ -14,7 +14,8 @@ use std::{
 use tt_fixtures::Server;
 use tt_model::{Piece, SetId};
 use tt_session::{
-    Amount, DiskActivity, ModelId, Observation, Residency, Session, Source, SourceState, Usage,
+    Amount, DiskActivity, ModelId, Observation, PageRun, Residency, Session, Source, SourceState,
+    Usage,
 };
 
 use crate::{Trace, engine, model, start_with_library, trace};
@@ -138,21 +139,37 @@ pub fn request_after_eviction(
     files.iter().map(loaded).sum()
 }
 
-/// Returns the disk reads of a model after the warm-up in bytes, according to the observations.
-pub fn reported_read_bytes(trace: &Trace, model: ModelId) -> u64 {
+/// Returns the disk reads of a model after the warm-up in bytes, according to the observations:
+/// through the page cache, and with direct I/O.
+fn reads_by_kind(trace: &Trace, model: ModelId) -> (u64, u64) {
+    let bytes = |runs: &[PageRun]| -> u64 {
+        let pages = runs.iter().map(|run| run.pages.end - run.pages.start);
+        pages.sum::<u64>() * PAGE
+    };
     let read_bytes = |observation: &Observation| match observation {
         Observation::Disk(interval) if interval.model == model => {
-            let pages: u64 = interval
-                .read
-                .iter()
-                .map(|run| run.pages.end - run.pages.start)
-                .sum();
             let tables: u64 = interval.tables.iter().map(|table| table.read_bytes).sum();
-            pages * PAGE + tables
+            let direct_tables: u64 = interval.direct_tables.iter().map(|table| table.bytes).sum();
+            (
+                bytes(&interval.read) + tables,
+                bytes(&interval.direct) + direct_tables,
+            )
         }
-        _ => 0,
+        _ => (0, 0),
     };
-    trace.work().iter().map(read_bytes).sum()
+    let all = trace.work().iter().map(read_bytes);
+    all.fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1))
+}
+
+/// Returns the disk reads of a model after the warm-up in bytes, according to the observations.
+pub fn reported_read_bytes(trace: &Trace, model: ModelId) -> u64 {
+    let (cached, direct) = reads_by_kind(trace, model);
+    cached + direct
+}
+
+/// Returns how many of these bytes were read with direct I/O.
+pub fn reported_direct_bytes(trace: &Trace, model: ModelId) -> u64 {
+    reads_by_kind(trace, model).1
 }
 
 /// Whether another process may have caused some of the reported disk reads. This includes tensortop,

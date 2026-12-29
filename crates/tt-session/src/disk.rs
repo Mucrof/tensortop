@@ -247,12 +247,12 @@ impl ModelState {
                 }
                 let table = interval
                     .tables
-                    .binary_search_by_key(&tensor.index, |table| table.tensor);
-                if let Some(table) = table.ok().and_then(|table| interval.tables.get(table)) {
+                    .binary_search_by_key(&tensor.index, |(table, _)| *table);
+                if let Some((_, table)) = table.ok().and_then(|table| interval.tables.get(table)) {
                     if !tensor.is_whole() {
                         return None;
                     }
-                    unlisted = table.read_bytes;
+                    unlisted = table.read_bytes + table.direct_bytes;
                     read += unlisted;
                     evicted += table.evicted_bytes;
                 }

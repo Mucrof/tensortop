@@ -292,7 +292,8 @@ pub struct CopyRange {
     pub end: u64,
 }
 
-/// Total size of an embedding table's pages that are in RAM but not listed.
+/// Total size of some pages of an embedding table that aren't listed: of those that are in RAM, or
+/// of those that were read with direct I/O.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TableBytes {
     pub tensor: TensorId,
@@ -340,9 +341,9 @@ pub struct UsedExperts {
     pub incomplete: Option<Reason>,
 }
 
-/// Page cache activity for the model's files during one interval. Every interval of a pass is
-/// reported, even if nothing happened, because a missing report means that the pass's disk reads
-/// are unknown.
+/// Page cache activity and direct I/O for the model's files during one interval. Every interval of a
+/// pass is reported, even if nothing happened, because a missing report means that the pass's disk
+/// reads are unknown.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DiskInterval {
     pub model: ModelId,
@@ -355,9 +356,13 @@ pub struct DiskInterval {
     /// Pages whose last event was an eviction. A page can be in both lists.
     pub evicted: Vec<PageRun>,
     pub tables: Vec<TableTraffic>,
-    /// Bytes of the model that were read in addition to `read` and `tables`. A page that was read,
-    /// evicted and read again within the interval is only listed once, so it's unknown which pages
-    /// these were.
+    /// Pages that were read with direct I/O. That bypasses the page cache, so it doesn't change
+    /// what is in RAM. Doesn't contain the pages in `read`. The folio order is always 0.
+    pub direct: Vec<PageRun>,
+    /// The same for embedding tables, whose own pages aren't listed.
+    pub direct_tables: Vec<TableBytes>,
+    /// Bytes of the model that were read in addition to the pages and tables above. A page that was
+    /// read twice within the interval is only listed once, so it's unknown which pages these were.
     pub reread_bytes: u64,
     /// Bytes that the engine itself read from other places during the interval, such as swap or
     /// another file.

@@ -4,13 +4,13 @@ use std::{fs::File, thread, time::Duration};
 
 use tt_fixtures::Server;
 use tt_model::Piece;
-use tt_session::{ModelId, Observation, PassBegan, SchedulerId, Session};
+use tt_session::{ModelId, Observation, Pass, PassBegan, SchedulerId, Session};
 
 use crate::{
     engine, expected_experts, model,
     pages::{
         PAGE, assert_same_as_kernel, drop_cached_pages, in_ram, other_reads, read_bytes,
-        reported_read_bytes, session,
+        reported_direct_bytes, reported_read_bytes, session,
     },
     trace,
 };
@@ -54,12 +54,20 @@ fn sleep_and_wake(name: &str, options: &[&str]) -> Session {
         }
     }
     assert_eq!(prompts, 2, "{} passes were lost", trace.lost_passes());
-    let model_bytes = reported_read_bytes(&trace, ModelId(1));
     let (reread_bytes, other_bytes) = other_reads(&trace);
     let file_bytes = file.metadata().unwrap().len().next_multiple_of(PAGE);
-    assert_eq!((model_bytes, reread_bytes), (file_bytes, 0));
+    assert_eq!(reported_read_bytes(&trace, ModelId(1)), file_bytes);
+    let direct_bytes = reported_direct_bytes(&trace, ModelId(1));
+    if options.contains(&"dio") {
+        // The engine reads the metadata through the page cache, and each tensor with a separate
+        // request. Two tensors in the same page mean that it is read twice.
+        assert!((1..file_bytes).contains(&direct_bytes) && reread_bytes > 0);
+    } else {
+        assert_eq!((direct_bytes, reread_bytes), (0, 0));
+    }
     // Loading the model again may need a part of the engine's code that isn't in RAM yet, and some
     // kernels count that read. It must be reported as well, but not as a read of the model.
+    let model_bytes = file_bytes + reread_bytes;
     let all_bytes = model_bytes + other_bytes;
     assert!(
         (model_bytes..=all_bytes).contains(&read),
@@ -116,12 +124,42 @@ fn root_engine_without_a_model_is_traced_until_it_loads_one() {
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_reloaded_copy_keeps_its_number() {
-    let session = sleep_and_wake("asleep-copy", &["--load-mode", "none"]);
+    assert_is_copied(&sleep_and_wake("asleep-copy", &["--load-mode", "none"]));
+}
+
+/// With direct I/O, only the metadata gets into the page cache, but the disk reads are the same.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_load_with_direct_io_is_reported() {
+    let session = sleep_and_wake("asleep-direct", &["--load-mode", "dio"]);
+    assert_is_copied(&session);
+    let id = session.models()[0];
+    let now = session.current(id).unwrap();
+    let mut only_direct = 0;
+    for (tensor, info) in session.model(id).unwrap().tensors() {
+        let tensor = [Piece::Tensor(tensor)];
+        // The read-ahead for the metadata can include the first tensors, which are then read twice.
+        if now.stats(&tensor).unused_cache.bytes() > 0 {
+            continue;
+        }
+        let read_after = |pass: &Pass| {
+            let after = session.at_pass(id, pass.number).unwrap();
+            let reads = after.reads_after_pass(&tensor);
+            reads.map_or(0, |reads| reads.read_bytes)
+        };
+        let read: u64 = session.passes(id).map(read_after).sum();
+        assert_eq!(read, info.range.len_bytes(), "{}", info.name);
+        only_direct += 1;
+    }
+    assert!(only_direct > 0);
+}
+
+/// Checks that all tensors are in anonymous memory. Some of them were repacked during the load.
+fn assert_is_copied(session: &Session) {
     let id = session.models()[0];
     let tensors = session.model(id).unwrap().tensors();
     let tensors: Vec<Piece> = tensors.map(|(id, _)| Piece::Tensor(id)).collect();
     let stats = session.current(id).unwrap().stats(&tensors);
-    // Some of the tensors were repacked during the load.
     let [converted, copied] =
         [stats.locations.repacked, stats.locations.copied].map(|at| at.in_ram_bytes);
     assert!(converted > 0 && copied > 0);
