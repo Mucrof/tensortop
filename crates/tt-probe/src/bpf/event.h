@@ -6,6 +6,7 @@ enum tt_event_kind {
 	TT_RETURN = 1,     /* a compute call has returned */
 	TT_RESET = 2,      /* the engine resets a scheduler before it writes a new graph */
 	TT_ROW_LOOKUP = 3, /* row indices of a GET_ROWS, see tt_row_lookup */
+	TT_EXPERT = 4,     /* ik_llama.cpp multiplies the matrix of an expert */
 };
 
 enum tt_limits {
@@ -20,15 +21,15 @@ struct tt_event {
 	__u64 call;      /* begin: number of this compute call, starting at 1. Others: calls so far */
 	__u64 scheduler; /* begin, reset: address of the scheduler */
 	/* Begin: address of the compute graph. Row lookup: address of the ggml_tensor with the row
-	 * indices. */
+	 * indices. Expert: address of the matrix. */
 	__u64 object;
 	__u64 address;  /* begin: return address of the call. Return: instruction pointer */
 	__u64 stack;    /* stack pointer at the function entry or right after the return */
 	__u64 interval; /* begin: first interval of page events for this call. Return: the last one */
 	enum tt_event_kind kind;
 	__u32 thread;
-	__s32 status;         /* return: return value of the call */
-	__u32 lost_events;    /* events dropped so far, not counting tt_row_lookup */
+	__s32 status;         /* return: return value of the call. Expert: number of its inputs */
+	__u32 lost_events;    /* events dropped so far, not counting row lookups and experts */
 	__u32 resets;         /* scheduler resets so far */
 	__u32 ended_interval; /* begin: whether this call ended the previous interval */
 };

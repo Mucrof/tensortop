@@ -323,6 +323,7 @@ fn traced_events(programs: &Programs<'_>, on: &[(Probe, *const ())]) -> Result<V
                 let ids: Vec<Vec<i32>> = ids.by_token().map(Iterator::collect).collect();
                 format!("rows {ids:?}")
             }
+            EventKind::Expert { matrix, inputs } => format!("expert {matrix} {inputs}"),
         });
     })?;
     let mut attached = Vec::new();

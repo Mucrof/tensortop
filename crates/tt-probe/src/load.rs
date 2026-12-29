@@ -116,16 +116,18 @@ pub enum Probe {
     Reset,
     /// Entry of the function that computes a `GET_ROWS`.
     RowLookup,
+    /// Entry of the function with which ik_llama.cpp multiplies a part of an expert's matrix.
+    ExpertMatrix,
 }
 
 /// Event counts since the programs were loaded.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct EventCounts {
     pub compute_calls: u64,
-    /// Events dropped because the buffer was full, not counting `GET_ROWS`.
+    /// Events dropped because the buffer was full, not counting the ones below.
     pub lost: u64,
     /// `GET_ROWS` operations, how many of them have nothing to do with experts, and how many had a
-    /// dropped event.
+    /// dropped event. The experts of ik_llama.cpp are counted here too.
     pub lookups: u64,
     pub other_lookups: u64,
     pub lost_lookups: u64,
@@ -200,6 +202,7 @@ impl Programs<'_> {
             Probe::Return => (&all.on_return, "the probe on its return address"),
             Probe::Reset => (&all.on_reset, "the probe on the scheduler reset"),
             Probe::RowLookup => (&all.on_get_rows, "the probe on GET_ROWS"),
+            Probe::ExpertMatrix => (&all.on_expert_matrix, "the probe on the expert matrices"),
         };
         let link = program.attach_uprobe_with_opts(pid, file, offset, UprobeOpts::default());
         link.map(AttachedProbe).map_err(rejected(what))

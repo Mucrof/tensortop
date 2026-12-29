@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tt_fixtures::{Routed, Server, routed};
+use tt_fixtures::{Routed, Server, is_ik_llama_cpp, routed};
 use tt_model::{Model, TensorKind};
 use tt_session::{
     Access, ComputeGraph, Observation, PassBegan, PassEnded, Reason, Session, Source, UsedExperts,
@@ -291,11 +291,16 @@ fn root_all_passes_and_experts_are_reported() {
     trace_a_known_model(&[], 40, 200);
 }
 
-/// Without repacking, the engine uses a different function to multiply the experts.
+/// Without repacking, the engine uses a different function to multiply the experts. ik_llama.cpp can
+/// also merge tensors, and then the graph contains tensors that aren't in the file.
 #[test]
 #[ignore = "needs root and the engine"]
-fn root_experts_are_reported_without_repacking() {
+fn root_experts_are_reported_with_other_load_options() {
     trace_a_known_model(&["--no-repack"], 512, 20);
+    if is_ik_llama_cpp().unwrap() {
+        trace_a_known_model(&["-muge", "-mqkv"], 40, 20);
+        trace_a_known_model(&["-muge", "-mqkv", "-rtr"], 40, 20);
+    }
 }
 
 /// Lets the engine process a prompt that is longer than the micro-batch size and generate 40

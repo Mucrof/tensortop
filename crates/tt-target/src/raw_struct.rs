@@ -1,7 +1,7 @@
-//! Parses `ggml_tensor` structs that were copied from the engine's memory.
+//! Parses structs that were copied from the engine's memory.
 
 use crate::{
-    ggml::{FLAG_COMPUTE, tensor},
+    ggml::{Variant, tensor, type_before_repacking},
     memory::Address,
 };
 
@@ -9,7 +9,7 @@ use crate::{
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Weight {
     pub name: String,
-    /// The `ggml_type` number.
+    /// The `ggml_type` number. For a repacked tensor, this is the type in the model file.
     pub ty: u32,
     pub size_bytes: u64,
     pub data: Address,
@@ -19,11 +19,11 @@ pub struct Weight {
     pub experts: u32,
 }
 
-/// Bytes of a struct that was copied from the engine's memory, usually a `ggml_tensor`.
+/// Bytes of a struct that was copied from the engine's memory.
 #[derive(Clone, Copy)]
 pub struct RawStruct<'a>(pub &'a [u8]);
 
-impl<'a> RawStruct<'a> {
+impl RawStruct<'_> {
     pub fn u32(&self, at: usize) -> u32 {
         u32::from_le_bytes([self.0[at], self.0[at + 1], self.0[at + 2], self.0[at + 3]])
     }
@@ -35,56 +35,92 @@ impl<'a> RawStruct<'a> {
     pub fn address(&self, at: usize) -> Address {
         Address(self.u64(at))
     }
+}
 
-    pub fn operation(&self) -> u32 {
-        self.u32(tensor::OPERATION)
+/// A `ggml_tensor` struct that was copied from the engine's memory.
+#[derive(Clone, Copy)]
+pub struct RawTensor<'a> {
+    fields: RawStruct<'a>,
+    variant: &'static Variant,
+}
+
+impl<'a> RawTensor<'a> {
+    pub fn new(bytes: &'a [u8], variant: &'static Variant) -> RawTensor<'a> {
+        let fields = RawStruct(bytes);
+        RawTensor { fields, variant }
     }
 
+    /// The `ggml_type` number, see [`type_before_repacking`].
+    pub fn ty(&self) -> u32 {
+        type_before_repacking(self.fields.u32(tensor::TYPE))
+    }
+
+    pub fn operation(&self) -> u32 {
+        self.fields.u32(tensor::OPERATION)
+    }
+
+    /// Whether the flag of operations that have to be computed is set.
     pub fn is_computed(&self) -> bool {
-        self.u32(tensor::FLAGS) & FLAG_COMPUTE != 0
+        let flag = self.variant.compute_flag.unwrap_or(0);
+        self.fields.u32(tensor::FLAGS) & flag != 0
     }
 
     pub fn sizes(&self) -> [u64; 4] {
-        [0, 1, 2, 3].map(|i| self.u64(tensor::SIZES + 8 * i))
+        [0, 1, 2, 3].map(|i| self.fields.u64(tensor::SIZES + 8 * i))
     }
 
     /// Total size, computed as `nb[3] * ne[3]`. This is correct for contiguous tensors, which all
     /// weights are, and doesn't need a table of block sizes per type.
     pub fn size_bytes(&self) -> u64 {
-        self.u64(tensor::STRIDES + 24)
-            .saturating_mul(self.sizes()[3])
+        let last_stride = self.fields.u64(tensor::STRIDES + 24);
+        last_stride.saturating_mul(self.sizes()[3])
     }
 
     pub fn sources(self) -> impl Iterator<Item = Address> + use<'a> {
-        (0..tensor::MAX_SOURCES).map(move |i| self.address(tensor::SOURCES + 8 * i))
+        (0..self.variant.max_sources).map(move |i| self.source(i))
     }
 
     pub fn source(&self, i: usize) -> Address {
-        self.address(tensor::SOURCES + 8 * i)
+        self.fields.address(self.variant.sources + 8 * i)
     }
 
     pub fn view_of(&self) -> Address {
-        self.address(tensor::VIEW_OF)
+        self.fields.address(self.variant.view_of)
     }
 
+    /// The `ggml_backend_buffer` that contains the data.
+    pub fn buffer(&self) -> Address {
+        self.fields.address(tensor::BUFFER)
+    }
+
+    pub fn data(&self) -> Address {
+        self.fields.address(self.variant.data)
+    }
+
+    /// llama.cpp sets `extra`, and ik_llama.cpp changes the type.
     pub fn is_repacked(&self) -> bool {
-        self.u64(self.0.len() - tensor::EXTRA_FROM_END) != 0
+        self.fields.u64(self.extra()) != 0 || self.fields.u32(tensor::TYPE) != self.ty()
     }
 
     pub fn name(&self) -> &'a [u8] {
-        let field = &self.0[tensor::NAME..self.0.len() - tensor::EXTRA_FROM_END];
+        let field = &self.fields.0[self.variant.name_at..self.extra()];
         &field[..field.iter().position(|b| *b == 0).unwrap_or(field.len())]
     }
 
     pub fn weight(&self) -> Weight {
         Weight {
             name: String::from_utf8_lossy(self.name()).into_owned(),
-            ty: self.u32(tensor::TYPE),
+            ty: self.ty(),
             size_bytes: self.size_bytes(),
-            data: self.address(tensor::DATA),
+            data: self.data(),
             is_repacked: self.is_repacked(),
             experts: to_u32(self.sizes()[2]),
         }
+    }
+
+    /// Offset of the field `extra`, which follows the name.
+    fn extra(&self) -> usize {
+        self.fields.0.len() - self.variant.extra_from_end
     }
 }
 

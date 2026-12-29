@@ -29,13 +29,13 @@ struct {
 /* User space reads these counters through mmap, because the kernel skips tracepoint programs on a
  * CPU that is executing a map syscall. */
 __u64 calls = 0;       /* compute calls since the probes were attached */
-__u64 lost_events = 0; /* events dropped because the buffer was full, not counting GET_ROWS */
+__u64 lost_events = 0; /* events dropped because the buffer was full, not counting experts */
 /* Scheduler resets. The engine resets a scheduler before it overwrites an old graph with a new one.
  * A copied graph is therefore intact if this counter still has the value from the event of its
  * call. */
 __u64 resets = 0;
 
-/* GET_ROWS operations, counted on the first compute thread only. */
+/* GET_ROWS operations, counted on the first compute thread only, and experts of ik_llama.cpp. */
 __u64 lookups = 0;
 __u64 lookups_in_call = 0; /* since the last compute call began */
 __u64 other_lookups = 0;   /* those that have nothing to do with experts */
@@ -53,14 +53,9 @@ struct tt_event *event_type_for_rust = 0;
 struct tt_row_lookup *lookup_type_for_rust = 0;
 enum tt_limits *limits_type_for_rust = 0;
 
-static __always_inline struct tt_event *reserve_event(struct pt_regs *ctx, enum tt_event_kind kind)
+static __always_inline void fill_event(struct pt_regs *ctx, struct tt_event *e,
+				       enum tt_event_kind kind)
 {
-	struct tt_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
-
-	if (!e) {
-		__sync_fetch_and_add(&lost_events, 1);
-		return 0;
-	}
 	e->time_ns = bpf_ktime_get_ns();
 	e->call = calls;
 	e->scheduler = 0;
@@ -76,6 +71,16 @@ static __always_inline struct tt_event *reserve_event(struct pt_regs *ctx, enum 
 	e->lost_events = (__u32)lost_events;
 	e->resets = (__u32)resets;
 	e->ended_interval = 0;
+}
+
+static __always_inline struct tt_event *reserve_event(struct pt_regs *ctx, enum tt_event_kind kind)
+{
+	struct tt_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+
+	if (e)
+		fill_event(ctx, e, kind);
+	else
+		__sync_fetch_and_add(&lost_events, 1);
 	return e;
 }
 
@@ -215,15 +220,24 @@ struct large_event {
 };
 
 /*
- * Reserves an event with row indices. These are the only large events, and during a long prompt
- * they can fill the buffer if the reader is delayed. The last part of the buffer is kept free for
- * the events of compute calls, because a missing call is worse than one with unknown experts.
+ * Reserves an event with row indices or an expert. During a long prompt, these can fill the buffer
+ * if the reader is delayed. The last part of the buffer is kept free for the events of compute
+ * calls, because a missing call is worse than one with unknown experts.
  */
 static __always_inline void *reserve_lookup(__u64 bytes)
 {
 	if (bpf_ringbuf_query(&events, BPF_RB_AVAIL_DATA) + bytes > max_lookup_bytes)
 		return 0;
 	return bpf_ringbuf_reserve(&events, bytes, 0);
+}
+
+/* The reader gets to these events when the next compute call wakes it. Doesn't wait for that if a
+ * lot of data is unread. */
+static __always_inline void submit_lookup(void *event)
+{
+	bpf_ringbuf_submit(event, bpf_ringbuf_query(&events, BPF_RB_AVAIL_DATA) > wakeup_bytes
+					  ? BPF_RB_FORCE_WAKEUP
+					  : BPF_RB_NO_WAKEUP);
 }
 
 /* Fills an event with the row indices of the tokens from `first_token` on, and sends it. The space
@@ -260,11 +274,7 @@ static __always_inline void send_ids(struct tt_row_lookup *event, __s32 (*ids)[T
 							(__u64)(first_token + i) * lookup->stride))
 				break;
 	event->tokens_read = i;
-	/* The reader gets to them when the next compute call wakes it. Don't wait for that if a lot
-	 * of data is unread. */
-	bpf_ringbuf_submit(event, bpf_ringbuf_query(&events, BPF_RB_AVAIL_DATA) > wakeup_bytes
-					  ? BPF_RB_FORCE_WAKEUP
-					  : BPF_RB_NO_WAKEUP);
+	submit_lookup(event);
 }
 
 static __noinline int send_small(struct lookup *lookup)
@@ -357,6 +367,38 @@ int on_get_rows(struct pt_regs *ctx)
 		bpf_loop(MAX_LARGE_EVENTS, send_large, &lookup, 0);
 	if (lookup.lost_events)
 		__sync_fetch_and_add(&lost_lookups, 1);
+	return 0;
+}
+
+/*
+ * ENGINE(ik_llama.cpp 34eb4f67): ggml/src/iqk/iqk_mul_mat.h iqk_mul_mat_moe(Nx, Ny, ne00, ne11,
+ * typeA, A, strideA, typeB, B, strideB, C, nb1, nb2, vrow_mapping, ith, nth)
+ *
+ * This fork computes the GET_ROWS above together with the router, so the experts have to be
+ * observed where they are used: A is the matrix of one expert, and Ny is the number of inputs that
+ * have chosen this expert. The threads divide the matrix into nth parts. Only the first part is
+ * reported, whichever thread computes it.
+ */
+SEC("uprobe")
+int on_expert_matrix(struct pt_regs *ctx)
+{
+	struct tt_event *e;
+	__u32 part;
+
+	/* The first six arguments are in registers. The others are on the stack, after the return
+	 * address, with 8 bytes each. */
+	if (bpf_probe_read_user(&part, sizeof(part), (void *)(PT_REGS_SP(ctx) + 72)) || part)
+		return 0;
+	__sync_fetch_and_add(&lookups, 1);
+	e = reserve_lookup(sizeof(*e));
+	if (!e) {
+		__sync_fetch_and_add(&lost_lookups, 1);
+		return 0;
+	}
+	fill_event(ctx, e, TT_EXPERT);
+	e->object = PT_REGS_PARM6(ctx);
+	e->status = (__s32)PT_REGS_PARM2(ctx);
+	submit_lookup(e);
 	return 0;
 }
 

@@ -109,6 +109,7 @@ fn describe(event: &Event<'_>) -> String {
             )
         }
         EventKind::Reset { scheduler } => format!("reset {scheduler}"),
+        EventKind::Expert { matrix, inputs } => format!("expert {matrix} with {inputs} inputs"),
     }
 }
 
@@ -243,6 +244,58 @@ fn root_token_ids_are_only_sent_with_text_enabled() {
     };
     assert_eq!(received(TokenIds::Ignore), []);
     assert_eq!(received(TokenIds::Read), tokens);
+}
+
+/// Has the arguments of ik_llama.cpp's `iqk_mul_mat_moe`. The unused ones get the value 1, which
+/// would be reported if the program read the wrong argument.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the program reads the 15th argument"
+)]
+#[inline(never)]
+extern "C" fn multiply_expert(
+    _rows: i64,
+    inputs: i64,
+    _columns: i64,
+    _inputs_per_token: i32,
+    _type_a: i32,
+    matrix: u64,
+    _stride_a: i64,
+    _type_b: i32,
+    _b: u64,
+    _stride_b: i64,
+    _result: u64,
+    _nb1: i64,
+    _nb2: i64,
+    _mapping: u64,
+    part: i32,
+    parts: i32,
+) -> bool {
+    black_box(matrix + inputs.unsigned_abs() + u64::from((part + parts).unsigned_abs())) != 0
+}
+
+/// The threads of ik_llama.cpp divide each expert into parts. Only the first part is reported.
+#[test]
+#[ignore = "needs root"]
+fn root_each_expert_matrix_is_reported_once() {
+    let log = RefCell::new(Vec::new());
+    let counts = with_programs(FIELDS, TokenIds::Ignore, BUFFER_BYTES, |programs| {
+        let events = programs.events().unwrap();
+        let reader = events.reader(|event| log.borrow_mut().push(describe(&event)));
+        let reader = reader.unwrap();
+        let function = multiply_expert as *const () as u64;
+        let attached = attach(programs, Probe::ExpertMatrix, function);
+        for (matrix, inputs, part) in [(5000, 3, 0), (5000, 3, 1), (7000, 1, 1), (7000, 1, 0)] {
+            let matrix = black_box(matrix);
+            multiply_expert(1, inputs, 1, 1, 1, matrix, 1, 1, 1, 1, 1, 1, 1, 1, part, 2);
+        }
+        reader.read().unwrap();
+        drop(attached);
+        programs.counts()
+    });
+    let expected = ["expert 5000 with 3 inputs", "expert 7000 with 1 inputs"];
+    assert_eq!(log.into_inner(), expected);
+    assert_eq!(counts.unwrap().lookups, 2);
 }
 
 #[test]

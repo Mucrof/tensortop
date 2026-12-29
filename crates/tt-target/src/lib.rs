@@ -20,6 +20,7 @@ mod info;
 mod launch;
 mod load_state;
 mod memory;
+mod merged;
 mod page_cache;
 mod probe_location;
 mod query;

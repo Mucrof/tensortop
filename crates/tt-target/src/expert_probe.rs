@@ -1,5 +1,6 @@
-//! Manages the probe on ggml's `GET_ROWS` implementation, which reports the chosen experts and the
-//! input tokens of a pass.
+//! Manages the probe that reports the chosen experts of a pass. In llama.cpp, it is on the
+//! implementation of `GET_ROWS` and also reports the input tokens. This operation reads rows of an
+//! embedding table, and llama.cpp also uses it to look up the routing weights of the chosen experts.
 //!
 //! The function is in the CPU backend library, and an engine can ship a dozen variants of that
 //! library. At startup, it loads one after the other to find the best one for this CPU. If we
@@ -17,11 +18,6 @@ use crate::{
     memory::{Address, Mapping, Mappings, Process},
     probe_location::{self, ProbeLocation},
 };
-
-/// Reads rows of an embedding table. llama.cpp also uses it to look up the routing weights of the
-/// chosen experts.
-/// ENGINE(llama.cpp b13710): ggml/src/ggml-cpu/ops.h
-const GET_ROWS_FUNCTION: &str = "ggml_compute_forward_get_rows";
 
 /// Why the experts can't be traced. `None` if the probe is attached.
 #[derive(Default)]
@@ -48,6 +44,8 @@ impl ExpertStatus {
 
 pub struct ExpertProbe<'a> {
     process: Process,
+    /// Name of the function that the probe belongs to.
+    function: &'static str,
     status: &'a ExpertStatus,
     /// The code that was mapped at the last search for the function. Empty if the search has to be
     /// repeated in any case.
@@ -57,9 +55,14 @@ pub struct ExpertProbe<'a> {
 }
 
 impl ExpertProbe<'_> {
-    pub fn new(process: Process, status: &ExpertStatus) -> ExpertProbe<'_> {
+    pub fn new<'a>(
+        process: Process,
+        function: &'static str,
+        status: &'a ExpertStatus,
+    ) -> ExpertProbe<'a> {
         ExpertProbe {
             process,
+            function,
             status,
             searched_code: Vec::new(),
             probe: None,
@@ -80,7 +83,8 @@ impl ExpertProbe<'_> {
             return false;
         }
         self.searched_code = code;
-        let probe = find(self.process, maps).and_then(|(library, location)| {
+        let found = find(self.process, self.function, maps);
+        let probe = found.and_then(|(library, location)| {
             let probe = attach(&location)?;
             Ok((library, probe))
         });
@@ -114,17 +118,21 @@ fn code_mappings(maps: &Mappings) -> Vec<Mapping> {
     maps.iter().filter(is_code).cloned().collect()
 }
 
-fn find(process: Process, maps: &Mappings) -> Result<(Mapping, ProbeLocation), Reason> {
+fn find(
+    process: Process,
+    function: &str,
+    maps: &Mappings,
+) -> Result<(Mapping, ProbeLocation), Reason> {
     let (images, _) = find_images(process, maps);
     let functions = images
         .iter()
-        .filter_map(|image| find_function(process, image, GET_ROWS_FUNCTION));
+        .filter_map(|image| find_function(process, image, function));
     let found: Vec<Address> = functions.collect();
     let library = match found.as_slice() {
         [one] => maps.at(*one).map(|library| (*one, library)),
         _ => None,
     };
-    let (at, library) = library.ok_or_else(|| Reason::EngineLacks(GET_ROWS_FUNCTION.to_owned()))?;
+    let (at, library) = library.ok_or_else(|| Reason::EngineLacks(function.to_owned()))?;
     let location =
         probe_location::function_entry(process, maps, at).map_err(Reason::UnknownLayout)?;
     Ok((library.clone(), location))
@@ -135,6 +143,7 @@ mod tests {
     use tt_fixtures::Server;
 
     use super::*;
+    use crate::ggml::LLAMA_CPP;
 
     /// Returns the mappings as if the CPU library were at another address.
     fn with_moved_library(process: Process) -> Mappings {
@@ -165,13 +174,14 @@ mod tests {
         let process = Process(server.pid().cast_signed());
         let (outdated, current) = (with_moved_library(process), process.mappings().unwrap());
         let status = ExpertStatus::new(None);
-        let mut probe = ExpertProbe::new(process, &status);
+        let function = LLAMA_CPP.expert_probe.1;
+        let mut probe = ExpertProbe::new(process, function, &status);
         let was_found = Reason::KernelRejected("the function was found".to_owned());
         let mut reason = |maps: &Mappings| {
             probe.update(maps, |_| Err(was_found.clone()));
             status.reason()
         };
-        let not_found = Reason::EngineLacks(GET_ROWS_FUNCTION.to_owned());
+        let not_found = Reason::EngineLacks(function.to_owned());
         assert_eq!(reason(&outdated), Some(not_found));
         assert_eq!(reason(&current), Some(was_found.clone()));
     }

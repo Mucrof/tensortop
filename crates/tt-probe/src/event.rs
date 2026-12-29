@@ -14,7 +14,7 @@ pub struct Event<'a> {
     /// Stack pointer at the function entry, or right after the return.
     pub stack: u64,
     /// Number of events dropped so far because the buffer was full, not counting
-    /// [`EventKind::RowLookup`].
+    /// [`EventKind::RowLookup`] and [`EventKind::Expert`].
     pub lost_events: u32,
     pub kind: EventKind<'a>,
 }
@@ -45,6 +45,9 @@ pub enum EventKind<'a> {
     /// The engine is about to run a `GET_ROWS` with the IDs of selected experts. With text enabled,
     /// every other `GET_ROWS` is reported too, including the one with the token IDs.
     RowLookup(RowIds<'a>),
+    /// ik_llama.cpp is about to multiply the matrix of an expert with the inputs that have chosen
+    /// this expert. Every compute thread can send this.
+    Expert { matrix: u64, inputs: u32 },
 }
 
 /// Row indices of a `GET_ROWS` for some of its tokens. An operation with many tokens is split into
@@ -158,6 +161,10 @@ pub(crate) fn read(bytes: &[u8]) -> Option<Event<'_>> {
                 ids: rest.as_chunks().0.get(..ids)?,
             })
         }
+        tt_event_kind::TT_EXPERT => EventKind::Expert {
+            matrix: e.object,
+            inputs: e.status.cast_unsigned(),
+        },
         _ => return None,
     };
     Some(Event {

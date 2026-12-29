@@ -14,9 +14,16 @@ use tt_target::StopSignal;
 
 use crate::{engine, model, pages::assert_same_as_kernel, trace};
 
-/// Load options that lead to different tensor locations: file and repacked copies, only the file,
-/// and only copies. ik_llama.cpp doesn't repack by default, so the first two are the same there.
-const LOAD_OPTIONS: [&[&str]; 3] = [&[], &["--no-repack"], &["--load-mode", "none"]];
+/// Returns load options that lead to different tensor locations: file and repacked copies, only the
+/// file, and only copies. ik_llama.cpp doesn't repack by default, so the first two are the same
+/// there. It can also merge tensors, which are then copied, and repack the merged ones.
+fn load_options() -> Vec<&'static [&'static str]> {
+    let mut all: Vec<&[&str]> = vec![&[], &["--no-repack"], &["--load-mode", "none"]];
+    if is_ik_llama_cpp().unwrap() {
+        all.extend([&["-muge", "-mqkv"][..], &["-muge", "-mqkv", "-rtr"]]);
+    }
+    all
+}
 
 /// Traces an idle engine until `has_enough` returns true or the time is over.
 fn trace_until(
@@ -58,12 +65,12 @@ fn found_locations(observations: &[Observation]) -> Vec<(TensorId, Location)> {
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_memory_search_finds_the_same_locations_as_the_compute_graph() {
-    for (index, options) in LOAD_OPTIONS.iter().enumerate() {
+    for (index, options) in load_options().into_iter().enumerate() {
         let routed = model(&format!("idle-{index}"));
         let server = Server::start(&routed.file, options, &[]).unwrap();
         let start = Instant::now();
         let repacks = options.is_empty() && !is_ik_llama_cpp().unwrap();
-        let has_copies = repacks || options.contains(&"none");
+        let has_copies = repacks || ["none", "-muge"].iter().any(|one| options.contains(one));
         let (mut has_locations, mut has_ram) = (false, false);
         let observations = trace_until(&server, Duration::from_secs(10), |observation| {
             match observation {
@@ -108,7 +115,7 @@ fn root_memory_search_finds_the_same_locations_as_the_compute_graph() {
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_memory_search_ignores_an_unloaded_model() {
-    for (index, options) in LOAD_OPTIONS.iter().enumerate() {
+    for (index, options) in load_options().into_iter().enumerate() {
         let routed = model(&format!("idle-asleep-{index}"));
         let options = [options, &["--sleep-idle-seconds", "1"][..]].concat();
         let server = Server::start(&routed.file, &options, &[]).unwrap();

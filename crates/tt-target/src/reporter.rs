@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use tt_model::{Model, SetId, TensorId, TensorType};
+use tt_model::{Model, SetId, TensorId};
 use tt_probe::PageInterval;
 use tt_session::{
     Access, CallId, ComputeGraph, DiskInterval, ExpertSelection, FoundLocations, GraphId,
@@ -25,9 +25,11 @@ use crate::{
     calls::Message,
     counters::anonymous_bytes,
     files::{Files, ModelOnDisk},
+    ggml::type_before_repacking,
     graph::{Graph, WeightChanges, WeightId},
     load_state::{Check, LoadTracker},
     memory::{Address, Mappings, Process},
+    merged::tensors_in,
     ram::RamTracker,
     raw_struct::Weight,
     search::{SearchRequest, TensorKey},
@@ -377,7 +379,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             };
             keys.push(TensorKey {
                 name: tensor.name.clone(),
-                ty: tensor.ty.0,
+                ty: type_before_repacking(tensor.ty.0),
                 size_bytes: tensor.range.len_bytes(),
             });
         }
@@ -427,8 +429,9 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             reported.search = None;
             let model = &self.files.models[*on_disk].model;
             let named = reported.graph_info.weights.iter();
-            let named = named.filter_map(|id| model.find(&self.weights.get(id.0)?.0.name));
-            let named: HashSet<TensorId> = named.collect();
+            let named = named.filter_map(|id| Some(&self.weights.get(id.0)?.0));
+            let named = named.flat_map(|weight| tensors_in(weight, model));
+            let named: HashSet<TensorId> = named.map(|(tensor, _)| tensor).collect();
             let new = || found.iter().filter(|(tensor, ..)| !named.contains(tensor));
             let mut tensors: Vec<_> = new()
                 .map(|(tensor, location, _)| (*tensor, *location))
@@ -1035,7 +1038,8 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         let mut experts: Vec<(SetId, ExpertSelection)> = Vec::new();
         let mut selections = Vec::new();
         for product in &graph.selections {
-            let tensor = model.find(&self.weights.get(product.weight.0)?.0.name);
+            let tensors = tensors_in(&self.weights.get(product.weight.0)?.0, model);
+            let tensor = tensors.first().map(|(tensor, _)| *tensor);
             let set = tensor.and_then(|t| Some((t, model.tensor(t)?.expert_set?)));
             selections.push(set.map(|(tensor, set)| {
                 let known = experts.iter().position(|(other, _)| *other == set);
@@ -1054,34 +1058,33 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         let (mut reads, mut tables, mut matched) = (Vec::new(), Vec::new(), Vec::new());
         for (id, access) in &graph.reads {
             let (weight, location) = self.weights.get(id.0)?;
-            // llama.cpp creates a few tensors itself, which aren't in the file.
-            let Some(tensor) = model.find(&weight.name) else {
-                continue;
-            };
-            let is_own_set = |(set, _): &(SetId, ExpertSelection)| {
-                model
-                    .tensor(tensor)
-                    .is_some_and(|t| t.expert_set == Some(*set))
-            };
-            let access = match access {
-                // Which slice belongs to which expert is unknown, so report the whole tensor.
-                Access::Experts if !experts.iter().any(is_own_set) => Access::Whole,
-                access => *access,
-            };
-            if access == Access::Rows {
-                tables.push((*id, tensor));
-            }
-            let location = self.location_of(weight, *location, found);
-            let read = Read {
-                tensor,
-                access,
-                location,
-            };
-            if !reads.contains(&read) {
-                reads.push(read);
-            }
-            if matches_file(weight, model, tensor) && !matched.contains(&tensor) {
-                matched.push(tensor);
+            // There are none for the few tensors that llama.cpp creates itself.
+            for (tensor, weight) in tensors_in(weight, model) {
+                let is_own_set = |(set, _): &(SetId, ExpertSelection)| {
+                    model
+                        .tensor(tensor)
+                        .is_some_and(|t| t.expert_set == Some(*set))
+                };
+                let access = match access {
+                    // Which slice belongs to which expert is unknown, so report the whole tensor.
+                    Access::Experts if !experts.iter().any(is_own_set) => Access::Whole,
+                    access => *access,
+                };
+                if access == Access::Rows {
+                    tables.push((*id, tensor));
+                }
+                let location = self.location_of(&weight, *location, found);
+                let read = Read {
+                    tensor,
+                    access,
+                    location,
+                };
+                if !reads.contains(&read) {
+                    reads.push(read);
+                }
+                if matches_file(&weight, model, tensor) && !matched.contains(&tensor) {
+                    matched.push(tensor);
+                }
             }
         }
         let experts: Vec<ExpertSelection> =
@@ -1128,15 +1131,11 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         }
         let resolve = |(id, access): &(WeightId, Access)| {
             let (weight, location) = self.weights.get(id.0)?;
-            Some((
-                *id,
-                model.model.find(&weight.name)?,
-                *access,
-                weight,
-                *location,
-            ))
+            let (id, access, location) = (*id, *access, *location);
+            let tensors = tensors_in(weight, &model.model).into_iter();
+            Some(tensors.map(move |(tensor, weight)| (id, tensor, access, weight, location)))
         };
-        for (id, _, _, weight, location) in graph.reads.iter().filter_map(resolve) {
+        for (id, _, _, weight, location) in graph.reads.iter().filter_map(resolve).flatten() {
             reported.graph_info.weights.insert(id);
             let mapping = self.maps.at(weight.data);
             let is_in_file =
@@ -1149,7 +1148,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             }
         }
         if let Some(ram) = &mut self.ram {
-            let named = graph.reads.iter().filter_map(resolve);
+            let named = graph.reads.iter().filter_map(resolve).flatten();
             let named = named.map(|(_, tensor, access, weight, location)| {
                 let copy = is_copy(location).then_some((weight.data, weight.size_bytes));
                 (tensor, access, copy)
@@ -1264,9 +1263,9 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         weights.fold((0, 0), |(found, equal), weight| {
             let mapping = self.maps.at(weight.data);
             let is_inside = mapping.is_some_and(|mapping| on_disk.file_at(mapping).is_some());
-            let tensor = model.find(&weight.name);
-            let is_same = tensor.is_some_and(|tensor| matches_file(weight, model, tensor));
-            (found + usize::from(is_inside), equal + usize::from(is_same))
+            let tensors = tensors_in(weight, model).into_iter();
+            let same = tensors.filter(|(tensor, weight)| matches_file(weight, model, *tensor));
+            (found + usize::from(is_inside), equal + same.count())
         })
     }
 
@@ -1381,11 +1380,12 @@ fn decode_utf8(bytes: &[u8]) -> (String, &[u8]) {
     (text, &[])
 }
 
-/// Whether the tensor in the file has the same type and size.
+/// Whether the tensor in the file has the same type and size. A file can also contain tensors that
+/// were repacked before they were saved.
 fn matches_file(weight: &Weight, model: &Model, tensor: TensorId) -> bool {
-    model
-        .tensor(tensor)
-        .is_some_and(|t| t.ty == TensorType(weight.ty) && t.range.len_bytes() == weight.size_bytes)
+    model.tensor(tensor).is_some_and(|t| {
+        type_before_repacking(t.ty.0) == weight.ty && t.range.len_bytes() == weight.size_bytes
+    })
 }
 
 /// Whether this is a copy in anonymous memory.
@@ -1909,6 +1909,7 @@ mod tests {
             used_per_token: 3,
             experts: 8,
             tokens: 2,
+            matrices: None,
         };
         let accesses = [
             Access::Rows,
@@ -1998,6 +1999,74 @@ mod tests {
             }),
         ];
         assert_eq!(observations, expected);
+    }
+
+    /// ik_llama.cpp can merge tensors while it loads a model.
+    #[test]
+    fn merged_tensors_are_reported_as_the_tensors_of_the_file() {
+        const EXPERTS: [&str; 2] = ["blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight"];
+        const ATTENTION: [&str; 3] = [
+            "blk.0.attn_q.weight",
+            "blk.0.attn_k.weight",
+            "blk.0.attn_v.weight",
+        ];
+        let test_model = TestModel::new("many-experts", "merged");
+        let bytes = |parts: &[&str]| -> u64 {
+            let sizes = parts.iter().map(|part| test_model.weight(part).size_bytes);
+            sizes.sum()
+        };
+        // The engine's memory contains the merged experts, followed by the merged attention.
+        let length = bytes(&EXPERTS) + bytes(&ATTENTION);
+        let memory = vec![0_u8; usize::try_from(length).unwrap()];
+        let data = Address(u64::try_from(memory.as_ptr().addr()).unwrap());
+        let merged = |name: &str, parts: &[&str], data| Weight {
+            name: name.to_owned(),
+            size_bytes: bytes(parts),
+            data,
+            ..test_model.weight(parts[0])
+        };
+        let weights = vec![
+            merged("blk.0.ffn_gate_up_exps.weight", &EXPERTS, data),
+            merged(
+                "blk.0.attn_qkv.weight",
+                &ATTENTION,
+                data.plus(bytes(&EXPERTS)),
+            ),
+            // The size doesn't match the parts, so this must be something else.
+            merged("blk.0.attn_qk.weight", &ATTENTION, data),
+        ];
+        let graph = Graph {
+            reads: vec![
+                (WeightId(0), Access::Experts),
+                (WeightId(1), Access::Whole),
+                (WeightId(2), Access::Whole),
+            ],
+            selections: vec![Selection {
+                ids: Address(0x10),
+                weight: WeightId(0),
+                used_per_token: 5,
+                experts: 130,
+                tokens: 1,
+                matrices: None,
+            }],
+            ..graph_reading(&[])
+        };
+        let observations = observe(vec![weights_message(weights), begin_message(1, 1, &graph)]);
+        let graph = reported_graphs(&observations).remove(0);
+
+        let file = tt_model::open(&test_model.generated.files[0]).unwrap();
+        let model = Model::new(file.table().clone()).unwrap();
+        let read = |name: &str, access| Read {
+            tensor: model.find(name).unwrap(),
+            access,
+            location: Location::Copied,
+        };
+        let experts = EXPERTS.map(|name| read(name, Access::Experts));
+        let attention = ATTENTION.map(|name| read(name, Access::Whole));
+        assert_eq!(graph.reads, [&experts[..], &attention].concat());
+        assert_eq!(graph.matched, 5);
+        let selected: Vec<_> = graph.selections.iter().map(|one| one.tensor).collect();
+        assert_eq!(selected, [experts[0].tensor]);
     }
 
     /// A token can end in the middle of a UTF-8 sequence, which the next pass of the same scheduler

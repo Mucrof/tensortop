@@ -15,9 +15,9 @@ use std::{
 use tt_session::Access;
 
 use crate::{
-    ggml::{Layout, USAGE_WEIGHTS, graph, tensor},
+    ggml::{Layout, USAGE_WEIGHTS, Variant},
     memory::{Address, MemoryRange, Process},
-    raw_struct::{RawStruct, Weight, to_u32},
+    raw_struct::{RawStruct, RawTensor, Weight, to_u32},
 };
 
 /// The inputs of a graph are allocated right before its nodes. Leafs at most this far before the
@@ -57,6 +57,19 @@ pub struct Selection {
     pub experts: u32,
     /// Number of tokens that experts are chosen for.
     pub tokens: u32,
+    /// The first tensor that `MUL_MAT_ID` reads with this choice: the address of the first expert,
+    /// and the size of each in bytes.
+    pub matrices: Option<(Address, u64)>,
+}
+
+impl Selection {
+    /// Returns the expert that contains this address in the tensor of `matrices`.
+    pub fn expert_at(&self, at: Address) -> Option<u32> {
+        let (start, bytes) = self.matrices?;
+        let expert = at.0.checked_sub(start.0)?.checked_div(bytes)?;
+        let expert = u32::try_from(expert).ok()?;
+        (expert < self.experts).then_some(expert)
+    }
 }
 
 /// The information about a pass that we extract from its compute graph.
@@ -116,14 +129,22 @@ struct Sample {
     bytes: Vec<u8>,
 }
 
+/// What is needed about a weight to find an expert in it.
+#[derive(Clone, Copy)]
+struct ExpertStack {
+    data: Address,
+    size_bytes: u64,
+    experts: u32,
+}
+
 /// What is known about the structs outside of the graphs.
 #[derive(Default)]
 struct KnownStructs {
     /// The weight that a struct describes or is a view of. `None` if it isn't a weight, for example
     /// part of the KV cache.
     weights: HashMap<Address, Option<WeightId>, BuildHasherDefault<AddressHasher>>,
-    /// Number of experts in each weight, indexed by `WeightId`.
-    experts: Vec<u32>,
+    /// Indexed by `WeightId`.
+    stacks: Vec<ExpertStack>,
     /// One weight per buffer. As long as these structs don't change, the same models are loaded.
     samples: Vec<Sample>,
     /// The buffers of the KV cache and their sizes.
@@ -147,14 +168,15 @@ struct StructBlock<'a> {
     start: Address,
     bytes: &'a [u8],
     struct_bytes: usize,
+    variant: &'static Variant,
 }
 
 impl<'a> StructBlock<'a> {
-    fn struct_at(&self, at: Address) -> Option<RawStruct<'a>> {
+    fn struct_at(&self, at: Address) -> Option<RawTensor<'a>> {
         let start = usize::try_from(at.0.checked_sub(self.start.0)?).ok()?;
         self.bytes
             .get(start..start.checked_add(self.struct_bytes)?)
-            .map(RawStruct)
+            .map(|bytes| RawTensor::new(bytes, self.variant))
     }
 }
 
@@ -219,6 +241,7 @@ impl GraphReader {
                 start: low,
                 bytes: &room[..size],
                 struct_bytes: bytes,
+                variant: self.layout.variant,
             };
             self.read_block(&block, &nodes, &leaves, changes)
         });
@@ -239,14 +262,13 @@ impl GraphReader {
                 .ok_or("an operation is outside of the copied memory")?;
             // A node without a data address hasn't been allocated yet.
             let is_plausible = record.operation() < self.layout.operations.count;
-            let ready = record.address(tensor::DATA) != Address::NONE;
-            if is_plausible && ready {
+            if is_plausible && !record.data().is_none() {
                 Ok(record)
             } else {
                 Err("an operation is not allocated yet")
             }
         };
-        let nodes: Vec<RawStruct<'_>> = nodes.iter().map(record).collect::<Result<_, _>>()?;
+        let nodes: Vec<RawTensor<'_>> = nodes.iter().map(record).collect::<Result<_, _>>()?;
         let (mut graph, unknown) = self.reads(block, &nodes);
         if !unknown.is_empty() {
             self.read_unknown(block, unknown, changes)?;
@@ -261,20 +283,22 @@ impl GraphReader {
             Some((at, to_u32(record.sizes()[0])))
         };
         (graph.token_ids, graph.tokens) = input(b"inp_tokens").unzip();
-        graph.outputs = input(b"out_ids").map(|(_, outputs)| outputs);
+        graph.outputs = input(self.layout.variant.output_ids).map(|(_, outputs)| outputs);
         Ok(graph)
     }
 
     /// Reads the addresses of a graph's nodes and leafs.
     fn read_header(&self, at: Address) -> Result<(Vec<Address>, Vec<Address>), String> {
-        let head: [u8; graph::BYTES] = self
-            .process
-            .read(at)
+        let offsets = self.layout.variant;
+        // `leafs` is the last of the fields that we need.
+        let mut head = vec![0; offsets.leafs + 8];
+        self.process
+            .read_pieces(&[(at, head.len())], &mut head)
             .map_err(|error| format!("cannot read the graph: {error}"))?;
         let head = RawStruct(&head);
         let number = |at: usize| usize::try_from(head.u32(at)).unwrap_or(usize::MAX);
-        let (room, n_nodes) = (number(graph::SIZE), number(graph::N_NODES));
-        let n_leafs = number(graph::N_LEAFS);
+        let (room, n_nodes) = (number(offsets.graph_size), number(offsets.n_nodes));
+        let n_leafs = number(offsets.n_leafs);
         // llama.cpp clears the graph before it builds a new one at the same address. A complete
         // graph always has nodes and leafs.
         let empty = n_nodes == 0 || n_leafs == 0;
@@ -293,19 +317,19 @@ impl GraphReader {
             Ok::<Vec<Address>, String>(bytes.as_chunks().0.iter().map(address).collect())
         };
         Ok((
-            read(head.address(graph::NODES), n_nodes)?,
-            read(head.address(graph::LEAFS), n_leafs)?,
+            read(head.address(offsets.nodes), n_nodes)?,
+            read(head.address(offsets.leafs), n_leafs)?,
         ))
     }
 
     /// Returns what these nodes read, and the addresses of structs outside of the graph that are
     /// still unknown.
-    fn reads(&self, block: &StructBlock<'_>, nodes: &[RawStruct<'_>]) -> (Graph, Vec<Address>) {
+    fn reads(&self, block: &StructBlock<'_>, nodes: &[RawTensor<'_>]) -> (Graph, Vec<Address>) {
         let operations = &self.layout.operations;
         let (mut graph, mut unknown) = (Graph::default(), Vec::new());
         // The kinds of access found so far for each weight, one bit per kind.
-        let mut named = vec![0_u8; self.known_structs.experts.len()];
-        let marked = nodes.iter().any(RawStruct::is_computed);
+        let mut named = vec![0_u8; self.known_structs.stacks.len()];
+        let marked = nodes.iter().any(RawTensor::is_computed);
         for node in nodes {
             let operation = node.operation();
             // ggml skips nodes without the compute flag, and nodes with an empty result, as in the
@@ -338,10 +362,13 @@ impl GraphReader {
                         continue;
                     }
                 };
+                let is_moe_up_gate = Some(operation) == operations.moe_up_gate;
                 let access = match i {
                     0 if operation == operations.get_rows => Access::Rows,
                     0 if operation == operations.mul_mat_id => Access::Experts,
                     1 if Some(operation) == operations.add_id => Access::Experts,
+                    // The matrices, and the biases if there are any.
+                    0 | 1 | 4 | 5 if is_moe_up_gate => Access::Experts,
                     _ => Access::Whole,
                 };
                 let bit = match access {
@@ -365,18 +392,26 @@ impl GraphReader {
                         }
                     }
                     Access::Experts => {
-                        let ids = node.source(2);
-                        if graph.selections.iter().rev().any(|p| p.ids == ids) {
+                        let ids_source = if is_moe_up_gate { 3 } else { 2 };
+                        let ids = node.source(ids_source);
+                        let stack = self.known_structs.stacks[weight.0];
+                        let bytes = stack.size_bytes.checked_div(u64::from(stack.experts));
+                        let matrices = bytes
+                            .filter(|_| operation == operations.mul_mat_id)
+                            .map(|bytes| (stack.data, bytes));
+                        let mut selections = graph.selections.iter_mut().rev();
+                        if let Some(known) = selections.find(|known| known.ids == ids) {
+                            known.matrices = known.matrices.or(matrices);
                             continue;
                         }
-                        let [used, tokens, ..] = other(2).unwrap_or_default().map(to_u32);
-                        let experts = self.known_structs.experts[weight.0];
+                        let [used, tokens, ..] = other(ids_source).unwrap_or_default().map(to_u32);
                         graph.selections.push(Selection {
                             ids,
                             weight,
                             used_per_token: used,
-                            experts,
+                            experts: stack.experts,
                             tokens,
+                            matrices,
                         });
                     }
                 }
@@ -387,8 +422,8 @@ impl GraphReader {
 
     /// Returns whether a struct in the block can be a weight. The model's structs can be right
     /// before those of the graph, and then some of them are taken for graph inputs.
-    fn may_be_weight(&self, source_struct: &RawStruct<'_>) -> bool {
-        let buffer = source_struct.address(tensor::BUFFER);
+    fn may_be_weight(&self, source_struct: &RawTensor<'_>) -> bool {
+        let buffer = source_struct.buffer();
         let is_input = buffer.is_none() || self.known_structs.input_buffers.contains(&buffer);
         source_struct.operation() == self.layout.operations.none && !is_input
     }
@@ -400,7 +435,7 @@ impl GraphReader {
         mut unknown: Vec<Address>,
         changes: &mut WeightChanges,
     ) -> Result<(), String> {
-        let bytes = self.layout.tensor_bytes;
+        let (bytes, variant) = (self.layout.tensor_bytes, self.layout.variant);
         let mut found: HashMap<Address, Vec<u8>> = HashMap::new();
         unknown.sort_unstable();
         unknown.dedup();
@@ -435,7 +470,8 @@ impl GraphReader {
                 .copied()
                 .zip(read.chunks_exact(bytes).map(<[u8]>::to_vec));
             found.extend(records);
-            unknown = found.values().map(|r| RawStruct(r).view_of()).collect();
+            let view_of = |bytes: &Vec<u8>| RawTensor::new(bytes, variant).view_of();
+            unknown = found.values().map(view_of).collect();
         }
         let buffers = self
             .read_buffers(&found)
@@ -445,7 +481,8 @@ impl GraphReader {
             let mut base = at;
             // Limited like the loop above, because the views of an invalid graph can form a cycle.
             for _ in 0..MAX_VIEW_DEPTH {
-                let view_of = found.get(&base).map(|r| RawStruct(r).view_of());
+                let tensor = found.get(&base).map(|r| RawTensor::new(r, variant));
+                let view_of = tensor.map(|tensor| tensor.view_of());
                 let Some(next) = view_of.filter(|v| !v.is_none()) else {
                     break;
                 };
@@ -461,9 +498,7 @@ impl GraphReader {
             {
                 // The next graph can have another struct at this address, so remember the buffer
                 // instead.
-                self.known_structs
-                    .input_buffers
-                    .insert(input.address(tensor::BUFFER));
+                self.known_structs.input_buffers.insert(input.buffer());
                 continue;
             }
             self.known_structs.weights.insert(base, weight);
@@ -482,8 +517,9 @@ impl GraphReader {
         buffers: &HashMap<Address, (u32, u64)>,
         changes: &mut WeightChanges,
     ) -> Option<WeightId> {
-        let record = RawStruct(bytes);
-        let buffer = record.address(tensor::BUFFER);
+        let variant = self.layout.variant;
+        let record = RawTensor::new(bytes, variant);
+        let buffer = record.buffer();
         let (usage, size_bytes) = buffers.get(&buffer).copied().unwrap_or_default();
         let name = record.name();
         // The buffers of LoRA adapters don't have the usage flag, so their weights are recognized
@@ -498,10 +534,14 @@ impl GraphReader {
             }
             return None;
         }
-        let number = WeightId(self.known_structs.experts.len());
+        let number = WeightId(self.known_structs.stacks.len());
         let weight = record.weight();
-        self.known_structs.experts.push(weight.experts);
-        let is_new = |known: &Sample| RawStruct(&known.bytes).address(tensor::BUFFER) != buffer;
+        self.known_structs.stacks.push(ExpertStack {
+            data: weight.data,
+            size_bytes: weight.size_bytes,
+            experts: weight.experts,
+        });
+        let is_new = |known: &Sample| RawTensor::new(&known.bytes, variant).buffer() != buffer;
         if self.known_structs.samples.iter().all(is_new) {
             self.known_structs.samples.push(Sample {
                 weight: number,
@@ -591,7 +631,7 @@ impl GraphReader {
         &self,
         records: &HashMap<Address, Vec<u8>>,
     ) -> io::Result<HashMap<Address, (u32, u64)>> {
-        let buffer_of = |r: &Vec<u8>| RawStruct(r).address(tensor::BUFFER);
+        let buffer_of = |r: &Vec<u8>| RawTensor::new(r, self.layout.variant).buffer();
         let mut buffers: Vec<Address> = records
             .values()
             .map(buffer_of)
@@ -618,7 +658,7 @@ fn as_u64(bytes: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ggml::{FLAG_COMPUTE, Operations};
+    use crate::ggml::{IK_LLAMA_CPP, LLAMA_CPP, Operations, tensor};
 
     const NONE: u32 = 0;
     const LOOK_UP: u32 = 1;
@@ -626,21 +666,30 @@ mod tests {
     const ADD_EXPERTS: u32 = 3;
     const VIEW: u32 = 4;
     const MULTIPLY: u32 = 5;
+    const UP_AND_GATE: u32 = 6;
+    /// `GGML_TENSOR_FLAG_COMPUTE` in llama.cpp, but `GGML_TENSOR_FLAG_CROSS_SPLIT` in ik_llama.cpp.
+    const FLAG: u32 = 16;
     /// Field offsets in the buffer struct that the tests use.
     const SIZE: usize = 0;
     const USAGE: usize = 8;
 
     fn graph_reader() -> GraphReader {
+        graph_reader_for(&LLAMA_CPP)
+    }
+
+    fn graph_reader_for(variant: &'static Variant) -> GraphReader {
         let operations = Operations {
-            count: 6,
+            count: 7,
             none: NONE,
             get_rows: LOOK_UP,
             mul_mat_id: EXPERTS,
             add_id: Some(ADD_EXPERTS),
+            moe_up_gate: Some(UP_AND_GATE),
             views: vec![VIEW],
         };
         let layout = Layout {
-            tensor_bytes: tensor::BYTES,
+            variant,
+            tensor_bytes: *variant.tensor_bytes.start(),
             buffer_usage: USAGE,
             buffer_size: SIZE,
             operations,
@@ -665,13 +714,19 @@ mod tests {
     struct TestMemory {
         bytes: Vec<u8>,
         used: usize,
+        variant: &'static Variant,
     }
 
     impl TestMemory {
         fn new() -> TestMemory {
+            TestMemory::with_variant(&LLAMA_CPP)
+        }
+
+        fn with_variant(variant: &'static Variant) -> TestMemory {
             TestMemory {
                 bytes: vec![0; 256 << 10],
                 used: 0,
+                variant,
             }
         }
 
@@ -699,14 +754,14 @@ mod tests {
         }
 
         fn add_tensor(&mut self, new: &NewTensor<'_>) -> Address {
-            let mut bytes = vec![0; tensor::BYTES];
+            let variant = self.variant;
+            let mut bytes = vec![0; *variant.tensor_bytes.start()];
             let mut set =
                 |at: usize, value: &[u8]| bytes[at..at + value.len()].copy_from_slice(value);
             set(tensor::OPERATION, &new.operation.to_le_bytes());
-            set(
-                tensor::FLAGS,
-                &(if new.is_disabled { 0 } else { FLAG_COMPUTE }).to_le_bytes(),
-            );
+            if !new.is_disabled {
+                set(tensor::FLAGS, &FLAG.to_le_bytes());
+            }
             let mut distance = 4_u64;
             for (i, size) in new.sizes.iter().enumerate() {
                 set(tensor::SIZES + 8 * i, &size.to_le_bytes());
@@ -714,11 +769,11 @@ mod tests {
                 distance *= size;
             }
             set(tensor::BUFFER, &new.buffer.0.to_le_bytes());
-            set(tensor::VIEW_OF, &new.view_of.0.to_le_bytes());
-            set(tensor::DATA, &0x1000_u64.to_le_bytes());
-            set(tensor::NAME, new.name.as_bytes());
+            set(variant.view_of, &new.view_of.0.to_le_bytes());
+            set(variant.data, &0x1000_u64.to_le_bytes());
+            set(variant.name_at, new.name.as_bytes());
             for (i, source) in new.sources.iter().enumerate() {
-                set(tensor::SOURCES + 8 * i, &source.0.to_le_bytes());
+                set(variant.sources + 8 * i, &source.0.to_le_bytes());
             }
             self.append(&bytes)
         }
@@ -732,14 +787,15 @@ mod tests {
             };
             let (n_nodes, n_leafs) = (to_u32(as_u64(nodes.len())), to_u32(as_u64(leaves.len())));
             let (nodes, leaves) = (self.append(&bytes(nodes)), self.append(&bytes(leaves)));
-            let mut head = [0; graph::BYTES];
+            let variant = self.variant;
+            let mut head = vec![0; variant.leafs + 8];
             let mut set =
                 |at: usize, value: &[u8]| head[at..at + value.len()].copy_from_slice(value);
-            set(graph::SIZE, &n_nodes.max(64).to_le_bytes());
-            set(graph::N_NODES, &n_nodes.to_le_bytes());
-            set(graph::N_LEAFS, &n_leafs.to_le_bytes());
-            set(graph::NODES, &nodes.0.to_le_bytes());
-            set(graph::LEAFS, &leaves.0.to_le_bytes());
+            set(variant.graph_size, &n_nodes.max(64).to_le_bytes());
+            set(variant.n_nodes, &n_nodes.to_le_bytes());
+            set(variant.n_leafs, &n_leafs.to_le_bytes());
+            set(variant.nodes, &nodes.0.to_le_bytes());
+            set(variant.leafs, &leaves.0.to_le_bytes());
             self.append(&head)
         }
     }
@@ -878,6 +934,7 @@ mod tests {
                 used_per_token: 3,
                 experts: 16,
                 tokens: 5,
+                matrices: Some((Address(0x1000), 4 * 8 * 4)),
             }],
             rows: vec![(id_of("table"), 5)],
             token_ids: Some(tokens),
@@ -896,21 +953,108 @@ mod tests {
         );
     }
 
+    /// ik_llama.cpp has larger structs, multiplies two matrices of an expert in one operation, and
+    /// uses the bit of the compute flag for something else.
+    #[test]
+    fn graph_of_ik_llama_cpp_is_read() {
+        let mut memory = TestMemory::with_variant(&IK_LLAMA_CPP);
+        let model = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
+        let weights = [
+            ("up_exps", [8, 4, 16, 1]),
+            ("gate_exps", [8, 4, 16, 1]),
+            ("up_bias", [4, 16, 1, 1]),
+            ("down_exps", [4, 8, 16, 1]),
+            ("norm", [8, 1, 1, 1]),
+        ];
+        let [up, gate, bias, down, norm] = weights.map(|(name, sizes)| {
+            memory.add_tensor(&NewTensor {
+                name,
+                sizes,
+                buffer: model,
+                ..NewTensor::default()
+            })
+        });
+        memory.used += 100 << 10;
+        let [tokens, ids] =
+            [("inp_tokens", [5, 1, 1, 1]), ("ids", [3, 5, 1, 1])].map(|(name, sizes)| {
+                memory.add_tensor(&NewTensor {
+                    name,
+                    sizes,
+                    ..NewTensor::default()
+                })
+            });
+        let outputs = memory.add_tensor(&NewTensor {
+            name: "inp_out_ids",
+            sizes: [2, 1, 1, 1],
+            ..NewTensor::default()
+        });
+        let both = [up, gate, tokens, ids, bias];
+        let nodes = [
+            (UP_AND_GATE, false, &both[..]),
+            (EXPERTS, true, &[down, tokens, ids]),
+            (MULTIPLY, true, &[norm, tokens]),
+        ];
+        let nodes = nodes.map(|(operation, is_disabled, sources)| {
+            memory.add_tensor(&NewTensor {
+                operation,
+                sizes: [1; 4],
+                is_disabled,
+                sources,
+                ..NewTensor::default()
+            })
+        });
+        let graph = memory.add_graph(&nodes, &[tokens, ids, outputs]);
+        let (graph, changes) = graph_reader_for(&IK_LLAMA_CPP).read(graph, || true);
+        let (graph, name) = (graph.unwrap(), |id: &WeightId| &*changes.added[id.0].name);
+        assert_eq!((graph.tokens, graph.outputs), (Some(5), Some(2)));
+        let reads: Vec<_> = graph
+            .reads
+            .iter()
+            .map(|(id, how)| (name(id), *how))
+            .collect();
+        let expected = [
+            ("up_exps", Access::Experts),
+            ("gate_exps", Access::Experts),
+            ("up_bias", Access::Experts),
+            ("down_exps", Access::Experts),
+            ("norm", Access::Whole),
+        ];
+        assert_eq!(reads, expected);
+        let [selection] = &graph.selections[..] else {
+            panic!("{:?}", graph.selections);
+        };
+        assert_eq!((selection.ids, name(&selection.weight)), (ids, "up_exps"));
+        assert_eq!(
+            (
+                selection.used_per_token,
+                selection.experts,
+                selection.tokens
+            ),
+            (3, 16, 5)
+        );
+        // Only the use of the second tensor can be observed.
+        let bytes = 4 * 4 * 8;
+        let experts = [0, bytes - 1, bytes, 16 * bytes - 1, 16 * bytes];
+        let experts = experts.map(|offset| selection.expert_at(Address(0x1000 + offset)));
+        assert_eq!(experts, [Some(0), Some(0), Some(1), Some(15), None]);
+        assert_eq!(selection.expert_at(Address(0xfff)), None);
+    }
+
     #[test]
     fn incomplete_graph_is_rejected() {
         type Spoil = fn(&mut SmallGraph);
         let refused: [(&str, Spoil); 6] = [
             ("cleared by the engine", |s| {
-                s.write_header(graph::N_NODES, 0)
+                s.write_header(LLAMA_CPP.n_nodes, 0)
             }),
-            ("no leafs", |s| s.write_header(graph::N_LEAFS, 0)),
+            ("no leafs", |s| s.write_header(LLAMA_CPP.n_leafs, 0)),
             ("more nodes than capacity", |s| {
-                s.write_header(graph::N_NODES, 65)
+                s.write_header(LLAMA_CPP.n_nodes, 65)
             }),
-            ("unknown operation", |s| s.write_node(tensor::OPERATION, 6)),
-            ("no data address", |s| s.write_node(tensor::DATA, 0)),
+            ("unknown operation", |s| s.write_node(tensor::OPERATION, 7)),
+            ("no data address", |s| s.write_node(LLAMA_CPP.data, 0)),
             ("unmapped source address", |s| {
-                s.write_node(tensor::SOURCES, 0x10)
+                s.write_node(LLAMA_CPP.sources, 0x10)
             }),
         ];
         for (what, corrupt) in refused {
@@ -944,7 +1088,7 @@ mod tests {
         // Two tensors that are views of each other.
         let one = memory.add_tensor(&new("one", model, Address::NONE));
         let two = memory.add_tensor(&new("two", model, one));
-        let at = memory.index(one) + tensor::VIEW_OF;
+        let at = memory.index(one) + LLAMA_CPP.view_of;
         memory.write(at, &two.0.to_le_bytes());
         // KV cache buffers whose total size overflows.
         let overflowing = ["cache_k_l0", "cache_v_l0"].map(|name| new(name, huge, Address::NONE));
@@ -980,6 +1124,7 @@ mod tests {
         let mut memory = TestMemory {
             bytes: vec![0; 8 << 20],
             used: 1 << 20,
+            variant: &LLAMA_CPP,
         };
         let one = |i: usize| memory.address(i);
         let addresses: Vec<Address> = (0..=MAX_KNOWN_STRUCTS).map(one).collect();
@@ -989,7 +1134,7 @@ mod tests {
             sources,
             ..NewTensor::default()
         };
-        let all = addresses.chunks(tensor::MAX_SOURCES).map(new);
+        let all = addresses.chunks(LLAMA_CPP.max_sources).map(new);
         let nodes: Vec<Address> = all.map(|new| memory.add_tensor(&new)).collect();
         let input = &nodes[..1];
         let (all, few) = (
@@ -1032,7 +1177,7 @@ mod tests {
         let (graph, first) = graphs.read(small.graph, || true);
         assert_eq!(first.added[0].name, "a.weight");
         assert_eq!(graph.unwrap().reads, [(WeightId(0), Access::Whole)]);
-        let name = small.memory.index(small.weight) + tensor::NAME;
+        let name = small.memory.index(small.weight) + LLAMA_CPP.name_at;
         small.memory.write(name, b"b");
         let second = graphs.read(small.graph, || true).1;
         assert_eq!(second.removed, [WeightId(0)]);

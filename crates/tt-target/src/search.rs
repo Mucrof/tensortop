@@ -18,10 +18,10 @@ use std::{
 };
 
 use crate::{
-    ggml::{Layout, USAGE_WEIGHTS, tensor},
+    ggml::{Layout, USAGE_WEIGHTS},
     memory::{Address, Mapping, Mappings, Process},
     query::resident_ranges,
-    raw_struct::{RawStruct, Weight},
+    raw_struct::{RawStruct, RawTensor, Weight},
     system,
 };
 
@@ -37,9 +37,6 @@ const CHUNK_BYTES: usize = 4 << 20;
 /// ggml allocates tensor structs at multiples of this.
 /// ENGINE(llama.cpp b13710): ggml/include/ggml.h GGML_MEM_ALIGN
 const STRUCT_ALIGNMENT: usize = 16;
-/// Offsets of the first two function pointers in `ggml_backend_buffer`. The first may be null.
-/// ENGINE(llama.cpp b13710): ggml/src/ggml-backend-impl.h struct ggml_backend_buffer_i
-const FUNCTIONS: [usize; 2] = [0, 8];
 /// The context pointer of a buffer is stored right before its size. For a CPU buffer, the context
 /// is the address of the buffer's data.
 /// ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_cpu_buffer_get_base
@@ -49,7 +46,7 @@ const CONTEXT_BEFORE_SIZE: usize = 8;
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct TensorKey {
     pub name: String,
-    /// The `ggml_type` number.
+    /// The `ggml_type` number, see [`type_before_repacking`](crate::ggml::type_before_repacking).
     pub ty: u32,
     pub size_bytes: u64,
 }
@@ -195,7 +192,8 @@ impl Scan<'_> {
 
     /// Scans a range of resident memory for tensor structs.
     fn read(&mut self, range: Range<u64>) {
-        let struct_bytes = self.searcher.layout.tensor_bytes;
+        let layout = &self.searcher.layout;
+        let (struct_bytes, variant) = (layout.tensor_bytes, layout.variant);
         let mut scratch = mem::take(&mut self.scratch);
         for start in range.clone().step_by(CHUNK_BYTES) {
             if self.should_stop() {
@@ -209,7 +207,7 @@ impl Scan<'_> {
             self.budget_bytes = self.budget_bytes.saturating_sub(bytes.len() as u64);
             let offsets = (0..CHUNK_BYTES).step_by(STRUCT_ALIGNMENT);
             let structs = offsets.map_while(|at| bytes.get(at..at + struct_bytes));
-            for tensor in structs.map(RawStruct) {
+            for tensor in structs.map(|bytes| RawTensor::new(bytes, variant)) {
                 if self.may_be_weight(&tensor) {
                     self.check(&tensor);
                 }
@@ -219,17 +217,32 @@ impl Scan<'_> {
     }
 
     /// Cheap check that rejects nearly everything that is not a weight.
-    fn may_be_weight(&self, tensor: &RawStruct<'_>) -> bool {
-        self.types.contains(&tensor.u32(tensor::TYPE))
-            && tensor.operation() == self.searcher.layout.operations.none
-            && !tensor.address(tensor::BUFFER).is_none()
-            && !tensor.address(tensor::DATA).is_none()
-            && tensor.view_of().is_none()
+    fn may_be_weight(&self, tensor: &RawTensor<'_>) -> bool {
+        let operations = &self.searcher.layout.operations;
+        let has_expected_operation = if tensor.view_of().is_none() {
+            tensor.operation() == operations.none
+        } else {
+            // If ik_llama.cpp merges tensors, it loads each of them into a view of the merged one.
+            operations.views.contains(&tensor.operation())
+        };
+        has_expected_operation
+            && !tensor.buffer().is_none()
+            && !tensor.data().is_none()
+            && self.types.contains(&tensor.ty())
+    }
+
+    /// Returns whether the struct at this address describes a repacked tensor.
+    fn is_repacked(&self, tensor: Address) -> bool {
+        let layout = &self.searcher.layout;
+        let mut bytes = vec![0; layout.tensor_bytes];
+        let range = [(tensor, bytes.len())];
+        let read = self.searcher.process.read_pieces(&range, &mut bytes);
+        read.is_ok() && RawTensor::new(&bytes, layout.variant).is_repacked()
     }
 
     /// Adds the tensor to `found` if it is one of the wanted ones and its buffer is live.
-    fn check(&mut self, tensor: &RawStruct<'_>) {
-        let weight = tensor.weight();
+    fn check(&mut self, tensor: &RawTensor<'_>) {
+        let mut weight = tensor.weight();
         let key = TensorKey {
             name: weight.name.clone(),
             ty: weight.ty,
@@ -238,7 +251,7 @@ impl Scan<'_> {
         if !self.wanted.contains(&key) {
             return;
         }
-        let buffer = tensor.address(tensor::BUFFER);
+        let buffer = tensor.buffer();
         let known = self.buffers.get(&buffer).cloned();
         let range = known.unwrap_or_else(|| {
             let range = self.buffer_range(buffer);
@@ -250,6 +263,10 @@ impl Scan<'_> {
         // stale.
         let is_mapped = self.maps.at(weight.data).is_some();
         if range.is_some_and(|range| range.contains(&weight.data.0) == is_mapped) {
+            // Repacking a merged tensor doesn't change the structs of its views.
+            if !tensor.view_of().is_none() {
+                weight.is_repacked = self.is_repacked(tensor.view_of());
+            }
             self.missing.remove(&key);
             self.found.entry(buffer).or_default().insert(weight);
         }
@@ -274,8 +291,9 @@ impl Scan<'_> {
             .ok()?;
         let fields = RawStruct(&bytes);
         let is_code = |at: Address| self.maps.at(at).is_some_and(|mapping| mapping.executable);
-        let [first, second] = FUNCTIONS.map(|at| fields.address(at));
-        let is_live = (first.is_none() || is_code(first)) && is_code(second);
+        let functions = layout.variant.buffer_functions;
+        let [free_buffer, get_base] = functions.map(|at| fields.address(at));
+        let is_live = (free_buffer.is_none() || is_code(free_buffer)) && is_code(get_base);
         let has_weights = fields.u32(layout.buffer_usage) == USAGE_WEIGHTS;
         let start = fields.u64(context);
         let end = start.saturating_add(fields.u64(size));
@@ -291,9 +309,10 @@ mod tests {
     };
 
     use super::*;
-    use crate::ggml::Operations;
+    use crate::ggml::{LLAMA_CPP, Operations, tensor};
 
     const PAGE: usize = 4096;
+    const TENSOR_BYTES: usize = 336;
     // Field offsets in the fake buffer struct.
     const CONTEXT: usize = 16;
     const SIZE: usize = 24;
@@ -308,17 +327,19 @@ mod tests {
 
     fn searcher(cancelled: &AtomicBool) -> Searcher<'_> {
         let operations = Operations {
-            count: 2,
+            count: 3,
             none: 0,
             get_rows: 1,
             mul_mat_id: 1,
             add_id: None,
-            views: Vec::new(),
+            moe_up_gate: None,
+            views: vec![2],
         };
         Searcher {
             process: Process::current(),
             layout: Layout {
-                tensor_bytes: tensor::BYTES,
+                variant: &LLAMA_CPP,
+                tensor_bytes: TENSOR_BYTES,
                 buffer_usage: USAGE,
                 buffer_size: SIZE,
                 operations,
@@ -361,7 +382,7 @@ mod tests {
 
         /// Writes the struct of a live weight buffer with this data range.
         fn buffer(&mut self, at: usize, (start, bytes): (Address, u64)) {
-            for function in FUNCTIONS {
+            for function in LLAMA_CPP.buffer_functions {
                 self.write_u64(at + function, code());
             }
             self.write_u64(at + CONTEXT, start.0);
@@ -371,14 +392,14 @@ mod tests {
 
         /// Writes the struct of a 64-byte tensor.
         fn weight(&mut self, at: usize, name: &str, buffer: Address, data: Address) {
-            self.write(at + tensor::TYPE, &7_u32.to_le_bytes());
+            self.write(at + tensor::TYPE, &12_u32.to_le_bytes());
             self.write_u64(at + tensor::BUFFER, buffer.0);
             for i in 0..4 {
                 self.write_u64(at + tensor::SIZES + 8 * i, 1);
                 self.write_u64(at + tensor::STRIDES + 8 * i, 64);
             }
-            self.write_u64(at + tensor::DATA, data.0);
-            self.write(at + tensor::NAME, name.as_bytes());
+            self.write_u64(at + LLAMA_CPP.data, data.0);
+            self.write(at + LLAMA_CPP.name_at, name.as_bytes());
         }
     }
 
@@ -390,7 +411,7 @@ mod tests {
     fn keys(names: &[&str]) -> Vec<TensorKey> {
         let key = |name: &&str| TensorKey {
             name: (*name).to_owned(),
-            ty: 7,
+            ty: 12,
             size_bytes: 64,
         };
         names.iter().map(key).collect()
@@ -437,17 +458,17 @@ mod tests {
                 memory.write_u64(at + BUFFER + USAGE, 0)
             }),
             ("data outside of its buffer", false, |memory, at| {
-                memory.write_u64(at + tensor::DATA, memory.address(at + DATA).0 + 64);
+                memory.write_u64(at + LLAMA_CPP.data, memory.address(at + DATA).0 + 64);
             }),
             ("data on a GPU", true, |memory, at| {
-                memory.write_u64(at + tensor::DATA, 16)
+                memory.write_u64(at + LLAMA_CPP.data, 16)
             }),
             ("buffer no longer mapped", false, |memory, at| {
-                memory.write_u64(at + tensor::DATA, 16);
+                memory.write_u64(at + LLAMA_CPP.data, 16);
                 memory.write_u64(at + BUFFER + CONTEXT, 16);
             }),
             ("data is null", false, |memory, at| {
-                memory.write_u64(at + tensor::DATA, 0)
+                memory.write_u64(at + LLAMA_CPP.data, 0)
             }),
             ("buffer is null", false, |memory, at| {
                 memory.write_u64(at + tensor::BUFFER, 0)
@@ -467,17 +488,27 @@ mod tests {
             ("other type", false, |memory, at| {
                 memory.write(at + tensor::TYPE, &[8])
             }),
+            ("repacked by ik_llama.cpp", true, |memory, at| {
+                memory.write(at + tensor::TYPE, &[212])
+            }),
             ("other size", false, |memory, at| {
                 memory.write_u64(at + tensor::SIZES + 24, 2)
             }),
             ("result of an operation", false, |memory, at| {
                 memory.write(at + tensor::OPERATION, &[1])
             }),
-            ("view", false, |memory, at| {
-                memory.write_u64(at + tensor::VIEW_OF, 16)
+            ("view without an operation", false, |memory, at| {
+                memory.write_u64(at + LLAMA_CPP.view_of, 16)
+            }),
+            ("view operation of nothing", false, |memory, at| {
+                memory.write(at + tensor::OPERATION, &[2])
+            }),
+            ("view", true, |memory, at| {
+                memory.write_u64(at + LLAMA_CPP.view_of, memory.address(at).0);
+                memory.write(at + tensor::OPERATION, &[2]);
             }),
             ("other name", false, |memory, at| {
-                memory.write(at + tensor::NAME, b"O")
+                memory.write(at + LLAMA_CPP.name_at, b"O")
             }),
         ];
         let mut memory = Memory::new(cases.len());
@@ -492,6 +523,35 @@ mod tests {
         let expected = cases.iter().filter(|(_, is_found, _)| *is_found);
         let expected: Vec<&str> = expected.map(|(name, ..)| *name).collect();
         assert_eq!(names(&search(&all, &[])), expected);
+    }
+
+    /// ik_llama.cpp has merged two tensors, and has repacked the result.
+    #[test]
+    fn views_of_a_repacked_tensor_are_repacked() {
+        const REPACKED: usize = PAGE + TENSOR_BYTES;
+        const BUFFER: usize = PAGE - BUFFER_BYTES;
+        let _serial = SERIAL.lock();
+        let mut memory = Memory::new(2);
+        let (buffer, data) = (memory.address(BUFFER), memory.address(0));
+        memory.buffer(BUFFER, (data, 128));
+        memory.weight(PAGE, "merged", buffer, data);
+        memory.weight(REPACKED, "repacked", buffer, data);
+        memory.write(REPACKED + tensor::TYPE, &[212]);
+        let views = [("plain", PAGE, data), ("fast", REPACKED, data.plus(64))];
+        for ((name, of, data), at) in views
+            .into_iter()
+            .zip((REPACKED..).step_by(TENSOR_BYTES).skip(1))
+        {
+            memory.weight(at, name, buffer, data);
+            memory.write_u64(at + LLAMA_CPP.view_of, memory.address(of).0);
+            memory.write(at + tensor::OPERATION, &[2]);
+        }
+        let found = search(&["plain", "fast"], &[]).remove(0);
+        let found: Vec<_> = found
+            .iter()
+            .map(|weight| (weight.name.as_str(), weight.is_repacked))
+            .collect();
+        assert_eq!(found, [("plain", false), ("fast", true)]);
     }
 
     /// The engine has loaded models before. The buffer struct of the current one is at the address
@@ -511,7 +571,7 @@ mod tests {
             ("overlapping", data.plus(288)),
             ("adjacent", data.plus(64)),
         ];
-        for ((name, data), at) in tensors.into_iter().zip((PAGE..).step_by(tensor::BYTES)) {
+        for ((name, data), at) in tensors.into_iter().zip((PAGE..).step_by(TENSOR_BYTES)) {
             memory.weight(at, name, buffer, data);
         }
         let all = tensors.map(|(name, _)| name);
@@ -522,8 +582,8 @@ mod tests {
     fn scan_covers_chunk_boundaries_and_skips_nonresident_pages() {
         const STRUCTS_FROM: usize = 2 * PAGE;
         let _serial = SERIAL.lock();
-        let count = 2 * CHUNK_BYTES / tensor::BYTES;
-        let pages = (STRUCTS_FROM + count * tensor::BYTES).div_ceil(PAGE);
+        let count = 2 * CHUNK_BYTES / TENSOR_BYTES;
+        let pages = (STRUCTS_FROM + count * TENSOR_BYTES).div_ceil(PAGE);
         let mut memory = Memory::new(pages);
         let (first, second) = (memory.address(0), memory.address(BUFFER_BYTES));
         // The second page stays untouched, so it must not become resident.
@@ -532,14 +592,14 @@ mod tests {
         memory.buffer(BUFFER_BYTES, full_range);
         let mut name = String::new();
         for index in 0..count {
-            let at = STRUCTS_FROM + index * tensor::BYTES;
+            let at = STRUCTS_FROM + index * TENSOR_BYTES;
             name.clear();
             write!(name, "tensor {index}").unwrap();
             let buffer = if index % 3 == 0 { second } else { first };
             memory.weight(at, &name, buffer, memory.address(at));
         }
         // A duplicate struct must be reported once.
-        let data = memory.address(STRUCTS_FROM + 7 * tensor::BYTES);
+        let data = memory.address(STRUCTS_FROM + 7 * TENSOR_BYTES);
         memory.weight(1024, "tensor 7", first, data);
 
         let all: Vec<String> = (0..count).map(|index| format!("tensor {index}")).collect();

@@ -5,14 +5,17 @@
 //! such functions. If it finds anything else, the engine is rejected, because wrong offsets would
 //! silently give wrong results.
 
+use std::ops::RangeInclusive;
+
+use tt_probe::Probe;
+
 use crate::{
     image::Image,
     memory::{Address, Process},
 };
 
+/// Offsets of the fields of `ggml_tensor` that are the same in every [`Variant`].
 /// ENGINE(llama.cpp b13710): ggml/include/ggml.h struct ggml_tensor
-/// The offsets up to `name` were the same in eight builds of different programs. The length of
-/// `name` varies, so the fields after it are located from the end of the struct.
 pub mod tensor {
     pub const TYPE: usize = 0;
     pub const BUFFER: usize = 8;
@@ -21,37 +24,125 @@ pub mod tensor {
     pub const STRIDES: usize = 48;
     pub const OPERATION: usize = 80;
     pub const FLAGS: usize = 148;
-    pub const SOURCES: usize = 152;
-    pub const MAX_SOURCES: usize = 10;
-    pub const VIEW_OF: usize = 232;
-    pub const DATA: usize = 248;
-    pub const NAME: usize = 256;
-    /// Offset of `extra` from the end of the struct. It's followed by eight bytes of padding.
-    pub const EXTRA_FROM_END: usize = 16;
-    pub const BYTES: usize = 336;
 }
-
-/// ENGINE(llama.cpp b13710): ggml/include/ggml.h enum ggml_tensor_flag, GGML_TENSOR_FLAG_COMPUTE
-/// The operation has to be computed. Older versions never set this flag and compute everything.
-pub const FLAG_COMPUTE: u32 = 16;
 
 /// ENGINE(llama.cpp b13710): ggml/include/ggml-backend.h enum ggml_backend_buffer_usage
 pub const USAGE_WEIGHTS: u32 = 1;
 
-/// ENGINE(llama.cpp b13710): ggml/src/ggml-impl.h struct ggml_cgraph
-pub mod graph {
-    pub const SIZE: usize = 0;
-    pub const N_NODES: usize = 4;
-    pub const N_LEAFS: usize = 8;
-    pub const NODES: usize = 16;
-    pub const LEAFS: usize = 40;
-    /// Size of the part that we read.
-    pub const BYTES: usize = 48;
+/// The properties of ggml that differ between llama.cpp and its forks.
+#[derive(PartialEq, Eq, Debug)]
+pub struct Variant {
+    /// `src`, `view_src`, `data` and `name` in `ggml_tensor`.
+    pub sources: usize,
+    pub max_sources: usize,
+    pub view_of: usize,
+    pub data: usize,
+    pub name_at: usize,
+    /// The length of the name varies between builds, so `extra` is located from the end of the
+    /// struct.
+    pub extra_from_end: usize,
+    /// Possible sizes of `ggml_tensor`. The first one belongs to the usual length of the name.
+    pub tensor_bytes: RangeInclusive<usize>,
+    /// `size`, `n_nodes`, `n_leafs`, `nodes` and `leafs` in `ggml_cgraph`.
+    pub graph_size: usize,
+    pub n_nodes: usize,
+    pub n_leafs: usize,
+    pub nodes: usize,
+    pub leafs: usize,
+    /// The flag of an operation that has to be computed. `None` if ggml computes all operations.
+    pub compute_flag: Option<u32>,
+    /// Name of the graph input that lists the tokens whose logits are requested.
+    pub output_ids: &'static [u8],
+    /// The probe that reports the experts, and the function where it is attached.
+    pub expert_probe: (Probe, &'static str),
+    /// Offsets of `free_buffer` and `get_base` in `ggml_backend_buffer`. The first one is null if
+    /// the memory belongs to something else, for example a file mapping.
+    pub buffer_functions: [usize; 2],
+    /// Reads the field `view_src`: a function, and the part of the instruction before the offset.
+    view_accessor: (&'static str, &'static [u8]),
+    /// Shown as the version if the library doesn't report one.
+    name: Option<&'static str>,
+}
+
+/// ENGINE(llama.cpp b13710): ggml/include/ggml.h struct ggml_tensor, enum ggml_tensor_flag,
+/// ggml/src/ggml-impl.h struct ggml_cgraph, ggml/src/ggml-backend-impl.h struct
+/// ggml_backend_buffer_i
+/// The offsets were the same in eight builds of different programs. Older versions never set the
+/// flag and compute everything.
+pub static LLAMA_CPP: Variant = Variant {
+    sources: 152,
+    max_sources: 10,
+    view_of: 232,
+    data: 248,
+    name_at: 256,
+    extra_from_end: 16,
+    tensor_bytes: 336..=1024,
+    graph_size: 0,
+    n_nodes: 4,
+    n_leafs: 8,
+    nodes: 16,
+    leafs: 40,
+    compute_flag: Some(16),
+    output_ids: b"out_ids",
+    expert_probe: (Probe::RowLookup, "ggml_compute_forward_get_rows"),
+    buffer_functions: [0, 8],
+    // cmpq $0,0xe8(%rdi): checks whether view_src is null.
+    view_accessor: ("ggml_is_view", &[0x48, 0x83, 0xbf]),
+    name: None,
+};
+
+/// ENGINE(ik_llama.cpp 34eb4f67): ggml/include/ggml.h struct ggml_tensor, struct ggml_cgraph,
+/// ggml/src/ggml-backend-impl.h struct ggml_backend_buffer_i, ggml/src/iqk/iqk_mul_mat.h
+/// This fork has kept the field `grad`, and an operation can have more sources. The value 16 is
+/// another flag. A build with GGML_NUMA_SHARD has more fields after `extra` and is rejected because
+/// of its size.
+pub static IK_LLAMA_CPP: Variant = Variant {
+    sources: 160,
+    max_sources: 16,
+    view_of: 288,
+    data: 304,
+    name_at: 312,
+    extra_from_end: 8,
+    tensor_bytes: 384..=384,
+    graph_size: 16,
+    n_nodes: 20,
+    n_leafs: 24,
+    nodes: 32,
+    leafs: 48,
+    compute_flag: None,
+    output_ids: b"inp_out_ids",
+    expert_probe: (Probe::ExpertMatrix, "iqk_mul_mat_moe"),
+    // The struct begins with `get_name`.
+    buffer_functions: [8, 16],
+    // mov 0x120(%rdi),%rax: asserts that view_src isn't null. ggml_is_view isn't exported.
+    view_accessor: ("ggml_backend_view_init", &[0x48, 0x8b, 0x87]),
+    name: Some("ik_llama.cpp"),
+};
+
+/// Returns the type that a tensor had before ik_llama.cpp repacked it, and other types unchanged.
+/// That engine repacks tensors in place and changes their type, so the type in its memory can
+/// differ from the one in the model file. llama.cpp doesn't use the new numbers.
+/// ENGINE(ik_llama.cpp 34eb4f67): ggml/src/iqk/iqk_quantize.cpp get_repack_info
+pub fn type_before_repacking(ty: u32) -> u32 {
+    match ty {
+        202 | 206 | 208 | 210..=214 | 216..=218 | 220..=223 => ty - 200,
+        335 | 337..=340 | 344 | 352 => ty - 200,
+        // BF16_R16. With AVX-512 BF16, F16 tensors get this type as well. We don't recognize them.
+        230 => 30,
+        233 => 133,
+        159 => 41,
+        160 | 161 => ty - 18,
+        353 => 39,
+        354 => 42,
+        398 => 151,
+        _ => ty,
+    }
 }
 
 /// Struct layout and operation numbers of an engine.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Layout {
+    pub variant: &'static Variant,
     pub tensor_bytes: usize,
     /// Offsets of the usage flag and of the size in `ggml_backend_buffer`.
     pub buffer_usage: usize,
@@ -72,6 +163,9 @@ pub struct Operations {
     pub mul_mat_id: u32,
     /// `ADD_ID` adds a different row for each expert. Older versions don't have it.
     pub add_id: Option<u32>,
+    /// ik_llama.cpp multiplies the up and the gate matrices of an expert in one operation.
+    /// ENGINE(ik_llama.cpp 34eb4f67): ggml/src/ggml.c ggml_moe_up_gate_ext
+    pub moe_up_gate: Option<u32>,
     /// Operations that only create a view and don't read any data.
     pub views: Vec<u32>,
 }
@@ -163,9 +257,14 @@ fn decode(code: &[u8], address: Address) -> Option<Accessor> {
     None
 }
 
-/// Checks the offsets above against the accessor functions in `library`. Returns the layout, or a
-/// description of the first mismatch.
-pub fn compare(process: Process, library: &Image) -> Result<Layout, String> {
+/// Finds the variant above whose offsets match the accessor functions in `library`. If there is
+/// none, the error describes the first difference to llama.cpp.
+pub fn detect_layout(process: Process, library: &Image) -> Result<Layout, String> {
+    compare(process, library, &LLAMA_CPP)
+        .or_else(|error| compare(process, library, &IK_LLAMA_CPP).map_err(|_| error))
+}
+
+fn compare(process: Process, library: &Image, variant: &'static Variant) -> Result<Layout, String> {
     let code = |name: &str| {
         let address = library.function(process, name).ok()??;
         // Many of these functions are shorter than 32 bytes. Reading past their end is fine,
@@ -186,14 +285,15 @@ pub fn compare(process: Process, library: &Image) -> Result<Layout, String> {
         None => Err(format!("{name} is missing or has unexpected code")),
     };
     for (name, expected) in [
-        ("ggml_graph_size", graph::SIZE),
-        ("ggml_graph_n_nodes", graph::N_NODES),
-        ("ggml_graph_nodes", graph::NODES),
-        ("ggml_get_data", tensor::DATA),
-        ("ggml_get_name", tensor::NAME),
+        ("ggml_graph_size", variant.graph_size),
+        ("ggml_graph_n_nodes", variant.n_nodes),
+        ("ggml_graph_nodes", variant.nodes),
+        ("ggml_get_data", variant.data),
+        ("ggml_get_name", variant.name_at),
     ] {
         check(name, expected, field(name))?;
     }
+    let (view_accessor, view_instruction) = variant.view_accessor;
     // These functions do more than read a field, so search them for one instruction that contains
     // the offset. Listed are its fixed bytes, the position of the offset in it, and the size of the
     // offset in bytes.
@@ -216,14 +316,7 @@ pub fn compare(process: Process, library: &Image) -> Result<Layout, String> {
         ),
         // orl $GGML_TENSOR_FLAG_INPUT,0x94(%rdi): sets a flag.
         ("ggml_set_input", &[0x83, 0x8f][..], 2, 4, tensor::FLAGS),
-        // cmpq $0,0xe8(%rdi): checks whether view_src is null.
-        (
-            "ggml_is_view",
-            &[0x48, 0x83, 0xbf][..],
-            3,
-            4,
-            tensor::VIEW_OF,
-        ),
+        (view_accessor, view_instruction, 3, 4, variant.view_of),
     ] {
         let found = code(name).and_then(|(code, _)| {
             let start = code
@@ -250,7 +343,7 @@ pub fn compare(process: Process, library: &Image) -> Result<Layout, String> {
             .and_then(|b| b.checked_sub(OBJECT)),
         _ => None,
     };
-    let is_plausible = |b: &usize| (tensor::BYTES..=1024).contains(b) && b.is_multiple_of(8);
+    let is_plausible = |b: &usize| variant.tensor_bytes.contains(b) && b.is_multiple_of(8);
     let tensor_bytes = tensor_bytes
         .filter(is_plausible)
         .ok_or("unexpected code in ggml_tensor_overhead")?;
@@ -270,11 +363,14 @@ pub fn compare(process: Process, library: &Image) -> Result<Layout, String> {
         .map(|c| format!(", {c}"))
         .unwrap_or_default();
     Ok(Layout {
+        variant,
         tensor_bytes,
         buffer_usage: buffer("ggml_backend_buffer_get_usage")?,
         buffer_size: buffer("ggml_backend_buffer_get_size")?,
         operations: operations(process, table)?,
-        version: version("ggml_version").map(|v| format!("ggml {v}{commit}")),
+        version: version("ggml_version")
+            .map(|v| format!("ggml {v}{commit}"))
+            .or(variant.name.map(str::to_owned)),
     })
 }
 
@@ -311,6 +407,7 @@ fn operations(process: Process, table: Address) -> Result<Operations, String> {
         get_rows: number("GET_ROWS")?,
         mul_mat_id: number("MUL_MAT_ID")?,
         add_id: number("ADD_ID").ok(),
+        moe_up_gate: number("MOE_FUSED_UP_GATE").ok(),
         views: views.into_iter().map(number).collect::<Result<_, _>>()?,
     })
 }

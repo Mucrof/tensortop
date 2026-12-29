@@ -122,7 +122,7 @@ impl Engine {
             [one] => *one,
             several => return Err(Error::MultipleEngines(several.len())),
         };
-        let layout = ggml::compare(process, library).map_err(Error::UnknownLayout)?;
+        let layout = ggml::detect_layout(process, library).map_err(Error::UnknownLayout)?;
         if let Some(mapping) = maps.at(compute) {
             // Attaching a probe requires this link, and only root can follow it.
             // KERNEL(7.0, 7.4): fs/proc/base.c proc_map_files_get_link

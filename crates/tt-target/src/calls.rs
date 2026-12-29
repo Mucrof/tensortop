@@ -205,6 +205,7 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
                 self.close_spans(event.thread, scheduler, self.interval);
             }
             EventKind::RowLookup(ids) => self.handle_lookup(event.thread, &ids),
+            EventKind::Expert { matrix, inputs } => self.handle_expert(Address(matrix), inputs),
         }
     }
 
@@ -445,6 +446,22 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
             run.token_ids.add(ids);
         }
     }
+
+    /// Handles the use of an expert by ik_llama.cpp. Any compute thread can report it, so the call
+    /// is the one whose graph contains the matrix. If two calls run the same model at the same
+    /// time, it is unknown which of them used the expert, and both have incomplete experts.
+    fn handle_expert(&mut self, matrix: Address, inputs: u32) {
+        let mut found = self.running.values_mut().filter_map(|run| {
+            let mut selections = run.graph.selections.iter().zip(&mut run.experts);
+            selections.find_map(|(selection, experts)| {
+                let expert = selection.expert_at(matrix)?;
+                Some((expert, experts))
+            })
+        });
+        if let (Some((expert, experts)), None) = (found.next(), found.next()) {
+            experts.add_matrix(expert, inputs);
+        }
+    }
 }
 
 /// The input token IDs of a pass, as far as they have arrived.
@@ -479,7 +496,11 @@ impl InputTokens {
 struct ExpertBits {
     /// One bit per expert.
     bits: Vec<u64>,
+    /// Number of tokens whose experts were reported.
     tokens: u32,
+    /// Number of inputs of the experts that were reported one by one. Each token is an input of all
+    /// the experts that it uses.
+    inputs: u32,
     /// The lookup that the numbers come from. The same numbers can be looked up more than once, so
     /// only the first lookup counts.
     lookup: Option<u32>,
@@ -503,21 +524,38 @@ impl ExpertBits {
                     continue;
                 }
                 own[i] = number;
-                let index = usize::try_from(number / 64).unwrap_or(0);
-                if self.bits.len() <= index {
-                    self.bits.resize(index + 1, 0);
-                }
-                self.bits[index] |= 1 << (number % 64);
+                self.set(number);
             }
             self.tokens += 1;
         }
     }
 
+    /// Adds an expert whose matrix is multiplied with this many inputs.
+    fn add_matrix(&mut self, expert: u32, inputs: u32) {
+        self.set(expert);
+        self.inputs = self.inputs.saturating_add(inputs);
+    }
+
+    fn set(&mut self, expert: u32) {
+        let index = usize::try_from(expert / 64).unwrap_or(0);
+        if self.bits.len() <= index {
+            self.bits.resize(index + 1, 0);
+        }
+        self.bits[index] |= 1 << (expert % 64);
+    }
+
     fn used_experts(&self, product: &Selection) -> UsedExperts {
+        let expected_inputs = product.used_per_token.saturating_mul(product.tokens);
         let loss_reason = if self.is_invalid {
             Some(Reason::UnknownLayout("invalid expert IDs".to_owned()))
-        } else if self.tokens >= product.tokens {
+        } else if self.tokens >= product.tokens || self.inputs >= expected_inputs {
             None
+        } else if self.inputs > 0 {
+            // An event contains at most one input per token.
+            let missing_inputs = expected_inputs - self.inputs;
+            Some(Reason::Lost {
+                events: u64::from(missing_inputs.div_ceil(product.tokens)),
+            })
         } else if self.tokens == MAX_TOKENS {
             Some(Reason::LongPass { traced: MAX_TOKENS })
         } else {
@@ -549,6 +587,8 @@ mod tests {
     const NUMBERS: u64 = 0x30;
     const BACK: u64 = 0x40;
     const STACK: u64 = 0x1000;
+    const MATRICES: u64 = 0x10_0000;
+    const MATRIX_BYTES: u64 = 0x100;
 
     /// A fake engine that returns these graphs one after the other.
     #[derive(Default)]
@@ -569,6 +609,7 @@ mod tests {
             used_per_token: 2,
             experts: 100,
             tokens,
+            matrices: Some((Address(MATRICES), MATRIX_BYTES)),
         }];
         Some(Graph {
             selections,
@@ -719,6 +760,38 @@ mod tests {
         assert_eq!(messages(vec![list(3)], &events)[1], lost);
     }
 
+    /// ik_llama.cpp reports one expert at a time, from any compute thread.
+    #[test]
+    fn expert_matrix_belongs_to_the_only_call_that_uses_it() {
+        let expert = |thread, number, inputs| {
+            let matrix = MATRICES + number * MATRIX_BYTES;
+            let kind = EventKind::Expert { matrix, inputs };
+            Event {
+                thread,
+                ..event(1, STACK - 64, kind)
+            }
+        };
+        // Three tokens with two experts each. The last address is behind the last expert.
+        let all = [expert(2, 70, 3), expert(3, 3, 2), expert(1, 99, 1)];
+        let events = [&[begin(1)], &all[..], &[expert(1, 100, 1), back(1)]].concat();
+        let expected = "1 took 0: [([3, 70, 99], None)]";
+        assert_eq!(messages(vec![list(3)], &events)[1], expected);
+
+        let events = [&[begin(1)], &all[..2], &[back(1)]].concat();
+        let lost = "1 took 0: [([3, 70], Some(Lost { events: 1 }))]";
+        assert_eq!(messages(vec![list(3)], &events)[1], lost);
+
+        // Another thread runs the same model at the same time.
+        let mut other = begin(2);
+        other.thread = 9;
+        if let EventKind::Begin { scheduler, .. } = &mut other.kind {
+            *scheduler += 8;
+        }
+        let events = [&[begin(1), other], &all[..], &[back(2)]].concat();
+        let unknown = "1 took 1000: [([], Some(Lost { events: 1 }))]";
+        assert_eq!(messages(vec![list(3), list(3)], &events)[2], unknown);
+    }
+
     /// The events contain one or two tokens, and only the first number of each token is used.
     #[test]
     fn token_ids_come_from_the_first_lookup() {
@@ -865,7 +938,7 @@ mod tests {
             } => (*scheduler, *interval, *ended_interval) = (call, now, new),
             EventKind::Reset { scheduler } => *scheduler = call,
             EventKind::Return { interval, .. } => *interval = now,
-            EventKind::RowLookup(_) => {}
+            EventKind::RowLookup(_) | EventKind::Expert { .. } => {}
         }
         Event { thread, ..event }
     }

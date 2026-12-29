@@ -38,7 +38,7 @@ use crate::{
     engine::Engine,
     expert_probe::{ExpertProbe, ExpertStatus},
     files::ModelOnDisk,
-    ggml::tensor,
+    ggml::{LLAMA_CPP, tensor},
     graph::{Graph, GraphReader, WeightChanges},
     memory::{Address, Process},
     probe_location::{self, ProbeLocation},
@@ -149,10 +149,10 @@ impl Engine {
                 .map_err(|_| Error::UnknownLayout("field offset out of range".to_owned()))
         };
         let fields = TensorOffsets {
-            sources: offset(tensor::SOURCES)?,
+            sources: offset(self.layout.variant.sources)?,
             sizes: offset(tensor::SIZES)?,
             strides: offset(tensor::STRIDES)?,
-            data: offset(tensor::DATA)?,
+            data: offset(self.layout.variant.data)?,
         };
         let text = match self.files.needs_vocabulary {
             true => TokenIds::Read,
@@ -174,11 +174,19 @@ impl Engine {
         let mut start = self.session_start()?;
         let (experts, text) = (self.traces_experts, self.files.needs_vocabulary);
         let expert_status = ExpertStatus::new((!experts).then_some(Reason::Disabled));
-        // The same probe provides the experts and the text.
         let rows_state = |is_wanted: bool| match expert_status.reason() {
             _ if !is_wanted => SourceState::Off,
             None => SourceState::Working,
             Some(reason) => SourceState::Unavailable(reason),
+        };
+        let (expert_probe, expert_function) = self.layout.variant.expert_probe;
+        // The probe on GET_ROWS provides the experts and the text. Others only provide the experts.
+        let text_state = || match rows_state(text) {
+            SourceState::Working if expert_probe != Probe::RowLookup => {
+                let function = LLAMA_CPP.expert_probe.1.to_owned();
+                SourceState::Unavailable(Reason::EngineLacks(function))
+            }
+            state => state,
         };
         let Engine {
             process,
@@ -300,10 +308,11 @@ impl Engine {
             let on_reset = attach(Probe::Reset, &probe_locations.reset)?;
             // This probe is optional. Passes can be traced without it.
             let attach_rows = |location: &ProbeLocation| {
-                let probe = location.attach(programs, Probe::RowLookup, process);
+                let probe = location.attach(programs, expert_probe, process);
                 probe.map_err(|error| probe_error_reason(&error))
             };
-            let mut rows = experts.then(|| ExpertProbe::new(process, &expert_status));
+            let mut rows =
+                experts.then(|| ExpertProbe::new(process, expert_function, &expert_status));
             if let Some(rows) = &mut rows {
                 rows.update(&process.mappings().unwrap_or_default(), attach_rows);
             }
@@ -313,7 +322,7 @@ impl Engine {
                 (Source::Experts, rows_state(experts)),
                 (Source::Ram, ram),
                 (Source::Disk, disk),
-                (Source::Text, rows_state(text)),
+                (Source::Text, text_state()),
             ];
             // The first compute call tells us its return address, and we have to attach a probe
             // there before the call returns. Without real-time priority we may miss the end of this
@@ -362,9 +371,13 @@ impl Engine {
                     let rows = rows.as_mut();
                     if rows.is_some_and(|rows| rows.update(reporter.maps(), attach_rows)) {
                         let at = reporter.time(now_ns());
-                        let sources = [(Source::Experts, experts), (Source::Text, text)];
-                        for (source, _) in sources.into_iter().filter(|(_, wanted)| *wanted) {
-                            let state = rows_state(true);
+                        let states = [
+                            (Source::Experts, rows_state(experts)),
+                            (Source::Text, text_state()),
+                        ];
+                        let is_wanted =
+                            |(_, state): &(Source, SourceState)| *state != SourceState::Off;
+                        for (source, state) in states.into_iter().filter(is_wanted) {
                             reporter.report(Observation::SourceChanged { source, state, at });
                         }
                     }

@@ -43,7 +43,7 @@ struct bpf_pidns_info {
 
 /* KERNEL(7.0, 7.4): arch/x86/include/asm/ptrace.h struct pt_regs */
 struct pt_regs {
-	unsigned long di, si, ax, sp, ip;
+	unsigned long di, si, r9, ax, sp, ip;
 };
 
 /* KERNEL(7.0, 7.4): include/trace/events/filemap.h mm_filemap_op_page_cache.
