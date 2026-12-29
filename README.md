@@ -311,8 +311,11 @@ above takes 53 ms when it is completely in RAM. Tracing made no measurable
 difference, most likely less than 0.7 %. The overhead per pass is about the same
 on a faster machine, so its share is larger there. For a model with 48 MoE
 layers it was 0.46 ms per pass, most of it for tracing the experts.
-`--no-experts` reduces that to 0.1 ms. All of this was measured with llama.cpp.
-The overhead with ik_llama.cpp is unknown.
+`--no-experts` reduces that to 0.1 ms.
+
+These numbers are for llama.cpp. In ik_llama.cpp, every thread calls the traced
+function once per expert, so tracing the experts costs more: with 24 MoE layers
+and 3 threads, a pass of 18 ms took 0.5 ms (2.9 %) longer.
 
 ## Next steps
 

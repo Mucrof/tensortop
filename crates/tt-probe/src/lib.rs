@@ -12,8 +12,8 @@ mod shared;
 
 pub use event::{Event, EventKind, RowIds};
 pub use load::{
-    AttachedProbe, Error, EventBuffer, EventCounts, EventReader, Probe, Programs, ResetCounter,
-    TensorOffsets, TokenIds, detach_all, with_programs,
+    AttachedProbe, EntryStack, Error, EventBuffer, EventCounts, EventReader, Probe, Programs,
+    ResetCounter, TensorOffsets, TokenIds, detach_all, with_programs,
 };
 pub use pages::{CachedPages, FileEvents, MappedFile, PageInterval, PageProbes, PageWord};
 

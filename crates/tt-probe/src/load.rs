@@ -120,6 +120,17 @@ pub enum Probe {
     ExpertMatrix,
 }
 
+/// Where a program finds the value that the stack pointer had at the start of the probed function.
+/// The return address and the arguments that aren't in registers are there.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum EntryStack {
+    /// It hasn't changed.
+    #[default]
+    Rsp,
+    /// The function has already realigned its stack, and `r10` contains the old value plus 8.
+    R10,
+}
+
 /// Event counts since the programs were loaded.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct EventCounts {
@@ -188,13 +199,15 @@ pub fn with_programs<R>(
 
 impl Programs<'_> {
     /// Attaches a program at an offset of a file, for one process and all of its threads. The
-    /// caller has to make sure that an instruction starts there.
+    /// caller has to make sure that an instruction starts there, and that the arguments of the
+    /// function are still in their registers.
     pub fn attach(
         &self,
         program: Probe,
         pid: i32,
         file: &Path,
         offset: usize,
+        stack: EntryStack,
     ) -> Result<AttachedProbe, Error> {
         let all = &self.skeleton.progs;
         let (program, what) = match program {
@@ -204,7 +217,11 @@ impl Programs<'_> {
             Probe::RowLookup => (&all.on_get_rows, "the probe on GET_ROWS"),
             Probe::ExpertMatrix => (&all.on_expert_matrix, "the probe on the expert matrices"),
         };
-        let link = program.attach_uprobe_with_opts(pid, file, offset, UprobeOpts::default());
+        let options = UprobeOpts {
+            cookie: u64::from(stack == EntryStack::R10),
+            ..UprobeOpts::default()
+        };
+        let link = program.attach_uprobe_with_opts(pid, file, offset, options);
         link.map(AttachedProbe).map_err(rejected(what))
     }
 

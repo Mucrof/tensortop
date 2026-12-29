@@ -5,7 +5,7 @@
 
 use std::{fs::File, io, os::unix::fs::FileExt};
 
-use tt_probe::{AttachedProbe, Probe, Programs};
+use tt_probe::{AttachedProbe, EntryStack, Probe, Programs};
 
 use crate::{
     memory::{Address, Mappings, Process},
@@ -19,6 +19,7 @@ pub struct ProbeLocation {
     /// library in its place.
     file: File,
     offset: usize,
+    stack: EntryStack,
 }
 
 impl ProbeLocation {
@@ -29,24 +30,26 @@ impl ProbeLocation {
         program: Probe,
         process: Process,
     ) -> Result<AttachedProbe, tt_probe::Error> {
-        programs.attach(program, process.0, &fd_path(&self.file), self.offset)
+        let file = fd_path(&self.file);
+        programs.attach(program, process.0, &file, self.offset, self.stack)
     }
 }
 
 /// `int3`. It replaces the first byte of an instruction in memory if another tool has already set a
 /// probe there.
 const BREAKPOINT: u8 = 0xcc;
-/// Number of bytes to compare.
-const CODE_BYTES: usize = 16;
+/// Number of bytes to compare. This is enough for the longest start of a function that
+/// [`first_push`] knows.
+const CODE_BYTES: usize = 24;
 
 /// Reads the code at this address, and checks that it's the same in the library's file and in
-/// memory. Other tools can have set a probe at the offsets in `probed`. Also returns the location of
-/// the first byte.
+/// memory. Other tools can have set a probe at the offsets that `probed` returns for this code. Also
+/// returns the location of the first byte.
 fn read_code(
     process: Process,
     maps: &Mappings,
     address: Address,
-    probed: &[usize],
+    probed: impl FnOnce(&[u8]) -> [usize; 2],
 ) -> Result<(ProbeLocation, [u8; CODE_BYTES]), String> {
     let mapping = maps
         .at(address)
@@ -75,6 +78,7 @@ fn read_code(
         }
         is_read => is_read.map_err(|error| format!("{}: {error}", mapping.path))?,
     }
+    let probed = probed(&code);
     let is_same =
         |i: usize| code[i] == memory[i] || (memory[i] == BREAKPOINT && probed.contains(&i));
     if !(0..code.len()).all(is_same) {
@@ -84,7 +88,12 @@ fn read_code(
         ));
     }
     let offset = usize::try_from(offset).map_err(|_| "the file is too large".to_string())?;
-    Ok((ProbeLocation { file, offset }, code))
+    let location = ProbeLocation {
+        file,
+        offset,
+        stack: EntryStack::Rsp,
+    };
+    Ok((location, code))
 }
 
 /// Returns an error if the mapping at this address has changed since `maps` was read. At startup, an
@@ -98,30 +107,51 @@ fn check_still_mapped(process: Process, maps: &Mappings, address: Address) -> Re
 }
 
 /// Returns the probe location for a function that was found with these mappings. That's its first
-/// instruction, or the second one if the function starts with `endbr64` and a `push`. The kernel
-/// can emulate a `push`, while it has to single-step other instructions, which costs a second
-/// exception. In both cases the stack pointer and the arguments are unchanged when the probe fires.
+/// instruction, or the first `push` if only known instructions come before it. The kernel can
+/// emulate a `push`, while it has to single-step other instructions, which costs a second
+/// exception. In both cases, all arguments are still in place when the probe fires.
 /// KERNEL(7.0, 7.4): arch/x86/kernel/uprobes.c push_setup_xol_ops
 pub fn function_entry(
     process: Process,
     maps: &Mappings,
     address: Address,
 ) -> Result<ProbeLocation, String> {
-    const ENDBR64: [u8; 4] = [0xf3, 0x0f, 0x1e, 0xfa];
-    let second = ENDBR64.len();
-    let (mut location, code) = read_code(process, maps, address, &[0, second])?;
+    let find = |code: &[u8]| first_push(code).unwrap_or((0, EntryStack::Rsp));
+    let (mut location, code) = read_code(process, maps, address, |code| [0, find(code).0])?;
     // Otherwise the code belongs to the next library, and the address can be in the middle of an
     // instruction.
     check_still_mapped(process, maps, address)?;
-    if code.starts_with(&ENDBR64) && is_push(&code[second..]) {
-        location.offset += second;
-    }
+    let (offset, stack) = find(&code);
+    location.offset += offset;
+    location.stack = stack;
     Ok(location)
 }
 
-/// Whether the code starts with the `push` of a register.
-fn is_push(code: &[u8]) -> bool {
-    matches!(code, [0x50..=0x57, ..] | [0x41, 0x50..=0x57, ..])
+/// Returns the offset of the first `push` of a register at the start of a function, and where the
+/// original stack pointer is at this point. Returns `None` if there is an unknown instruction before
+/// it, because the start of the next one can't be determined then.
+fn first_push(code: &[u8]) -> Option<(usize, EntryStack)> {
+    let offset_of = |rest: &[u8]| code.len() - rest.len();
+    // endbr64
+    let start = code.strip_prefix(&[0xf3, 0x0f, 0x1e, 0xfa]).unwrap_or(code);
+    if let [0x50..=0x57, ..] | [0x41, 0x50..=0x57, ..] = start {
+        return Some((offset_of(start), EntryStack::Rsp));
+    }
+    // GCC starts a function like this if a local variable needs more alignment than the stack has,
+    // which is common in code for AVX.
+    // lea 0x8(%rsp),%r10
+    let rest = start.strip_prefix(&[0x4c, 0x8d, 0x54, 0x24, 0x08])?;
+    // and $-32,%rsp, or another power of two
+    let [0x48, 0x83, 0xe4, 0x80 | 0xc0 | 0xe0 | 0xf0, rest @ ..] = rest else {
+        return None;
+    };
+    // vpxor %xmm0,%xmm0,%xmm0. GCC moves this instruction of `iqk_mul_mat_moe` between the others.
+    let rest = rest.strip_prefix(&[0xc5, 0xf9, 0xef, 0xc0]).unwrap_or(rest);
+    // push -0x8(%r10), a copy of the return address
+    let rest = rest.strip_prefix(&[0x41, 0xff, 0x72, 0xf8])?;
+    // push %rbp
+    rest.starts_with(&[0x55])
+        .then(|| (offset_of(rest), EntryStack::R10))
 }
 
 /// Returns the probe location for the return address of a call. A call instruction must end right
@@ -133,7 +163,7 @@ pub fn return_address(
 ) -> Result<ProbeLocation, String> {
     const MAX_CALL_BYTES: usize = 8;
     let start = Address(address.0.wrapping_sub(8));
-    let (mut location, code) = read_code(process, maps, start, &[MAX_CALL_BYTES])?;
+    let (mut location, code) = read_code(process, maps, start, |_| [MAX_CALL_BYTES; 2])?;
     if !ends_with_call(&code[..MAX_CALL_BYTES]) {
         return Err(format!("there is no call instruction before {address}"));
     }
@@ -235,6 +265,55 @@ mod tests {
         // The permissions of the other tests stay the same.
         thread::scope(|scope| scope.spawn(check).join().unwrap());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The code is from different builds of llama.cpp and ik_llama.cpp.
+    #[test]
+    fn first_push_is_only_found_after_known_instructions() {
+        const ENDBR64: &[u8] = &[0xf3, 0x0f, 0x1e, 0xfa];
+        const SAVE_STACK: &[u8] = &[0x4c, 0x8d, 0x54, 0x24, 0x08];
+        const ALIGN_TO_32: &[u8] = &[0x48, 0x83, 0xe4, 0xe0];
+        const ALIGN_TO_128: &[u8] = &[0x48, 0x83, 0xe4, 0x80];
+        const CLEAR_XMM0: &[u8] = &[0xc5, 0xf9, 0xef, 0xc0];
+        const COPY_RETURN_ADDRESS: &[u8] = &[0x41, 0xff, 0x72, 0xf8];
+        // push %rbp; mov %rsp,%rbp
+        const FRAME: &[u8] = &[0x55, 0x48, 0x89, 0xe5];
+        // push %r15; push %r14
+        const PUSH_R15: &[u8] = &[0x41, 0x57, 0x41, 0x56];
+        // sub $0x18,%rsp
+        const RESERVE: &[u8] = &[0x48, 0x83, 0xec, 0x18];
+        let (rsp, r10) = (EntryStack::Rsp, EntryStack::R10);
+        let realigned = [SAVE_STACK, ALIGN_TO_32, COPY_RETURN_ADDRESS, FRAME].concat();
+        for (code, expected) in [
+            ([ENDBR64, FRAME].concat(), Some((4, rsp))),
+            ([ENDBR64, PUSH_R15].concat(), Some((4, rsp))),
+            (FRAME.to_vec(), Some((0, rsp))),
+            ([ENDBR64, RESERVE, FRAME].concat(), None),
+            ([ENDBR64, &realigned].concat(), Some((17, r10))),
+            (realigned.clone(), Some((13, r10))),
+            (
+                [
+                    ENDBR64,
+                    SAVE_STACK,
+                    ALIGN_TO_128,
+                    CLEAR_XMM0,
+                    &realigned[9..],
+                ]
+                .concat(),
+                Some((21, r10)),
+            ),
+            // The function can still use the arguments after it has aligned the stack, but an
+            // unknown instruction could have changed them.
+            (
+                [SAVE_STACK, ALIGN_TO_32, RESERVE, &realigned[9..]].concat(),
+                None,
+            ),
+            ([SAVE_STACK, &realigned[9..]].concat(), None),
+            ([SAVE_STACK, ALIGN_TO_32, FRAME].concat(), None),
+            (realigned[..12].to_vec(), None),
+        ] {
+            assert_eq!(first_push(&code), expected, "{code:02x?}");
+        }
     }
 
     #[test]

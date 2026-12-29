@@ -2,7 +2,7 @@
 
 use std::{fs, path::PathBuf, process};
 
-use tt_probe::{AttachedProbe, Probe, Programs};
+use tt_probe::{AttachedProbe, EntryStack, Probe, Programs};
 
 /// Returns the file that contains the code at this address, and the offset in it.
 fn code_location(address: u64) -> (PathBuf, usize) {
@@ -21,7 +21,19 @@ fn code_location(address: u64) -> (PathBuf, usize) {
 }
 
 pub fn attach(programs: &Programs<'_>, program: Probe, address: u64) -> AttachedProbe {
+    attach_inside(programs, program, address, EntryStack::Rsp)
+}
+
+/// Attaches the program to an instruction after the start of a function.
+#[allow(dead_code, reason = "not used by every test binary")]
+pub fn attach_inside(
+    programs: &Programs<'_>,
+    program: Probe,
+    address: u64,
+    stack: EntryStack,
+) -> AttachedProbe {
     let (file, offset) = code_location(address);
     let pid = i32::try_from(process::id()).unwrap();
-    programs.attach(program, pid, &file, offset).unwrap()
+    let attached = programs.attach(program, pid, &file, offset, stack);
+    attached.unwrap()
 }

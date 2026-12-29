@@ -53,6 +53,16 @@ struct tt_event *event_type_for_rust = 0;
 struct tt_row_lookup *lookup_type_for_rust = 0;
 enum tt_limits *limits_type_for_rust = 0;
 
+/*
+ * Returns the stack pointer from the start of the probed function, which points to the return
+ * address. Usually no instruction has changed it when the probe fires. If the function has already
+ * realigned its stack, the probe has a cookie, and r10 contains the old value plus 8.
+ */
+static __always_inline __u64 entry_stack(struct pt_regs *ctx)
+{
+	return bpf_get_attach_cookie(ctx) ? ctx->r10 - 8 : PT_REGS_SP(ctx);
+}
+
 static __always_inline void fill_event(struct pt_regs *ctx, struct tt_event *e,
 				       enum tt_event_kind kind)
 {
@@ -61,9 +71,7 @@ static __always_inline void fill_event(struct pt_regs *ctx, struct tt_event *e,
 	e->scheduler = 0;
 	e->object = 0;
 	e->address = 0;
-	/* A probe at a function entry is hit before endbr64 and the first push, so this points to
-	 * the return address. */
-	e->stack = PT_REGS_SP(ctx);
+	e->stack = entry_stack(ctx);
 	e->interval = 0;
 	e->kind = kind;
 	e->thread = (__u32)bpf_get_current_pid_tgid();
@@ -134,7 +142,7 @@ int on_compute(struct pt_regs *ctx)
 		e->call = call;
 		e->scheduler = PT_REGS_PARM1(ctx);
 		e->object = PT_REGS_PARM2(ctx);
-		if (bpf_probe_read_user(&e->address, sizeof(e->address), (void *)PT_REGS_SP(ctx)))
+		if (bpf_probe_read_user(&e->address, sizeof(e->address), (void *)entry_stack(ctx)))
 			e->address = 0;
 		e->interval = first_interval;
 		e->ended_interval = ended_interval;
@@ -387,7 +395,7 @@ int on_expert_matrix(struct pt_regs *ctx)
 
 	/* The first six arguments are in registers. The others are on the stack, after the return
 	 * address, with 8 bytes each. */
-	if (bpf_probe_read_user(&part, sizeof(part), (void *)(PT_REGS_SP(ctx) + 72)) || part)
+	if (bpf_probe_read_user(&part, sizeof(part), (void *)(entry_stack(ctx) + 72)) || part)
 		return 0;
 	__sync_fetch_and_add(&lookups, 1);
 	e = reserve_lookup(sizeof(*e));

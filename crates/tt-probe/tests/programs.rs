@@ -11,9 +11,10 @@ mod common;
 
 use std::{cell::RefCell, hint::black_box};
 
-use common::attach;
+use common::{attach, attach_inside};
 use tt_probe::{
-    Event, EventCounts, EventKind, Probe, RowIds, TensorOffsets, TokenIds, with_programs,
+    EntryStack, Event, EventCounts, EventKind, Probe, RowIds, TensorOffsets, TokenIds,
+    with_programs,
 };
 
 /// Different from the real offsets, to catch hard-coded ones.
@@ -274,28 +275,84 @@ extern "C" fn multiply_expert(
     black_box(matrix + inputs.unsigned_abs() + u64::from((part + parts).unsigned_abs())) != 0
 }
 
+/// The same function, starting like the one that GCC generates for a CPU with AVX: it realigns its
+/// stack before the first `push` of a register.
+#[allow(unsafe_code, reason = "Rust doesn't generate such code")]
+mod realigned {
+    pub const FIRST_PUSH: u64 = 17;
+
+    std::arch::global_asm!(
+        ".text",
+        ".globl multiply_expert_realigned",
+        "multiply_expert_realigned:",
+        "endbr64",
+        "lea r10, [rsp + 8]",
+        "and rsp, -32",
+        "push qword ptr [r10 - 8]",
+        "push rbp",
+        "pop rbp",
+        "lea rsp, [r10 - 8]",
+        "mov eax, 1",
+        "ret",
+    );
+
+    unsafe extern "C" {
+        pub safe fn multiply_expert_realigned(
+            rows: i64,
+            inputs: i64,
+            columns: i64,
+            inputs_per_token: i32,
+            type_a: i32,
+            matrix: u64,
+            stride_a: i64,
+            type_b: i32,
+            b: u64,
+            stride_b: i64,
+            result: u64,
+            nb1: i64,
+            nb2: i64,
+            mapping: u64,
+            part: i32,
+            parts: i32,
+        ) -> bool;
+    }
+}
+
 /// The threads of ik_llama.cpp divide each expert into parts. Only the first part is reported.
 #[test]
 #[ignore = "needs root"]
 fn root_each_expert_matrix_is_reported_once() {
+    use realigned::{FIRST_PUSH, multiply_expert_realigned};
+    let at_entry = multiply_expert as *const () as u64;
+    let after_realignment = multiply_expert_realigned as *const () as u64 + FIRST_PUSH;
     let log = RefCell::new(Vec::new());
     let counts = with_programs(FIELDS, TokenIds::Ignore, BUFFER_BYTES, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|event| log.borrow_mut().push(describe(&event)));
         let reader = reader.unwrap();
-        let function = multiply_expert as *const () as u64;
-        let attached = attach(programs, Probe::ExpertMatrix, function);
+        let attached = [
+            (at_entry, EntryStack::Rsp),
+            (after_realignment, EntryStack::R10),
+        ]
+        .map(|(address, stack)| attach_inside(programs, Probe::ExpertMatrix, address, stack));
         for (matrix, inputs, part) in [(5000, 3, 0), (5000, 3, 1), (7000, 1, 1), (7000, 1, 0)] {
             let matrix = black_box(matrix);
             multiply_expert(1, inputs, 1, 1, 1, matrix, 1, 1, 1, 1, 1, 1, 1, 1, part, 2);
+            let matrix = matrix + 1;
+            multiply_expert_realigned(1, inputs, 1, 1, 1, matrix, 1, 1, 1, 1, 1, 1, 1, 1, part, 2);
         }
         reader.read().unwrap();
         drop(attached);
         programs.counts()
     });
-    let expected = ["expert 5000 with 3 inputs", "expert 7000 with 1 inputs"];
+    let expected = [
+        "expert 5000 with 3 inputs",
+        "expert 5001 with 3 inputs",
+        "expert 7000 with 1 inputs",
+        "expert 7001 with 1 inputs",
+    ];
     assert_eq!(log.into_inner(), expected);
-    assert_eq!(counts.unwrap().lookups, 2);
+    assert_eq!(counts.unwrap().lookups, 4);
 }
 
 #[test]
