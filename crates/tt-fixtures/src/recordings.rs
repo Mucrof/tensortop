@@ -16,6 +16,7 @@ mod example;
 mod first;
 mod folios;
 mod idle;
+mod kinds;
 mod locations;
 mod long;
 mod models;
@@ -47,6 +48,7 @@ fn scenarios() -> Vec<Scenario> {
         reasons::reasons(),
         passes::passes(),
         folios::units(),
+        kinds::kinds(),
         models::models(),
         long::long(),
         contexts::contexts(),

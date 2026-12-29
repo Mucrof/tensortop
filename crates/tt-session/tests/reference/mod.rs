@@ -1575,6 +1575,30 @@ impl ReferenceSession {
         count
     }
 
+    /// Adds up what each of these passes used.
+    pub fn total_usage(&self, point: StatePoint, run: &[usize], pieces: &[Piece]) -> Amount {
+        let model = self.model(point.model).expect("the model exists");
+        let queried = self.query_ranges(model, pieces);
+        let mut total_bytes = 0;
+        let mut may_be_more = false;
+        for index in run {
+            match self.usage(model, *index, &queried) {
+                Usage::No => {}
+                Usage::Yes(Amount::Exactly(bytes)) => total_bytes += bytes,
+                Usage::Yes(Amount::AtLeast(bytes)) => {
+                    total_bytes += bytes;
+                    may_be_more = true;
+                }
+                Usage::Unknown(_) => may_be_more = true,
+            }
+        }
+        if may_be_more {
+            Amount::AtLeast(total_bytes)
+        } else {
+            Amount::Exactly(total_bytes)
+        }
+    }
+
     pub fn range_disk_activity(
         &self,
         point: StatePoint,

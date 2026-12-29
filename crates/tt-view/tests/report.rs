@@ -4,19 +4,26 @@
 // helpers in this file.
 #![allow(clippy::unwrap_used)]
 
+use std::collections::BTreeMap;
+use std::ops::Range;
+
 use tt_fixtures::{
     ExpectedPass, ExpectedStats, ExpectedUsage, Part, SyntheticRecording, recordings,
 };
-use tt_session::Session;
 use tt_session::recording::Reader;
+use tt_session::{ModelId, Session};
 use tt_view::report::reports;
 
-fn reports_of(text: &str) -> Vec<String> {
+fn session_of(text: &str) -> Session {
     let mut session = Session::new(64 << 20);
     for observation in Reader::new(text.as_bytes()).unwrap() {
         session.observe(observation.unwrap()).unwrap();
     }
-    reports(&session)
+    session
+}
+
+fn reports_of(text: &str) -> Vec<String> {
+    reports(&session_of(text))
 }
 
 fn recording(label: &str) -> SyntheticRecording {
@@ -41,6 +48,18 @@ fn assert_rounded(number: &str, unit: &str, expected_bytes: u64, context: &str) 
         (shown - expected).abs() <= rounding_error,
         "{number}, but expected {expected} in {context}"
     );
+}
+
+/// Returns the reports of a recording with the numbers of their models. Only models that have
+/// generated text have one.
+fn reports_by_model(recording: &SyntheticRecording) -> Vec<(u32, String)> {
+    let generating = recording.passes.iter().filter(|pass| pass.generates);
+    let mut models: Vec<u32> = generating.map(|pass| pass.model).collect();
+    models.sort_unstable();
+    models.dedup();
+    let reports = reports_of(&recording.text);
+    assert_eq!(reports.len(), models.len(), "{}", recording.label);
+    models.into_iter().zip(reports).collect()
 }
 
 /// Undoes the line breaks.
@@ -75,17 +94,7 @@ fn reports_fit_into_80_columns() {
 fn numbers_match_the_expected_answers() {
     let (mut compared, mut compared_disk) = (0, 0);
     for recording in recordings() {
-        let mut models: Vec<u32> = Vec::new();
-        let generating = recording.passes.iter().filter(|pass| pass.generates);
-        for pass in generating {
-            if !models.contains(&pass.model) {
-                models.push(pass.model);
-            }
-        }
-        models.sort_unstable();
-        let reports = reports_of(&recording.text);
-        assert_eq!(reports.len(), models.len(), "{}", recording.label);
-        for (model, report) in models.into_iter().zip(reports) {
+        for (model, report) in reports_by_model(&recording) {
             let context = format!("{}, model {model}:\n{report}", recording.label);
             let of_model = recording.passes.iter().filter(|pass| pass.model == model);
             let passes: Vec<&ExpectedPass> = of_model.filter(|pass| pass.generates).collect();
@@ -156,6 +165,147 @@ fn numbers_match_the_expected_answers() {
     }
     let enough = compared > 20 && compared_disk > 8;
     assert!(enough, "{compared} sizes, {compared_disk} disk reads");
+}
+
+/// Returns the group of a tensor in the table of disk reads. The report derives it from the kind of
+/// the tensor instead of its name.
+fn group_of(tensor: &str, has_output_matrix: bool) -> &'static str {
+    let rules = [
+        ("norm", "other"),
+        ("gate_inp", "other"),
+        ("_exps.", "experts"),
+        ("_shexp.", "shared experts"),
+        ("attn_", "attention"),
+        ("ffn_", "feed-forward"),
+        ("output.", "output"),
+    ];
+    let rule = rules.iter().find(|(part, _)| tensor.contains(part));
+    match rule {
+        Some((_, group)) => group,
+        None if tensor != "token_embd.weight" => "other",
+        None if has_output_matrix => "embedding table",
+        None => "output",
+    }
+}
+
+/// The columns of the table of disk reads: how much the passes used, how much they read from disk,
+/// and how much of that they used. The second number can be an upper bound, the others can be lower
+/// bounds.
+type Totals = [(u64, bool); 3];
+
+/// Adds up the known answers for the tensors of each group, and returns them with the number of
+/// passes. `None` for a group if there aren't answers for all of its tensors.
+fn totals_by_group(
+    recording: &SyntheticRecording,
+    model: u32,
+    tensors: &[String],
+) -> (BTreeMap<&'static str, Option<Totals>>, u64) {
+    let has_output_matrix = tensors.iter().any(|name| name == "output.weight");
+    let (mut groups, mut passes) = (BTreeMap::new(), 0);
+    for pass in &recording.passes {
+        let is_known = pass
+            .unattributed_reads
+            .is_some_and(|reads| !reads.is_partial);
+        if pass.model != model || !pass.generates || !is_known {
+            continue;
+        }
+        passes += 1;
+        for name in tensors {
+            let totals = groups.entry(group_of(name, has_output_matrix));
+            let totals: &mut Option<Totals> = totals.or_insert_with(|| Some(Totals::default()));
+            let answer = recording.answers.iter().find(|answer| {
+                (answer.model, answer.pass) == (model, pass.pass)
+                    && matches!(&answer.part, Part::Tensor(tensor) if tensor == name)
+            });
+            let answer = answer.and_then(|answer| Some((&answer.usage, answer.traffic?)));
+            let Some((sums, (usage, read))) = totals.as_mut().zip(answer) else {
+                *totals = None;
+                continue;
+            };
+            let used = match usage {
+                ExpectedUsage::No => (0, false),
+                ExpectedUsage::Yes { bytes, at_least } => (*bytes, *at_least),
+                ExpectedUsage::Unknown(_) => (0, true),
+            };
+            let used_of_it = (read.used_bytes, read.at_least);
+            let read = (read.read_bytes, read.uncertain);
+            for (sum, (bytes, is_bound)) in sums.iter_mut().zip([used, read, used_of_it]) {
+                sum.0 += bytes;
+                sum.1 |= is_bound;
+            }
+        }
+    }
+    (groups, passes)
+}
+
+#[test]
+fn disk_reads_of_each_group_match_the_expected_answers() {
+    let mut compared = BTreeMap::new();
+    for recording in recordings() {
+        // An interval that several passes share would count several times here.
+        if recording
+            .passes
+            .iter()
+            .any(|pass| !pass.disk_shared_with.is_empty())
+        {
+            continue;
+        }
+        for (model, report) in reports_by_model(&recording) {
+            let context = format!("{}, model {model}:\n{report}", recording.label);
+            let session = session_of(&recording.text);
+            let tensors = session.model(ModelId(model)).unwrap().tensors();
+            let tensors: Vec<String> = tensors.map(|(_, tensor)| tensor.name.clone()).collect();
+            let (mut groups, passes) = totals_by_group(&recording, model, &tensors);
+            for line in report.lines() {
+                let line: Vec<char> = line.chars().collect();
+                let cell = |columns: Range<usize>| {
+                    let cell: String = line.get(columns).unwrap_or_default().iter().collect();
+                    cell.trim().to_owned()
+                };
+                let row = groups.remove_entry(cell(2..19).as_str());
+                let Some((group, Some(totals))) = row else {
+                    continue;
+                };
+                let columns = [(19..36, "≥ "), (36..53, "≤ "), (53..66, "≥ ")];
+                for ((columns, sign), (total, is_bound)) in columns.into_iter().zip(totals) {
+                    let cell = cell(columns);
+                    assert_eq!(cell.starts_with(sign), is_bound, "{group} in {context}");
+                    let number = cell.trim_start_matches(sign);
+                    let (number, unit) = number.split_once(' ').unwrap_or((number, "B"));
+                    assert_rounded(number, unit, total / passes, &context);
+                }
+                *compared.entry(group).or_insert(0) += 1;
+            }
+            // Groups of which nothing was read have no row.
+            let mut missing = groups.into_values().flatten();
+            assert!(
+                missing.all(|[_, (read_bytes, _), _]| read_bytes == 0),
+                "{context}"
+            );
+        }
+    }
+    // Every group of the table.
+    assert_eq!(compared.len(), 7, "{compared:?}");
+}
+
+/// The averages of three passes. The recording has a fourth one, but its disk reads are unknown.
+/// Experts of the second pass are missing, and the third one may not have caused the disk reads,
+/// which are all from the attention matrix.
+#[test]
+fn table_of_disk_reads_contains_every_kind_of_tensor() {
+    let report = &reports_of(&recording("kinds").text)[0];
+    let table = report.split("Disk reads by kind of tensor").nth(1).unwrap();
+    let table = table.split("\n\n").nth(2).unwrap();
+    let expected = "
+                      used by a pass   read from disk   of it used
+  embedding table              170 B          1.3 KiB         42 B
+  attention                    8 KiB        ≤ 5.3 KiB      5.3 KiB
+  feed-forward                 8 KiB          2.7 KiB      2.7 KiB
+  shared experts               8 KiB          2.7 KiB      2.7 KiB
+  experts                    ≥ 8 KiB          6.7 KiB      ≥ 4 KiB
+  output                       8 KiB          2.7 KiB      2.7 KiB
+  other                        640 B            213 B        213 B";
+    assert_eq!(table, expected.trim_start_matches('\n'), "{report}");
 }
 
 /// The file has 537 pages, and the passes use experts and a tensor in the last 88 of them. These
@@ -236,6 +386,11 @@ fn pages_that_were_read_twice_count_twice() {
     let report = &reports_of(&text.replace(line, &again))[0];
     let expected = " 1.1 KiB per pass, 105 B of it used.";
     assert!(report.contains(expected), "{report}");
+    // It's unknown which tensor the page belongs to.
+    assert!(!read_once.contains("read again"), "{read_once}");
+    let row = report.lines().find(|line| line.starts_with("  read again"));
+    let cells: Vec<&str> = row.unwrap().split_whitespace().collect();
+    assert_eq!(cells, ["read", "again", "1000", "B"], "{report}");
 }
 
 #[test]

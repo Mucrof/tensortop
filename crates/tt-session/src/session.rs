@@ -20,10 +20,10 @@ use crate::numbers::index;
 use crate::passes::{IncompleteSets, PassRecord, PassResult, Passes};
 use crate::run_usage::RunUsage;
 use crate::{
-    CallId, ComputeGraph, DiskActivity, DiskInterval, Engine, EngineState, GraphId, GraphMatch,
-    LoadState, ModelId, Observation, Pass, PassBegan, PassEnd, PassEnded, PassKind, PassNumber,
-    RamSnapshot, SchedulerId, Source, SourceState, Start, Stats, Time, UnattributedReads, Usage,
-    UseCount, WorkingSet,
+    Amount, CallId, ComputeGraph, DiskActivity, DiskInterval, Engine, EngineState, GraphId,
+    GraphMatch, LoadState, ModelId, Observation, Pass, PassBegan, PassEnd, PassEnded, PassKind,
+    PassNumber, RamSnapshot, SchedulerId, Source, SourceState, Start, Stats, Time,
+    UnattributedReads, Usage, UseCount, WorkingSet,
 };
 
 /// Error for an observation that contradicts earlier ones, such as the end of a pass that never
@@ -1045,6 +1045,12 @@ impl<'a> PassRange<'a> {
         self.view
             .state
             .count_uses(&self.passes, &self.view.query(pieces))
+    }
+
+    /// Adds up what each pass used. Bytes that several passes used count several times.
+    pub fn total_usage(&self, pieces: &[Piece]) -> Amount {
+        let query = self.view.query(pieces);
+        self.view.state.total_usage(&self.passes, &query)
     }
 
     pub fn working_set(&self, pieces: &[Piece]) -> WorkingSet {

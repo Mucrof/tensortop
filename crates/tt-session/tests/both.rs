@@ -144,6 +144,11 @@ impl Pair {
                 all.range_unattributed_reads(&indices),
                 "{label}"
             );
+            assert_eq!(
+                fast.total_usage(pieces),
+                all.total_usage(slow, &indices, pieces),
+                "{label}"
+            );
             let set = all.working_set(slow, &indices, pieces);
             assert_eq!(fast.working_set(pieces), set, "{label}");
 

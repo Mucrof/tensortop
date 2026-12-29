@@ -78,6 +78,19 @@ impl ModelState {
         }
     }
 
+    /// Adds up what each of these passes used.
+    pub(crate) fn total_usage(&self, run: &[u64], query: &Query) -> Amount {
+        let (mut total_bytes, mut may_be_more) = (0u64, false);
+        for pass in self.records(run) {
+            for tensor in query.tensors(&self.layout) {
+                let (certain_bytes, uncertain_reason) = self.definitely_used(pass, &tensor);
+                total_bytes = total_bytes.saturating_add(certain_bytes);
+                may_be_more |= uncertain_reason.is_some();
+            }
+        }
+        Amount::new(total_bytes, may_be_more)
+    }
+
     /// Whether any of these passes may have used one of the tensors, according to their summary.
     /// This can be true even if none of them did.
     fn may_have_used<'a>(&'a self, passes: &Summary, tensors: &mut GraphQueries<'a>) -> bool {

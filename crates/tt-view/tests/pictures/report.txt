@@ -9,6 +9,15 @@
  in RAM      44 KiB (92 %) after the last pass. Most common folio sizes:
              4 KiB (100 %).
 
+ Disk reads by kind of tensor
+
+ Averages of the passes that generated text. They read nothing of the kinds
+ that are not listed. Data that was read but not used comes from the kernel's
+ read-ahead.
+
+                      used by a pass   read from disk   of it used
+  experts                      8 KiB            105 B        105 B
+
  Working set
 
  How much of the model several consecutive passes use, and how much RAM the

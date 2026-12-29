@@ -103,7 +103,7 @@ tensortop shows which ones these are, and what it costs when they are missing.
 ## How much RAM a model needs
 
 `tensortop report` prints how much of the model a recorded engine used, and how
-much it would read from disk with less RAM. These are the two tables for the
+much it would read from disk with less RAM. These are two of its tables for the
 recording above, in which each pass generates one token:
 
 ```
@@ -141,6 +141,21 @@ recording is too short to tell. The kernel does worse than the prediction. This
 engine had 2.3 GiB of the model in RAM. For each token, it read 105 MiB of the
 data that it used, instead of the predicted 86 MiB, and the kernel's read-ahead
 added another 20 MiB.
+
+A third table shows which tensors had to be read again:
+
+```
+                      used by a pass   read from disk   of it used
+  embedding table            1.1 KiB          154 KiB        768 B
+  attention                  152 MiB          1.7 MiB      1.7 MiB
+  experts                    465 MiB          122 MiB      103 MiB
+  output                      81 MiB          800 KiB      800 KiB
+  other                      8.5 MiB          116 KiB      116 KiB
+```
+
+Every token uses all attention matrices and the output matrix, and the kernel
+kept nearly all of them in RAM. It evicted experts instead: 22 % of the expert
+data that a token used had to be read from disk.
 
 ## Getting started
 

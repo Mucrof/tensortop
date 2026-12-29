@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 use std::panic::resume_unwind;
 use std::thread;
 
-use tt_model::Piece;
+use tt_model::{Piece, ReadPattern, Tensor, TensorKind};
 use tt_session::{
     Amount, BytesByLocation, ModelId, ModelView, Pass, PassEnd, PassKind, PredictedReads, Reason,
     Residency, RunUsage, Session, Source, Start, Stats, WindowSize,
@@ -30,6 +30,17 @@ const TEXT_COLUMN: u16 = 13;
 /// cached in folios of up to 256 KiB. With single pages, the needed RAM would hardly differ from
 /// the used size, because experts and tensors are much larger than a page.
 const FOLIO_SIZES: [u64; 2] = [256 << 10, 2 << 20];
+
+/// Groups of tensors in the table of disk reads, in the order in which a pass uses them.
+const GROUPS: [&str; 7] = [
+    "embedding table",
+    "attention",
+    "feed-forward",
+    "shared experts",
+    "experts",
+    "output",
+    "other",
+];
 
 /// Predictions that are based on fewer passes are not shown. They would mostly depend on which
 /// tokens these passes happen to contain.
@@ -68,6 +79,7 @@ fn report(session: &Session, start: &Start, id: ModelId) -> Option<String> {
     let one_pass = sizes[0].first().map_or(0, |window| window.max_bytes);
     let text = [
         report.context(),
+        report.reads_by_group(),
         report.working_set(&usage, &sizes),
         report.predicted_reads(&usage, one_pass),
     ];
@@ -189,6 +201,62 @@ impl Report<'_> {
             bytes(per_pass),
             bytes(used / passes)
         )
+    }
+
+    /// How much of each group of tensors the generating passes used and read from disk. Empty if
+    /// they read nothing or if that is unknown.
+    fn reads_by_group(&self) -> String {
+        let run = self.model.window(u32::MAX).with_known_reads();
+        let passes = u64::from(run.passes());
+        if passes == 0 {
+            return String::new();
+        }
+        let average = |total: Amount| match total {
+            Amount::Exactly(total) => bytes(total / passes),
+            Amount::AtLeast(total) => format!("≥ {}", bytes(total / passes)),
+        };
+        let mut lines = Vec::new();
+        for group in GROUPS {
+            let tensors = self.model.model().tensors();
+            let tensors = tensors.filter(|(_, tensor)| group_of(tensor) == group);
+            let tensors: Vec<Piece> = tensors.map(|(id, _)| Piece::Tensor(id)).collect();
+            let disk = run.disk(&tensors).filter(|disk| disk.read_bytes > 0);
+            let Some(disk) = disk else {
+                continue;
+            };
+            let bound = if disk.uncertain { "≤ " } else { "" };
+            let read = format!("{bound}{}", bytes(disk.read_bytes / passes));
+            let (used, used_of_it) = (average(run.total_usage(&tensors)), average(disk.used));
+            lines.push(line(&format!(
+                "  {group:<17}{used:>17}{read:>17}{used_of_it:>13}"
+            )));
+        }
+        let reread_bytes = run.unattributed_reads().map_or(0, |read| read.reread_bytes);
+        if lines.is_empty() && reread_bytes == 0 {
+            return String::new();
+        }
+        if reread_bytes > 0 {
+            let read = bytes(reread_bytes / passes);
+            lines.push(line(&format!("  {:<17}{:>17}{read:>17}", "read again", "")));
+        }
+        let mut text = heading("Disk reads by kind of tensor");
+        text += &paragraph(
+            "Averages of the passes that generated text. They read nothing of the kinds that are \
+             not listed. Data that was read but not used comes from the kernel's read-ahead.",
+        );
+        text += &line(&format!(
+            "  {:17}{:>17}{:>17}{:>13}",
+            "", "used by a pass", "read from disk", "of it used"
+        ));
+        text += &lines.concat();
+        text += "\n";
+        if reread_bytes > 0 {
+            text += &paragraph(
+                "\"read again\" is data that was evicted and read again within the same pass. It's \
+                 unknown which tensors it belongs to.",
+            );
+        }
+        text
     }
 
     /// How much of the data that the engine reads is in RAM after the last pass, and the most common
@@ -356,6 +424,23 @@ impl Report<'_> {
             text += &paragraph("? means that the recording is too short to tell.");
         }
         text
+    }
+}
+
+/// Returns the group of a tensor in the table of disk reads. Small tensors share one.
+fn group_of(tensor: &Tensor) -> &'static str {
+    match tensor.kind {
+        // An embedding table that is also the output matrix. Every pass reads all of it.
+        TensorKind::Table if matches!(tensor.read_pattern, ReadPattern::ByRowAndWhole { .. }) => {
+            "output"
+        }
+        TensorKind::Table => "embedding table",
+        TensorKind::Attention(_) => "attention",
+        TensorKind::FeedForward => "feed-forward",
+        TensorKind::SharedExperts => "shared experts",
+        TensorKind::Experts => "experts",
+        TensorKind::Output => "output",
+        TensorKind::Router | TensorKind::Norm | TensorKind::Other => "other",
     }
 }
 
