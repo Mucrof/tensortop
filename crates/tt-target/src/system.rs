@@ -150,6 +150,57 @@ pub fn in_ram(at: Address, pages: &mut [u8], page_bytes: u64) -> io::Result<()> 
     checked(unsafe { libc::mincore(start, bytes, pages.as_mut_ptr()) }).map(drop)
 }
 
+/// Zeroed memory of the test process in which no page is resident yet. A `Vec` can't guarantee
+/// that, whatever its size: `malloc` may reuse memory that another test has freed.
+#[cfg(test)]
+pub struct FreshMemory {
+    start: std::ptr::NonNull<u8>,
+    bytes: usize,
+}
+
+#[cfg(test)]
+impl FreshMemory {
+    pub fn new(bytes: usize) -> FreshMemory {
+        let (any_address, mode) = (std::ptr::null_mut(), libc::PROT_READ | libc::PROT_WRITE);
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        // SAFETY: the kernel selects an unused address range.
+        let start = unsafe { libc::mmap(any_address, bytes, mode, flags, -1, 0) };
+        assert_ne!(start, libc::MAP_FAILED, "{}", io::Error::last_os_error());
+        // Otherwise a single write could make a whole huge page resident. This fails if the kernel
+        // has no huge pages.
+        // SAFETY: the range was mapped above, and the call doesn't change its content.
+        unsafe { libc::madvise(start, bytes, libc::MADV_NOHUGEPAGE) };
+        let start = std::ptr::NonNull::new(start.cast()).unwrap();
+        FreshMemory { start, bytes }
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for FreshMemory {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        // SAFETY: the kernel has zeroed the memory, and it stays mapped as long as `self` exists.
+        unsafe { std::slice::from_raw_parts(self.start.as_ptr(), self.bytes) }
+    }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for FreshMemory {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as above, and nothing else has a reference to the memory.
+        unsafe { std::slice::from_raw_parts_mut(self.start.as_ptr(), self.bytes) }
+    }
+}
+
+#[cfg(test)]
+impl Drop for FreshMemory {
+    fn drop(&mut self) {
+        // SAFETY: address and length come from `mmap`, and all references borrow from `self`.
+        unsafe { libc::munmap(self.start.as_ptr().cast(), self.bytes) };
+    }
+}
+
 /// Makes pages of the test process read-only. The memory must not be written to afterwards.
 #[cfg(test)]
 pub fn make_read_only(at: Address, bytes: usize) -> io::Result<()> {

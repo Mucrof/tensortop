@@ -309,7 +309,10 @@ mod tests {
     };
 
     use super::*;
-    use crate::ggml::{LLAMA_CPP, Operations, tensor};
+    use crate::{
+        ggml::{LLAMA_CPP, Operations, tensor},
+        system::FreshMemory,
+    };
 
     const PAGE: usize = 4096;
     const TENSOR_BYTES: usize = 336;
@@ -350,30 +353,20 @@ mod tests {
         }
     }
 
-    /// Page-aligned memory of the test process that stands in for the engine's memory.
-    struct Memory {
-        bytes: Vec<u8>,
-        first: usize,
-    }
+    /// Memory of the test process that stands in for the engine's memory.
+    struct Memory(FreshMemory);
 
     impl Memory {
-        /// Allocations of this size always come straight from `mmap`, so untouched pages are not
-        /// resident. Smaller ones may reuse memory that has been touched before.
         fn new(pages: usize) -> Memory {
-            const FRESH_BYTES: usize = 40 << 20;
-            let bytes = vec![0_u8; FRESH_BYTES.max((pages + 1) * PAGE)];
-            let start = bytes.as_ptr().addr();
-            let first = start.next_multiple_of(PAGE) - start;
-            Memory { bytes, first }
+            Memory(FreshMemory::new(pages * PAGE))
         }
 
         fn address(&self, at: usize) -> Address {
-            Address((self.bytes.as_ptr().addr() + self.first + at) as u64)
+            Address((self.0.as_ptr().addr() + at) as u64)
         }
 
         fn write(&mut self, at: usize, bytes: &[u8]) {
-            let at = self.first + at;
-            self.bytes[at..at + bytes.len()].copy_from_slice(bytes);
+            self.0[at..at + bytes.len()].copy_from_slice(bytes);
         }
 
         fn write_u64(&mut self, at: usize, number: u64) {
@@ -624,7 +617,7 @@ mod tests {
         const FAR: usize = 4 * PAGE;
         const DATA: usize = 1024;
         let _serial = SERIAL.lock();
-        let mut memory = Memory::new(5);
+        let mut memory = Memory::new(1000);
         for (at, name) in [(NEAR, "near"), (FAR, "far")] {
             let data = memory.address(at + DATA);
             memory.buffer(at + 512, (data, 64));

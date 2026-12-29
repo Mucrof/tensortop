@@ -194,36 +194,22 @@ pub fn resident_ranges(
 
 #[cfg(test)]
 mod tests {
-    use std::ptr;
-
     use super::*;
+    use crate::system::FreshMemory;
 
     #[test]
-    #[allow(unsafe_code, reason = "std can't map anonymous memory")]
     fn only_touched_pages_are_in_memory() {
         const PAGE: usize = 4096;
-        const PAGES: usize = 5000;
-        // A large zeroed `Vec` can be resident from the start, because `malloc` may reuse memory
-        // that another test has freed.
-        let (address, mode) = (ptr::null_mut(), libc::PROT_READ | libc::PROT_WRITE);
-        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
-        // SAFETY: the kernel selects an unused address range.
-        let memory = unsafe { libc::mmap(address, PAGES * PAGE, mode, flags, -1, 0) };
-        assert_ne!(memory, libc::MAP_FAILED);
-        // Otherwise a single write could make a whole huge page resident. This fails if the kernel
-        // has no huge pages.
-        // SAFETY: the range was mapped above, and the call doesn't change its content.
-        unsafe { libc::madvise(memory, PAGES * PAGE, libc::MADV_NOHUGEPAGE) };
+        let mut memory = FreshMemory::new(5000 * PAGE);
         for page in [2, 3, 4094, 4095, 4096, 4998] {
-            let start_of_page = memory.cast::<u8>().wrapping_add(page * PAGE);
-            // SAFETY: the page is part of the mapping, which only this test uses.
-            unsafe { start_of_page.write(1) };
+            memory[page * PAGE] = 1;
         }
         let map = File::open("/proc/self/pagemap").unwrap();
         let bytes = |n: usize| u64::try_from(n).unwrap();
         // The range starts and ends in the middle of a page.
         let (from, to) = (2 * PAGE + 100, 4096 * PAGE + 7);
-        let piece = (Address(bytes(memory.addr() + from)), bytes(to - from));
+        let start = memory.as_ptr().addr();
+        let piece = (Address(bytes(start + from)), bytes(to - from));
         let cancelled = AtomicBool::new(false);
         let in_ram = resident_ranges(&map, piece, bytes(PAGE), &cancelled).unwrap();
         let end = piece.1;
