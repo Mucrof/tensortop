@@ -65,7 +65,13 @@ fn split<'a>(weight: &Weight, model: &Model) -> Option<Vec<(TensorId, Cow<'a, We
             };
             split.push((tensor, Cow::Owned(part)));
         }
-        (end - weight.data.0 == weight.size_bytes).then_some(split)
+        let parts_bytes = end - weight.data.0;
+        // For the biases of the experts, ik_llama.cpp allocates one row per neuron instead of one
+        // per expert, and leaves the additional rows unused.
+        let has_unused_rows = (*merged, ending) == ("ffn_gate_up_exps", "bias");
+        let is_match =
+            parts_bytes == weight.size_bytes || has_unused_rows && parts_bytes < weight.size_bytes;
+        is_match.then_some(split)
     })
 }
 
@@ -166,6 +172,31 @@ mod tests {
         // The caller compares the size and doesn't accept this one.
         assert_eq!(parts(UP, 96, &model), [part(UP, 96, 1000)]);
         assert_eq!(parts(GATE, 128, &model), [part(GATE, 128, 1000)]);
+    }
+
+    #[test]
+    fn only_merged_biases_of_experts_can_be_larger_than_their_parts() {
+        const NAMES: [&str; 4] = [
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_up_exps.weight",
+            "blk.0.ffn_gate_exps.bias",
+            "blk.0.ffn_up_exps.bias",
+        ];
+        let model = model("gpt-oss", &NAMES.map(|name| (name, 32)));
+        let weights = [part(NAMES[0], 32, 1000), part(NAMES[1], 32, 1032)];
+        let biases = [part(NAMES[2], 32, 1000), part(NAMES[3], 32, 1032)];
+        let merged = |ending: &str, size_bytes| {
+            parts(
+                &format!("blk.0.ffn_gate_up_exps.{ending}"),
+                size_bytes,
+                &model,
+            )
+        };
+        assert_eq!(merged("weight", 64), weights);
+        assert_eq!(merged("weight", 128), []);
+        assert_eq!(merged("bias", 64), biases);
+        assert_eq!(merged("bias", 128), biases);
+        assert_eq!(merged("bias", 60), []);
     }
 
     #[test]
