@@ -20,12 +20,18 @@ pub(crate) struct AccessedState {
     tensors: Vec<Option<Finding>>,
     /// The index of an expert is the position of its bit in the expert bitmap of a pass.
     experts: Vec<Option<Finding>>,
+    /// Tensors and expert sets to which any window since the load showed an access, or couldn't rule
+    /// one out.
+    ever_tensors: Vec<bool>,
+    ever_sets: Vec<bool>,
 }
 
 impl AccessedState {
-    /// Fails if the window contains something that the model doesn't have.
+    /// `previous` is the window before this one, unless the model was loaded again in between. Fails
+    /// if the window contains something that the model doesn't have.
     pub(crate) fn new(
         window: &AccessedWindow,
+        previous: Option<&AccessedState>,
         layout: &ModelLayout,
     ) -> Result<AccessedState, &'static str> {
         if window.start > window.end {
@@ -36,6 +42,14 @@ impl AccessedState {
             end: window.end,
             tensors: vec![None; layout.tensors.len()],
             experts: vec![None; layout.words * 64],
+            ever_tensors: previous.map_or_else(
+                || vec![false; layout.tensors.len()],
+                |previous| previous.ever_tensors.clone(),
+            ),
+            ever_sets: previous.map_or_else(
+                || vec![false; layout.sets.len()],
+                |previous| previous.ever_sets.clone(),
+            ),
         };
         state.add(&window.accessed, Finding::Accessed, layout)?;
         for (reason, pieces) in &window.unchecked {
@@ -56,12 +70,18 @@ impl AccessedState {
             if entry.ok_or("unknown tensor")?.replace(finding).is_some() {
                 return Err(TWICE);
             }
+            if let Some(ever) = self.ever_tensors.get_mut(index(tensor.0)) {
+                *ever |= finding.may_be_access();
+            }
         }
         for (tensor, experts) in &pieces.experts {
             let tensor = layout.tensors.get(index(tensor.0));
-            let set = tensor.ok_or("unknown tensor")?.set;
-            let set = set.and_then(|set| layout.sets.get(set));
+            let number = tensor.ok_or("unknown tensor")?.set;
+            let set = number.and_then(|set| layout.sets.get(set));
             let set = set.ok_or("not an expert tensor")?;
+            if let Some(ever) = number.and_then(|set| self.ever_sets.get_mut(set)) {
+                *ever |= finding.may_be_access() && !experts.is_empty();
+            }
             for expert in experts {
                 let entry = self.experts.get_mut(set.words.0 * 64 + index(*expert));
                 let entry = entry.filter(|_| *expert < set.experts);
@@ -85,9 +105,15 @@ impl AccessedState {
         };
         for tensor in query.tensors(layout) {
             let finding = self.tensors.get(tensor.index).copied().flatten();
+            let ever = |list: &[bool], index: usize| list.get(index).copied().unwrap_or(false);
+            let ever = ever(&self.ever_tensors, tensor.index)
+                || tensor
+                    .layout
+                    .set
+                    .is_some_and(|set| ever(&self.ever_sets, set));
             let set = tensor.layout.set.and_then(|set| layout.sets.get(set));
             let Some(set) = set.filter(|_| finding.is_none()) else {
-                sum.add(finding, tensor.bytes);
+                sum.add(finding, ever, tensor.bytes);
                 continue;
             };
             let slice = tensor.layout.slice_bytes;
@@ -98,7 +124,7 @@ impl AccessedState {
                         .and_then(|expert| self.experts.get(set.words.0 * 64 + expert));
                     let (start, end) = (expert * slice, (expert + 1) * slice);
                     let bytes = part.end.min(end).saturating_sub(part.start.max(start));
-                    sum.add(finding.copied().flatten(), bytes);
+                    sum.add(finding.copied().flatten(), ever, bytes);
                 }
             }
         }
@@ -106,8 +132,19 @@ impl AccessedState {
     }
 }
 
+impl Finding {
+    /// Whether this is an access, or could be one.
+    fn may_be_access(self) -> bool {
+        !matches!(self, Finding::Unchecked(UncheckedReason::NotMapped))
+    }
+}
+
 impl Accessed {
-    fn add(&mut self, finding: Option<Finding>, bytes: u64) {
+    /// `ever` is whether any window since the load may have contained an access.
+    fn add(&mut self, finding: Option<Finding>, ever: bool, bytes: u64) {
+        if finding.is_none() && !ever {
+            self.never_seen_bytes += bytes;
+        }
         let sum = match finding {
             None => &mut self.not_seen_bytes,
             Some(Finding::Accessed) => &mut self.accessed_bytes,

@@ -172,6 +172,42 @@ fn accessed_bytes_are_divided_by_result() {
     assert_eq!(accessed(&session, &whole_model()), None);
 }
 
+/// A tensor that the engine reads from a copy never shows an access.
+#[test]
+fn bytes_without_any_access_are_counted_since_the_load() {
+    const ALL_BUT_TABLE: u64 = 1024 + 4 * 8192 + 256;
+    let start = START.replace(r#""disk":"working""#, r#""accessed":"working""#);
+    let mut session = session_after(&[&start, MODEL]);
+    let mut never_seen = |at: u64, pieces: &str| {
+        let line = format!(r#"{{"accessed":1,"from":{at},"at":{at},{pieces}}}"#);
+        play(&mut session, &line);
+        let accessed = session.accessed(THIS_PASS, &whole_model()).unwrap();
+        assert!(accessed.never_seen_bytes <= accessed.not_seen_bytes);
+        accessed.never_seen_bytes
+    };
+    let nothing = r#""tensors":[],"experts":[],"unchecked":[["rows_are_text",[0],[]]]"#;
+    assert_eq!(never_seen(1000, nothing), ALL_BUT_TABLE);
+    // An expert that isn't mapped can't have been accessed, so the other three still count.
+    let router = r#""tensors":[1],"experts":[],"unchecked":[["rows_are_text",[0],[]],["not_mapped",[],[[2,[2]]]]]"#;
+    assert_eq!(never_seen(2000, router), 3 * 8192 + 256);
+    assert_eq!(never_seen(3000, nothing), ALL_BUT_TABLE - 1024);
+    // One expert is enough for its set, even if it's unknown whether it was accessed.
+    let possible = r#""tensors":[],"experts":[],"unchecked":[["rows_are_text",[0],[]],["changed",[],[[2,[3]]]]]"#;
+    assert_eq!(never_seen(4000, possible), 256);
+    assert_eq!(never_seen(5000, nothing), 256);
+
+    for line in [
+        r#"{"model_loading":1,"at":6000}"#,
+        r#"{"model_loaded":1,"at":7000}"#,
+    ] {
+        play(&mut session, line);
+    }
+    let line = format!(r#"{{"accessed":1,"from":7000,"at":8000,{nothing}}}"#);
+    play(&mut session, &line);
+    let accessed = session.accessed(THIS_PASS, &whole_model()).unwrap();
+    assert_eq!(accessed.never_seen_bytes, ALL_BUT_TABLE);
+}
+
 #[test]
 fn accessed_window_with_unknown_or_repeated_pieces_is_rejected() {
     let window = |rest: &str| format!(r#"{{"accessed":1,"from":2000,"at":5000,{rest}}}"#);

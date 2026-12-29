@@ -536,7 +536,8 @@ impl Session {
         if model.load_state != LoadState::Loaded {
             return Err("accesses to a model that is not loaded".into());
         }
-        model.accessed = Some(AccessedState::new(recorded, &model.layout)?);
+        let previous = model.accessed.as_ref();
+        model.accessed = Some(AccessedState::new(recorded, previous, &model.layout)?);
         Ok(recorded.end)
     }
 

@@ -1599,8 +1599,29 @@ impl ReferenceSession {
             end: window.end,
             ..Accessed::default()
         };
+        let loaded = self.last_unload(model, usize::MAX).0;
+        let of_load = self.accessed_windows.iter();
+        let of_load = of_load.filter(|(line, window)| window.model == model && *line > loaded);
+        let of_load: Vec<&AccessedWindow> = of_load.map(|(_, window)| window).collect();
         for (tensor, ranges) in self.query_ranges(info, pieces) {
             let set_of = |tensor| info.tensor(tensor).and_then(|tensor| tensor.expert_set);
+            // Whether any window lists the tensor or any expert of its set, except as not mapped.
+            let is_listed = |list: &PieceList| {
+                let mut sets = list
+                    .experts
+                    .iter()
+                    .filter(|(_, experts)| !experts.is_empty());
+                let own = set_of(tensor);
+                list.tensors.contains(&tensor)
+                    || sets.any(|(other, _)| own.is_some() && set_of(*other) == own)
+            };
+            let was_ever_seen = of_load.iter().any(|window| {
+                let unchecked = window.unchecked.iter();
+                let mut unchecked = unchecked
+                    .filter(|(reason, _)| *reason != UncheckedReason::NotMapped)
+                    .map(|(_, list)| list);
+                is_listed(&window.accessed) || unchecked.any(is_listed)
+            });
             // Returns whether a list contains the tensor or, if `expert` is set, the expert.
             let contains = |list: &PieceList, expert: Option<u64>| match expert {
                 None => list.tensors.contains(&tensor),
@@ -1612,8 +1633,13 @@ impl ReferenceSession {
             let mut add = |expert: Option<u64>, bytes: u64| {
                 let mut unchecked = window.unchecked.iter();
                 let unchecked = unchecked.find(|(_, pieces)| contains(pieces, expert));
-                let sum = match unchecked.map(|(reason, _)| reason) {
-                    _ if contains(&window.accessed, expert) => &mut sum.accessed_bytes,
+                let reason = unchecked.map(|(reason, _)| reason);
+                let is_accessed = contains(&window.accessed, expert);
+                if !is_accessed && reason.is_none() && !was_ever_seen {
+                    sum.never_seen_bytes += bytes;
+                }
+                let sum = match reason {
+                    _ if is_accessed => &mut sum.accessed_bytes,
                     None => &mut sum.not_seen_bytes,
                     Some(UncheckedReason::RowsRevealText) => &mut sum.table_bytes,
                     Some(UncheckedReason::SharedEntry) => &mut sum.shared_bytes,

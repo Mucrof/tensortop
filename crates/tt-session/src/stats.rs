@@ -196,8 +196,12 @@ pub struct Accessed {
     /// Bytes to which no access was seen. They may have been used anyway, see
     /// [`AccessedWindow`](crate::AccessedWindow).
     pub not_seen_bytes: u64,
-    /// Bytes of embedding tables, which are never checked. The other three fields also contain
-    /// bytes for which it's unknown whether they were accessed, see
+    /// The part of them to which no window since the load has shown an access, not even a possible
+    /// one. The engine may read a copy of these. The experts of a set count together, because an
+    /// engine that never reads some experts is normal.
+    pub never_seen_bytes: u64,
+    /// Bytes of embedding tables, which are never checked. The following fields also contain bytes
+    /// for which it's unknown whether they were accessed, see
     /// [`UncheckedReason`](crate::UncheckedReason).
     pub table_bytes: u64,
     pub shared_bytes: u64,
