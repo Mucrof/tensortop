@@ -85,13 +85,27 @@ fn engine_images(process: Process, images: &[Image]) -> Vec<(&Image, Address, Ad
     images.iter().filter_map(engine).collect()
 }
 
+/// Whether a path has a name that is typical for an engine. The library with ggml's scheduler, or a
+/// program that has it built in, is usually named after ggml or llama.cpp.
+pub fn has_engine_name(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    ["ggml", "llama"].iter().any(|part| name.contains(part))
+}
+
 /// Returns the program and its libraries. The functions of a statically linked engine are included.
-/// The second value is the reason why a library was skipped, if one was.
+/// The second value is the reason why an engine may have been missed, as a sentence about the
+/// process.
 pub fn find_images(process: Process, maps: &Mappings) -> (Vec<Image>, Option<String>) {
-    let (mut images, limit_error) = images(process, maps);
+    let (mut images, mut limit_error) = images(process, maps);
     if engine_images(process, &images).is_empty() {
-        // If the program's file can't be read, no probe could be attached to it either.
-        let _ = add_symtab_functions(process, &mut images, &FUNCTION_PREFIXES);
+        // Only the file contains the functions that a program doesn't export. In an AppImage, root
+        // can't read it. Other programs in one don't have such a name, and may start an engine.
+        let program = process.file("exe").read_link().unwrap_or_default();
+        if let Err(error) = add_symtab_functions(process, &mut images, &FUNCTION_PREFIXES)
+            && has_engine_name(&program.to_string_lossy())
+        {
+            limit_error = Some(format!("the symbols of its program can't be read: {error}"));
+        }
     }
     (images, limit_error)
 }
@@ -130,7 +144,7 @@ impl Engine {
             // Attaching a probe requires this link, and only root can follow it.
             // KERNEL(7.0, 7.4): fs/proc/base.c proc_map_files_get_link
             let link = format!("map_files/{:x}-{:x}", mapping.start.0, mapping.end.0);
-            fs::metadata(process.file(&link)).map_err(failed("cannot open its library"))?;
+            system::open_path(&process.file(&link)).map_err(failed("cannot open its library"))?;
         }
         let location =
             |at| probe_location::function_entry(process, &maps, at).map_err(Error::NoProbeLocation);
@@ -219,7 +233,13 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use std::{env, os::unix::process::parent_id, process::Command, thread, time::Duration};
+    use std::{
+        env,
+        os::unix::{fs::PermissionsExt, process::parent_id},
+        process::Command,
+        thread,
+        time::Duration,
+    };
 
     use tt_fixtures::{Server, routed};
 
@@ -238,6 +258,32 @@ mod tests {
             let mut prefixes = FUNCTION_PREFIXES.iter();
             assert!(prefixes.any(|p| function.starts_with(p)), "{function}");
         }
+    }
+
+    /// As with a statically linked engine in an AppImage.
+    #[test]
+    #[ignore = "needs root"]
+    fn root_unreadable_program_is_only_reported_if_it_has_the_name_of_an_engine() {
+        let dir = env::temp_dir().join(format!("tensortop-symbols-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let errors = ["llama-server", "other"].map(|name| {
+            let program = dir.join(name);
+            fs::copy("/bin/sleep", &program).unwrap();
+            // It can be executed, but not read.
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o111)).unwrap();
+            let mut process = Command::new(&program).arg("60").spawn().unwrap();
+            let open = || {
+                system::respect_file_permissions().unwrap();
+                open_error(process.id())
+            };
+            let error = thread::scope(|scope| scope.spawn(open).join().unwrap());
+            process.kill().unwrap();
+            process.wait().unwrap();
+            error.unwrap()
+        });
+        fs::remove_dir_all(&dir).unwrap();
+        let reason = "the symbols of its program can't be read: Permission denied (os error 13)";
+        assert_eq!(errors, [Error::System(reason.to_owned()), Error::NoEngine]);
     }
 
     #[test]

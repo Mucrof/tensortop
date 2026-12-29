@@ -260,6 +260,8 @@ with commit 34eb4f67, and Ollama with version 0.40.26. The rows with a GPU are
 based on the source code of llama.cpp, Ollama and AMD's driver. Other GPU drivers
 have not been examined.
 
+An engine that runs from an AppImage works too, unless it is statically linked.
+
 ## Limitations
 
 - **Only engines based on ggml**, the library of llama.cpp. tensortop refuses to

@@ -23,7 +23,7 @@ use tt_session::{Reason, Source};
 
 use crate::{
     Error,
-    engine::{COMPUTE_FUNCTION, is_unreadable},
+    engine::{COMPUTE_FUNCTION, has_engine_name, is_unreadable},
     files::{Files, ModelOnDisk},
     find::FoundProcess,
     memory::{Address, Mappings, Process},
@@ -87,13 +87,6 @@ fn running_engine(found: &FoundProcess) -> Option<RunningEngine> {
 fn model_names(files: &Files) -> Vec<(String, u64)> {
     let name = |model: &ModelOnDisk| (model.model.name().to_owned(), model.model.size_bytes());
     files.models.iter().map(name).collect()
-}
-
-/// Whether a path has a name that is typical for an engine. The library with ggml's scheduler, or a
-/// program that has it built in, is usually named after ggml or llama.cpp.
-fn has_engine_name(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    ["ggml", "llama"].iter().any(|part| name.contains(part))
 }
 
 /// Whether the program or a library of this process contains the name of the function that every

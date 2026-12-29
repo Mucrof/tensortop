@@ -150,6 +150,24 @@ pub fn in_ram(at: Address, pages: &mut [u8], page_bytes: u64) -> io::Result<()> 
     checked(unsafe { libc::mincore(start, bytes, pages.as_mut_ptr()) }).map(drop)
 }
 
+/// Makes file permissions apply to the calling thread, which is root and ignores them otherwise.
+#[cfg(test)]
+pub fn respect_file_permissions() -> io::Result<()> {
+    // _LINUX_CAPABILITY_VERSION_3, and 0 for the calling thread.
+    let header = [0x2008_0522_u32, 0];
+    // The effective, permitted and inheritable set of the first 32 capabilities, then of the others.
+    let mut sets = [0_u32; 6];
+    let pointers = (header.as_ptr(), sets.as_mut_ptr());
+    // SAFETY: both arrays have the size that belongs to this version.
+    let result = unsafe { libc::syscall(libc::SYS_capget, pointers.0, pointers.1) };
+    checked(i32::try_from(result).unwrap_or(-1))?;
+    // CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH
+    sets[0] &= !(1 << 1 | 1 << 2);
+    // SAFETY: as above. This only affects the calling thread.
+    let result = unsafe { libc::syscall(libc::SYS_capset, header.as_ptr(), sets.as_ptr()) };
+    checked(i32::try_from(result).unwrap_or(-1)).map(drop)
+}
+
 /// Zeroed memory of the test process in which no page is resident yet. A `Vec` can't guarantee
 /// that, whatever its size: `malloc` may reuse memory that another test has freed.
 #[cfg(test)]
@@ -257,8 +275,11 @@ pub fn open_in_root(root: &Path, path: &Path) -> io::Result<File> {
     reopen(&found?)
 }
 
-/// Resolves a path without opening the file (`O_PATH`).
-fn open_path(path: &Path) -> io::Result<File> {
+/// Resolves a path without opening the file (`O_PATH`). This also works if the file can't be opened.
+/// The kernel refuses that even to root if another user has mounted the file system with FUSE, as
+/// the runtime of an AppImage does.
+/// KERNEL(7.0, 7.4): fs/fuse/dir.c fuse_allow_current_process
+pub fn open_path(path: &Path) -> io::Result<File> {
     let mut options = File::options();
     options.read(true).custom_flags(libc::O_PATH).open(path)
 }
@@ -291,7 +312,7 @@ fn open_path_in_root(root: &File, path: &Path) -> io::Result<File> {
 }
 
 /// Opens a file returned by [`open_path`] if it's a regular file.
-fn reopen(found: &File) -> io::Result<File> {
+pub fn reopen(found: &File) -> io::Result<File> {
     if !found.metadata()?.is_file() {
         return Err(io::Error::other("not a regular file"));
     }

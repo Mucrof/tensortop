@@ -3,19 +3,20 @@
 //! every location is checked: the file and the memory must contain the same code, and an
 //! instruction must start there.
 
-use std::{fs::File, os::unix::fs::FileExt};
+use std::{fs::File, io, os::unix::fs::FileExt};
 
 use tt_probe::{AttachedProbe, Probe, Programs};
 
 use crate::{
     memory::{Address, Mappings, Process},
-    system::{fd_path, open_file},
+    system::{fd_path, open_path, reopen},
 };
 
 /// A verified probe location.
 #[derive(Debug)]
 pub struct ProbeLocation {
-    /// The file that was checked. By now, the engine can have mapped another library in its place.
+    /// The file that was checked, opened with `O_PATH`. By now, the engine can have mapped another
+    /// library in its place.
     file: File,
     offset: usize,
 }
@@ -38,9 +39,9 @@ const BREAKPOINT: u8 = 0xcc;
 /// Number of bytes to compare.
 const CODE_BYTES: usize = 16;
 
-/// Reads the code at this address from the library's file, and checks that it's the same in memory.
-/// Other tools can have set a probe at the offsets in `probed`. Also returns the location of the
-/// first byte.
+/// Reads the code at this address, and checks that it's the same in the library's file and in
+/// memory. Other tools can have set a probe at the offsets in `probed`. Also returns the location of
+/// the first byte.
 fn read_code(
     process: Process,
     maps: &Mappings,
@@ -56,14 +57,24 @@ fn read_code(
         "map_files/{:x}-{:x}",
         mapping.start.0, mapping.end.0
     ));
-    let file = open_file(&link).map_err(|error| format!("{}: {error}", link.display()))?;
+    let file = open_path(&link).map_err(|error| format!("{}: {error}", link.display()))?;
     let offset = mapping.file_offset(address);
-    let mut code = [0; CODE_BYTES];
-    file.read_exact_at(&mut code, offset)
-        .map_err(|error| format!("{}: {error}", mapping.path))?;
     let memory: [u8; CODE_BYTES] = process
         .read(address)
         .map_err(|error| format!("cannot read the code at {address}: {error}"))?;
+    let mut code = [0; CODE_BYTES];
+    let is_read = reopen(&file).and_then(|file| file.read_exact_at(&mut code, offset));
+    match is_read {
+        // In an AppImage, even root can't read the file. A probe can still be attached, because the
+        // kernel only resolves the path for that. The memory has the same content as the file, as
+        // long as the library is still mapped there.
+        // KERNEL(7.0, 7.4): kernel/trace/trace_uprobe.c create_local_trace_uprobe
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            check_still_mapped(process, maps, address)?;
+            code = memory;
+        }
+        is_read => is_read.map_err(|error| format!("{}: {error}", mapping.path))?,
+    }
     let is_same =
         |i: usize| code[i] == memory[i] || (memory[i] == BREAKPOINT && probed.contains(&i));
     if !(0..code.len()).all(is_same) {
@@ -74,6 +85,16 @@ fn read_code(
     }
     let offset = usize::try_from(offset).map_err(|_| "the file is too large".to_string())?;
     Ok((ProbeLocation { file, offset }, code))
+}
+
+/// Returns an error if the mapping at this address has changed since `maps` was read. At startup, an
+/// engine loads several libraries one after the other, often at the same address.
+fn check_still_mapped(process: Process, maps: &Mappings, address: Address) -> Result<(), String> {
+    let now = process.mappings().unwrap_or_default();
+    if now.at(address) != maps.at(address) {
+        return Err(format!("the library at {address} was unloaded"));
+    }
+    Ok(())
 }
 
 /// Returns the probe location for a function that was found with these mappings. That's its first
@@ -89,13 +110,9 @@ pub fn function_entry(
     const ENDBR64: [u8; 4] = [0xf3, 0x0f, 0x1e, 0xfa];
     let second = ENDBR64.len();
     let (mut location, code) = read_code(process, maps, address, &[0, second])?;
-    // At startup, an engine loads several libraries one after the other, often at the same address.
-    // If it has replaced this one since the function was found, the code belongs to the next
-    // library, and the address can be in the middle of an instruction.
-    let now = process.mappings().unwrap_or_default();
-    if now.at(address) != maps.at(address) {
-        return Err(format!("the library at {address} was unloaded"));
-    }
+    // Otherwise the code belongs to the next library, and the address can be in the middle of an
+    // instruction.
+    check_still_mapped(process, maps, address)?;
     if code.starts_with(&ENDBR64) && is_push(&code[second..]) {
         location.offset += second;
     }
@@ -149,10 +166,10 @@ fn ends_with_call(code: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{env, fs};
+    use std::{env, fs, os::unix::fs::PermissionsExt, thread};
 
     use super::*;
-    use crate::system::map_code;
+    use crate::system::{map_code, respect_file_permissions};
 
     /// Both libraries contain valid code at this address, but not of the same function.
     #[test]
@@ -177,6 +194,47 @@ mod tests {
         assert_eq!(later.unwrap_err(), expected);
         let maps = process.mappings().unwrap();
         assert!(function_entry(process, &maps, address).is_ok());
+    }
+
+    /// As in an AppImage, where even root can't open the libraries of the engine.
+    #[test]
+    #[ignore = "needs root"]
+    fn root_code_of_an_unreadable_library_is_checked_in_memory() {
+        // endbr64; push %rbp; 6 nops; call rel32; nops
+        let mut code = [0x90; 4096];
+        code[..5].copy_from_slice(&[0xf3, 0x0f, 0x1e, 0xfa, 0x55]);
+        code[11..16].copy_from_slice(&[0xe8, 0, 0, 0, 0]);
+        let dir = env::temp_dir().join(format!("tensortop-unreadable-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let [first, second] = ["first", "second"].map(|name| {
+            let path = dir.join(name);
+            fs::write(&path, code).unwrap();
+            let file = File::open(&path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+            file
+        });
+        let process = Process::current();
+        let address = map_code(&first, None).unwrap();
+        let maps = process.mappings().unwrap();
+        let check = || {
+            respect_file_permissions().unwrap();
+            let entry = function_entry(process, &maps, address).unwrap();
+            let refused = File::open(fd_path(&entry.file)).unwrap_err().kind();
+            assert_eq!(
+                (entry.offset, refused),
+                (4, io::ErrorKind::PermissionDenied)
+            );
+            let after_call = address.plus(16);
+            let after = return_address(process, &maps, after_call).unwrap();
+            assert_eq!(after.offset, 16);
+            map_code(&second, Some(address)).unwrap();
+            let error = return_address(process, &maps, after_call).unwrap_err();
+            let expected = format!("the library at {} was unloaded", address.plus(8));
+            assert_eq!(error, expected);
+        };
+        // The permissions of the other tests stay the same.
+        thread::scope(|scope| scope.spawn(check).join().unwrap());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
