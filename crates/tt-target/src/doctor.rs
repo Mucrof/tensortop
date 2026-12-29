@@ -18,11 +18,14 @@ use std::{
     time::Duration,
 };
 
-use tt_probe::{EventKind, MappedFile, PageProbes, Probe, Programs, TensorOffsets, TokenIds};
+use tt_probe::{
+    EventKind, MappedFile, PageProbes, PageTables, Probe, Programs, TensorOffsets, TokenIds,
+};
 use tt_session::{Reason, Source};
 
 use crate::{
     Engine, Error,
+    accessed::AccessChecker,
     engine::{COMPUTE_FUNCTION, has_engine_name, is_unreadable},
     files::{Files, ModelOnDisk},
     find::FoundProcess,
@@ -134,7 +137,7 @@ type TestResult = Result<(), Error>;
 pub struct SourceTests {
     /// Kernel release, as printed by `uname -r`.
     pub kernel: String,
-    pub sources: [(Source, TestResult); 5],
+    pub sources: [(Source, TestResult); 6],
     /// The kernel's messages about eBPF programs that it rejected. Can have many lines.
     pub kernel_log: String,
 }
@@ -153,15 +156,16 @@ pub fn test_sources() -> SourceTests {
         // With text enabled, the kernel verifies different code, so this is a separate test.
         let text = tt_probe::with_programs(FIELDS, TokenIds::Read, 1 << 20, test_text);
         let text = text.unwrap_or_else(|error| Err(error.into()));
-        Ok([tensors, experts, ram, disk, text])
+        Ok([tensors, experts, ram, disk, test_accessed_bits(), text])
     });
-    let [tensors, experts, ram, disk, text] =
-        results.unwrap_or_else(|error| [(); 5].map(|()| Err(error.clone())));
+    let [tensors, experts, ram, disk, accessed, text] =
+        results.unwrap_or_else(|error| [(); 6].map(|()| Err(error.clone())));
     let sources = [
         (Source::Tensors, tensors),
         (Source::Experts, experts),
         (Source::Ram, ram),
         (Source::Disk, disk),
+        (Source::Accessed, accessed),
         (Source::Text, text),
     ];
     let mut kernel_log = String::new();
@@ -439,9 +443,7 @@ fn test_pages(
                 )))
             }
         }
-        Some(RamResult::Unknown(Reason::KernelLacks(detail))) => {
-            Err(Error::System(format!("this kernel has no {detail}")))
-        }
+        Some(RamResult::Unknown(reason @ Reason::KernelLacks(_))) => Err(reason_error(reason)),
         _ => Err(timeout("file pages")),
     };
     let disk = if event_pages.contains(&PAGE) {
@@ -452,6 +454,16 @@ fn test_pages(
         )))
     };
     Ok((ram, disk))
+}
+
+/// Converts the reason why a source is unavailable.
+fn reason_error(reason: Reason) -> Error {
+    match reason {
+        Reason::NeedsRoot => Error::NeedsRoot,
+        Reason::KernelLacks(what) => Error::System(format!("this kernel has no {what}")),
+        Reason::KernelRejected(what) => Error::System(format!("the kernel rejected {what}")),
+        reason => Error::System(format!("{reason:?}")),
+    }
 }
 
 fn timeout(description: &str) -> Error {
@@ -485,11 +497,36 @@ fn test_anonymous_memory(runner: &QueryRunner<'_>, page_bytes: u64) -> TestResul
     }
 }
 
+/// Checks that the accessed bits of our own pages can be read and cleared.
+fn test_accessed_bits() -> TestResult {
+    let page_bytes = page_bytes()?;
+    let checker = AccessChecker::new(own_process(), page_bytes, PageTables::load()?);
+    let mut checker = checker.map_err(reason_error)?;
+    let written = vec![1_u8; usize::try_from(256 * page_bytes).unwrap_or(0)];
+    let start = u64::try_from(written.as_ptr().addr()).unwrap_or(0);
+    // A CPU collects some new pages before it adds them to an LRU list, and until then the kernel
+    // can't clear their bits. If we were moved to another CPU while writing, that can be the case
+    // for one of these pages, but not for all of them.
+    let pages = [1, 65, 129].map(|page| Address(start + page * page_bytes));
+    let has_worked = checker.test(&pages).map_err(reason_error)?;
+    black_box(written);
+    match has_worked {
+        true => Ok(()),
+        false => Err(Error::System(
+            "the accessed bits of pages that were just written are not set, or can't be cleared"
+                .to_owned(),
+        )),
+    }
+}
+
+fn page_bytes() -> Result<u64, Error> {
+    system::page_bytes().ok_or_else(|| Error::System("the page size is unknown".to_owned()))
+}
+
 /// Creates an unlinked file on a disk and returns it with the page size. The file is sparse, and
 /// none of its pages is in the page cache yet.
 fn temporary_file() -> Result<(File, u64), Error> {
-    let page_bytes =
-        system::page_bytes().ok_or_else(|| Error::System("the page size is unknown".to_owned()))?;
+    let page_bytes = page_bytes()?;
     let mut error = io::Error::other("no writable directory on a disk");
     for dir in [
         PathBuf::from("/var/tmp"),

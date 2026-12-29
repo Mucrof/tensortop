@@ -1,9 +1,17 @@
 //! A process that has mapped a model file but doesn't contain ggml.
 
-use std::{ffi::OsStr, fs::File};
+use std::{
+    collections::BTreeSet,
+    ffi::OsStr,
+    fs::File,
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
+};
 
 use tt_fixtures::{Mapper, engine_directory, server_command};
-use tt_session::{ModelId, Observation, Reason, Source, SourceState};
+use tt_model::{Model, Piece, SetId};
+use tt_session::{ModelId, Observation, PieceList, Reason, Source, SourceState, UncheckedReason};
 use tt_target::{Engine, EngineSearch, Error, IdleReason};
 
 use crate::{
@@ -15,6 +23,15 @@ use crate::{
     },
     trace_until_exit,
 };
+
+/// Waits until the observations so far fulfill a condition.
+fn wait_until(log: &Mutex<Vec<Observation>>, reached: impl Fn(&[Observation]) -> bool) {
+    let started = Instant::now();
+    while !reached(&log.lock().unwrap()) {
+        assert!(started.elapsed() < Duration::from_secs(20), "no report");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
 
 #[test]
 #[ignore = "needs root"]
@@ -37,11 +54,15 @@ fn root_model_file_of_a_process_without_ggml_is_traced() {
         (pid, Some(&Error::NoEngine))
     );
 
-    let trace = trace_until_exit(engine, || {
+    let trace = trace_until_exit(engine, |log| {
         // The header was read to find out whether this is a model file.
         drop_cached_pages(&file);
         assert!(!in_ram(&file).contains(&true));
         process.read(bytes / 4, bytes / 2).unwrap();
+        // Until the first query of the page cache has finished, the state of the pages is unknown.
+        wait_until(log, |all| {
+            all.iter().any(|one| matches!(one, Observation::Ram(_)))
+        });
         process.exit().unwrap();
     });
     assert!(matches!(
@@ -62,6 +83,97 @@ fn root_model_file_of_a_process_without_ggml_is_traced() {
         SourceState::Unavailable(reason)
     );
     assert_same_as_kernel(&session, &[file]);
+}
+
+/// The names of the tensors, and the set and number of each expert.
+type Pieces = (BTreeSet<String>, BTreeSet<(SetId, u32)>);
+
+fn add_pieces(pieces: &mut Pieces, list: &PieceList, model: &Model) {
+    let tensor = |id| model.tensor(id).unwrap();
+    let names = list.tensors.iter().map(|id| tensor(*id).name.clone());
+    pieces.0.extend(names);
+    for (id, experts) in &list.experts {
+        let set = tensor(*id).expert_set.unwrap();
+        pieces.1.extend(experts.iter().map(|expert| (set, *expert)));
+    }
+}
+
+#[test]
+#[ignore = "needs root"]
+fn root_accessed_tensors_and_experts_are_reported() {
+    let _lock = tt_fixtures::lock_idle_page_tracking().unwrap();
+    let routed = model("accessed");
+    let model = tt_model::open(&routed.file).unwrap();
+    let file = File::open(&routed.file).unwrap();
+    // The kernel skips pages that are being written to disk when it clears accessed bits.
+    file.sync_all().unwrap();
+    let mut process = Mapper::start(&routed.file, &[]).unwrap();
+    // The bit of a new page table entry is already set, so create all of them now.
+    process.read(0, file.metadata().unwrap().len()).unwrap();
+    process.flush().unwrap();
+
+    // Every tensor starts at a page boundary. The norm is smaller than a page. An expert has 4.5
+    // KiB in each tensor, so expert 0 has the first page for itself and shares the second one with
+    // expert 1. Expert 8 has the tenth page, and shares the next one with expert 9.
+    let tensor = |name: &str| model.tensor(model.find(name).unwrap()).unwrap();
+    let set = tensor("blk.4.ffn_up_exps.weight").expert_set.unwrap();
+    let (matrix, norm) = ("blk.1.attn_k.weight", "blk.2.attn_norm.weight");
+    let mut ranges = vec![tensor(matrix).range, tensor(norm).range];
+    ranges.extend(
+        [0, 8]
+            .map(|expert| model.ranges(Piece::Expert { set, expert }))
+            .concat(),
+    );
+
+    let engine = Engine::open(process.pid(), &[], true).unwrap();
+    let trace = trace_until_exit(engine.with_accessed_bits(), |log| {
+        let window_count = |all: &[Observation]| {
+            let is_window = |one: &&Observation| matches!(one, Observation::Accessed(_));
+            all.iter().filter(is_window).count()
+        };
+        let wait_for_windows = |count| {
+            let before = window_count(&log.lock().unwrap());
+            wait_until(log, |all| window_count(all) >= before + count);
+        };
+        wait_for_windows(1);
+        process.flush().unwrap();
+        for range in &ranges {
+            process.read(range.start, range.end).unwrap();
+        }
+        // The first one can have started before the accesses.
+        wait_for_windows(2);
+        process.exit().unwrap();
+    });
+
+    let (mut accessed, mut shared) = (Pieces::default(), Pieces::default());
+    for observation in &trace.all {
+        let Observation::Accessed(window) = observation else {
+            continue;
+        };
+        add_pieces(&mut accessed, &window.accessed, &model);
+        for (reason, list) in &window.unchecked {
+            let mut pieces = Pieces::default();
+            add_pieces(&mut pieces, list, &model);
+            match reason {
+                UncheckedReason::RowsRevealText => {
+                    let table = "token_embd.weight".to_owned();
+                    assert_eq!(pieces, (BTreeSet::from([table]), BTreeSet::new()));
+                }
+                UncheckedReason::SharedEntry => add_pieces(&mut shared, list, &model),
+                UncheckedReason::Changed | UncheckedReason::NotMapped => {
+                    panic!("{reason:?}: {pieces:?}")
+                }
+            }
+        }
+    }
+    let pieces = |name: &str, experts: [u32; 2]| {
+        let experts = experts.map(|expert| (set, expert));
+        (BTreeSet::from([name.to_owned()]), BTreeSet::from(experts))
+    };
+    assert_eq!(accessed, pieces(matrix, [0, 8]));
+    assert_eq!(shared, pieces(norm, [1, 9]));
+    let sources = session(&trace).sources().clone();
+    assert_eq!(sources[&Source::Accessed], SourceState::Working);
 }
 
 /// For example, a Python program can read the metadata of a model before it loads llama.cpp.

@@ -65,6 +65,14 @@ pub fn page_bytes() -> Option<u64> {
     u64::try_from(bytes).ok()
 }
 
+/// Size of a huge page, which one entry in the second level of the page tables maps. `None` if the
+/// kernel was built without transparent huge pages.
+/// KERNEL(7.0, 7.4): mm/huge_memory.c hpage_pmd_size_show
+pub fn huge_page_bytes() -> Option<u64> {
+    let size = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size");
+    size.ok()?.trim_end().parse().ok()
+}
+
 /// Clock ticks per second. `/proc/PID/stat` contains times in this unit.
 fn ticks_per_second() -> Option<u64> {
     // SAFETY: the call takes an integer and returns one.

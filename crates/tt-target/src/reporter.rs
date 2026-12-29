@@ -23,6 +23,8 @@ use tt_session::{
 
 use crate::{
     IdleReason,
+    access_tracker::AccessTracker,
+    accessed::CheckResult,
     calls::Message,
     counters::anonymous_bytes,
     files::{Files, ModelOnDisk},
@@ -182,6 +184,8 @@ pub struct Reporter<'a, T> {
     search_requests: Option<Sender<SearchRequest>>,
     /// Set while a search is running: the value of `load_changes` when it was requested.
     running_search: Option<u64>,
+    /// `None` if accessed bits aren't checked.
+    accesses: Option<AccessTracker>,
     /// Whether the disk source is available. It isn't if all models are on a RAM-backed file
     /// system.
     is_disk_available: bool,
@@ -232,6 +236,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             page_tracer: None,
             search_requests: None,
             running_search: None,
+            accesses: None,
             is_disk_available: false,
             passes: BTreeMap::new(),
             last_interval_end: Time(0),
@@ -253,6 +258,12 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
     /// Enables the memory search, which finds the tensors of an idle engine.
     pub fn with_search(mut self, search: Sender<SearchRequest>) -> Reporter<'a, T> {
         self.search_requests = Some(search);
+        self
+    }
+
+    /// Enables the source for accessed tensors and experts.
+    pub fn with_accessed_bits(mut self, accesses: AccessTracker) -> Reporter<'a, T> {
+        self.accesses = Some(accesses);
         self
     }
 
@@ -289,6 +300,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             }
             self.search_if_due(now_ns);
             self.report_ram(now_ns);
+            self.update_access_checks();
         }
         let pause = match self.is_loading() || !self.any_model(LoadState::Loaded) {
             true => FAST_CHECK_INTERVAL,
@@ -627,9 +639,45 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         }
     }
 
-    /// Closes the channels to the RAM and search threads, so that they can finish.
+    /// Requests a check of the accessed bits if the loaded models have changed.
+    fn update_access_checks(&mut self) {
+        let Some(mut accesses) = self.accesses.take() else {
+            return;
+        };
+        let loaded = self.loaded_models();
+        let loaded = loaded.map(|(on_disk, model)| (model.id, &self.files.models[on_disk]));
+        accesses.update(&loaded.collect::<Vec<_>>());
+        self.accesses = Some(accesses);
+    }
+
+    fn handle_check_result(&mut self, result: CheckResult, now_ns: u64) {
+        match result {
+            CheckResult::Window(window) => {
+                let (start, end) = (self.time(window.start_ns), self.time(window.end_ns));
+                // A model can be unloaded before the next poll requests a check of the others.
+                let loaded = self.loaded_models().map(|(_, model)| model.id);
+                let loaded: Vec<ModelId> = loaded.collect();
+                let accesses = self.accesses.iter();
+                let windows = accesses.flat_map(|accesses| accesses.windows(&window, start, end));
+                for window in windows.filter(|window| loaded.contains(&window.model)) {
+                    (self.report)(Observation::Accessed(window));
+                }
+            }
+            CheckResult::Failed(reason) => {
+                self.accesses = None;
+                self.report(Observation::SourceChanged {
+                    source: Source::Accessed,
+                    state: SourceState::Unavailable(reason),
+                    at: self.time(now_ns),
+                });
+            }
+        }
+    }
+
+    /// Closes the channels to the other threads, so that they can finish.
     pub fn close_channels(&mut self) {
         self.search_requests = None;
+        self.accesses = None;
         if let Some(ram) = &mut self.ram {
             ram.stop_queries();
         }
@@ -693,6 +741,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
                 }
             }
             Message::SearchResult(buffers) => self.handle_search_result(buffers, now_ns),
+            Message::CheckResult(result) => self.handle_check_result(result, now_ns),
             Message::IntervalsFlushed => {
                 let differed = self
                     .ram
@@ -1419,6 +1468,7 @@ mod tests {
     use std::{
         cell::{Cell, RefCell},
         fs::{self, File},
+        os::unix::fs::MetadataExt,
         path::{Path, PathBuf},
         sync::mpsc::channel,
     };
@@ -1430,6 +1480,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        accessed::{CheckedWindow, PageAccess},
         files::tests::{Directory, Shell},
         graph::Selection,
         page_cache::QueriedPages,
@@ -3115,6 +3166,101 @@ mod tests {
             (last, "loading", 2_000_000_000),
         ];
         assert_eq!(changes[2 * paths.len()..], expected);
+    }
+
+    /// Accessed bits are only checked while a model is loaded, and only in its current files.
+    #[test]
+    fn accessed_bits_are_requested_when_the_loaded_models_change() {
+        let dir = Directory::new("accessed-bits");
+        let [first, second] = ["first", "second"].map(|name| dir.0.join(name));
+        let page = PageSize::new(4096).unwrap();
+        sparse_model(&first, 4 * page.bytes());
+        sparse_model(&second, 64);
+        let inode = |path: &Path| Some(fs::metadata(path).unwrap().ino());
+        let mut shell = Shell::new(&[first.to_str().unwrap()]);
+        let files = Files::new(shell.process(), &[]).unwrap();
+        let (sender, requests) = channel();
+        let observations = RefCell::new(Vec::new());
+        let report = |observation| observations.borrow_mut().push(observation);
+        let reporter = Reporter::new(shell.process(), files, 0, report);
+        let accesses = AccessTracker::new(page, page, sender);
+        let mut reporter = reporter.with_accessed_bits(accesses);
+        let mut now_ns = 0;
+        let mut poll = |reporter: &mut Reporter<'_, _>| {
+            // A load ends when the file stays closed for a while.
+            for _ in 0..10 {
+                now_ns += 1_000_000_000;
+                reporter.poll(|| now_ns);
+            }
+            let requests = requests.try_iter().map(|request| {
+                let files = request.files.iter();
+                let files = files.map(|file| file.as_ref().map(|file| file.inode));
+                let pages = request.pages.iter().map(|page| (page.file, page.page));
+                (
+                    request.id,
+                    files.collect::<Vec<_>>(),
+                    pages.collect::<Vec<_>>(),
+                )
+            });
+            requests.collect::<Vec<_>>()
+        };
+        let window = |request, accesses: &[PageAccess]| {
+            Message::CheckResult(CheckResult::Window(CheckedWindow {
+                request,
+                start_ns: 2000,
+                end_ns: 3000,
+                accesses: accesses.to_vec(),
+            }))
+        };
+        let (yes, no) = (PageAccess::Accessed, PageAccess::NotSeen);
+        // The models that were reported as accessed, and their tensors.
+        let accessed = || {
+            let observations = observations.take().into_iter();
+            let windows = observations.filter_map(|observation| match observation {
+                Observation::Accessed(window) => {
+                    assert_eq!((window.start, window.end), (Time(2000), Time(3000)));
+                    Some((window.model.0, window.accessed.tensors))
+                }
+                _ => None,
+            });
+            windows.collect::<Vec<_>>()
+        };
+
+        let found = poll(&mut reporter);
+        assert_eq!(found, [(1, vec![inode(&first)], vec![(0, 2)])]);
+        reporter.handle(window(1, &[yes]), 0);
+        assert_eq!(accessed(), [(1, vec![TensorId(0)])]);
+
+        shell.open(&[&second]);
+        assert_eq!(poll(&mut reporter), [], "the second model isn't loaded yet");
+        shell.open(&[]);
+        let both = vec![inode(&first), inode(&second)];
+        let pages = vec![(0, 2), (1, 0)];
+        assert_eq!(poll(&mut reporter), [(2, both, pages.clone())]);
+        // A result for the previous request.
+        reporter.handle(window(1, &[yes]), 0);
+        assert_eq!(accessed(), []);
+        reporter.handle(window(2, &[no, yes]), 0);
+        assert_eq!(accessed(), [(1, vec![]), (2, vec![TensorId(0)])]);
+
+        // The engine still has a copy of the first model, but its file now contains something else.
+        fs::write(&first, "no model").unwrap();
+        let expected = (3, vec![None, inode(&second)], pages);
+        assert_eq!(poll(&mut reporter), [expected]);
+        reporter.report_load_state(0, LoadState::Unloaded, 0);
+        // The next request is sent by the next poll. Until then, there are results for both models.
+        reporter.handle(window(3, &[yes, yes]), 0);
+        assert_eq!(accessed(), [(2, vec![TensorId(0)])]);
+        let expected = (4, vec![inode(&second)], vec![(0, 0)]);
+        assert_eq!(poll(&mut reporter), [expected]);
+
+        let failed = CheckResult::Failed(Reason::NeedsRoot);
+        reporter.handle(Message::CheckResult(failed), 0);
+        let state = SourceState::Unavailable(Reason::NeedsRoot);
+        let changes = source_changes(&observations.take());
+        assert_eq!(changes, [(Source::Accessed, state)]);
+        reporter.report_load_state(1, LoadState::Unloaded, 0);
+        assert_eq!(poll(&mut reporter), []);
     }
 
     /// The pass began before the model was loaded again. Only a later pass shows that loading has

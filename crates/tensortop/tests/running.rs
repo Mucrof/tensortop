@@ -979,28 +979,43 @@ fn engine_of_the_same_user_is_listed_without_root() {
     assert_eq!(str::from_utf8(&output.stderr).unwrap(), reason);
 }
 
-/// Returns the lines about the data sources that `tensortop doctor` prints.
+/// Returns what `tensortop doctor` prints about each data source.
 fn source_lines(command: &mut Command) -> Vec<String> {
     let output = command.output().unwrap();
     assert_eq!(str::from_utf8(&output.stderr).unwrap(), "");
     assert!(output.status.success());
     let printed = String::from_utf8(output.stdout).unwrap();
     let sources = printed.split("\n\n").nth(1).unwrap();
+    // Long lines are wrapped and indented.
+    let sources = sources.replace(&format!("\n{:16}", ""), " ");
     sources.lines().map(str::to_owned).collect()
 }
 
 #[test]
 #[ignore = "needs root"]
 fn root_doctor_reports_missing_sources() {
+    let _lock = tt_fixtures::lock_idle_page_tracking().unwrap();
     let lines = source_lines(Command::new(PROGRAM).arg("doctor"));
     let works = [
         "  used tensors  works",
         "  used experts  works",
         "  in RAM        works",
         "  from disk     works",
-        "  accessed      not implemented yet.",
+        "  accessed      works",
         "  text          works",
     ];
+    assert_eq!(lines, works);
+
+    // In a PID namespace, as in a container with all capabilities.
+    let inside = ["--pid", "--fork", "--mount-proc", PROGRAM, "doctor"];
+    let mut lines = source_lines(Command::new("unshare").args(inside));
+    let symbols = fs::read_to_string("/proc/kallsyms").unwrap();
+    if !symbols.contains(" bpf_task_from_vpid\n") {
+        let missing = "  accessed      unavailable: this kernel has no support for reading page \
+                       tables from inside a container.";
+        assert_eq!(lines[4], missing);
+        works[4].clone_into(&mut lines[4]);
+    }
     assert_eq!(lines, works);
 
     // Hides both directories that list the page cache tracepoints, in a mount namespace of its own.
@@ -1012,8 +1027,8 @@ fn root_doctor_reports_missing_sources() {
     let ram = "  in RAM        unavailable: the kernel rejected a page cache probe:";
     assert!(lines[2].starts_with(ram), "{lines:?}");
     let disk = "  from disk     unavailable for the same reason.";
-    let end = [&[disk], &works[4..]].concat();
-    assert_eq!(lines[lines.len() - 3..], end);
+    assert_eq!(lines[3], disk);
+    assert_eq!(lines[4..], works[4..]);
 
     // Without capabilities, as in a container.
     let without_rights = ["--inh-caps=-all", "--bounding-set=-all", PROGRAM, "doctor"];

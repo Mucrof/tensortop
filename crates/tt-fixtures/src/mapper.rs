@@ -11,13 +11,16 @@ use std::{
 /// Prints "done" when it has mapped the file, and after each command:
 ///
 /// - `read START END` reads one byte of each page in this range of the file.
+/// - `flush` flushes the TLB, and adds new pages to the LRU lists.
 /// - `load PATH` loads a library.
 /// - `start` runs the program from the other arguments as a child process.
 ///
 /// The file stays open, as with Python's `mmap` module.
 const PROGRAM: &str = r#"
+    #define _GNU_SOURCE
     #include <dlfcn.h>
     #include <fcntl.h>
+    #include <sched.h>
     #include <signal.h>
     #include <stdio.h>
     #include <string.h>
@@ -34,12 +37,38 @@ const PROGRAM: &str = r#"
         _exit(1);
     }
 
+    static int flush(void) {
+        size_t size = 64 * sysconf(_SC_PAGESIZE);
+        int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE;
+        void * other = mmap(0, size, PROT_READ | PROT_WRITE, flags, -1, 0);
+        /* Each CPU collects new pages before it adds them to an LRU list, and until then the kernel
+         * can't clear their accessed bits. MADV_COLD adds those of the current CPU.
+         * KERNEL(7.0, 7.4): mm/madvise.c madvise_cold */
+        cpu_set_t all, one;
+        if (other == MAP_FAILED || sched_getaffinity(0, sizeof all, &all)) return 1;
+        for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+            if (!CPU_ISSET(cpu, &all)) continue;
+            CPU_ZERO(&one);
+            CPU_SET(cpu, &one);
+            if (sched_setaffinity(0, sizeof one, &one) || madvise(other, 1, MADV_COLD)) return 1;
+        }
+        /* If an entry is still in the TLB, the CPU doesn't set its accessed bit again. Unmapping
+         * more than 33 pages flushes the whole TLB on x86. mprotect on the file would do that too,
+         * but if one page of a folio has the bit, it sets the bits of the others.
+         * KERNEL(7.0, 7.4): arch/x86/mm/tlb.c tlb_single_page_flush_ceiling, mm/mprotect.c
+         * mprotect_folio_pte_batch */
+        return sched_setaffinity(0, sizeof all, &all) || munmap(other, size);
+    }
+
     int main(int count, char ** arguments) {
         struct stat info;
         int file = open(arguments[1], O_RDONLY);
         if (file < 0 || fstat(file, &info)) return 1;
         volatile const char * data = mmap(0, info.st_size, PROT_READ, MAP_SHARED, file, 0);
         if (data == MAP_FAILED) return 1;
+        /* Each page gets a separate page table entry, regardless of how the kernel has read the
+         * file. This fails if the kernel has no huge pages. */
+        madvise((void *) data, info.st_size, MADV_NOHUGEPAGE);
         for (char line[4096], path[4096] = "";;) {
             puts("done");
             fflush(stdout);
@@ -47,6 +76,8 @@ const PROGRAM: &str = r#"
             size_t start, end;
             if (sscanf(line, "read %zu %zu", &start, &end) == 2) {
                 for (; start < end; start += sysconf(_SC_PAGESIZE)) data[start];
+            } else if (!strcmp(line, "flush\n")) {
+                if (flush()) return 1;
             } else if (sscanf(line, "load %4095[^\n]", path) == 1) {
                 if (!dlopen(path, RTLD_NOW)) return 1;
             } else if (!strcmp(line, "start\n") && count > 2) {
@@ -102,6 +133,12 @@ impl Mapper {
     /// Reads one byte of each page in this range of the file.
     pub fn read(&mut self, start: u64, end: u64) -> Result<()> {
         self.run(&format!("read {start} {end}"))
+    }
+
+    /// Makes sure that the kernel can clear the accessed bits of all pages that were read, and that
+    /// the next access to a page sets its bit.
+    pub fn flush(&mut self) -> Result<()> {
+        self.run("flush")
     }
 
     pub fn load_library(&mut self, library: &Path) -> Result<()> {

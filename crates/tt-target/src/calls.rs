@@ -25,6 +25,7 @@ use tt_probe::{Event, EventKind, PageInterval, RowIds};
 use tt_session::{Reason, UsedExperts};
 
 use crate::{
+    accessed::CheckResult,
     expert_probe::ExpertStatus,
     graph::{Graph, Selection, WeightChanges},
     memory::Address,
@@ -48,7 +49,7 @@ pub trait GraphSource {
     fn read(&mut self, at: Address, resets: u32) -> (Option<Graph>, WeightChanges);
 }
 
-/// Messages from the reader, query and search threads to the caller of `Engine::trace`.
+/// Messages from the other threads to the caller of `Engine::trace`.
 #[derive(Debug, PartialEq)]
 pub enum Message {
     /// Compute calls return to this address. A probe has to be attached there to see them end.
@@ -89,6 +90,7 @@ pub enum Message {
     RamResult(RamResult),
     /// Result of a memory search: the tensors that were found, grouped by buffer.
     SearchResult(Vec<Vec<Weight>>),
+    CheckResult(CheckResult),
     /// All intervals that had begun before the last `RamResult::Pages` have been sent.
     IntervalsFlushed,
 }

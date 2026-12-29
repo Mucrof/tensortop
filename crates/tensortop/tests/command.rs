@@ -70,7 +70,7 @@ fn doctor_reports_untested_sources() {
     // The user who runs the tests has just created this directory.
     let is_root = fs::metadata(&dir).unwrap().uid() == 0;
     let untested = output_text.matches("  not tested\n").count();
-    assert_eq!(untested, if is_root { 0 } else { 5 }, "{output_text}");
+    assert_eq!(untested, if is_root { 0 } else { 6 }, "{output_text}");
     let access = "Run \"sudo tensortop doctor\"";
     assert_eq!(output_text.contains(access), !is_root, "{output_text}");
 }

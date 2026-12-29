@@ -7,7 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::{fs::File, io, path::PathBuf};
 
 mod answers;
 mod event;
@@ -26,6 +26,15 @@ pub use models::{model, models};
 pub use recordings::recordings;
 pub use routed::{Routed, routed};
 pub use server::{Client, Server, engine_directory, is_ik_llama_cpp, server_command};
+
+/// Waits until no other test uses the kernel's idle page tracking, because tensortop needs exclusive
+/// access to it. The lock is released when the file is dropped.
+pub fn lock_idle_page_tracking() -> io::Result<File> {
+    // tensortop itself locks a file in this directory.
+    let directory = File::open("/sys/kernel/mm/page_idle")?;
+    directory.lock()?;
+    Ok(directory)
+}
 
 /// Row of the map in which a tensor is shown.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

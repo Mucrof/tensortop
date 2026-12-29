@@ -63,6 +63,8 @@ pub struct Engine {
     pub(crate) files: Files,
     /// Whether to trace which experts are used.
     pub(crate) traces_experts: bool,
+    /// Whether to check which tensors and experts are accessed.
+    pub(crate) checks_accessed_bits: bool,
 }
 
 fn failed(what: &str) -> impl Fn(io::Error) -> Error {
@@ -187,6 +189,7 @@ impl Engine {
             ggml,
             files,
             traces_experts: true,
+            checks_accessed_bits: false,
         })
     }
 
@@ -230,6 +233,16 @@ impl Engine {
     pub fn without_experts(self) -> Engine {
         Engine {
             traces_experts: false,
+            ..self
+        }
+    }
+
+    /// Turns on checking the accessed bits, which show which tensors and experts are used even if the
+    /// passes can't be traced. It's off by default because the bits have to be cleared.
+    #[must_use]
+    pub fn with_accessed_bits(self) -> Engine {
+        Engine {
+            checks_accessed_bits: true,
             ..self
         }
     }

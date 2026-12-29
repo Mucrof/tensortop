@@ -34,29 +34,29 @@ pub fn page(
         String::new(),
     ];
     let mut before = None;
-    for (source, name) in SOURCES {
-        let tried = sources.iter().find(|(other, _)| *other == source);
-        let tried = tried.map(|(_, tried)| tried);
+    for (source, tried) in sources {
         let state = match tried {
-            Some(TestResult::Works) => "works".to_owned(),
-            Some(TestResult::NeedsRoot) if !root => "not tested".to_owned(),
-            Some(_) if tried == before => "unavailable for the same reason.".to_owned(),
-            Some(TestResult::NeedsRoot) => {
+            TestResult::Works => "works".to_owned(),
+            TestResult::NeedsRoot if !root => "not tested".to_owned(),
+            _ if before == Some(tried) => "unavailable for the same reason.".to_owned(),
+            TestResult::NeedsRoot => {
                 "unavailable: root lacks the required capabilities.".to_owned()
             }
-            Some(TestResult::Failed(reason)) => format!("unavailable: {}.", escape(reason)),
-            None => "not implemented yet.".to_owned(),
+            TestResult::Failed(reason) => format!("unavailable: {}.", escape(reason)),
         };
-        before = tried;
-        let mut name = name;
+        before = Some(tried);
+        let name = SOURCES.iter().find(|(other, _)| other == source);
+        let mut name = name.map_or("", |(_, name)| *name);
         for line in wrap(&state, 80 - 16) {
             lines.push(format!("  {name:14}{line}"));
             // Only the first line starts with the name.
             name = "";
         }
     }
-    let any = |wanted: fn(&TestResult) -> bool| sources.iter().any(|(_, tried)| wanted(tried));
-    if any(|tried| *tried == TestResult::NeedsRoot) {
+    if sources
+        .iter()
+        .any(|(_, tried)| *tried == TestResult::NeedsRoot)
+    {
         let advice = if root {
             "This is normal in a container. Run tensortop outside of it."
         } else {
@@ -64,9 +64,18 @@ pub fn page(
         };
         lines.extend([String::new(), advice.to_owned()]);
     }
-    if any(|tried| matches!(tried, TestResult::Failed(_))) {
-        let explanation =
-            "The kernels of current distributions support everything that tensortop needs.";
+    let failed = sources
+        .iter()
+        .filter(|(_, tried)| matches!(tried, TestResult::Failed(_)));
+    let failed: Vec<Source> = failed.map(|(source, _)| *source).collect();
+    if !failed.is_empty() {
+        let explanation = match failed == [Source::Accessed] {
+            true => "Only the option --accessed-bits needs this source.",
+            // Some distributions disable idle page tracking.
+            false => {
+                "The kernels of current distributions support all sources that are on by default."
+            }
+        };
         lines.extend([String::new(), explanation.to_owned()]);
     }
     let kernel_log: Vec<&str> = kernel_log.lines().collect();
@@ -88,15 +97,16 @@ pub fn page(
 mod tests {
     use super::*;
 
-    const ALL: [Source; 5] = [
+    const ALL: [Source; 6] = [
         Source::Tensors,
         Source::Experts,
         Source::Ram,
         Source::Disk,
+        Source::Accessed,
         Source::Text,
     ];
 
-    fn page_text(tried: [TestResult; 5], kernel_log: &str, root: bool) -> String {
+    fn page_text(tried: [TestResult; 6], kernel_log: &str, root: bool) -> String {
         let sources: Vec<_> = ALL.into_iter().zip(tried).collect();
         page(("0.1.0", "7.0.0-48-generic"), &sources, kernel_log, root)
     }
@@ -113,6 +123,7 @@ mod tests {
             events.clone(),
             events,
             TestResult::Works,
+            TestResult::Works,
         ];
         let expected = "\
 tensortop 0.1.0 on Linux 7.0.0-48-generic:
@@ -122,10 +133,10 @@ tensortop 0.1.0 on Linux 7.0.0-48-generic:
   in RAM        unavailable: the kernel rejected a probe on the page cache:
                 failed to attach BPF program.
   from disk     unavailable for the same reason.
-  accessed      not implemented yet.
+  accessed      works
   text          works
 
-The kernels of current distributions support everything that tensortop needs.
+The kernels of current distributions support all sources that are on by default.
 Output of the kernel, for a bug report:
 
   libbpf: no such\\u{1b}[2J
@@ -139,7 +150,7 @@ Output of the kernel, for a bug report:
     fn advice_depends_on_root() {
         let needs_root = || ALL.map(|_| TestResult::NeedsRoot);
         let page = page_text(needs_root(), "", false);
-        assert_eq!(page.matches("  not tested\n").count(), 5);
+        assert_eq!(page.matches("  not tested\n").count(), 6);
         let sudo = "\n\nRun \"sudo tensortop doctor\" to test the others.\n";
         assert!(page.ends_with(sudo), "{page}");
 
@@ -148,13 +159,32 @@ Output of the kernel, for a bug report:
         assert!(page.contains(first), "{page}");
         assert_eq!(
             page.matches("  unavailable for the same reason.\n").count(),
-            3
+            5
         );
         let container = "\n\nThis is normal in a container. Run tensortop outside of it.\n";
         assert!(page.ends_with(container), "{page}");
 
         let page = page_text(ALL.map(|_| TestResult::Works), "", true);
         assert!(page.ends_with("  text          works\n"));
+    }
+
+    /// Not every distribution enables what this source needs.
+    #[test]
+    fn missing_optional_source_is_not_called_unusual() {
+        let missing = "this kernel has no idle page tracking (CONFIG_IDLE_PAGE_TRACKING)";
+        let tried = ALL.map(|source| match source {
+            Source::Accessed => TestResult::Failed(missing.to_owned()),
+            _ => TestResult::Works,
+        });
+        let page = page_text(tried, "", true);
+        let end = "
+  accessed      unavailable: this kernel has no idle page tracking
+                (CONFIG_IDLE_PAGE_TRACKING).
+  text          works
+
+Only the option --accessed-bits needs this source.
+";
+        assert!(page.ends_with(end), "{page}");
     }
 
     #[test]

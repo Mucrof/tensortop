@@ -265,6 +265,12 @@ impl ModelOnDisk {
         parts.position(|part| part.id == *id)
     }
 
+    /// Returns the IDs of the files in `maps`. They are `None` if the files are outdated.
+    pub fn file_ids(&self) -> impl Iterator<Item = Option<FileId>> {
+        let id = |part: &FilePart| (!self.is_outdated).then(|| part.id.clone());
+        self.parts.iter().map(id)
+    }
+
     /// Minimum amount of anonymous memory that a copy of this model takes: three quarters of the
     /// size of its tensors, because llama.cpp doesn't load all tensors of some models.
     /// ENGINE(llama.cpp b13710): src/llama-model-loader.h TENSOR_SKIP

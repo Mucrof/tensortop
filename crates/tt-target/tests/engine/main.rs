@@ -119,8 +119,9 @@ fn trace(server: &Server, engines: Vec<Engine>, callback: impl FnOnce()) -> Vec<
         .collect()
 }
 
-/// Traces an engine until its process exits, which `callback` has to cause.
-fn trace_until_exit(engine: Engine, callback: impl FnOnce()) -> Trace {
+/// Traces an engine until its process exits, which `callback` has to cause. It gets the
+/// observations so far.
+fn trace_until_exit(engine: Engine, callback: impl FnOnce(&Mutex<Vec<Observation>>)) -> Trace {
     let stop = StopSignal::new().unwrap();
     let all: Mutex<Vec<Observation>> = Mutex::default();
     let push = |observation| {
@@ -134,7 +135,7 @@ fn trace_until_exit(engine: Engine, callback: impl FnOnce()) -> Trace {
             assert!(!handle.is_finished(), "the trace ended early");
             thread::sleep(Duration::from_millis(5));
         }
-        callback();
+        callback(&all);
         handle.join().unwrap().unwrap();
         drop(end);
     });

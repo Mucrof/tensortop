@@ -4,6 +4,8 @@
 //! This is the only crate that interprets the engine's memory. Results are emitted as
 //! [`Observation`](tt_session::Observation)s.
 
+mod access_tracker;
+mod accessed;
 mod calls;
 mod counters;
 mod doctor;

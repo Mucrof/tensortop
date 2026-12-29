@@ -1,12 +1,13 @@
 //! Attaches the eBPF programs to an engine and reports what they observe.
 //!
-//! Four threads share the work:
+//! Up to five threads share the work:
 //!
 //! - The reader receives the events, copies compute graphs out of the engine and collects page
 //!   cache activity. It must copy a graph before the pass ends, even if the engine keeps all CPUs
 //!   busy, so it runs with real-time priority and does nothing that can wait.
 //! - The query thread checks which pages are resident. That can take a second for a large model.
 //! - The search thread scans the engine's memory for tensors while the engine is idle.
+//! - If the user has enabled it, a thread checks and clears accessed bits.
 //! - The caller of [`Engine::trace`] does the rest: it attaches a probe to every new return
 //!   address of the compute function, looks up tensors in the model file, polls the counters once a
 //!   second, and passes the observations on.
@@ -24,14 +25,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+use tt_model::PageSize;
 use tt_probe::{
-    AttachedProbe, EventBuffer, MappedFile, PageProbes, Probe, Programs, ResetCounter,
+    AttachedProbe, EventBuffer, MappedFile, PageProbes, PageTables, Probe, Programs, ResetCounter,
     TensorOffsets, TokenIds, detach_all,
 };
 use tt_session::{Observation, Reason, Source, SourceState};
 
 use crate::{
     Error, IdleReason,
+    access_tracker::AccessTracker,
+    accessed::AccessChecker,
     calls::{self, Calls, Message},
     counters::{OtherReads, process_counters},
     engine::{Engine, Ggml},
@@ -205,9 +209,20 @@ impl Engine {
             pidfd: end,
             ggml,
             mut files,
+            checks_accessed_bits,
             ..
         } = self;
         let page_bytes = start.page.bytes();
+        let checker = checks_accessed_bits.then(|| {
+            let page_tables = PageTables::load().map_err(|error| probe_error_reason(&error))?;
+            AccessChecker::new(process, page_bytes, page_tables)
+        });
+        let accessed = match &checker {
+            None => SourceState::Off,
+            Some(Ok(_)) => SourceState::Working,
+            Some(Err(reason)) => SourceState::Unavailable(reason.clone()),
+        };
+        let checker = checker.and_then(Result::ok);
         let pages = programs.page_probes(process.0).and_then(|pages| {
             trace_page_cache(&pages, &mut files.models, page_bytes)?;
             // Page events can't be trusted without the number of lost ones.
@@ -232,20 +247,27 @@ impl Engine {
         let (message_sender, messages) = mpsc::channel();
         let (queries, query_receiver) = mpsc::channel();
         let (search, searches) = mpsc::channel();
+        let (check, checks) = mpsc::channel();
         let (cancelled, is_loading) = (AtomicBool::new(false), AtomicBool::new(false));
         let (events, resets) = (programs.events()?, programs.resets());
         let tracer = pages.as_ref().map(|pages| FileTracer { pages, page_bytes });
 
         thread::scope(|scope| {
-            // The reporter owns the senders for the query and search threads. It has to be dropped
-            // when this closure returns, even if that's early, or the scope would wait for these
-            // threads forever.
+            // The reporter owns the senders for the threads that wait for requests. It has to be
+            // dropped when this closure returns, even if that's early, or the scope would wait for
+            // these threads forever.
             let mut reporter = Reporter::new(process, files, now_ns(), report);
             if ggml.is_ok() {
                 reporter = reporter.with_search(search);
             }
             if let Some(tracer) = &tracer {
                 reporter = reporter.with_ram(RamTracker::new(start.page, queries), tracer);
+            }
+            if checker.is_some() {
+                let huge_page = system::huge_page_bytes().and_then(PageSize::new);
+                let huge_page = huge_page.unwrap_or(start.page);
+                let accesses = AccessTracker::new(start.page, huge_page, check);
+                reporter = reporter.with_accessed_bits(accesses);
             }
             let new_reader = |ggml: &Ggml| GraphReader::new(process, ggml.layout.clone());
             let live = LiveGraphs {
@@ -297,6 +319,12 @@ impl Engine {
                     }
                 })
             });
+            let checker = checker.map(|checker| {
+                let send = send.clone();
+                scope.spawn(move || {
+                    checker.run(&checks, |result| send(Message::CheckResult(result)));
+                })
+            });
             let reader = scope.spawn({
                 let (wakeup, eventfds, pages) = (&wakeup, [&stop_event, &answered], pages.as_ref());
                 let (expert_status, is_loading) = (&expert_status, &is_loading);
@@ -342,6 +370,7 @@ impl Engine {
                 (Source::Experts, rows_state(experts)),
                 (Source::Ram, ram),
                 (Source::Disk, disk),
+                (Source::Accessed, accessed),
                 (Source::Text, text_state()),
             ];
             // The first compute call tells us its return address, and we have to attach a probe
@@ -457,6 +486,9 @@ impl Engine {
             let search_result = searcher.map_or(Ok(()), |searcher| searcher.join());
             search_result
                 .map_err(|_| Error::System("the memory search thread crashed".to_owned()))?;
+            let check_result = checker.map_or(Ok(()), |checker| checker.join());
+            check_result
+                .map_err(|_| Error::System("the thread for accessed bits crashed".to_owned()))?;
             for message in messages.try_iter() {
                 reporter.handle(message, now_ns());
             }
@@ -545,7 +577,7 @@ fn limitation_reason(error: &Error) -> Reason {
 }
 
 /// Converts a probe error to the reason why a source is unavailable.
-fn probe_error_reason(error: &tt_probe::Error) -> Reason {
+pub fn probe_error_reason(error: &tt_probe::Error) -> Reason {
     match error {
         tt_probe::Error::PermissionDenied => Reason::NeedsRoot,
         tt_probe::Error::Rejected {
