@@ -5,13 +5,15 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use tt_model::{ReadPattern, Tensor};
 use tt_session::{
-    Amount, BytesRead, Machine, Pass, PassEnd, PassKind, Residency, Stats, Usage, WorkingSet,
+    Accessed, Amount, BytesRead, Machine, Pass, PassEnd, PassKind, Residency, Stats, Usage,
+    WorkingSet,
 };
 
 use crate::ColorSupport;
 use crate::canvas::{BOLD, Canvas, DIM, PLAIN, Segment, display_width, to_column, truncate};
 use crate::format::{self, bytes, duration, enumerate, escape, percent, plural, rate};
-use crate::frame_data::{DiskReads, FrameData, RangeUsage, ShownModel};
+use crate::frame_data::{DiskReads, FrameData, RangeUsage, ShownModel, all_tensors};
+use crate::map_text::accessed_amount;
 use crate::palette::{Brightness, DataLocation, symbol_color, text_style};
 use crate::sources::memory_text;
 use crate::state;
@@ -110,6 +112,13 @@ impl Header<'_> {
     /// `pass 122    0.40 s   2.5 tokens/s   used 0.69 GiB 18 %    in RAM 2.10 GiB 54 %`
     fn draw_pass(&self, canvas: &mut Canvas, row: u16) {
         let in_ram = Segment::at_end(self.in_ram());
+        if let Some(accessed) = &self.shown.accessed {
+            let accessed = accessed(&all_tensors(self.shown.model));
+            let text = accessed_text(&accessed, self.total.size_bytes);
+            let name = Segment::at(1, [Line::styled("accessed", DIM)]);
+            let text = Segment::at(VALUE_COLUMN, text.map(Line::from));
+            return canvas.segments(row, self.width, &[name, text, in_ram], &[2, 1, 1]);
+        }
         let Some(pass) = self.shown.pass else {
             let (name, no_value) = match self.passes_unavailable {
                 true => ("passes", "can't be traced"),
@@ -354,6 +363,27 @@ fn labeled(name: &str, value: &str) -> Line<'static> {
     ])
 }
 
+/// `1.73 GiB 44 % in the last 0.25 s`, and two shorter forms.
+fn accessed_text(accessed: &Accessed, total_bytes: u64) -> [String; 3] {
+    let time = duration(accessed.end.0.saturating_sub(accessed.start.0));
+    // Embedding tables are never checked, and there can't be an access to what isn't mapped.
+    let of_file = Accessed {
+        table_bytes: 0,
+        not_mapped_bytes: 0,
+        ..*accessed
+    };
+    let Some(amount) = accessed_amount(&of_file, total_bytes) else {
+        return ["unknown"; 3].map(str::to_owned);
+    };
+    let [full, short] = lower_bound_prefix(amount);
+    let text = format::bytes_and_percent(amount.bytes(), total_bytes);
+    [
+        format!("{full}{text} in the last {time}"),
+        format!("{short}{text}"),
+        format!("{short}{}", percent(amount.bytes(), total_bytes)),
+    ]
+}
+
 fn pass_time(pass: &Pass) -> String {
     match pass.end {
         PassEnd::Completed { ns } => duration(ns),
@@ -548,6 +578,41 @@ mod tests {
         assert_eq!(bars(&read), " ▁▄█?");
         assert_eq!(bars(&[Some(0), Some(0)]), "  ");
         assert_eq!(bars(&[Some(u64::MAX)]), "█");
+    }
+
+    /// In nearly every model, a few small tensors share their pages. That must not turn every amount
+    /// into a lower bound.
+    #[test]
+    fn accessed_amount_is_a_lower_bound_if_the_unknown_part_matters() {
+        const MIB: u64 = 1 << 20;
+        let text = |accessed_bytes: u64, unknown_bytes: u64| {
+            let accessed = Accessed {
+                start: Time(1_000_000_000),
+                end: Time(1_250_900_000),
+                accessed_bytes,
+                shared_bytes: unknown_bytes / 2,
+                changed_bytes: unknown_bytes.div_ceil(2),
+                // Neither of these is mentioned.
+                table_bytes: 55 * MIB,
+                not_mapped_bytes: 70 * MIB,
+                ..Accessed::default()
+            };
+            accessed_text(&accessed, 1000 * MIB)
+        };
+        assert_eq!(
+            text(440 * MIB, 90 << 10),
+            ["440 MiB 44 % in the last 0.25 s", "440 MiB 44 %", "44 %"]
+        );
+        assert_eq!(
+            text(440 * MIB, 30 * MIB),
+            [
+                "at least 440 MiB 44 % in the last 0.25 s",
+                "≥ 440 MiB 44 %",
+                "≥ 44 %"
+            ]
+        );
+        assert_eq!(text(0, 0), ["0 in the last 0.25 s", "0", "0 %"]);
+        assert_eq!(text(0, 30 * MIB), ["unknown"; 3]);
     }
 
     #[test]

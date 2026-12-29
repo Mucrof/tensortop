@@ -1,0 +1,47 @@
+ layer 7             type        size    in RAM   accessed  from disk  read from
+ attn_norm           F32        8 KiB     8 KiB      100 %          0  ?
+ attn_q              Q4_K     2.3 MiB   2.3 MiB        0 %          0  ?
+ attn_k              Q4_K     2.3 MiB   2.3 MiB        0 %          0  ?
+ attn_v              Q6_K     3.3 MiB   3.3 MiB      100 %          0  ?
+ attn_output         Q4_K     2.3 MiB   2.3 MiB        0 %          0  ?
+ attn_q_norm         F32        8 KiB     8 KiB      100 %          0  ?
+ attn_k_norm         F32        8 KiB     8 KiB      100 %          0  ?
+ ffn_norm            F32        8 KiB     8 KiB      100 %          0  ?
+ ffn_gate_inp        F32      512 KiB   512 KiB      100 %          0  ?
+>ffn_gate_exps       Q4_K      72 MiB    72 MiB       33 %          0  ?
+ ffn_down_exps       Q6_K     105 MiB   105 MiB       33 %          0  ?
+ ffn_up_exps         Q4_K      72 MiB    72 MiB       33 %          0  ?
+
+     n qkvo 0       8       16      24      32      40      48      56    63
+   7 █ ··█· ··█···█·····██··█··█··██·····█··██··█······█·██···█·██··█···█··█
+
+ █ accessed  · in RAM
+ █ in RAM, from the file
+ No access to 1.81 GiB has been seen so far. The engine may read a copy.
+ ↑↓ tensor 10 of 12   enter open   esc back   s sources   ? help   q quit
+--------------------------------------------------------------------------------
+ aaaaa a             bbbb        bbbb    bb bbb   bbbbbbbb  bbbb bbbb  bbbb bbbb
+ .........           ...        . ...     . ...      ... .          .  .
+ ......              ....     ... ...   ... ...        . .          .  .
+ ......              ....     ... ...   ... ...        . .          .  .
+ ......              ....     ... ...   ... ...      ... .          .  .
+ ...........         ....     ... ...   ... ...        . .          .  .
+ ...........         ...        . ...     . ...      ... .          .  .
+ ...........         ...        . ...     . ...      ... .          .  .
+ ........            ...        . ...     . ...      ... .          .  .
+ ............        ...      ... ...   ... ...      ... .          .  .
+aaaaaaaaaaaaaa       ....      .. ...    .. ...       .. .          .  .
+ .............       ....     ... ...   ... ...       .. .          .  .
+ ...........         ....      .. ...    .. ...       .. .          .  .
+
+     b bbbb b       b       bb      bb      bb      bb      bb      bb    bb
+   . c cccc cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+
+ . bbbbbbbb  . bb bbb
+ c bb bbbb bbbb bbb bbbb
+ .. ...... .. .... ... ... .... .... .. .... ... ...... ... .... . .....
+ aa bbbbbb bb bb bb   aaaaa bbbb   aaa bbbb   a bbbbbbb   a bbbb   a bbbb
+--------------------------------------------------------------------------------
+a: bold
+b: faint
+c: LightBlue

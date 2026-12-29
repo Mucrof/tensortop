@@ -8,10 +8,10 @@ use tt_model::{Model, Piece, ReadPattern, TensorId};
 use tt_session::{Reason, Stats, Usage, UseCount};
 
 use crate::ColorSupport;
-use crate::frame_data::ShownModel;
+use crate::frame_data::{ShownModel, UsageSource};
 use crate::layout::{Cell, CellKind, Layout, Line};
 use crate::palette::{Brightness, DataLocation, cell_color, symbol_color};
-use crate::symbols::{CellMark, Symbol, bar, brightness, cell_mark, main_location};
+use crate::symbols::{CellMark, Evidence, Symbol, bar, brightness, cell_mark, main_location};
 
 pub(crate) struct MapCells {
     /// Indexed by line and cell. `None` for the rows of an embedding table if it's unknown which
@@ -19,16 +19,14 @@ pub(crate) struct MapCells {
     cells: Vec<Vec<Option<CellState>>>,
     /// Why the use of some cells is unknown, without duplicates.
     pub unknown_reasons: Vec<Reason>,
-    /// Whether the cells show the state after a pass. If there is none, they only show what is in
-    /// RAM and what was read from disk.
-    pub has_pass: bool,
+    pub source: UsageSource,
 }
 
 /// What a single cell shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum CellState {
-    /// Its state after a single pass.
-    Pass(CellMark),
+    /// Its state after a single pass or, without a pass, its current state.
+    Single(CellMark),
     /// The number of passes in the window that used it, and its location.
     Window(UseCount, DataLocation),
 }
@@ -39,7 +37,7 @@ impl MapCells {
         let mut map = MapCells {
             cells: Vec::new(),
             unknown_reasons: Vec::new(),
-            has_pass: model.pass.is_some(),
+            source: model.usage_source(),
         };
         for line in &layout.lines {
             let hidden = hidden_table(model.model, line);
@@ -70,7 +68,16 @@ impl MapCells {
             // can't be computed from the numbers for each one.
             CellState::Window((shown.use_count)(&cell.pieces), main_location(&stats))
         } else {
-            CellState::Pass(cell_mark(&stats, shown.pass.map(|pass| pass.number)))
+            let accessed = shown.accessed.as_ref().map(|accessed| {
+                let pieces = cell.pieces.iter();
+                pieces.map(|piece| accessed(&[*piece])).collect::<Vec<_>>()
+            });
+            let evidence = match (shown.pass, &accessed) {
+                (Some(pass), _) => Evidence::Pass(pass.number),
+                (None, Some(accessed)) => Evidence::Accessed(accessed),
+                (None, None) => Evidence::None,
+            };
+            CellState::Single(cell_mark(&stats, evidence))
         }
     }
 
@@ -86,7 +93,7 @@ impl MapCells {
         colors: ColorSupport,
     ) -> Option<(char, Style)> {
         let (symbol, location, light) = match self.get(line, cell)? {
-            CellState::Pass(mark) => {
+            CellState::Single(mark) => {
                 let entry = mark.symbol.entry();
                 // The darkest shade is only for filled cells. A dot would be hard to see in it.
                 let light = match entry.brightness {
@@ -105,13 +112,13 @@ impl MapCells {
 
     /// Returns the color of a cell without room for a symbol. This is the color of its location,
     /// and the brightness shows its use. If the use is unknown, the cell is gray, like one with an
-    /// unknown location. Without a pass, no use is shown, and the colors are those of the legend.
+    /// unknown location. If there is no source for the use, the colors are those of the legend.
     pub(crate) fn color(&self, line: usize, cell: usize, colors: ColorSupport) -> Option<Color> {
         let (location, light) = match self.get(line, cell)? {
-            CellState::Pass(mark) if !self.has_pass => {
+            CellState::Single(mark) if self.source == UsageSource::None => {
                 (mark.location, Some(mark.location.default_brightness()))
             }
-            CellState::Pass(mark) => (mark.location, mark.symbol.entry().brightness),
+            CellState::Single(mark) => (mark.location, mark.symbol.entry().brightness),
             CellState::Window(count, location) => (location, brightness(count)),
         };
         Some(match light {
@@ -126,7 +133,7 @@ impl MapCells {
 
     pub(crate) fn symbols(&self) -> BTreeSet<Symbol> {
         let symbols = self.states().filter_map(|state| match state {
-            CellState::Pass(mark) => Some(mark.symbol),
+            CellState::Single(mark) => Some(mark.symbol),
             CellState::Window(..) => None,
         });
         symbols.collect()
@@ -137,7 +144,7 @@ impl MapCells {
     pub(crate) fn locations(&self, half_rows: bool) -> BTreeSet<DataLocation> {
         let locations = self.states().filter_map(|state| {
             let (is_blank, location) = match state {
-                CellState::Pass(mark) => (mark.symbol == Symbol::NotInRam, mark.location),
+                CellState::Single(mark) => (mark.symbol == Symbol::NotInRam, mark.location),
                 CellState::Window(count, location) => (*count == UseCount::default(), *location),
             };
             (half_rows || !is_blank).then_some(location)
@@ -147,10 +154,11 @@ impl MapCells {
 
     /// Whether it's unknown for any cell if it was used, or how often.
     pub(crate) fn has_unknown_usage(&self) -> bool {
+        let is_unknown = |symbol| matches!(symbol, Symbol::UsageUnknown | Symbol::AccessUnknown);
         self.has_unknown_counts()
             || self
                 .states()
-                .any(|state| matches!(state, CellState::Pass(mark) if mark.symbol == Symbol::UsageUnknown))
+                .any(|state| matches!(state, CellState::Single(mark) if is_unknown(mark.symbol)))
     }
 
     /// Whether it's unknown for any cell how many passes used it.

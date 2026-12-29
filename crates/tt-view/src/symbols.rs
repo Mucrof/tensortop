@@ -4,14 +4,20 @@
 //! also has to work without colors, so if something wasn't used recently, its symbol shows whether
 //! it's in RAM.
 
-use tt_session::{Amount, BytesByLocation, PassNumber, Residency, Stats, Usage, UseCount};
+use tt_session::{
+    Accessed, Amount, BytesByLocation, PassNumber, Residency, Stats, Usage, UseCount,
+};
 
+use crate::frame_data::UsageSource;
 use crate::palette::{Brightness, DataLocation};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) enum Symbol {
     /// Read from disk, if there is no pass. Whether it was used is unknown then.
     Read,
+    /// These two are only shown if the passes can't be traced.
+    Accessed,
+    AccessUnknown,
     Used,
     UsedFromDisk,
     ReadAhead,
@@ -48,8 +54,8 @@ impl Entry {
 
     /// Returns the description for the help page and for printed output. Without a pass, nothing is
     /// said about use.
-    pub(crate) fn full_description(&self, has_pass: bool) -> &'static str {
-        if self.is_about_ram() && !has_pass {
+    pub(crate) fn full_description(&self, source: UsageSource) -> &'static str {
+        if self.is_about_ram() && source != UsageSource::Pass {
             self.descriptions[0]
         } else {
             self.help
@@ -57,17 +63,18 @@ impl Entry {
     }
 }
 
-/// Returns the symbols that can be on a map with or without a pass, in legend order.
-pub(crate) fn possible_symbols(has_pass: bool) -> impl Iterator<Item = &'static Entry> {
+/// Returns the symbols that can be on a map with this source, in legend order.
+pub(crate) fn possible_symbols(source: UsageSource) -> impl Iterator<Item = &'static Entry> {
     SYMBOLS.iter().filter(move |entry| match entry.symbol {
-        Symbol::Read => !has_pass,
-        _ => has_pass || entry.is_about_ram(),
+        Symbol::Read => source != UsageSource::Pass,
+        Symbol::Accessed | Symbol::AccessUnknown => source == UsageSource::AccessedBits,
+        _ => source == UsageSource::Pass || entry.is_about_ram(),
     })
 }
 
 /// All symbols in legend order: first those that describe use or disk reads, then those that show
 /// how much is in RAM.
-const SYMBOLS: [Entry; 11] = [
+const SYMBOLS: [Entry; 13] = [
     Entry {
         symbol: Symbol::Read,
         character: '●',
@@ -75,6 +82,22 @@ const SYMBOLS: [Entry; 11] = [
         brightness: Some(Brightness::Bright),
         descriptions: ["read from disk", "from disk"],
         help: "read from disk in the last second",
+    },
+    Entry {
+        symbol: Symbol::Accessed,
+        character: '█',
+        priority: Some(2),
+        brightness: Some(Brightness::Bright),
+        descriptions: ["accessed", "accessed"],
+        help: "accessed since the last check",
+    },
+    Entry {
+        symbol: Symbol::AccessUnknown,
+        character: '?',
+        priority: Some(3),
+        brightness: None,
+        descriptions: ["access unknown", "unknown"],
+        help: "unknown whether it was accessed",
     },
     Entry {
         symbol: Symbol::Used,
@@ -178,13 +201,32 @@ pub(crate) struct CellMark {
     pub location: DataLocation,
 }
 
+/// How it's known whether the pieces of a cell were used. Corresponds to [`UsageSource`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Evidence<'a> {
+    /// The number of the shown pass. What it used is in [`Stats`].
+    Pass(PassNumber),
+    /// One entry per piece.
+    Accessed(&'a [Accessed]),
+    None,
+}
+
 /// Returns what a cell with these pieces shows. Each piece has its own facts, because the sum of
 /// two experts doesn't show whether the one that was read from disk is the one that was used.
 ///
 /// The color only describes the pieces that the symbol is about. A used expert isn't gray just
 /// because the others in its cell are not in RAM.
-pub(crate) fn cell_mark(pieces: &[Stats], pass: Option<PassNumber>) -> CellMark {
-    let symbols = || pieces.iter().map(|stats| usage_symbol(stats, pass));
+pub(crate) fn cell_mark(pieces: &[Stats], evidence: Evidence) -> CellMark {
+    let symbols = || {
+        let pieces = pieces.iter().enumerate();
+        pieces.map(|(index, stats)| match evidence {
+            Evidence::Pass(pass) => usage_symbol(stats, pass),
+            Evidence::Accessed(accessed) => {
+                read_symbol(stats).or_else(|| access_symbol(accessed.get(index)?))
+            }
+            Evidence::None => read_symbol(stats),
+        })
+    };
     let Some(symbol) = symbols()
         .flatten()
         .min_by_key(|symbol| symbol.entry().priority)
@@ -205,13 +247,9 @@ pub(crate) fn cell_mark(pieces: &[Stats], pass: Option<PassNumber>) -> CellMark 
     CellMark { symbol, location }
 }
 
-/// Returns the symbol for the use of one piece. `None` if it was neither used recently nor read
-/// from disk.
-fn usage_symbol(stats: &Stats, pass: Option<PassNumber>) -> Option<Symbol> {
-    let Some(pass) = pass else {
-        let read = stats.disk.map_or(0, |disk| disk.read_bytes);
-        return is_enough_of_file(read, stats).then_some(Symbol::Read);
-    };
+/// Returns the symbol for the use of one piece by a pass. `None` if it was neither used recently nor
+/// read from disk.
+fn usage_symbol(stats: &Stats, pass: PassNumber) -> Option<Symbol> {
     let passes_since = |last: PassNumber| pass.0.saturating_sub(last.0);
     match stats.used {
         Usage::Yes(_) if is_from_disk(stats) => Some(Symbol::UsedFromDisk),
@@ -229,6 +267,29 @@ fn usage_symbol(stats: &Stats, pass: Option<PassNumber>) -> Option<Symbol> {
             }
         }
         Usage::No => None,
+    }
+}
+
+/// Returns the symbol for the disk reads of one piece without a pass. `None` if it wasn't read.
+fn read_symbol(stats: &Stats) -> Option<Symbol> {
+    let read = stats.disk.map_or(0, |disk| disk.read_bytes);
+    is_enough_of_file(read, stats).then_some(Symbol::Read)
+}
+
+/// Returns the symbol for the accesses to one piece. `None` if no access was seen. That doesn't
+/// prove that it wasn't used, so there is no symbol for it.
+fn access_symbol(accessed: &Accessed) -> Option<Symbol> {
+    let unknown = [
+        accessed.table_bytes,
+        accessed.shared_bytes,
+        accessed.changed_bytes,
+        accessed.not_mapped_bytes,
+    ];
+    if accessed.accessed_bytes > 0 {
+        Some(Symbol::Accessed)
+    } else {
+        let is_unknown = unknown.iter().any(|bytes| *bytes > 0);
+        is_unknown.then_some(Symbol::AccessUnknown)
     }
 }
 
@@ -481,7 +542,7 @@ mod tests {
     }
 
     fn drawn(pieces: &[Stats]) -> (char, DataLocation) {
-        let mark = cell_mark(pieces, Some(PassNumber(PASS)));
+        let mark = cell_mark(pieces, Evidence::Pass(PassNumber(PASS)));
         (mark.symbol.entry().character, mark.location)
     }
 
@@ -717,19 +778,89 @@ mod tests {
                 DataLocation::Copy,
             ),
         ] {
-            let mark = cell_mark(&pieces, None);
+            let mark = cell_mark(&pieces, Evidence::None);
             assert_eq!(mark, CellMark { symbol, location }, "{pieces:?}");
-            assert!(possible_symbols(false).any(|entry| entry.symbol == symbol));
+            let mut possible = possible_symbols(UsageSource::None);
+            assert!(possible.any(|entry| entry.symbol == symbol));
+        }
+    }
+
+    #[test]
+    fn accesses_are_shown_if_the_passes_cannot_be_traced() {
+        let accessed = Accessed {
+            accessed_bytes: 100,
+            ..Accessed::default()
+        };
+        let not_seen = Accessed {
+            not_seen_bytes: 100,
+            never_seen_bytes: 100,
+            ..Accessed::default()
+        };
+        let [table, shared, changed, not_mapped] = [
+            |unknown: &mut Accessed| unknown.table_bytes = 100,
+            |unknown: &mut Accessed| unknown.shared_bytes = 100,
+            |unknown: &mut Accessed| unknown.changed_bytes = 100,
+            |unknown: &mut Accessed| unknown.not_mapped_bytes = 100,
+        ]
+        .map(|set: fn(&mut Accessed)| {
+            let mut unknown = Accessed::default();
+            set(&mut unknown);
+            unknown
+        });
+        let in_file = DataLocation::File;
+        for (pieces, symbol, location) in [
+            (vec![(idle(), accessed)], Symbol::Accessed, in_file),
+            (vec![(idle(), not_seen)], Symbol::InRam, in_file),
+            (
+                vec![(in_ram(0), not_seen)],
+                Symbol::NotInRam,
+                DataLocation::NotInRam,
+            ),
+            (vec![(idle(), table)], Symbol::AccessUnknown, in_file),
+            (vec![(idle(), shared)], Symbol::AccessUnknown, in_file),
+            (vec![(idle(), changed)], Symbol::AccessUnknown, in_file),
+            (vec![(idle(), not_mapped)], Symbol::AccessUnknown, in_file),
+            // A certain access is more important than an unknown one, and a disk read than both. The
+            // color only describes the piece with the symbol.
+            (
+                vec![
+                    (in_ram(0), shared),
+                    (idle(), accessed),
+                    (in_ram(0), not_seen),
+                ],
+                Symbol::Accessed,
+                in_file,
+            ),
+            (
+                vec![(idle(), not_seen), (in_ram(0), shared)],
+                Symbol::AccessUnknown,
+                DataLocation::NotInRam,
+            ),
+            (
+                vec![(idle(), accessed), (idle().read(100), not_seen)],
+                Symbol::Read,
+                DataLocation::Disk,
+            ),
+        ] {
+            let (stats, accessed): (Vec<Stats>, Vec<Accessed>) = pieces.into_iter().unzip();
+            let mark = cell_mark(&stats, Evidence::Accessed(&accessed));
+            assert_eq!(mark, CellMark { symbol, location }, "{accessed:?}");
+            let mut possible = possible_symbols(UsageSource::AccessedBits);
+            assert!(possible.any(|entry| entry.symbol == symbol));
         }
     }
 
     #[test]
     fn every_symbol_on_a_map_has_its_own_character() {
-        for has_pass in [false, true] {
-            for entry in possible_symbols(has_pass) {
+        for source in [
+            UsageSource::Pass,
+            UsageSource::AccessedBits,
+            UsageSource::None,
+        ] {
+            for entry in possible_symbols(source) {
                 assert_eq!(entry.symbol.entry().character, entry.character);
                 let is_same =
-                    possible_symbols(has_pass).filter(|other| other.character == entry.character);
+                    possible_symbols(source).filter(|other| other.character == entry.character);
                 assert_eq!(is_same.count(), 1, "{}", entry.character);
             }
         }

@@ -6,7 +6,7 @@ use std::slice;
 use ratatui::style::Style;
 use ratatui::text::Line;
 use tt_model::{Model, PageSize, Piece, ReadPattern, Tensor, TensorId};
-use tt_session::{Amount, BytesByLocation, Stats, Usage};
+use tt_session::{Accessed, Amount, BytesByLocation, Stats, Usage};
 
 use crate::canvas::{BOLD, Canvas, DIM, Segment, truncate};
 use crate::footer::{Footer, common_hints, tensor_hints};
@@ -15,7 +15,7 @@ use crate::frame_data::{FrameData, ShownModel, all_tensors};
 use crate::layer::{heading, short_name};
 use crate::layout::Layout;
 use crate::live::{ViewSettings, draw_detail_header, hints};
-use crate::map_text::{UnknownLocation, in_ram, locations};
+use crate::map_text::{UnknownLocation, accessed_amount, in_ram, locations};
 use crate::palette::{Brightness, DataLocation, symbol_color};
 use crate::state::{PageFindings, page_messages, passes_are_unavailable};
 use crate::strip::Strip;
@@ -79,9 +79,13 @@ pub(crate) fn draw_page(
 
     draw_title(canvas, row, width, tensor, &heading(model, index));
     let unnamed = UnknownLocation::new(frame, shown, &total);
-    let used = match passes_are_unavailable(frame) {
-        true => "unknown".to_owned(),
-        false => usage_text(shown, id, &stats.used),
+    let (use_label, used) = match &shown.accessed {
+        Some(accessed) => {
+            let accessed = accessed(&[Piece::Tensor(id)]);
+            ("accessed", access_text(&accessed, stats.size_bytes))
+        }
+        None if passes_are_unavailable(frame) => ("used", "unknown".to_owned()),
+        None => ("used", usage_text(shown, id, &stats.used)),
     };
     let mut entries = file_values(model, tensor);
     entries.extend([
@@ -90,7 +94,7 @@ pub(crate) fn draw_page(
             location_text(&stats.locations, unnamed, colors),
         ),
         ("in RAM", Line::from(amount_in_ram(&stats))),
-        ("used", Line::from(used)),
+        (use_label, Line::from(used)),
         (
             "from disk",
             Line::from(disk_text(&stats, shown.pass.is_some())),
@@ -287,6 +291,33 @@ fn usage_text(shown: &ShownModel, id: TensorId, now: &Usage) -> String {
         (_, 0, 1..) => format!("{now}, unknown for the last {passes}"),
         (_, used, 0) => format!("{now}, and in {used} of the last {passes}"),
         (_, used, _) => format!("{now}, and in at least {used} of the last {passes}"),
+    }
+}
+
+/// `13.5 MiB 19 % in the last 0.25 s`, or why that's unknown. The argument describes one tensor.
+fn access_text(accessed: &Accessed, size_bytes: u64) -> String {
+    let time = format::duration(accessed.end.0.saturating_sub(accessed.start.0));
+    let text = |bytes| {
+        let amount = format::bytes_and_percent(bytes, size_bytes);
+        format!("{amount} in the last {time}")
+    };
+    match accessed_amount(accessed, size_bytes) {
+        Some(Amount::Exactly(0)) if accessed.never_seen_bytes > 0 => {
+            "no access seen so far".to_owned()
+        }
+        Some(Amount::Exactly(0)) => format!("no access seen in the last {time}"),
+        Some(Amount::Exactly(bytes)) => text(bytes),
+        Some(Amount::AtLeast(bytes)) => format!("at least {}", text(bytes)),
+        None if accessed.not_mapped_bytes > 0 => {
+            "impossible, because the engine hasn't mapped this part of the file".to_owned()
+        }
+        None if accessed.table_bytes > 0 => {
+            "not checked, because that would reveal a part of the text".to_owned()
+        }
+        None if accessed.shared_bytes > 0 => {
+            "unknown, because the page contains several tensors or experts".to_owned()
+        }
+        None => "unknown, because the page was mapped or evicted in that time".to_owned(),
     }
 }
 

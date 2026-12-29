@@ -8,6 +8,7 @@ use ratatui::text::{Line, Span};
 
 use crate::ColorSupport;
 use crate::canvas::{DIM, PLAIN};
+use crate::frame_data::UsageSource;
 use crate::live::ViewSettings;
 use crate::map_cells::MapCells;
 use crate::map_text::LocationLetter;
@@ -31,24 +32,24 @@ pub(crate) fn lines(
     width: u16,
     printed: bool,
 ) -> Vec<Line<'static>> {
-    let has_pass = cells.has_pass;
-    let window = settings.window && has_pass;
+    let source = cells.source;
+    let window = settings.window && source == UsageSource::Pass;
     let first = match (settings.half_rows, window) {
         // The brightness shows when something was used.
-        (true, _) if !has_pass => Vec::new(),
+        (true, _) if source == UsageSource::None => Vec::new(),
         (true, window) => vec![brightness(cells, window, colors)],
         (false, true) => {
             let uncertain = [cells.has_lower_bounds(), cells.has_unknown_counts()];
             vec![bars(passes, uncertain, width)]
         }
-        (false, false) if printed => full(&settings.shown_symbols, has_pass),
-        (false, false) => vec![symbols(&settings.shown_symbols, has_pass, width)],
+        (false, false) if printed => full(&settings.shown_symbols, source),
+        (false, false) => vec![symbols(&settings.shown_symbols, source, width)],
     };
     let second = match colors {
         ColorSupport::None => location_letters(letters, width),
         ColorSupport::Full | ColorSupport::Ansi256 | ColorSupport::Ansi16 => {
             let visible = cells.locations(settings.half_rows);
-            locations(&visible, has_pass, window, colors, width)
+            locations(&visible, source, window, colors, width)
         }
     };
     let lines = first.into_iter().chain([second]);
@@ -63,10 +64,11 @@ pub(crate) fn strip_legend(
     colors: ColorSupport,
     width: u16,
 ) -> Vec<Line<'static>> {
-    // These symbols and locations have the same description with and without a pass.
-    let mut lines = vec![symbols(visible, true, width)];
+    // These symbols and locations have the same description with every source.
+    let mut lines = vec![symbols(visible, UsageSource::None, width)];
     if colors != ColorSupport::None {
-        lines.push(locations(shown_locations, true, false, colors, width));
+        let locations = locations(shown_locations, UsageSource::None, false, colors, width);
+        lines.push(locations);
     }
     lines.retain(|line| line.width() > 0);
     lines
@@ -74,16 +76,17 @@ pub(crate) fn strip_legend(
 
 /// Symbols that are left out if the legend is too long, in this order: first those whose meaning is
 /// easy to guess, then the rare ones.
-const OMIT_ORDER: [Symbol; 4] = [
+const OMIT_ORDER: [Symbol; 5] = [
     Symbol::UsageUnknown,
+    Symbol::AccessUnknown,
     Symbol::LocationUnknown,
     Symbol::ReadAhead,
     Symbol::Evicted,
 ];
 
 /// `█ used  ● used, from disk  ▒ used lately  · in RAM  - partly  blank: not in RAM`
-fn symbols(symbols: &BTreeSet<Symbol>, has_pass: bool, width: u16) -> Line<'static> {
-    let listed = possible_symbols(has_pass).map(|entry| entry.symbol);
+fn symbols(symbols: &BTreeSet<Symbol>, source: UsageSource, width: u16) -> Line<'static> {
+    let listed = possible_symbols(source).map(|entry| entry.symbol);
     let mut listed: Vec<Symbol> = listed.filter(|symbol| symbols.contains(symbol)).collect();
     let mut omitted = OMIT_ORDER.iter();
     loop {
@@ -105,10 +108,10 @@ fn symbols(symbols: &BTreeSet<Symbol>, has_pass: bool, width: u16) -> Line<'stat
 /// █ used in this pass                     · not used recently, in RAM
 /// ▒ used 1 to 3 passes ago                  blank: not used recently, not in RAM
 /// ```
-fn full(symbols: &BTreeSet<Symbol>, has_pass: bool) -> Vec<Line<'static>> {
+fn full(symbols: &BTreeSet<Symbol>, source: UsageSource) -> Vec<Line<'static>> {
     /// Column of the right half. The longest description on the left ends two columns before it.
     const RIGHT_COLUMN: usize = 40;
-    let shown = possible_symbols(has_pass).filter(|entry| symbols.contains(&entry.symbol));
+    let shown = possible_symbols(source).filter(|entry| symbols.contains(&entry.symbol));
     let (right, left): (Vec<_>, Vec<_>) = shown.partition(|entry| entry.is_about_ram());
     let rows = 0..left.len().max(right.len());
     let lines = rows.map(|row| {
@@ -117,7 +120,7 @@ fn full(symbols: &BTreeSet<Symbol>, has_pass: bool) -> Vec<Line<'static>> {
             if let Some(entry) = half.get(row) {
                 line.push_span(" ".repeat(column.saturating_sub(line.width())));
                 line.push_span(Span::styled(format!("{} ", entry.character), PLAIN));
-                line.push_span(Span::styled(entry.full_description(has_pass), DIM));
+                line.push_span(Span::styled(entry.full_description(source), DIM));
             }
         }
         line
@@ -211,24 +214,26 @@ fn brightness(cells: &MapCells, window: bool, colors: ColorSupport) -> Line<'sta
     };
     let example = cells.locations(true).into_iter().find(colored);
     let location = example.unwrap_or(DataLocation::File);
+    // From bright to dim.
     let descriptions = if window {
         let fewer = match cells.has_lower_bounds() {
             true => "by at least one",
             false => "by fewer",
         };
-        [
-            format!("used by {FREQUENT_USES} or more passes"),
-            fewer.into(),
-            "by none".into(),
-        ]
+        let frequent = format!("used by {FREQUENT_USES} or more passes");
+        [Some(frequent), Some(fewer.into()), Some("by none".into())]
+    } else if cells.source == UsageSource::AccessedBits {
+        [Some("accessed".into()), None, Some("no access seen".into())]
     } else {
-        ["used", "used recently", "not used recently"].map(str::to_owned)
+        ["used", "used recently", "not used recently"].map(|text| Some(text.to_owned()))
     };
     let levels = [Brightness::Bright, Brightness::Normal, Brightness::Dim];
     let mut line = Line::default();
     for (light, text) in levels.into_iter().zip(descriptions) {
-        line.push_span(block(location, light, colors));
-        line.push_span(Span::styled(format!("{text}  "), DIM));
+        if let Some(text) = text {
+            line.push_span(block(location, light, colors));
+            line.push_span(Span::styled(format!("{text}  "), DIM));
+        }
     }
     if cells.has_unknown_usage() {
         line.push_span(block(DataLocation::Unknown, Brightness::Normal, colors));
@@ -240,7 +245,7 @@ fn brightness(cells: &MapCells, window: bool, colors: ColorSupport) -> Line<'sta
 /// `█ in RAM, from the file  █ read from disk in this pass  █ not in RAM`
 fn locations(
     locations: &BTreeSet<DataLocation>,
-    has_pass: bool,
+    source: UsageSource,
     window: bool,
     colors: ColorSupport,
     width: u16,
@@ -254,7 +259,7 @@ fn locations(
             true => block(entry.location, Brightness::Bright, colors),
             false => block(entry.location, entry.location.default_brightness(), colors),
         },
-        descriptions: entry.descriptions(has_pass),
+        descriptions: entry.descriptions(source),
     });
     one_line(&entries.collect::<Vec<_>>(), width)
 }
@@ -293,21 +298,26 @@ mod tests {
     /// The smallest window has 80 columns, and the first one stays empty.
     const WIDTH: u16 = 79;
 
-    /// Returns every combination of symbols, with and without a pass.
-    fn symbol_combinations() -> impl Iterator<Item = (bool, BTreeSet<Symbol>)> {
-        [false, true].into_iter().flat_map(|has_pass| {
-            (1_u32..1 << possible_symbols(has_pass).count()).map(move |chosen| {
-                let shown = possible_symbols(has_pass).zip(0..);
+    /// Returns every combination of symbols for each source.
+    fn symbol_combinations() -> impl Iterator<Item = (UsageSource, BTreeSet<Symbol>)> {
+        let sources = [
+            UsageSource::Pass,
+            UsageSource::AccessedBits,
+            UsageSource::None,
+        ];
+        sources.into_iter().flat_map(|source| {
+            (1_u32..1 << possible_symbols(source).count()).map(move |chosen| {
+                let shown = possible_symbols(source).zip(0..);
                 let shown = shown.filter(|(_, bit)| chosen >> bit & 1 == 1);
-                (has_pass, shown.map(|(entry, _)| entry.symbol).collect())
+                (source, shown.map(|(entry, _)| entry.symbol).collect())
             })
         })
     }
 
     #[test]
     fn legend_fits_and_only_omits_unimportant_symbols() {
-        for (has_pass, visible) in symbol_combinations() {
-            let line = symbols(&visible, has_pass, WIDTH);
+        for (source, visible) in symbol_combinations() {
+            let line = symbols(&visible, source, WIDTH);
             assert!(line.width() <= usize::from(WIDTH), "{line}");
             let text = line.to_string();
             for symbol in &visible {
@@ -323,13 +333,16 @@ mod tests {
 
     #[test]
     fn printed_legend_has_the_full_descriptions_in_two_columns() {
-        for (has_pass, symbols) in symbol_combinations() {
-            let lines = full(&symbols, has_pass);
+        for (source, symbols) in symbol_combinations() {
+            let lines = full(&symbols, source);
             let text: Vec<String> = lines.iter().map(ToString::to_string).collect();
-            for entry in possible_symbols(has_pass).filter(|entry| symbols.contains(&entry.symbol))
-            {
-                let description = entry.full_description(has_pass);
-                assert!(has_pass || !description.contains("used"), "{description}");
+            for entry in possible_symbols(source).filter(|entry| symbols.contains(&entry.symbol)) {
+                let description = entry.full_description(source);
+                let is_about_use = description.contains("used");
+                assert!(
+                    source == UsageSource::Pass || !is_about_use,
+                    "{description}"
+                );
                 let entry_text = format!("{} {description}", entry.character);
                 let begins = text.iter().find_map(|line| {
                     let before = line.find(&entry_text)?;
@@ -353,16 +366,16 @@ mod tests {
             Symbol::NotInRam,
         ];
         assert_eq!(
-            symbols(&shown.into(), true, WIDTH).to_string(),
+            symbols(&shown.into(), UsageSource::Pass, WIDTH).to_string(),
             "█ used  ● used, from disk  ▒ recent  · in RAM  - partly  blank: not in RAM"
         );
         assert_eq!(
-            symbols(&shown.into(), true, 100).to_string(),
+            symbols(&shown.into(), UsageSource::Pass, 100).to_string(),
             "█ used  ● used, from disk  ▒ used recently  · in RAM  - partly in RAM  blank: not in RAM"
         );
         let more = [Symbol::ReadAhead].into_iter().chain(shown).collect();
         assert_eq!(
-            symbols(&more, true, WIDTH).to_string(),
+            symbols(&more, UsageSource::Pass, WIDTH).to_string(),
             "█ used  ● from disk  ○ unused  ▒ recent  · in RAM  - partly  blank: not in RAM"
         );
     }

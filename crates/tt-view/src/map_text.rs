@@ -5,11 +5,13 @@ use std::cmp::Reverse;
 
 use ratatui::text::{Line, Span};
 use tt_model::{Piece, ReadPattern, Tensor, TensorId};
-use tt_session::{Amount, BytesByLocation, LoadState, Location, Residency, Stats, Usage, UseCount};
+use tt_session::{
+    Accessed, Amount, BytesByLocation, LoadState, Location, Residency, Stats, Usage, UseCount,
+};
 
 use crate::ColorSupport;
 use crate::canvas::{Canvas, DIM, PLAIN};
-use crate::format::{bytes, percent, plural};
+use crate::format::{bytes, bytes_and_percent, percent, plural};
 use crate::frame_data::{FrameData, ShownModel};
 use crate::layout::{self, LineKind};
 use crate::map::Map;
@@ -309,5 +311,22 @@ pub(crate) fn in_ram(locations: &BytesByLocation) -> Option<Amount> {
         (0, in_ram) => Some(Amount::Exactly(in_ram)),
         (_, 0) => None,
         (_, in_ram) => Some(Amount::AtLeast(in_ram)),
+    }
+}
+
+/// Returns how many of these bytes were accessed. `None` if that's unknown for some of them and no
+/// access to the others was seen. Small tensors usually share their pages, so unknown bytes are
+/// ignored if they are too few to change the displayed number.
+pub(crate) fn accessed_amount(accessed: &Accessed, total_bytes: u64) -> Option<Amount> {
+    let unknown = accessed.table_bytes
+        + accessed.shared_bytes
+        + accessed.changed_bytes
+        + accessed.not_mapped_bytes;
+    let (least, most) = (accessed.accessed_bytes, accessed.accessed_bytes + unknown);
+    let text = |bytes| bytes_and_percent(bytes, total_bytes);
+    match least {
+        _ if text(least) == text(most) => Some(Amount::Exactly(least)),
+        0 => None,
+        _ => Some(Amount::AtLeast(least)),
     }
 }

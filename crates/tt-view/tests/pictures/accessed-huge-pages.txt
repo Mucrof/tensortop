@@ -1,0 +1,37 @@
+   5 █ ████ ···??············?··········?··?·········?······█·····?·········
+   6 █ ████ ●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●
+   7 █ ████ ●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●●
+   8 █ ████       ??         ?         ?    █   ??         ?
+   9 █ ████         █ ?                ?   ?      ?  ?         ?     ?
+  10 █ ████      ?      ?         ?     ?      ?               ?   ?█
+  11 █ ████              ?           ?        ?     █     ?   ?  ?      ?
+  12 █ ████     ? ?       ?  ?     ?█                                ?   ?
+  13 █ ████ █?     ?       ?  ?     █                       █   ?
+  14 █ ████   ?            ?     ?    ?     █   ?         ?     ?
+  15 █ ████       ?     ??  █ ? ?                ?     ?
+ end █ █    token_embd   33 % in RAM
+ ● read from disk  █ accessed  ? access unknown  · in RAM  blank: not in RAM
+ Experts or tensors in the same page can't be told apart. Press s for details.
+ ↑↓ layer   s sources   ? help   q quit
+--------------------------------------------------------------------------------
+   . a aaaa aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+   . a aaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+   . a aaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+   . a aaaa       cc         c         c    c   cc         c
+   . a aaaa         c c                c   c      c  c         c     c
+  .. a aaaa      c      c         c     c      c               c   cc
+  .. a aaaa              c           c        c     c     c   c  c      c
+  .. a aaaa     c c       c  c     cc                                c   c
+  .. a aaaa cc     c       c  c     c                       c   c
+  .. a aaaa   c            c     c    c     c   c         c     c
+  .. a aaaa       c     cc  c c c                c     c
+ ... a a    dddddddddd   .. . .. ...
+ . dddd dddd dddd  . dddddddd  . dddddd ddddddd  . dd ddd  dddddd ddd dd ddd
+ ....... .. ....... .. ... .... .... ..... .. .... ...... ..... . ... ........
+ ee ddddd   e ddddddd   e dddd   e dddd
+--------------------------------------------------------------------------------
+a: LightBlue
+b: LightYellow
+c: DarkGray
+d: faint
+e: bold

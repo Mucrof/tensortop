@@ -11,12 +11,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tt_model::{Model, PageSize, Piece, ReadPattern, SetId, Tensor, TensorId};
 use tt_session::{
-    Amount, BytesByLocation, BytesRead, CallId, DiskActivity, Engine, EngineInfo, EngineState,
-    GraphMatch, LoadState, Location, Machine, ModelId, Pass, PassEnd, PassKind, PassNumber, Reason,
-    Residency, Source, SourceState, Start, Stats, Target, Time, UnattributedReads, Usage, UseCount,
-    WorkingSet,
+    Accessed, Amount, BytesByLocation, BytesRead, CallId, DiskActivity, Engine, EngineInfo,
+    EngineState, GraphMatch, LoadState, Location, Machine, ModelId, Pass, PassEnd, PassKind,
+    PassNumber, Reason, Residency, Source, SourceState, Start, Stats, Target, Time,
+    UnattributedReads, Usage, UseCount, WorkingSet,
 };
-use tt_view::{DiskReads, FrameData, Origin, RangeUsage, ShownModel, all_tensors};
+use tt_view::{DiskReads, FrameData, Origin, PieceQuery, RangeUsage, ShownModel, all_tensors};
 
 const GIB: u64 = 1 << 30;
 const KIB: u64 = 1 << 10;
@@ -53,11 +53,34 @@ impl Random {
 #[derive(Clone, Default)]
 struct Expert {
     parts_in_ram: u64,
-    /// Read during the latest pass.
+    /// Read during the latest pass or, without passes, in the last second.
     parts_read: u64,
+    /// Evicted in the last second. Only set without passes.
+    parts_evicted: u64,
     /// The last pass that used this expert, and the last one that used or read it.
     last_use: Option<u64>,
     last_touch: u64,
+}
+
+/// What the accessed bit of a tensor or expert has shown.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Check {
+    Accessed,
+    NotSeen,
+    /// The engine reads a copy, so there never was an access.
+    NeverSeen,
+    /// The accessed page contains other tensors or experts.
+    Shared,
+    /// The page was evicted or read from disk.
+    Changed,
+}
+
+/// The results for the latest time window.
+struct Checks {
+    /// By tensor. Unused for those with experts.
+    tensors: Vec<Check>,
+    /// By expert set.
+    experts: Vec<Vec<Check>>,
 }
 
 /// A simulated pass and its results.
@@ -103,6 +126,8 @@ pub struct Scene {
     pub unused_cache_at_least: bool,
     /// What was read from disk in the last seconds without a pass, latest first.
     pub reads_by_second: Vec<BytesRead>,
+    /// Set if the accessed bits are checked.
+    checks: Option<Checks>,
     /// Number of the first pass. It can be greater than 1, so that a picture of pass 122 doesn't
     /// need 121 simulated passes before it.
     first_pass: u64,
@@ -173,6 +198,7 @@ impl Scene {
             other_bytes: 0,
             unused_cache_at_least: false,
             reads_by_second: Vec::new(),
+            checks: None,
             first_pass: 1,
             passes: Vec::new(),
             locations: vec![Location::File; model.tensors().count()],
@@ -199,20 +225,26 @@ impl Scene {
     /// what doesn't fit.
     pub fn with_warm_cache(mut self) -> Scene {
         for expert in self.experts.iter_mut().flatten() {
-            expert.parts_in_ram = PARTS_PER_EXPERT;
+            *expert = Expert {
+                parts_in_ram: PARTS_PER_EXPERT,
+                ..Expert::default()
+            };
         }
         self
     }
 
     /// Simulates an engine that needs all experts in every pass, although only half of them fit
-    /// into RAM. Its passes are unknown. In the last second, it has read two layers.
+    /// into RAM. Its passes are unknown. In the last second, it has read two layers, and the kernel
+    /// has evicted the next two.
     pub fn read_without_pass(mut self, seconds: usize) -> Scene {
         let sets = self.experts.len();
         for (set, experts) in self.experts.iter_mut().enumerate() {
-            let (is_in_ram, is_read) = (set < sets / 2, set + 2 == sets / 2 || set + 1 == sets / 2);
+            let parts_if = |applies| if applies { PARTS_PER_EXPERT } else { 0 };
+            let middle = sets / 2;
             for expert in experts {
-                expert.parts_in_ram = if is_in_ram { PARTS_PER_EXPERT } else { 0 };
-                expert.parts_read = if is_read { PARTS_PER_EXPERT } else { 0 };
+                expert.parts_in_ram = parts_if(set < middle);
+                expert.parts_read = parts_if(set + 2 == middle || set + 1 == middle);
+                expert.parts_evicted = parts_if(set == middle || set == middle + 1);
             }
         }
         let model = (0..sets).map(|set| {
@@ -231,6 +263,40 @@ impl Scene {
                 other: 0,
             });
         }
+        self
+    }
+
+    /// Simulates a time window in which the engine has computed several passes and accessed bits were
+    /// checked. The engine reads copies of some tensors. An expert is `Changed` if it was read from
+    /// disk in the last second. With `huge_pages`, only every eighth expert has a page of its own.
+    pub fn check_accesses(mut self, passes: usize, copied: &[TensorId], huge_pages: bool) -> Scene {
+        let is_copied = |id: &TensorId| copied.contains(id);
+        let tensors = self.model.tensors().map(|(id, tensor)| match () {
+            () if is_copied(&id) => Check::NeverSeen,
+            () if tensor.range.len_bytes() <= 4 * KIB => Check::Shared,
+            () => Check::Accessed,
+        });
+        let tensors = tensors.collect();
+        let mut experts = Vec::new();
+        for set in 0..self.experts.len() {
+            // One of the tensors is enough to find out which experts were used.
+            let stacks = &self.model.expert_sets()[set].tensors;
+            let is_hidden = stacks.iter().all(is_copied);
+            let used: Vec<_> = (0..passes).map(|_| self.choose(set, ONE_TOKEN)).collect();
+            let of_set = (0..).zip(&self.experts[set]).map(|(number, expert)| {
+                let is_used = used.iter().any(|used| used.contains(&number));
+                match is_used {
+                    _ if is_hidden => Check::NeverSeen,
+                    _ if expert.parts_read > 0 => Check::Changed,
+                    true if huge_pages && number % 8 != 0 => Check::Shared,
+                    true => Check::Accessed,
+                    false => Check::NotSeen,
+                }
+            });
+            experts.push(of_set.collect());
+        }
+        self.checks = Some(Checks { tensors, experts });
+        self.sources.insert(Source::Accessed, SourceState::Working);
         self
     }
 
@@ -506,6 +572,9 @@ impl Scene {
             }),
             stats: Box::new(|pieces| self.stats(pieces)),
             use_count: Box::new(|pieces| self.use_count(pieces)),
+            accessed: self.checks.as_ref().map(|checks| -> PieceQuery<Accessed> {
+                Box::new(|pieces| self.accessed(checks, pieces))
+            }),
             reads_by_second: match latest {
                 Some(_) => Vec::new(),
                 None => self.reads_by_second.clone(),
@@ -598,6 +667,53 @@ impl Scene {
             }
         }
         count
+    }
+
+    fn accessed(&self, checks: &Checks, pieces: &[Piece]) -> Accessed {
+        let mut sum = Accessed {
+            start: Time(self.engine.now.0 - SECOND / 4),
+            end: self.engine.now,
+            ..Accessed::default()
+        };
+        let mut add = |check, bytes| {
+            let sum = match check {
+                Check::Accessed => &mut sum.accessed_bytes,
+                Check::Shared => &mut sum.shared_bytes,
+                Check::Changed => &mut sum.changed_bytes,
+                Check::NotSeen => &mut sum.not_seen_bytes,
+                Check::NeverSeen => {
+                    sum.never_seen_bytes += bytes;
+                    &mut sum.not_seen_bytes
+                }
+            };
+            *sum += bytes;
+        };
+        let experts_of = |set: SetId| &checks.experts[usize::try_from(set.0).unwrap()];
+        let mut table_bytes = 0;
+        for piece in pieces {
+            let bytes = self.model.piece_bytes(*piece);
+            let id = match piece {
+                Piece::Expert { set, expert } => {
+                    add(experts_of(*set)[usize::try_from(*expert).unwrap()], bytes);
+                    continue;
+                }
+                Piece::Tensor(id) => *id,
+                Piece::Rows { tensor, .. } | Piece::Bytes { tensor, .. } => *tensor,
+                Piece::Slice { .. } => unreachable!("slices are never queried"),
+            };
+            let tensor = self.model.tensor(id).unwrap();
+            match (tensor.read_pattern, tensor.expert_set) {
+                (ReadPattern::ByRow { .. }, _) => table_bytes += bytes,
+                (_, Some(set)) => {
+                    let experts = experts_of(set);
+                    for check in experts {
+                        add(*check, bytes / u64::try_from(experts.len()).unwrap());
+                    }
+                }
+                _ => add(checks.tensors[usize::try_from(id.0).unwrap()], bytes),
+            }
+        }
+        Accessed { table_bytes, ..sum }
     }
 
     fn is_piece_used(&self, pass: &SimulatedPass, piece: Piece) -> bool {
@@ -761,6 +877,7 @@ impl Scene {
             sum.locations.file.not_in_ram_bytes += bytes - in_ram_bytes;
             let read_bytes = bytes / PARTS_PER_EXPERT * expert.parts_read;
             sum.disk.read_bytes += read_bytes;
+            sum.disk.evicted_bytes += bytes / PARTS_PER_EXPERT * expert.parts_evicted;
             sum.used_from_disk_bytes += if used { read_bytes } else { 0 };
         } else {
             sum.add_outside_file(self.location(id), bytes);

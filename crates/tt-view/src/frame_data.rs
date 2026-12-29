@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 
 use tt_model::{Model, Piece};
 use tt_session::{
-    Amount, BytesRead, CallId, DiskActivity, Engine, EngineState, GraphMatch, LoadState, ModelId,
-    ModelView, Pass, PassEnd, PassKind, PassNumber, PassRange, Session, Source, SourceState, Start,
-    Stats, UnattributedReads, Usage, UseCount, WorkingSet,
+    Accessed, Amount, BytesRead, CallId, DiskActivity, Engine, EngineState, GraphMatch, LoadState,
+    ModelId, ModelView, Pass, PassEnd, PassKind, PassNumber, PassRange, Session, Source,
+    SourceState, Start, Stats, UnattributedReads, Usage, UseCount, WorkingSet,
 };
 
 use crate::Origin;
@@ -81,6 +81,10 @@ pub struct ShownModel<'a> {
     pub stats: PieceQuery<'a, Stats>,
     /// How many passes of the window used any of the pieces.
     pub use_count: PieceQuery<'a, UseCount>,
+    /// What the CPU accessed in the latest time window, for an engine whose passes can't be traced.
+    /// `None` if there is no such window. If the passes can be traced, their compute graph is more
+    /// precise.
+    pub accessed: Option<PieceQuery<'a, Accessed>>,
     /// What was read from disk in each of the last seconds, latest first. Empty if there is a pass,
     /// because its disk reads are shown then.
     pub reads_by_second: Vec<BytesRead>,
@@ -110,6 +114,17 @@ impl DiskReads {
         let reread_pages = self.other.reread_bytes;
         self.model.read_bytes.saturating_add(reread_pages)
     }
+}
+
+/// How the screen knows what the engine uses.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum UsageSource {
+    /// From the compute graph of the shown pass.
+    Pass,
+    /// From the accessed bits of the latest time window.
+    AccessedBits,
+    /// It doesn't. The map only shows what is in RAM and what was read from disk.
+    None,
 }
 
 /// What several passes used together.
@@ -289,6 +304,10 @@ impl<'a> ShownModel<'a> {
             };
             Stats { disk, ..stats }
         };
+        let tensors = session.sources().get(&Source::Tensors);
+        let is_untraceable = !has_pass && matches!(tensors, Some(SourceState::Unavailable(_)));
+        let has_window = is_untraceable && session.accessed(id, &all).is_some();
+        let accessed = move |pieces: &[Piece]| session.accessed(id, pieces).unwrap_or_default();
         ShownModel {
             model,
             load_state: session.load_state(id).unwrap_or(LoadState::Unloaded),
@@ -303,6 +322,7 @@ impl<'a> ShownModel<'a> {
             graph_match: after.graph_match(),
             stats: Box::new(stats),
             use_count: Box::new(move |pieces| window.use_count(pieces)),
+            accessed: has_window.then(|| -> PieceQuery<'a, Accessed> { Box::new(accessed) }),
             reads_by_second: match has_pass {
                 true => Vec::new(),
                 false => session.reads_by_time(id, SECOND_NS, SHOWN_SECONDS),
@@ -320,6 +340,14 @@ impl<'a> ShownModel<'a> {
                     other: after.unattributed_reads_after_pass()?,
                 })
             }),
+        }
+    }
+
+    pub(crate) fn usage_source(&self) -> UsageSource {
+        match (self.pass, &self.accessed) {
+            (Some(_), _) => UsageSource::Pass,
+            (None, Some(_)) => UsageSource::AccessedBits,
+            (None, None) => UsageSource::None,
         }
     }
 

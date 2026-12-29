@@ -1,0 +1,13 @@
+ end █ █    token_embd   33 % in RAM
+ █ accessed  · in RAM
+ No access to 1.81 GiB has been seen so far. The engine may read a copy.
+ ↑↓ layer   s sources   ? help   q quit
+--------------------------------------------------------------------------------
+ ... a a    bbbbbbbbbb   .. . .. ...
+ . bbbbbbbb  . bb bbb
+ .. ...... .. .... ... ... .... .... .. .... ... ...... ... .... . .....
+ cc bbbbb   c bbbbbbb   c bbbb   c bbbb
+--------------------------------------------------------------------------------
+a: LightBlue
+b: faint
+c: bold

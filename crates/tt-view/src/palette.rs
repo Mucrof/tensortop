@@ -3,6 +3,7 @@
 use ratatui::style::{Color, Style};
 
 use crate::ColorSupport;
+use crate::frame_data::UsageSource;
 
 /// Location of bytes, as far as the colors distinguish it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -51,9 +52,11 @@ pub(crate) struct LocationColor {
 impl LocationColor {
     /// Returns the long and the short description. Without a pass, disk reads are counted per
     /// second.
-    pub(crate) fn descriptions(&self, has_pass: bool) -> [&'static str; 2] {
+    pub(crate) fn descriptions(&self, source: UsageSource) -> [&'static str; 2] {
         match self.location {
-            DataLocation::Disk if !has_pass => ["read from disk in the last second", "from disk"],
+            DataLocation::Disk if source != UsageSource::Pass => {
+                ["read from disk in the last second", "from disk"]
+            }
             _ => self.descriptions,
         }
     }

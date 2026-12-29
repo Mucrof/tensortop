@@ -139,6 +139,8 @@ fn views_match_the_stored_pictures() {
         settings.half_rows = true
     });
     let file_only = map(&scenes::file_only(), of16, unchanged);
+    let accessed = scenes::accessed_bits();
+    let huge_pages = map(&scenes::accessed_huge_pages(), of16, unchanged);
     let with_text = scenes::text();
     let large = draw(
         &with_text.frame_data(),
@@ -185,6 +187,37 @@ fn views_match_the_stored_pictures() {
         ("no-experts", map(&scenes::dense(), of16, unchanged), 4..=8),
         ("file-only", file_only.clone(), 0..=4),
         ("file-only-below-the-map", file_only, 10..=23),
+        ("accessed", map(&accessed, of16, unchanged), 0..=5),
+        (
+            "accessed-below-the-map",
+            map(&accessed, of16, unchanged),
+            20..=23,
+        ),
+        (
+            "accessed-halves",
+            map(&accessed, ColorSupport::Ansi256, |settings| {
+                settings.half_rows = true
+            }),
+            12..=18,
+        ),
+        (
+            "accessed-layer",
+            map(&accessed, of16, |settings| {
+                (
+                    settings.page,
+                    settings.selected_layer,
+                    settings.selected_tensor,
+                ) = (Page::Layer, Some(7), 9);
+            }),
+            3..=23,
+        ),
+        (
+            "accessed-help",
+            map(&accessed, of16, |settings| settings.page = Page::Help),
+            1..=21,
+        ),
+        ("accessed-huge-pages-head", huge_pages.clone(), 0..=2),
+        ("accessed-huge-pages", huge_pages, 9..=23),
         ("other-layers", map(&deepseek, of16, unchanged), 4..=9),
         (
             "selected-layer",

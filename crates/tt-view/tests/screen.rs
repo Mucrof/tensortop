@@ -1167,3 +1167,72 @@ fn empty_session_can_be_drawn() {
         assert!(rows[0].ends_with("NO MODEL"), "{}", rows[0]);
     }
 }
+
+/// The embedding table has 16 KiB, attn_output 16 KiB and each expert 4 KiB. The other three tensors
+/// have 1 KiB together, and two of them share a page.
+#[test]
+fn latest_accessed_window_is_shown_if_the_passes_cannot_be_traced() {
+    let mut session = empty_session();
+    let mut screen = live_screen();
+    let mut after_windows = Vec::new();
+    for observation in observations(&recording("accessed")) {
+        let is_window = matches!(observation, Observation::Accessed(_));
+        session.observe(observation).unwrap();
+        let rows = drawn(&mut screen, &session);
+        if after_windows.is_empty() && !is_window {
+            let is_known = rows.iter().any(|row| row.contains("accessed"));
+            assert!(!is_known, "{rows:#?}");
+        }
+        if is_window {
+            assert!(rows[0].ends_with(" ACCESSED BITS"), "{rows:#?}");
+            let [accessed, _] = rows[1].split_once("  in RAM ").unwrap().into();
+            let of_layer = rows.iter().find(|row| row.starts_with("   0 "));
+            let of_rest = rows.iter().find(|row| row.starts_with(" end "));
+            let map = [of_layer, of_rest].map(|row| row.unwrap().clone());
+            after_windows.push((accessed.trim().to_owned(), map));
+        }
+    }
+    let table = format!("token_embd   {}", "?".repeat(48));
+    let expected = [
+        // attn_output, the last norm and expert 1. Expert 2 was read from disk, and expert 0 was
+        // evicted.
+        (
+            "accessed    at least 20 KiB 41 % in the last 1.0 s",
+            ["   0 ?    █ ?█●".to_owned(), format!(" end █      {table}")],
+        ),
+        // attn_output and experts 1 and 2. The last norm is no longer mapped.
+        (
+            "accessed    at least 24 KiB 49 % in the last 1.0 s",
+            ["   0 ?    █  ██".to_owned(), format!(" end ?      {table}")],
+        ),
+    ];
+    let expected = expected.map(|(accessed, map)| (accessed.to_owned(), map));
+    assert_eq!(after_windows, expected);
+}
+
+/// The compute graphs are more precise, so the pages of the model don't change, not even before the
+/// first pass.
+#[test]
+fn accessed_window_is_not_shown_if_the_passes_can_be_traced() {
+    for label in ["first", "waiting"] {
+        let mut session = played_session(&recording(label));
+        let pages = |session: &Session| {
+            [vec![], vec![Key::Down, Key::Enter]].map(|keys| {
+                let mut screen = live_screen();
+                for key in keys {
+                    screen.handle_key(key, session);
+                }
+                drawn(&mut screen, session)
+            })
+        };
+        let before = pages(&session);
+        for line in [
+            r#"{"source":"accessed","state":"working","at":1}"#,
+            r#"{"accessed":1,"from":1,"at":2,"tensors":[],"experts":[],"unchecked":[]}"#,
+        ] {
+            session.observe(from_line(line).unwrap().unwrap()).unwrap();
+        }
+        assert!(session.accessed(ModelId(1), &[]).is_some());
+        assert_eq!(pages(&session), before, "{label}");
+    }
+}

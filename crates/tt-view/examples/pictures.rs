@@ -262,6 +262,42 @@ const DRAWINGS: &[Drawing] = &[
         Content::Running(scenes::file_only, help),
     ),
     small(
+        "accessed-bits",
+        "The passes can't be traced, but the accessed bits are checked. This engine reads many \
+         tensors from a copy.",
+        Content::Running(scenes::accessed_bits, map),
+    ),
+    small(
+        "accessed-bits-half-height",
+        "The same with two layers per row.",
+        Content::Running(scenes::accessed_bits, half_rows),
+    ),
+    small(
+        "accessed-bits-layer",
+        "One layer of the same model.",
+        Content::Running(scenes::accessed_bits, layer),
+    ),
+    small(
+        "accessed-bits-tensor",
+        "One tensor of the same model.",
+        Content::Running(scenes::accessed_bits, tensor),
+    ),
+    small(
+        "accessed-bits-sources",
+        "The sources page says how reliable the accessed bits are.",
+        Content::Running(scenes::accessed_bits, sources),
+    ),
+    small(
+        "accessed-bits-help",
+        "The help for this engine.",
+        Content::Running(scenes::accessed_bits, help),
+    ),
+    small(
+        "accessed-huge-pages",
+        "If experts share a huge page, it's unknown which of them was accessed.",
+        Content::Running(scenes::accessed_huge_pages, map),
+    ),
+    small(
         "working",
         "A long prompt is being processed. The numbers grow until the pass ends.",
         Content::Running(scenes::working, map),

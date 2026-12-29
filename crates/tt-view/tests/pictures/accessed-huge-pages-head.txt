@@ -1,0 +1,12 @@
+ tensortop   llama-server 4711   OLMoE-1B-7B Q4_K_M   3.92 GiB    ACCESSED BITS
+ accessed    at least 0.29 GiB 7 % in the last 0.25 s      in RAM 2.07 GiB 53 %
+ from disk   465 MiB/s, 15.4 GiB in the last 60 s   ▅▂▆▇▄▃▂▄▄▂▆▅▃▄█▇▃▂▄▂▆▄▄▄█▆█
+--------------------------------------------------------------------------------
+ aaaaaaaaa   ............ ....   bbbbbbbbbbb bbbbbb   .... ...    bbbbbbbb bbbb
+ aaaaaaaa    .. ..... .... ... . . .. ... .... .... .      cc ccc .... ... .. .
+ dddd dddd   ... ...... .... ... .. ... .... .. .   ddddddddddddddddddddddddddd
+--------------------------------------------------------------------------------
+a: faint
+b: bold
+c: LightBlue
+d: LightYellow

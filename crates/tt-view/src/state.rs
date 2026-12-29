@@ -3,13 +3,14 @@
 
 use tt_model::Model;
 use tt_session::{
-    EngineState, LoadState, Pass, PassEnd, PassNumber, Reason, Session, Source, SourceState, Stats,
+    Accessed, EngineState, LoadState, Pass, PassEnd, PassNumber, Reason, Session, Source,
+    SourceState, Stats,
 };
 
 use crate::Origin;
 use crate::canvas::display_width;
 use crate::format::{self, bytes, count, escape, plural};
-use crate::frame_data::{FrameData, ShownModel};
+use crate::frame_data::{FrameData, ShownModel, all_tensors};
 use crate::live::MIN_SIZE;
 
 /// Returns the label at the right end of the title line. Every engine state has its own, so that an
@@ -22,6 +23,9 @@ pub(crate) fn label(frame: &FrameData) -> String {
         // The last known state says nothing about the present.
         _ if is_detached(frame) => "DETACHED".to_owned(),
         // These two are only derived from the lack of passes.
+        EngineState::Waiting | EngineState::NoPasses if shows_accesses(frame) => {
+            "ACCESSED BITS".to_owned()
+        }
         EngineState::Waiting | EngineState::NoPasses if passes_are_unavailable(frame) => {
             "FILE ONLY".to_owned()
         }
@@ -69,6 +73,12 @@ fn is_detached(frame: &FrameData) -> bool {
 pub(crate) fn passes_are_unavailable(frame: &FrameData) -> bool {
     let model = frame.model.as_ref();
     model.is_some_and(|shown| shown.pass.is_none()) && no_tensors_reason(frame).is_some()
+}
+
+/// Whether the pages show what the CPU accessed, because the passes can't be traced.
+fn shows_accesses(frame: &FrameData) -> bool {
+    let model = frame.model.as_ref();
+    model.is_some_and(|shown| shown.accessed.is_some())
 }
 
 /// Returns why tensor usage can't be observed, which needs the compute graph of each pass.
@@ -173,6 +183,11 @@ pub(crate) fn page_messages(frame: &FrameData, findings: Option<PageFindings>) -
     let Some(findings) = findings else {
         return lines;
     };
+    if let Some((shown, accessed)) = model.and_then(|shown| Some((shown, shown.accessed.as_ref()?)))
+    {
+        let accessed = accessed(&all_tensors(shown.model));
+        lines.extend(access_messages(frame, &accessed, findings.total));
+    }
     if findings.total.disk.is_some_and(|disk| disk.uncertain) {
         let has_pass = model.is_some_and(|shown| shown.pass.is_some());
         let message = match has_pass {
@@ -198,8 +213,14 @@ pub(crate) fn model_messages(
     let mut lines = Vec::new();
     if passes_are_unavailable(frame) && shown.load_state == LoadState::Loaded {
         // The engine may have copied tensors to anonymous memory.
-        let message = "The map only shows the file: what is in RAM, and what is read from disk.";
-        lines.push(message.to_owned());
+        lines.push(match shows_accesses(frame) {
+            true => {
+                let hint = key_hint(frame, "s for details");
+                format!("Passes can't be traced, only accesses to the model file.{hint}")
+            }
+            false => "The map only shows the file: what is in RAM, and what is read from disk."
+                .to_owned(),
+        });
     }
     if let (Some(index), several @ 2..) = (shown.position, shown.model_count) {
         let hint = key_hint(frame, "m to switch");
@@ -222,6 +243,35 @@ pub(crate) fn model_messages(
     lines
 }
 
+/// Explains accesses that are missing or unknown, so that these tensors don't look unused. The
+/// arguments describe all tensors together.
+fn access_messages(frame: &FrameData, accessed: &Accessed, total: &Stats) -> Vec<String> {
+    let is_notable = |bytes: u64| bytes > total.size_bytes / 100;
+    let mut lines = Vec::new();
+    // Nothing has been accessed yet if the engine was idle since tensortop has attached.
+    let is_in_use =
+        accessed.accessed_bytes > 0 || accessed.never_seen_bytes < accessed.not_seen_bytes;
+    let never = accessed.never_seen_bytes + accessed.not_mapped_bytes;
+    if is_in_use && is_notable(never) {
+        // llama.cpp repacks tensors when it loads a model.
+        let never = bytes(never);
+        lines.push(format!(
+            "No access to {never} has been seen so far. The engine may read a copy."
+        ));
+    }
+    if is_notable(accessed.shared_bytes) {
+        let hint = key_hint(frame, "s for details");
+        lines.push(format!(
+            "Experts or tensors in the same page can't be told apart.{hint}"
+        ));
+    }
+    if total.disk.is_some_and(|disk| disk.evicted_bytes > 0) {
+        let message = "The kernel evicts pages of the model, so some accesses may be missing.";
+        lines.push(message.to_owned());
+    }
+    lines
+}
+
 /// Returns how many observations were lost and which page has the details. The title only says that
 /// numbers are missing.
 pub(crate) fn losses_text(frame: &FrameData) -> Option<String> {
@@ -231,20 +281,24 @@ pub(crate) fn losses_text(frame: &FrameData) -> Option<String> {
     (lost > 0).then(|| format!("{} lost.{hint}", plural(lost, "event was", "events were")))
 }
 
-/// Both sources usually fail for the same reason, which is then only mentioned once.
+/// The RAM usage and the disk reads usually fail for the same reason, which is then only mentioned
+/// once.
 fn source_messages(frame: &FrameData) -> Vec<String> {
     let reason = |source| match frame.sources.get(&source) {
         Some(SourceState::Unavailable(reason)) => Some(reason),
         _ => None,
     };
-    let [ram, disk] = [Source::Ram, Source::Disk].map(reason);
+    let [ram, disk, accessed] = [Source::Ram, Source::Disk, Source::Accessed].map(reason);
     let say = |detail: &str, reason| with_reason(frame, &format!("{detail} unknown"), reason);
+    // Only if the user has enabled this source. Otherwise it's off.
+    let accessed = accessed.map(|reason| say("Accessed tensors are", reason));
     if let Some(reason) = ram.filter(|_| ram == disk) {
-        return vec![say("RAM usage and disk reads are", reason)];
+        let both = say("RAM usage and disk reads are", reason);
+        return [both].into_iter().chain(accessed).collect();
     }
     let ram = ram.map(|reason| say("RAM usage is", reason));
     let disk = disk.map(|reason| say("Disk reads are", reason));
-    ram.into_iter().chain(disk).collect()
+    ram.into_iter().chain(disk).chain(accessed).collect()
 }
 
 fn history_message(shown: &ShownModel) -> String {
@@ -277,6 +331,8 @@ fn engine_message(frame: &FrameData) -> Option<String> {
     });
     Some(match frame.engine.state {
         EngineState::Live => return pass.and_then(missing_end_message),
+        // The map has its own message about this.
+        EngineState::Waiting | EngineState::NoPasses if shows_accesses(frame) => return None,
         EngineState::Waiting | EngineState::NoPasses | EngineState::NoModel
             if unavailable.is_some() =>
         {

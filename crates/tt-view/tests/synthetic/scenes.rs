@@ -1,7 +1,9 @@
 //! Simulated engines in different states.
 
+use tt_model::TensorId;
 use tt_session::{
-    EngineState, LoadState, Location, PassEnd, PassKind, Reason, Source, SourceState, Target,
+    BytesRead, EngineState, LoadState, Location, PassEnd, PassKind, Reason, Source, SourceState,
+    Target,
 };
 use tt_view::Origin;
 
@@ -12,7 +14,7 @@ const MIB: u64 = 1 << 20;
 
 /// All scenes in this file. Unused in the example, which refers to each of them by name.
 #[allow(dead_code)]
-pub const ALL: [fn() -> Scene; 30] = [
+pub const ALL: [fn() -> Scene; 33] = [
     low_memory,
     text,
     lost_text,
@@ -27,6 +29,9 @@ pub const ALL: [fn() -> Scene; 30] = [
     shared_interval_without_end,
     waiting,
     file_only,
+    accessed_bits,
+    accessed_huge_pages,
+    accessed_nothing,
     working,
     idle,
     missing_end,
@@ -217,8 +222,38 @@ pub fn file_only() -> Scene {
         let state = SourceState::Unavailable(reason.clone());
         scene.sources.insert(source, state);
     }
+    // The version and the options come from llama.cpp's library.
+    scene.start.engine = None;
     scene.state(EngineState::Waiting, 70);
     scene
+}
+
+/// The passes can't be traced, but the accessed bits are checked. All of the model is in RAM. The
+/// engine has copied everything that is stored with 4 bits, which includes all three tensors of the
+/// experts in half of the layers.
+pub fn accessed_bits() -> Scene {
+    let mut scene = file_only().with_warm_cache();
+    scene.reads_by_second = vec![BytesRead::default(); 60];
+    let copied = scene.model.tensors();
+    let copied = copied.filter(|(_, tensor)| tensor.ty.to_string().starts_with("Q4"));
+    let copied: Vec<TensorId> = copied.map(|(id, _)| id).collect();
+    scene.check_accesses(5, &copied, false)
+}
+
+/// The same for a model that is larger than the available RAM. It was loaded with a large
+/// read-ahead, so most experts share huge pages.
+pub fn accessed_huge_pages() -> Scene {
+    let mut scene = file_only().check_accesses(1, &[], true);
+    scene.read_ahead_bytes = Some(8 * MIB);
+    scene
+}
+
+/// tensortop has attached to an idle engine whose passes can't be traced. The engine hasn't accessed
+/// anything since then.
+pub fn accessed_nothing() -> Scene {
+    let scene = file_only().with_warm_cache();
+    let all: Vec<TensorId> = scene.model.tensors().map(|(id, _)| id).collect();
+    scene.check_accesses(0, &all, false)
 }
 
 /// A long prompt is being processed. So far, only the time and the disk reads are known.

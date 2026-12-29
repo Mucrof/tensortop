@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use tt_session::{GraphMatch, Machine, Source, SourceState, Start, Stats};
+use tt_session::{Accessed, GraphMatch, Machine, Source, SourceState, Start, Stats};
 
 use crate::Origin;
 use crate::canvas::{BOLD, Canvas, DIM, PLAIN, wrap};
@@ -12,7 +12,7 @@ use crate::format::{bytes, bytes_in_unit_of, count, enumerate, escape};
 use crate::frame_data::{FrameData, ShownModel, all_tensors};
 use crate::header::draw_title;
 use crate::map_text::{bytes_read_from_file, located_bytes};
-use crate::state::{common_messages, read_ahead_text, reason_text};
+use crate::state::{common_messages, passes_are_unavailable, read_ahead_text, reason_text};
 
 /// Columns of a source's state and of its description.
 const STATE_COLUMN: u16 = 16;
@@ -161,9 +161,30 @@ fn source_text(source: Source, frame: &FrameData, stats: Option<&Stats>) -> Stri
             }
             _ => "From the page cache events of the kernel.".to_owned(),
         },
-        Source::Accessed => "From the accessed bits of the CPU.".to_owned(),
+        Source::Accessed if passes_are_unavailable(frame) => accessed_text(frame, stats),
+        Source::Accessed => "Checked, but not shown: the compute graph is more precise.".to_owned(),
         Source::Text => "The input tokens of each pass.".to_owned(),
     }
+}
+
+/// States how reliable the accessed bits are. The numbers come from comparing them with the traced
+/// passes of OLMoE in llama.cpp.
+fn accessed_text(frame: &FrameData, stats: Option<&Stats>) -> String {
+    let mut text = "From the accessed bits of one page per tensor and expert. In tests with \
+                    llama.cpp, no access was reported wrongly, and 1 to 4 % were missed if the \
+                    model didn't fit into RAM. Copies in the engine's memory aren't checked."
+        .to_owned();
+    let shown = frame.model.as_ref();
+    let accessed: Option<Accessed> = shown.and_then(|shown| {
+        let accessed = shown.accessed.as_ref()?;
+        Some(accessed(&all_tensors(shown.model)))
+    });
+    let shared = accessed.map_or(0, |accessed| accessed.shared_bytes);
+    if stats.is_some_and(|total| shared > total.size_bytes / 100) {
+        text += " A huge page can contain several experts or tensors. The kernel uses fewer huge \
+                 pages if the disk read-ahead is small while the engine loads the model.";
+    }
+    text
 }
 
 /// Returns a message if the model has no experts.

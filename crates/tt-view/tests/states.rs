@@ -68,6 +68,16 @@ fn every_engine_state_has_a_label_and_a_message() {
             "Tensor usage is unavailable. Press s for details.",
         ),
         (
+            scenes::accessed_bits(),
+            "ACCESSED BITS",
+            "No access to 1.81 GiB has been seen so far. The engine may read a copy.",
+        ),
+        (
+            scenes::accessed_huge_pages(),
+            "ACCESSED BITS",
+            "Experts or tensors in the same page can't be told apart. Press s for details.",
+        ),
+        (
             scenes::working(),
             "WORKING 12 s",
             "This pass is still running, so its numbers are incomplete.",
@@ -520,7 +530,29 @@ fn unsupported_engine_is_explained_on_the_sources_page() {
 /// zero, "not used" or "no passes yet" would be wrong.
 #[test]
 fn untraceable_engine_is_not_shown_as_unused() {
-    let scene = scenes::file_only();
+    for (scene, first, rate) in [
+        (
+            scenes::file_only(),
+            " passes      can't be traced ",
+            "465 MiB/s, ",
+        ),
+        (
+            scenes::accessed_bits(),
+            " accessed    0.82 GiB 21 % in the last 0.25 s ",
+            "0 in the last 60 s",
+        ),
+        (
+            scenes::accessed_huge_pages(),
+            " accessed    at least 0.29 GiB 7 % in the last 0.25 s ",
+            "465 MiB/s, ",
+        ),
+    ] {
+        check_pages_without_a_pass(&scene, first, rate);
+    }
+}
+
+/// `first` and `rate` are the beginning of the first line and of the disk reads.
+fn check_pages_without_a_pass(scene: &Scene, first: &str, rate: &str) {
     for page in [
         Page::Map,
         Page::Layer,
@@ -533,7 +565,7 @@ fn untraceable_engine_is_not_shown_as_unused() {
             let mut settings = ViewSettings::default();
             (settings.page, settings.window, settings.half_rows) = (page, window, half_rows);
             (settings.selected_layer, settings.selected_tensor) = (Some(7), 9);
-            let rows = draw_rows(&scene, &mut settings, 100, 40);
+            let rows = draw_rows(scene, &mut settings, 100, 40);
             let text = rows.join("\n");
             for wrong in [
                 "0 of 0",
@@ -549,13 +581,13 @@ fn untraceable_engine_is_not_shown_as_unused() {
                 assert!(!text.contains(wrong), "{wrong:?} on {page:?}: {text}");
             }
             if matches!(page, Page::Map | Page::Layer | Page::Tensor) {
+                assert!(rows[1].starts_with(first), "{text}");
+                // The two layers that were read in the last second, if any.
                 assert!(
-                    rows[1].starts_with(" passes      can't be traced "),
+                    rows[2].starts_with(&format!(" from disk   {rate}")),
                     "{text}"
                 );
-                // The two layers that were read in the last second.
-                assert!(rows[2].starts_with(" from disk   465 MiB/s, "), "{text}");
-                assert!(rows[2].contains(" GiB in the last 60 s   "), "{text}");
+                assert!(rows[2].contains(" in the last 60 s"), "{text}");
             }
         }
     }
@@ -588,6 +620,93 @@ fn half_height_map_without_a_pass_only_has_colors_of_the_legend() {
         .collect();
     assert_eq!(on_map.len(), 3);
     assert_eq!(on_map, explained);
+}
+
+/// Returns the messages below the map in a window that has room for all of them.
+fn messages(scene: &Scene) -> Vec<String> {
+    let rows = draw_rows(scene, &mut ViewSettings::default(), 100, 40);
+    let below = rows.iter().skip_while(|row| !row.starts_with(" end"));
+    let messages = below.skip(1).filter(|row| row.ends_with('.'));
+    messages.map(|row| row.trim().to_owned()).collect()
+}
+
+#[test]
+fn missing_and_unknown_accesses_are_explained() {
+    let untraceable =
+        "Passes can't be traced, only accesses to the model file. Press s for details.";
+    let copy = "No access to 1.81 GiB has been seen so far. The engine may read a copy.";
+    let mut scene = scenes::accessed_bits();
+    assert_eq!(messages(&scene), [copy, untraceable]);
+    // There is nothing to press in printed output.
+    scene.printed = true;
+    let printed = messages(&scene);
+    assert_eq!(
+        printed[1],
+        "Passes can't be traced, only accesses to the model file."
+    );
+
+    // If tensortop has attached to an idle engine, there was no access to any tensor yet.
+    let idle = scenes::accessed_nothing();
+    assert_eq!(messages(&idle), [untraceable]);
+    let rows = drawn(&idle);
+    assert!(
+        rows[1].starts_with(" accessed    0 in the last 0.25 s "),
+        "{}",
+        rows[1]
+    );
+    let first_layer = format!("   0 · ···· {}", "·".repeat(64));
+    assert!(rows.contains(&first_layer), "{rows:#?}");
+
+    assert_eq!(
+        messages(&scenes::accessed_huge_pages()),
+        [
+            "Experts or tensors in the same page can't be told apart. Press s for details.",
+            "The kernel evicts pages of the model, so some accesses may be missing.",
+            untraceable,
+            "The disk read-ahead is 8 MiB. The default is 128 KiB.",
+        ]
+    );
+}
+
+/// Returns the words of the sources page.
+fn sources_text(scene: &Scene) -> String {
+    let mut settings = ViewSettings::default();
+    settings.page = Page::Sources;
+    let text = draw_rows(scene, &mut settings, 80, 40);
+    let words: Vec<&str> = text.iter().flat_map(|row| row.split_whitespace()).collect();
+    words.join(" ")
+}
+
+/// The sources page says how reliable the accessed bits are, or why they are missing.
+#[test]
+fn accessed_bits_are_described_on_the_sources_page() {
+    let accuracy = "no access was reported wrongly, and 1 to 4 % were missed";
+    let advice = "The kernel uses fewer huge pages if the disk read-ahead is small";
+    let text = sources_text(&scenes::accessed_bits());
+    assert!(text.contains(accuracy) && !text.contains(advice), "{text}");
+    let text = sources_text(&scenes::accessed_huge_pages());
+    assert!(text.contains(accuracy) && text.contains(advice), "{text}");
+    let mut traced = scenes::low_memory();
+    let accessed = traced.sources.entry(Source::Accessed);
+    accessed.insert_entry(SourceState::Working);
+    let text = sources_text(&traced);
+    assert!(
+        text.contains("accessed yes Checked, but not shown"),
+        "{text}"
+    );
+
+    let missing = Reason::KernelLacks("idle page tracking".into());
+    let missing = SourceState::Unavailable(missing);
+    let mut scene = scenes::file_only();
+    scene.sources.insert(Source::Accessed, missing);
+    let text = sources_text(&scene);
+    assert!(
+        text.contains("accessed no This kernel has no idle page tracking."),
+        "{text}"
+    );
+    let message = "Accessed tensors are unknown: this kernel has no idle page tracking.";
+    assert!(messages(&scene).iter().any(|line| line == message));
+    assert_eq!(status(&scene).0, "FILE ONLY");
 }
 
 /// Before the first pass of any engine, the disk reads are shown per second.

@@ -9,7 +9,7 @@ use crate::ColorSupport;
 use crate::canvas::{BOLD, Canvas, DIM, PLAIN, display_width, to_column};
 use crate::file;
 use crate::footer::{Hint, common_hints, draw_hints};
-use crate::frame_data::FrameData;
+use crate::frame_data::{FrameData, UsageSource};
 use crate::header::draw_title;
 use crate::palette::{LOCATION_COLORS, symbol_color};
 use crate::state::passes_are_unavailable;
@@ -42,16 +42,20 @@ const NAVIGATION_KEYS: [(&str, &str); 2] = [
 /// left out.
 pub(crate) fn draw(canvas: &mut Canvas, frame: &FrameData, colors: ColorSupport) {
     draw_title(canvas, frame, WIDTH);
-    let has_passes = !passes_are_unavailable(frame);
+    let source = match &frame.model {
+        Some(shown) if passes_are_unavailable(frame) => shown.usage_source(),
+        _ => UsageSource::Pass,
+    };
+    let has_passes = source == UsageSource::Pass;
     let plain = |lines: &[(&str, &str)]| -> Vec<(String, Style, String)> {
         let lines = lines.iter();
         lines
             .map(|(name, text)| ((*name).to_owned(), PLAIN, (*text).to_owned()))
             .collect()
     };
-    let symbols = possible_symbols(has_passes).map(|entry| {
+    let symbols = possible_symbols(source).map(|entry| {
         let character = entry.character.to_string();
-        let description = entry.full_description(has_passes);
+        let description = entry.full_description(source);
         (character, PLAIN, description.to_owned())
     });
     let symbols: Vec<_> = symbols.collect();
@@ -68,7 +72,7 @@ pub(crate) fn draw(canvas: &mut Canvas, frame: &FrameData, colors: ColorSupport)
         let color_entries = LOCATION_COLORS.iter().map(|entry| {
             let brightness = entry.location.default_brightness();
             let color = Style::new().fg(symbol_color(entry.location, brightness, colors));
-            let [description, _] = entry.descriptions(has_passes);
+            let [description, _] = entry.descriptions(source);
             ("█".to_owned(), color, description.to_owned())
         });
         let color_lines: Vec<_> = color_entries.collect();
@@ -104,9 +108,15 @@ pub(crate) fn draw(canvas: &mut Canvas, frame: &FrameData, colors: ColorSupport)
             "RAM needed to cache these bytes, counted in whole page cache folios",
         ),
     ];
-    let texts: &[_] = match has_passes {
-        true => &of_passes,
-        false => &[("▂▅█", "disk reads of each second")],
+    let of_seconds = ("▂▅█", "disk reads of each second");
+    let of_checks = (
+        "accessed",
+        "size of the tensors and experts with an access since the last check",
+    );
+    let texts: &[_] = match source {
+        UsageSource::Pass => &of_passes,
+        UsageSource::AccessedBits => &[of_seconds, of_checks],
+        UsageSource::None => &[of_seconds],
     };
     // If the lists are long, there is no room for an empty row above these lines.
     let keys = canvas.height().saturating_sub(1);

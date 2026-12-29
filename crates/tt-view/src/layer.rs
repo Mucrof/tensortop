@@ -11,13 +11,13 @@ use tt_session::{Amount, UseCount};
 use crate::canvas::{BOLD, Canvas, DIM, PLAIN, display_width, scroll_offset, to_column, truncate};
 use crate::file;
 use crate::footer::{Footer, common_hints, tensor_hints};
-use crate::format::{bytes, count, escape};
+use crate::format::{bytes, count, escape, percent};
 use crate::frame_data::{FrameData, ShownModel, all_tensors};
 use crate::layout::{CellKind, Layout};
 use crate::live::{MIN_SIZE, ViewSettings, draw_detail_header, hints};
 use crate::map::{Map, SELECTION_MARK};
 use crate::map_cells::MapCells;
-use crate::map_text::{UnknownLocation, in_ram, location_names};
+use crate::map_text::{UnknownLocation, accessed_amount, in_ram, location_names};
 use crate::state::{PageFindings, page_messages, passes_are_unavailable};
 use crate::{ColorSupport, legend};
 
@@ -65,6 +65,8 @@ const LIVE_COLUMNS: [ColumnSpec; 6] = [
     (Alignment::Right(69), "from disk"),
     (Alignment::Left(71), "read from"),
 ];
+/// If the accessed bits are shown, this replaces the number of passes.
+const ACCESSED_COLUMN: ColumnSpec = (Alignment::Right(58), "accessed");
 /// The same for a model file without an engine.
 const FILE_COLUMNS: [ColumnSpec; 3] = [
     (Alignment::Left(21), "type"),
@@ -147,7 +149,11 @@ pub(crate) fn draw_page(
     };
     let unnamed = UnknownLocation::new(frame, shown, &total);
     let passes_unavailable = passes_are_unavailable(frame);
-    let mut row = list.draw(canvas, top..end, &LIVE_COLUMNS, |id, tensor| {
+    let mut columns = LIVE_COLUMNS;
+    if shown.accessed.is_some() {
+        columns[3] = ACCESSED_COLUMN;
+    }
+    let mut row = list.draw(canvas, top..end, &columns, |id, tensor| {
         let piece = [Piece::Tensor(id)];
         let stats = (shown.stats)(&piece);
         let disk = stats.disk.map(|disk| bytes(disk.read_bytes));
@@ -159,9 +165,17 @@ pub(crate) fn draw_page(
                 Some(Amount::AtLeast(in_ram)) => format!("≥ {}", bytes(in_ram)),
                 None => "?".to_owned(),
             }),
-            Line::from(match passes_unavailable {
-                true => "?".to_owned(),
-                false => use_count_text((shown.use_count)(&piece), passes),
+            Line::from(match &shown.accessed {
+                Some(accessed) => {
+                    let (accessed, size_bytes) = (accessed(&piece), tensor.range.len_bytes());
+                    match accessed_amount(&accessed, size_bytes) {
+                        Some(Amount::Exactly(bytes)) => percent(bytes, size_bytes),
+                        Some(Amount::AtLeast(bytes)) => format!("≥ {}", percent(bytes, size_bytes)),
+                        None => "?".to_owned(),
+                    }
+                }
+                None if passes_unavailable => "?".to_owned(),
+                None => use_count_text((shown.use_count)(&piece), passes),
             }),
             Line::from(disk.unwrap_or_else(|| "?".to_owned())),
             match (stats.locations.assumed_file_bytes, unnamed) {

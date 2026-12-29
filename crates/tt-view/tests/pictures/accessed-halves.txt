@@ -1,0 +1,19 @@
+ end █ █    token_embd   33 % in RAM
+
+ █ accessed  █ no access seen
+ █ in RAM, from the file
+ No access to 1.81 GiB has been seen so far. The engine may read a copy.
+ Passes can't be traced, only accesses to the model file. Press s for details.
+
+--------------------------------------------------------------------------------
+ ... a a    bbbbbbbbbb   .. . .. ...
+
+ a bbbbbbbb  c bb bbbbbb bbbb
+ a bb bbbb bbbb bbb bbbb
+ .. ...... .. .... ... ... .... .... .. .... ... ...... ... .... . .....
+ ...... ..... .. ....... .... ........ .. ... ..... ..... ..... . ... ........
+
+--------------------------------------------------------------------------------
+a: 69
+b: faint
+c: 24
