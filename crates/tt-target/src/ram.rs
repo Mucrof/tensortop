@@ -64,8 +64,6 @@ struct ModelRam {
     copies: Vec<TensorCopy>,
     /// There are changes that haven't been reported yet.
     has_changes: bool,
-    /// The last reported interval had no page events for this model, and no pass of it ran.
-    last_was_empty: bool,
 }
 
 /// Everything of a model that is in RAM: file pages, copies, and total sizes for tensors whose
@@ -149,7 +147,6 @@ impl RamTracker {
             tensors: model.tensors().map(|(_, info)| tensor(info)).collect(),
             copies: Vec::new(),
             has_changes: true,
-            last_was_empty: false,
         });
     }
 
@@ -382,7 +379,7 @@ impl RamTracker {
     pub fn drop_copies(&mut self, model: usize) {
         if let Some(model) = self.models.get_mut(model) {
             model.copies.clear();
-            (model.has_changes, model.last_was_empty) = (true, false);
+            model.has_changes = true;
         }
         self.restart_copies_query();
     }
@@ -421,18 +418,6 @@ impl RamTracker {
         for (model, changes) in self.models.iter_mut().zip(changes) {
             model.has_changes |= !changes.is_empty();
         }
-    }
-
-    /// Returns whether an interval should be reported. While the engine is idle, an empty interval
-    /// ends every second, and only the first one is reported. `own` is set if a pass of this model
-    /// ran in the interval.
-    pub fn must_report(&mut self, model: usize, changes: &CacheChanges, own: bool) -> bool {
-        let is_quiet = !own && changes.is_empty();
-        let was_quiet = self
-            .models
-            .get_mut(model)
-            .map(|model| mem::replace(&mut model.last_was_empty, is_quiet));
-        !(is_quiet && was_quiet == Some(true))
     }
 
     /// Returns everything of a model that is in RAM. Returns `None` if nothing has changed since
@@ -987,29 +972,6 @@ mod tests {
         assert_eq!(ram.tick(1, 1, 100 * SECOND), 1);
         assert!(query_receiver.try_recv().is_err());
         assert_eq!(ram.take_snapshot(0), None);
-    }
-
-    #[test]
-    fn empty_interval_is_reported_once() {
-        let (mut ram, _questions) = ram();
-        let nothing = CacheChanges::default();
-        let is_reported = [true, false, false].map(|own| ram.must_report(0, &nothing, own));
-        assert_eq!(is_reported, [true, true, false]);
-        let changes = &ram.apply_interval(&PageInterval {
-            files: vec![FileEvents {
-                words: vec![PageWord {
-                    index: 0,
-                    read: 1,
-                    evicted: 0,
-                    folio_starts: 1,
-                }],
-                ..FileEvents::default()
-            }],
-            ..PageInterval::default()
-        })[0];
-        let is_reported =
-            [changes, &nothing, &nothing].map(|changes| ram.must_report(0, changes, false));
-        assert_eq!(is_reported, [true, true, false]);
     }
 
     #[test]

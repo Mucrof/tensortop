@@ -119,7 +119,10 @@ impl Generator {
             machine: None,
             target: None,
             engine: None,
-            sources: vec![(Source::Tensors, SourceState::Working)],
+            sources: vec![
+                (Source::Tensors, SourceState::Working),
+                (Source::Disk, SourceState::Working),
+            ],
         })
     }
 
@@ -156,6 +159,7 @@ impl Generator {
                 count: 3,
                 at: Time(self.now),
             },
+            93 => self.source_change(),
             _ => self.counters(),
         };
         if self.random.one_in(15) {
@@ -631,6 +635,20 @@ impl Generator {
             read_bytes: before.read_bytes + random.pick(&[0, 0, 4_096]),
             swap_bytes: *random.pick(&[0, 0, 4_096]),
         })
+    }
+
+    /// Usually the disk source, and it works most of the time.
+    fn source_change(&mut self) -> Observation {
+        let random = &mut self.random;
+        let is_working = !random.one_in(3);
+        Observation::SourceChanged {
+            source: *random.pick(&[Source::Disk, Source::Disk, Source::Ram]),
+            state: match is_working {
+                true => SourceState::Working,
+                false => SourceState::Unavailable(random.pick(&REASONS).clone()),
+            },
+            at: Time(self.now),
+        }
     }
 
     /// Changes one thing in the observation, which usually makes it invalid.

@@ -89,6 +89,7 @@ pub(crate) struct ModelState {
     pub layout: ModelLayout,
     pub read_ahead_bytes: Option<u64>,
     pub line: Line,
+    pub found_at: Time,
     pub load_state: LoadState,
     /// When `load_state` last changed.
     pub state_since: Time,
@@ -122,8 +123,8 @@ pub(crate) struct ModelState {
     /// The first line that contained the folio size of any page.
     pub first_folio_info: Option<Line>,
     pub intervals: Intervals,
-    /// End of the latest interval.
-    last_interval_end: Time,
+    /// End of the latest interval, even if it wasn't kept. `None` until there has been one.
+    pub last_interval_end: Option<Time>,
     /// Replaced values with the line that replaced them, oldest first.
     replaced: VecDeque<(Line, Replaced)>,
     replaced_bytes: usize,
@@ -193,6 +194,7 @@ impl ModelState {
             layout,
             read_ahead_bytes: None,
             line,
+            found_at: at,
             load_state: LoadState::Loaded,
             state_since: at,
             unloaded_at: (0, Time(0)),
@@ -208,7 +210,7 @@ impl ModelState {
             first_snapshot: None,
             first_folio_info: None,
             intervals: Intervals::default(),
-            last_interval_end: Time(0),
+            last_interval_end: None,
             replaced: VecDeque::new(),
             replaced_bytes: 0,
             history_start: 0,
@@ -565,16 +567,17 @@ impl ModelState {
             activity.evicted_bytes = sum(activity.evicted_bytes, table.evicted_bytes);
         }
         tables.retain(|_, activity| activity.read_bytes > 0 || activity.evicted_bytes > 0);
-        if recorded.end < self.last_interval_end {
+        let began = self.last_interval_end.unwrap_or(self.found_at);
+        if self.last_interval_end.is_some() && recorded.end < began {
             return Err("the interval ends before the previous one");
         }
-        let began = |pass: &PassId| {
+        let line_of = |pass: &PassId| {
             let scheduler = self.schedulers.get(pass.scheduler);
             scheduler
                 .and_then(|scheduler| scheduler.passes.get(pass.index))
                 .map(|record| record.line)
         };
-        passes.sort_unstable_by_key(began);
+        passes.sort_unstable_by_key(line_of);
         passes.dedup();
         if passes.len() > MAX_INTERVAL_PASSES {
             return Err("too many passes in one interval");
@@ -593,6 +596,7 @@ impl ModelState {
         };
         let interval = Interval {
             line,
+            began: began.min(recorded.end),
             end: recorded.end,
             uncertain: recorded.uncertain,
             read: ranges_of(&read),
@@ -612,7 +616,7 @@ impl ModelState {
         evicted: &[FolioRun],
     ) {
         let line = interval.line;
-        self.last_interval_end = interval.end;
+        self.last_interval_end = Some(interval.end);
         if !read.is_empty() || !evicted.is_empty() {
             self.first_folio_info.get_or_insert(line);
         }

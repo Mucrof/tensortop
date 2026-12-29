@@ -7,11 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use tt_model::{Model, Piece, TensorId};
 
 use tt_session::{
-    Access, Amount, BytesByLocation, CallId, ComputeGraph, DiskActivity, DiskInterval, Engine,
-    EngineState, FoundLocations, GraphId, GraphMatch, LoadState, Location, ModelId, Observation,
-    PageRun, Pass, PassBegan, PassEnd, PassEnded, PassKind, PassNumber, ProcessCounters,
-    RamSnapshot, Read, Reason, Residency, SchedulerId, Start, Stats, TableTraffic, Time,
-    UnattributedReads, Usage, UseCount, UsedExperts, WorkingSet,
+    Access, Amount, BytesByLocation, BytesRead, CallId, ComputeGraph, DiskActivity, DiskInterval,
+    Engine, EngineState, FoundLocations, GraphId, GraphMatch, LoadState, Location, ModelId,
+    Observation, PageRun, Pass, PassBegan, PassEnd, PassEnded, PassKind, PassNumber,
+    ProcessCounters, RamSnapshot, Read, Reason, Residency, SchedulerId, Source, SourceState, Start,
+    Stats, TableTraffic, Time, UnattributedReads, Usage, UseCount, UsedExperts, WorkingSet,
 };
 
 const IDLE_TIMEOUT_NS: u64 = 3_000_000_000;
@@ -42,6 +42,7 @@ pub struct ReferenceSession {
     ends: BTreeMap<CallId, (usize, PassEnded)>,
     intervals: Vec<(usize, DiskInterval)>,
     counters: Vec<ProcessCounters>,
+    source_changes: Vec<(Source, SourceState)>,
     exited_at: Option<Time>,
     now: Time,
     lines: usize,
@@ -173,7 +174,11 @@ impl ReferenceSession {
                 time = counters.at;
                 self.counters.push(counters);
             }
-            Observation::Lost { at, .. } | Observation::SourceChanged { at, .. } => time = at,
+            Observation::SourceChanged { source, state, at } => {
+                time = at;
+                self.source_changes.push((source, state));
+            }
+            Observation::Lost { at, .. } => time = at,
             Observation::TargetExited { at } => {
                 self.exited_at = Some(at);
                 time = at;
@@ -1498,6 +1503,129 @@ impl ReferenceSession {
 
     pub fn unattributed_reads_after_pass(&self, point: StatePoint) -> Option<UnattributedReads> {
         sum_unattributed(&self.intervals_after(point))
+    }
+
+    /// Returns the disk intervals of a model after the last one with a pass, each with its line and
+    /// the time at which it began.
+    fn intervals_since_pass(&self, model: ModelId) -> Vec<(usize, u64, &DiskInterval)> {
+        let (_, _, found_at) = self.load_states_of(model).next().expect("the model exists");
+        let (mut began, mut intervals) = (found_at, Vec::new());
+        for (line, interval) in &self.intervals {
+            if interval.model != model {
+                continue;
+            }
+            let has_pass = self.begins.iter().any(|(_, begin)| {
+                self.graph_of(begin).model == model && interval.calls.contains(&begin.call)
+            });
+            if has_pass {
+                intervals.clear();
+            } else {
+                intervals.push((*line, began.min(interval.end).0, interval));
+            }
+            began = interval.end;
+        }
+        intervals
+    }
+
+    /// Whether the session still has all intervals since the last pass of a model after it has
+    /// dropped old passes. It also drops the intervals that were reported before the oldest pass
+    /// that is left.
+    pub fn has_intervals_since_pass(&self, model: ModelId) -> bool {
+        let oldest_pass = self.kept_passes_of(model).first().copied();
+        let oldest_line = oldest_pass.map_or(0, |index| self.begins[index].0);
+        let intervals = self.intervals_since_pass(model);
+        intervals.iter().all(|(line, ..)| *line > oldest_line)
+    }
+
+    fn is_disk_traced(&self) -> bool {
+        let start = self.start.as_ref().map(|start| &start.sources);
+        let states = start.into_iter().flatten().chain(&self.source_changes);
+        let mut disk = states.filter(|(source, _)| *source == Source::Disk);
+        let last = disk.next_back();
+        last.is_some_and(|(_, state)| *state == SourceState::Working)
+    }
+
+    /// Returns the end of the latest disk interval of a model.
+    fn last_interval_end(&self, model: ModelId) -> Option<u64> {
+        let mut latest = self.intervals.iter().rev();
+        let (_, last) = latest.find(|(_, interval)| interval.model == model)?;
+        Some(last.end.0)
+    }
+
+    pub fn latest_reads(
+        &self,
+        model: ModelId,
+        duration_ns: u64,
+        pieces: &[Piece],
+    ) -> Option<DiskActivity> {
+        let until = self
+            .last_interval_end(model)
+            .filter(|_| self.is_disk_traced())?;
+        let is_recent = |(_, began, interval): &(usize, u64, &DiskInterval)| {
+            let sum = u128::from(*began) + u128::from(interval.end.0);
+            interval.end.0 == until || u128::from(until) - sum / 2 < u128::from(duration_ns)
+        };
+        let intervals = self.intervals_since_pass(model).into_iter();
+        let intervals: Vec<&DiskInterval> = intervals
+            .filter(is_recent)
+            .map(|(.., interval)| interval)
+            .collect();
+        let queried = self.query_ranges(self.model(model)?, pieces);
+        let disk = match intervals.is_empty() {
+            true => DiskActivity::default(),
+            false => self.disk_activity(model, &intervals, &queried)?,
+        };
+        Some(DiskActivity {
+            used: Amount::AtLeast(0),
+            ..disk
+        })
+    }
+
+    pub fn reads_by_time(&self, model: ModelId, slice_ns: u64, count: usize) -> Vec<BytesRead> {
+        if !self.is_disk_traced() {
+            return Vec::new();
+        }
+        let info = self.model(model).expect("the model exists");
+        let all: Vec<Piece> = info.tensors().map(|(id, _)| Piece::Tensor(id)).collect();
+        let all = self.query_ranges(info, &all);
+        let intervals = self.intervals_since_pass(model);
+        let until = self.last_interval_end(model).unwrap_or(0);
+        // How long ago each interval ended, how long it lasted, and how much was read in it.
+        let intervals: Vec<(u64, u64, u64, u64)> = intervals
+            .into_iter()
+            .map(|(_, began, interval)| {
+                let activity = self.disk_activity(model, &[interval], &all);
+                let read_bytes = activity.expect("all tensors are asked").read_bytes;
+                (
+                    until - interval.end.0,
+                    (interval.end.0 - began).max(1),
+                    read_bytes.saturating_add(interval.reread_bytes),
+                    interval.other_bytes,
+                )
+            })
+            .collect();
+        let known_ns = intervals.iter().map(|(ended, lasted, ..)| ended + lasted);
+        let known_ns = known_ns.max().unwrap_or(0);
+        let slices = (0..count).map(|slice| u64::try_from(slice).unwrap() * slice_ns);
+        let slices = slices.take_while(|start| *start < known_ns);
+        // The part of an interval's bytes that was read in the last `age` nanoseconds.
+        let part = |bytes: u64, ended: u64, lasted: u64, age: u64| {
+            let inside = age.saturating_sub(ended).min(lasted);
+            u64::try_from(u128::from(bytes) * u128::from(inside) / u128::from(lasted)).unwrap()
+        };
+        let read = |start: u64| {
+            let mut sum = BytesRead::default();
+            for (ended, lasted, model, other) in &intervals {
+                let in_slice = |bytes: u64| {
+                    part(bytes, *ended, *lasted, start + slice_ns)
+                        - part(bytes, *ended, *lasted, start)
+                };
+                sum.model = sum.model.saturating_add(in_slice(*model));
+                sum.other = sum.other.saturating_add(in_slice(*other));
+            }
+            sum
+        };
+        slices.map(read).collect()
     }
 
     /// Returns the disk intervals between a pass and the next one, or before the first pass.

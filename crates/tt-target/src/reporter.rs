@@ -758,9 +758,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             if traced_since_ns.is_none_or(|since_ns| interval.ended_ns < since_ns) {
                 continue;
             }
-            let own = |model: &ModelId| ran.iter().any(|(_, id)| id == model);
-            let model = self.models.get(&on_disk).map(|model| model.id);
-            let Some(model) = model.filter(|m| ram.must_report(on_disk, &changes, own(m))) else {
+            let Some(model) = self.models.get(&on_disk).map(|model| model.id) else {
                 continue;
             };
             let has_read =
@@ -3497,7 +3495,9 @@ mod tests {
             evicted_bytes: 0,
         };
         let expected = [
+            // Intervals without events are reported too. The next one begins at their end.
             (1000, vec![], vec![], vec![], false),
+            (2000, vec![], vec![], vec![], false),
             // Call 2 isn't a pass, so it isn't listed.
             (4000, vec![CallId(1)], vec![of_query], vec![], false),
             (4000, vec![CallId(1)], vec![], vec![row], true),

@@ -35,7 +35,7 @@ pub use observation::{
 pub use run_usage::RunUsage;
 pub use session::{InvalidObservation, MAX_UNLOADED_MODELS, ModelView, PassRange, Session};
 pub use stats::{
-    Amount, BytesByLocation, DiskActivity, Engine, EngineState, GraphMatch, LoadState, Pass,
-    PassEnd, PassKind, PassNumber, PredictedReads, Residency, Stats, UnattributedReads, Usage,
-    UseCount, WindowSize, WorkingSet,
+    Amount, BytesByLocation, BytesRead, DiskActivity, Engine, EngineState, GraphMatch, LoadState,
+    Pass, PassEnd, PassKind, PassNumber, PredictedReads, Residency, Stats, UnattributedReads,
+    Usage, UseCount, WindowSize, WorkingSet,
 };

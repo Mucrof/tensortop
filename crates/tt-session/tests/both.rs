@@ -21,6 +21,8 @@ struct Pair {
     model: ReferenceSession,
     random: Random,
     label: String,
+    /// There is a memory limit, so old passes can be dropped.
+    is_limited: bool,
 }
 
 impl Pair {
@@ -30,6 +32,7 @@ impl Pair {
             model: ReferenceSession::default(),
             random: Random(seed),
             label,
+            is_limited: keep_bytes < usize::MAX,
         }
     }
 
@@ -240,6 +243,32 @@ impl Pair {
             _ => passes.first().copied(),
         };
         self.compare(model, pass, &pieces);
+        self.compare_reads_by_time(model, &pieces);
+    }
+
+    /// Compares what was read from disk since the last pass of a model.
+    fn compare_reads_by_time(&mut self, model: ModelId, pieces: &[Piece]) {
+        if self.is_limited && !self.model.has_intervals_since_pass(model) {
+            return;
+        }
+        let slice_ns = *self
+            .random
+            .pick(&[1, 300, 5_000, 1_000_000, 700_000_000, 9_000_000_000]);
+        let count = usize::try_from(self.random.below(20)).unwrap();
+        let label = format!(
+            "{}, {model:?}, {count} slices of {slice_ns} ns, {pieces:?}",
+            self.label
+        );
+        assert_eq!(
+            self.fast.latest_reads(model, slice_ns, pieces),
+            self.model.latest_reads(model, slice_ns, pieces),
+            "{label}"
+        );
+        assert_eq!(
+            self.fast.reads_by_time(model, slice_ns, count),
+            self.model.reads_by_time(model, slice_ns, count),
+            "{label}"
+        );
     }
 }
 

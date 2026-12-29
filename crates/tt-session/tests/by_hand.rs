@@ -5,7 +5,8 @@
 use tt_model::{Piece, SetId, TensorId};
 use tt_session::recording::from_line;
 use tt_session::{
-    Amount, DiskActivity, EngineState, LoadState, ModelId, PassEnd, PassNumber, Session, Time,
+    Amount, BytesRead, DiskActivity, EngineState, LoadState, ModelId, PassEnd, PassNumber, Session,
+    Time,
 };
 
 const START: &str = r#"{"tensortop":1,"version":"0.1.0","page":4096,"sources":{"tensors":"working","experts":"working","ram":"working","disk":"working"}}"#;
@@ -79,6 +80,99 @@ fn graph_locations_take_precedence_over_memory_search() {
             "{without}"
         );
     }
+}
+
+/// What is read before the first pass has no pass to belong to, so it's reported by time. The
+/// intervals have different lengths: 1 s, 0.5 s twice, and 4 s.
+#[test]
+fn reads_without_a_pass_are_divided_by_time() {
+    const SECOND: u64 = 1_000_000_000;
+    let mut session = session_after(&[START, MODEL]);
+    let by_second = |session: &Session, count| -> Vec<u64> {
+        let reads = session.reads_by_time(THIS_PASS, SECOND, count);
+        reads.iter().map(|read| read.model).collect()
+    };
+    let latest = |session: &Session, pieces: &[Piece]| {
+        let reads = session.latest_reads(THIS_PASS, SECOND, pieces);
+        reads.map(|disk| disk.read_bytes)
+    };
+    assert_eq!(by_second(&session, 9), []);
+    assert_eq!(latest(&session, &whole_model()), None);
+
+    // The first page contains nothing of the model, so only one of the two counts.
+    play(
+        &mut session,
+        r#"{"disk":[],"at":1000000000,"model":1,"read":[[0,0,1,0],[0,10,1,0]],"gone":[],"tables":[]}"#,
+    );
+    assert_eq!(by_second(&session, 9), [4096]);
+    for line in [
+        r#"{"disk":[],"at":1500000000,"model":1,"read":[[0,11,2,0]],"gone":[],"tables":[]}"#,
+        r#"{"disk":[],"at":2000000000,"model":1,"read":[[0,13,1,0]],"gone":[],"tables":[]}"#,
+    ] {
+        play(&mut session, line);
+    }
+    assert_eq!(by_second(&session, 9), [3 * 4096, 4096]);
+    assert_eq!(latest(&session, &whole_model()), Some(3 * 4096));
+
+    play(
+        &mut session,
+        r#"{"disk":[],"at":6000000000,"model":1,"read":[[0,14,2,0]],"gone":[],"tables":[[0,8192,0]],"again":8192,"other":400}"#,
+    );
+    assert_eq!(
+        by_second(&session, 9),
+        [6144, 6144, 6144, 6144, 12288, 4096]
+    );
+    assert_eq!(by_second(&session, 2), [6144, 6144]);
+    let first = session.reads_by_time(THIS_PASS, SECOND, 1);
+    let first_second = BytesRead {
+        model: 6144,
+        other: 100,
+    };
+    assert_eq!(first, [first_second]);
+    // A part of an interval can't be assigned to pieces of the model, so all of it counts.
+    let table = [Piece::Tensor(TensorId(0))];
+    assert_eq!(latest(&session, &table), Some(8192));
+    assert_eq!(latest(&session, &whole_model()), Some(4 * 4096));
+
+    // The engine is idle for two seconds. The slices only move when an interval ends, because its
+    // report arrives after the other observations of the same second.
+    for at in [7, 8] {
+        let before = by_second(&session, 9);
+        let counters = format!(r#"{{"alive":{at}000000000,"cpu":0,"read":0,"swap":0}}"#);
+        play(&mut session, &counters);
+        assert_eq!(by_second(&session, 9), before);
+        let interval = format!(
+            r#"{{"disk":[],"at":{at}000000000,"model":1,"read":[],"gone":[],"tables":[]}}"#
+        );
+        play(&mut session, &interval);
+    }
+    assert_eq!(by_second(&session, 4), [0, 0, 6144, 6144]);
+    assert_eq!(by_second(&session, 1), [0]);
+    assert_eq!(latest(&session, &whole_model()), Some(0));
+
+    // If tracing fails, no interval follows, and the last one gets older and older.
+    let failed = r#"{"source":"disk","state":{"why":"needs_root"},"at":8000000000}"#;
+    play(&mut session, failed);
+    assert_eq!(by_second(&session, 9), []);
+    assert_eq!(latest(&session, &whole_model()), None);
+    play(
+        &mut session,
+        r#"{"source":"disk","state":"working","at":8000000000}"#,
+    );
+    assert_eq!(by_second(&session, 1), [0]);
+
+    // The reads of a pass belong to the pass.
+    play(&mut session, GRAPH);
+    play(
+        &mut session,
+        r#"{"begin":1,"at":9100000000,"list":7,"tokens":1,"outputs":1}"#,
+    );
+    play(
+        &mut session,
+        r#"{"disk":[1],"at":9200000000,"model":1,"read":[[0,10,1,0]],"gone":[],"tables":[]}"#,
+    );
+    assert_eq!(by_second(&session, 9), []);
+    assert_eq!(latest(&session, &whole_model()), Some(0));
 }
 
 /// A pass of five seconds with two intervals. The first one ends after three seconds, and the

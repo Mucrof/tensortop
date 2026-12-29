@@ -10,7 +10,7 @@ use crate::model_state::ModelState;
 use crate::passes::{PassRecord, PassResult};
 use crate::ram::RangeLookup;
 use crate::usage::{row_bytes, rows_of};
-use crate::{Amount, DiskActivity, Location, PassEnd, Time, UnattributedReads};
+use crate::{Amount, BytesRead, DiskActivity, Location, PassEnd, Time, UnattributedReads};
 
 /// For each embedding table and pass: the size of the looked-up rows for which no bytes read from
 /// disk have been counted yet. A long pass can read in several intervals, but each of its rows must
@@ -145,6 +145,83 @@ impl ModelState {
         let mut intervals = between.filter(is_between).peekable();
         intervals.peek()?;
         Some(intervals)
+    }
+
+    /// Returns the intervals since the last pass, latest first.
+    fn intervals_since_pass(&self) -> impl Iterator<Item = &Interval> {
+        let intervals = self.intervals.latest_first();
+        intervals.take_while(|interval| interval.passes.is_empty())
+    }
+
+    /// Returns what was read in the last `duration_ns` nanoseconds without a pass. An interval
+    /// counts if most of it is in this time, because intervals don't have exactly the same length.
+    pub(crate) fn latest_reads(&self, duration_ns: u64, query: &Query) -> Option<DiskActivity> {
+        let until = self.last_interval_end?.0;
+        let is_recent = |interval: &&Interval| {
+            let middle = interval.began.0.midpoint(interval.end.0);
+            interval.end.0 == until || until.saturating_sub(middle) < duration_ns
+        };
+        let intervals = self.intervals_since_pass().take_while(is_recent);
+        Some(DiskActivity {
+            // The passes that used the data are unknown.
+            used: Amount::AtLeast(0),
+            ..self.sum_activity(intervals, query)?
+        })
+    }
+
+    /// Returns what was read in each of the last `count` time slices without a pass, latest first.
+    /// There are fewer if a pass ran or the model was found in this time, and the last one can then
+    /// be incomplete. If an interval is part of several slices, its bytes are divided in proportion
+    /// to the time.
+    pub(crate) fn reads_by_time(
+        &self,
+        slice_ns: u64,
+        count: usize,
+        whole_model: &Query,
+    ) -> Vec<BytesRead> {
+        let Some(Time(until)) = self.last_interval_end else {
+            return Vec::new();
+        };
+        // How long ago an interval ended and began. It lasts at least a nanosecond.
+        let ages = |interval: &Interval| {
+            let ended = until.saturating_sub(interval.end.0);
+            let began = until.saturating_sub(interval.began.0);
+            (ended, began.max(ended.saturating_add(1)))
+        };
+        let mut reads = Vec::new();
+        for interval in self.intervals_since_pass() {
+            let (ended, began) = ages(interval);
+            let known = usize::try_from(began.div_ceil(slice_ns)).unwrap_or(count);
+            reads.resize(known.min(count), BytesRead::default());
+            let first = usize::try_from(ended / slice_ns).unwrap_or(count);
+            if first >= count {
+                break;
+            }
+            let model = self.sum_activity([interval].into_iter(), whole_model);
+            let model = model.map_or(0, |activity| activity.read_bytes);
+            let bytes = BytesRead {
+                model: model.saturating_add(interval.reread_bytes),
+                other: interval.other_bytes,
+            };
+            // Returns how many of the bytes were read after this time.
+            let read_after = |bytes: u64, age: u64| {
+                let part = u128::from(age.clamp(ended, began) - ended);
+                let part = u128::from(bytes) * part / u128::from((began - ended).max(1));
+                u64::try_from(part).unwrap_or(bytes)
+            };
+            let ends = (1..).map(|slice: u64| slice.saturating_mul(slice_ns));
+            for (sum, end) in reads.iter_mut().zip(ends).skip(first) {
+                let in_slice = |bytes| {
+                    read_after(bytes, end) - read_after(bytes, end.saturating_sub(slice_ns))
+                };
+                sum.model = sum.model.saturating_add(in_slice(bytes.model));
+                sum.other = sum.other.saturating_add(in_slice(bytes.other));
+                if end >= began {
+                    break;
+                }
+            }
+        }
+        reads
     }
 
     /// Adds up what was read and evicted in some intervals. `None` if the query is about a part of

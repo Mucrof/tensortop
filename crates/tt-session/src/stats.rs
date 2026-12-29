@@ -177,6 +177,15 @@ pub struct UnattributedReads {
     pub is_partial: bool,
 }
 
+/// Bytes that were read from disk within some time.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct BytesRead {
+    /// Bytes of the model. A page that was read twice counts twice.
+    pub model: u64,
+    /// Bytes that the engine itself read from other places, such as swap or another file.
+    pub other: u64,
+}
+
 /// Everything about a set of pieces of the model, as of one pass.
 ///
 /// For an embedding table, it's never reported which rows were used, are in RAM or were read from

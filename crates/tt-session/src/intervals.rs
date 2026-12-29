@@ -9,7 +9,8 @@ use crate::numbers::count;
 #[derive(Debug)]
 pub(crate) struct Interval {
     pub line: Line,
-    /// End of the interval.
+    /// End of the previous interval, or the time when the model was found.
+    pub began: Time,
     pub end: Time,
     pub uncertain: bool,
     /// Page ranges in ascending order, without overlaps.
@@ -70,7 +71,11 @@ impl Intervals {
     }
 
     pub(crate) fn last(&self) -> Option<&Interval> {
-        self.all.back().map(|interval| &**interval)
+        self.latest_first().next()
+    }
+
+    pub(crate) fn latest_first(&self) -> impl Iterator<Item = &Interval> {
+        self.all.iter().rev().map(|interval| &**interval)
     }
 
     pub(crate) fn first_line(&self) -> Option<Line> {

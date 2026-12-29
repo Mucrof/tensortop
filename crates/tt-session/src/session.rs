@@ -20,9 +20,9 @@ use crate::numbers::index;
 use crate::passes::{IncompleteSets, PassRecord, PassResult, Passes};
 use crate::run_usage::RunUsage;
 use crate::{
-    Amount, CallId, ComputeGraph, DiskActivity, DiskInterval, Engine, EngineState, GraphId,
-    GraphMatch, LoadState, ModelId, Observation, Pass, PassBegan, PassEnd, PassEnded, PassKind,
-    PassNumber, RamSnapshot, SchedulerId, Source, SourceState, Start, Stats, Time,
+    Amount, BytesRead, CallId, ComputeGraph, DiskActivity, DiskInterval, Engine, EngineState,
+    GraphId, GraphMatch, LoadState, ModelId, Observation, Pass, PassBegan, PassEnd, PassEnded,
+    PassKind, PassNumber, RamSnapshot, SchedulerId, Source, SourceState, Start, Stats, Time,
     UnattributedReads, Usage, UseCount, WorkingSet,
 };
 
@@ -779,6 +779,43 @@ impl Session {
             ram: (ram >= model.history_start).then_some(ram),
             access: &pass.access,
         })
+    }
+
+    /// Whether disk reads are being traced. If that has stopped, the latest interval says nothing
+    /// about the present.
+    fn is_disk_traced(&self) -> bool {
+        self.sources.get(&Source::Disk) == Some(&SourceState::Working)
+    }
+
+    /// What was read from disk in the last `duration_ns` nanoseconds before the end of the latest
+    /// interval, without the reads of passes. This shows what an engine reads before its first
+    /// pass, or if its passes can't be traced. `None` if unknown.
+    pub fn latest_reads(
+        &self,
+        model: ModelId,
+        duration_ns: u64,
+        pieces: &[Piece],
+    ) -> Option<DiskActivity> {
+        let state = self.models.get(&model).filter(|_| self.is_disk_traced())?;
+        let query = Query::new(&state.model, &state.layout, pieces);
+        state.latest_reads(duration_ns, &query)
+    }
+
+    /// What was read from disk in each of the last `count` time slices of `slice_ns` nanoseconds,
+    /// latest first. They end with the latest interval. There are fewer if a pass ran or the model
+    /// was found in this time, and the last one can then be incomplete. There are none if disk
+    /// reads aren't traced.
+    pub fn reads_by_time(&self, model: ModelId, slice_ns: u64, count: usize) -> Vec<BytesRead> {
+        let Some(state) = self.models.get(&model).filter(|_| self.is_disk_traced()) else {
+            return Vec::new();
+        };
+        let all: Vec<Piece> = state
+            .model
+            .tensors()
+            .map(|(id, _)| Piece::Tensor(id))
+            .collect();
+        let whole_model = Query::new(&state.model, &state.layout, &all);
+        state.reads_by_time(slice_ns.max(1), count, &whole_model)
     }
 
     /// The model after the latest observation, together with its latest pass, which may still be
