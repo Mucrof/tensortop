@@ -198,13 +198,15 @@ pub struct Accessed {
     pub not_seen_bytes: u64,
     /// The part of them to which no window since the load has shown an access, not even a possible
     /// one. The engine may read a copy of these. The experts of a set count together, because an
-    /// engine that never reads some experts is normal.
+    /// engine that never reads some experts is normal. An eviction doesn't count as a possible
+    /// access.
     pub never_seen_bytes: u64,
     /// Bytes of embedding tables, which are never checked. The following fields also contain bytes
     /// for which it's unknown whether they were accessed, see
     /// [`UncheckedReason`](crate::UncheckedReason).
     pub table_bytes: u64,
     pub shared_bytes: u64,
+    /// Contains those with [`RemovedEntry`](crate::UncheckedReason::RemovedEntry).
     pub changed_bytes: u64,
     pub not_mapped_bytes: u64,
 }

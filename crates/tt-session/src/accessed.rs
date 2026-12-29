@@ -133,9 +133,11 @@ impl AccessedState {
 }
 
 impl Finding {
-    /// Whether this is an access, or could be one.
+    /// Whether this is an access, or could be one. When RAM gets scarce, the kernel evicts the pages
+    /// of a tensor that the engine only reads from a copy, so an eviction doesn't count.
     fn may_be_access(self) -> bool {
-        !matches!(self, Finding::Unchecked(UncheckedReason::NotMapped))
+        use UncheckedReason::{NotMapped, RemovedEntry};
+        !matches!(self, Finding::Unchecked(RemovedEntry | NotMapped))
     }
 }
 
@@ -151,7 +153,7 @@ impl Accessed {
             Some(Finding::Unchecked(reason)) => match reason {
                 UncheckedReason::RowsRevealText => &mut self.table_bytes,
                 UncheckedReason::SharedEntry => &mut self.shared_bytes,
-                UncheckedReason::Changed => &mut self.changed_bytes,
+                UncheckedReason::RemovedEntry | UncheckedReason::Changed => &mut self.changed_bytes,
                 UncheckedReason::NotMapped => &mut self.not_mapped_bytes,
             },
         };

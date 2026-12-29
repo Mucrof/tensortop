@@ -317,7 +317,7 @@ fn access_text(accessed: &Accessed, size_bytes: u64) -> String {
         None if accessed.shared_bytes > 0 => {
             "unknown, because the page contains several tensors or experts".to_owned()
         }
-        None => "unknown, because the page was mapped or evicted in that time".to_owned(),
+        None => "unknown, because the page was mapped, moved or evicted in that time".to_owned(),
     }
 }
 

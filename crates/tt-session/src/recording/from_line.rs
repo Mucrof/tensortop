@@ -591,8 +591,9 @@ fn read_expert_list(json: &mut Json) -> Result<(TensorId, Vec<u32>)> {
 }
 
 fn read_unchecked(json: &mut Json) -> Result<(UncheckedReason, PieceList)> {
-    const ALL: [UncheckedReason; 4] = [
+    const ALL: [UncheckedReason; 5] = [
         UncheckedReason::RowsRevealText,
+        UncheckedReason::RemovedEntry,
         UncheckedReason::SharedEntry,
         UncheckedReason::Changed,
         UncheckedReason::NotMapped,

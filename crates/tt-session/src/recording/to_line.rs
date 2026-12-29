@@ -336,6 +336,7 @@ pub(super) fn source_word(source: Source) -> &'static str {
 pub(super) fn unchecked_word(reason: UncheckedReason) -> &'static str {
     match reason {
         UncheckedReason::RowsRevealText => "rows_are_text",
+        UncheckedReason::RemovedEntry => "removed",
         UncheckedReason::SharedEntry => "shared",
         UncheckedReason::Changed => "changed",
         UncheckedReason::NotMapped => "not_mapped",

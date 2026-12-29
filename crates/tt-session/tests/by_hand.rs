@@ -191,6 +191,10 @@ fn bytes_without_any_access_are_counted_since_the_load() {
     let router = r#""tensors":[1],"experts":[],"unchecked":[["rows_are_text",[0],[]],["not_mapped",[],[[2,[2]]]]]"#;
     assert_eq!(never_seen(2000, router), 3 * 8192 + 256);
     assert_eq!(never_seen(3000, nothing), ALL_BUT_TABLE - 1024);
+    // The kernel has evicted pages, which doesn't mean that the engine has read them before.
+    let evicted = r#""tensors":[],"experts":[],"unchecked":[["rows_are_text",[0],[]],["removed",[3],[[2,[1]]]]]"#;
+    assert_eq!(never_seen(3100, evicted), 3 * 8192);
+    assert_eq!(never_seen(3200, nothing), ALL_BUT_TABLE - 1024);
     // One expert is enough for its set, even if it's unknown whether it was accessed.
     let possible = r#""tensors":[],"experts":[],"unchecked":[["rows_are_text",[0],[]],["changed",[],[[2,[3]]]]]"#;
     assert_eq!(never_seen(4000, possible), 256);

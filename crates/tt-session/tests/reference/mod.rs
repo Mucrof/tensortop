@@ -1617,7 +1617,8 @@ impl ReferenceSession {
         };
         for (tensor, ranges) in self.query_ranges(info, pieces) {
             let set_of = |tensor| info.tensor(tensor).and_then(|tensor| tensor.expert_set);
-            // Whether any window lists the tensor or any expert of its set, except as not mapped.
+            // Whether any window lists the tensor or any expert of its set as accessed, or with a
+            // reason that could be an access.
             let is_listed = |list: &PieceList| {
                 let mut sets = list
                     .experts
@@ -1630,7 +1631,12 @@ impl ReferenceSession {
             let was_ever_seen = of_load.iter().any(|window| {
                 let unchecked = window.unchecked.iter();
                 let mut unchecked = unchecked
-                    .filter(|(reason, _)| *reason != UncheckedReason::NotMapped)
+                    .filter(|(reason, _)| match reason {
+                        UncheckedReason::NotMapped | UncheckedReason::RemovedEntry => false,
+                        UncheckedReason::RowsRevealText
+                        | UncheckedReason::SharedEntry
+                        | UncheckedReason::Changed => true,
+                    })
                     .map(|(_, list)| list);
                 is_listed(&window.accessed) || unchecked.any(is_listed)
             });
@@ -1655,7 +1661,9 @@ impl ReferenceSession {
                     None => &mut sum.not_seen_bytes,
                     Some(UncheckedReason::RowsRevealText) => &mut sum.table_bytes,
                     Some(UncheckedReason::SharedEntry) => &mut sum.shared_bytes,
-                    Some(UncheckedReason::Changed) => &mut sum.changed_bytes,
+                    Some(UncheckedReason::Changed | UncheckedReason::RemovedEntry) => {
+                        &mut sum.changed_bytes
+                    }
                     Some(UncheckedReason::NotMapped) => &mut sum.not_mapped_bytes,
                 };
                 *sum += bytes;

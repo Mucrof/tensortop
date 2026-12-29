@@ -408,10 +408,13 @@ pub struct PieceList {
 pub enum UncheckedReason {
     /// Its accessed pages would reveal the text, so an embedding table is never checked.
     RowsRevealText,
+    /// The kernel unmapped the page during the window, to evict it, to move it or to split its
+    /// folio. No access was seen, but the accessed bit may have been lost with the old entry.
+    RemovedEntry,
     /// The page table entry was accessed, but it also covers other tensors or experts.
     SharedEntry,
-    /// The page was mapped, evicted or moved during the window. The accessed bit of a new entry is
-    /// already set.
+    /// The accessed bit is set, but maybe not because of an access in the window: the page was
+    /// mapped or moved, and the bit of a new entry is already set, or it was set from the start.
     Changed,
     /// The engine hasn't mapped this part of the file, so it may use a copy.
     NotMapped,

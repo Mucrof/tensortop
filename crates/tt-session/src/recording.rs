@@ -231,8 +231,9 @@
 //! | reason | Meaning |
 //! |---|---|
 //! | `rows_are_text` | an embedding table, whose accessed pages would reveal the text |
+//! | `removed` | the kernel unmapped the page between `from` and `at`, for example to evict or move it. No access was seen, but one just before that may be missing |
 //! | `shared` | the page table entry was accessed, but it also covers other tensors or experts |
-//! | `changed` | the page was mapped, evicted or moved between `from` and `at` |
+//! | `changed` | the accessed bit is set, but maybe not by an access between `from` and `at`: the page was mapped or moved in that time, or the bit was set before |
 //! | `not_mapped` | the engine hasn't mapped this part of the file, so it may use a copy |
 //!
 //! No access was seen to anything that isn't listed. It may have been used nevertheless: the engine

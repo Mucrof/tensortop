@@ -11,6 +11,8 @@ use std::{
 /// Prints "done" when it has mapped the file, and after each command:
 ///
 /// - `read START END` reads one byte of each page in this range of the file.
+/// - `unmap OFFSET` removes the page table entry of one page, as the kernel does when it evicts the
+///   page. The next access maps it again.
 /// - `flush` flushes the TLB, and adds new pages to the LRU lists.
 /// - `load PATH` loads a library.
 /// - `start` runs the program from the other arguments as a child process.
@@ -76,6 +78,9 @@ const PROGRAM: &str = r#"
             size_t start, end;
             if (sscanf(line, "read %zu %zu", &start, &end) == 2) {
                 for (; start < end; start += sysconf(_SC_PAGESIZE)) data[start];
+            } else if (sscanf(line, "unmap %zu", &start) == 1) {
+                size_t size = sysconf(_SC_PAGESIZE);
+                if (madvise((void *) (data + start), size, MADV_DONTNEED)) return 1;
             } else if (!strcmp(line, "flush\n")) {
                 if (flush()) return 1;
             } else if (sscanf(line, "load %4095[^\n]", path) == 1) {
@@ -135,6 +140,12 @@ impl Mapper {
     /// Reads one byte of each page in this range of the file.
     pub fn read(&mut self, start: u64, end: u64) -> Result<()> {
         self.run(&format!("read {start} {end}"))
+    }
+
+    /// Removes the page table entry of the page at this offset in the file. The next access maps it
+    /// again.
+    pub fn unmap_page(&mut self, offset: u64) -> Result<()> {
+        self.run(&format!("unmap {offset}"))
     }
 
     /// Makes sure that the kernel can clear the accessed bits of all pages that were read, and that

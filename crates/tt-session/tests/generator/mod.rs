@@ -624,6 +624,7 @@ impl Generator {
         let model = &self.models[index];
         let lists = [
             UncheckedReason::RowsRevealText,
+            UncheckedReason::RemovedEntry,
             UncheckedReason::SharedEntry,
             UncheckedReason::Changed,
             UncheckedReason::NotMapped,
@@ -635,7 +636,7 @@ impl Generator {
         let mut select =
             |random: &mut Random, add: &mut dyn FnMut(&mut PieceList)| match random.below(9) {
                 0..=2 => add(&mut accessed),
-                3..=5 => add(&mut unchecked[usize::try_from(random.below(4)).unwrap()].1),
+                3..=5 => add(&mut unchecked[usize::try_from(random.below(5)).unwrap()].1),
                 _ => {}
             };
         for (tensor, info) in model.model.tensors() {

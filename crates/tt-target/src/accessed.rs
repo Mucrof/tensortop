@@ -420,16 +420,23 @@ fn access_between(
     is_own: impl Fn(u64) -> bool,
 ) -> PageAccess {
     let changed = PageAccess::Unknown(UncheckedReason::Changed);
+    let removed = PageAccess::Unknown(UncheckedReason::RemovedEntry);
     let (before, after) = match (before, after) {
         (None, None) => return PageAccess::NotSeen,
+        (Some(before), None) if !before.accessed => return removed,
         (Some(before), Some(after)) => (before, after),
         // The bit of a new entry is already set, even if only a neighbor of the page was accessed.
-        // A page that was evicted may have been accessed before.
         _ => return changed,
     };
     // A bit that couldn't be cleared doesn't show when the page was accessed.
-    if before.accessed || before.frame != after.frame {
+    if before.accessed {
         return changed;
+    }
+    // The kernel has moved the page. If the CPU has the L1TF bug, the new entry is always clear,
+    // because the entry that the kernel uses during the move has no space for the bit.
+    // KERNEL(7.0, 7.4): include/linux/swapops.h migration_entry_supports_ad
+    if before.frame != after.frame {
+        return if after.accessed { changed } else { removed };
     }
     match after.accessed {
         false => PageAccess::NotSeen,
@@ -450,6 +457,7 @@ mod tests {
 
     const NOT_MAPPED: PageAccess = PageAccess::Unknown(UncheckedReason::NotMapped);
     const CHANGED: PageAccess = PageAccess::Unknown(UncheckedReason::Changed);
+    const REMOVED: PageAccess = PageAccess::Unknown(UncheckedReason::RemovedEntry);
     const SHARED: PageAccess = PageAccess::Unknown(UncheckedReason::SharedEntry);
 
     fn page(file: usize, page: u64, own: [u64; 2]) -> CheckedPage {
@@ -535,14 +543,15 @@ mod tests {
             (larger(false), set, SHARED),
             // The page was mapped or evicted.
             (None, set, CHANGED),
-            (clear, None, CHANGED),
+            (clear, None, REMOVED),
             // Its content was moved to another page frame.
             (clear, entry(1, 8, true), CHANGED),
-            (clear, entry(1, 8, false), CHANGED),
+            (clear, entry(1, 8, false), REMOVED),
             // Small entries were replaced by one for a huge page.
             (clear, huge(true), CHANGED),
             // The bit couldn't be cleared.
             (set, set, CHANGED),
+            (set, None, CHANGED),
         ] {
             assert_eq!(between(before, after), expected, "{before:?}, {after:?}");
         }
@@ -608,6 +617,10 @@ mod tests {
         process.flush().unwrap();
         let (_, mut baseline) = checker.round(&request, None).unwrap();
         assert!(checker.is_verified);
+        let results = |of: &dyn Fn(usize) -> PageAccess| -> Vec<PageAccess> {
+            let access = |index| if index == 30 { NOT_MAPPED } else { of(index) };
+            (0..=30).map(access).collect()
+        };
         for (first, end, expected) in [
             (0, 1, vec![0]),
             (100, 101, vec![1]),
@@ -624,13 +637,25 @@ mod tests {
             let window = window.unwrap();
             assert_eq!(window.request, 5);
             assert!(window.start_ns < window.end_ns);
-            let access = |index| match index {
-                30 => NOT_MAPPED,
-                _ if expected.contains(&index) => PageAccess::Accessed,
-                _ => PageAccess::NotSeen,
-            };
-            let expected: Vec<PageAccess> = (0..=30).map(access).collect();
+            let expected = results(&|index| match expected.contains(&index) {
+                true => PageAccess::Accessed,
+                false => PageAccess::NotSeen,
+            });
             assert_eq!(window.accesses, expected, "pages {first} to {end}");
+        }
+        // The entry of page 200 is removed, as during an eviction, and then the page is read again.
+        for expected in [REMOVED, CHANGED] {
+            match expected {
+                REMOVED => process.unmap_page(200 * page_bytes).unwrap(),
+                _ => read(&mut process, 200, 201),
+            }
+            let window;
+            (window, baseline) = checker.round(&request, baseline).unwrap();
+            let expected = results(&|index| match index {
+                2 => expected,
+                _ => PageAccess::NotSeen,
+            });
+            assert_eq!(window.unwrap().accesses, expected);
         }
         process.exit().unwrap();
         let (window, baseline) = checker.round(&request, baseline).unwrap();

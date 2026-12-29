@@ -170,9 +170,9 @@ fn root_accessed_tensors_and_experts_are_reported() {
                     assert_eq!(pieces, (BTreeSet::from([table]), BTreeSet::new()));
                 }
                 UncheckedReason::SharedEntry => add_pieces(&mut shared, list, &model),
-                UncheckedReason::Changed | UncheckedReason::NotMapped => {
-                    panic!("{reason:?}: {pieces:?}")
-                }
+                UncheckedReason::RemovedEntry
+                | UncheckedReason::Changed
+                | UncheckedReason::NotMapped => panic!("{reason:?}: {pieces:?}"),
             }
         }
     }
