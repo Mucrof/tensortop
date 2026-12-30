@@ -240,7 +240,11 @@ fn root_child_with_ggml_replaces_its_parent_without() {
         // stays with it as long as it has one.
         let mut search = EngineSearch::new(None, &[]);
         assert!(next_engine(&mut search, traced(true), THREE_SCANS).is_none());
-        let next = next_engine(&mut search, traced(false), MAX_WAIT);
-        assert_eq!(next.map(|(found, _)| found), Some(child));
+        // This search covers the whole machine and returns the engine that was started last, which
+        // can be one of another test for a while.
+        let begin = Instant::now();
+        while next_engine(&mut search, traced(false), MAX_WAIT).unwrap().0 != child {
+            assert!(begin.elapsed() < MAX_WAIT);
+        }
     });
 }
