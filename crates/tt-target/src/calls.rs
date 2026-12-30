@@ -550,8 +550,13 @@ impl ExpertBits {
         let expected_inputs = product.used_per_token.saturating_mul(product.tokens);
         let loss_reason = if self.is_invalid {
             Some(Reason::UnknownLayout("invalid expert IDs".to_owned()))
+        } else if product.tokens == 0 {
+            // The engine skips operations without any tokens, so the shape is unknown.
+            Some(Reason::UnknownLayout("shape of the expert IDs".to_owned()))
         } else if self.tokens >= product.tokens || self.inputs >= expected_inputs {
             None
+        } else if product.is_on_gpu && self.tokens == 0 && self.inputs == 0 {
+            Some(Reason::ComputedOnGpu)
         } else if self.inputs > 0 {
             // An event contains at most one input per token.
             let missing_inputs = expected_inputs - self.inputs;
@@ -602,19 +607,21 @@ mod tests {
         }
     }
 
-    /// The graph of a pass over this many tokens, each using 2 of 100 experts.
+    /// The graph of a pass over this many tokens, each using 2 of 100 experts. Without tokens, no
+    /// experts are chosen.
     fn list(tokens: u32) -> Option<Graph> {
         let (ids, weight) = (Address(NUMBERS), WeightId(0));
-        let selections = vec![Selection {
+        let selection = Selection {
             ids,
             weight,
             used_per_token: 2,
             experts: 100,
             tokens,
             matrices: Some((Address(MATRICES), MATRIX_BYTES)),
-        }];
+            is_on_gpu: false,
+        };
         Some(Graph {
-            selections,
+            selections: (tokens > 0).then_some(selection).into_iter().collect(),
             tokens: Some(tokens),
             ..Graph::default()
         })
@@ -727,7 +734,7 @@ mod tests {
         let texts_after = |call| {
             [
                 format!("{call}: Some(0) tokens"),
-                format!("{call} took 0: [([], None)]"),
+                format!("{call} took 0: []"),
             ]
         };
         assert_eq!(
@@ -760,6 +767,23 @@ mod tests {
         let events = [begin(1), ids(0, &first), again, back(1)];
         let lost = "1 took 0: [([3, 70], Some(Lost { events: 1 }))]";
         assert_eq!(messages(vec![list(3)], &events)[1], lost);
+    }
+
+    /// Without events, there is no reason to assume that the pass has used no experts.
+    #[test]
+    fn unknown_experts_have_a_reason() {
+        let used = |change: fn(&mut Selection)| {
+            let mut graph = list(200).unwrap();
+            change(&mut graph.selections[0]);
+            messages(vec![Some(graph)], &[begin(1), back(1)]).remove(1)
+        };
+        let expected = |reason| format!("1 took 0: [([], Some({reason}))]");
+        assert_eq!(used(|_| ()), expected("Lost { events: 2 }"));
+        let on_gpu = used(|selection| selection.is_on_gpu = true);
+        assert_eq!(on_gpu, expected("ComputedOnGpu"));
+        let without_shape = used(|selection| selection.tokens = 0);
+        let reason = r#"UnknownLayout("shape of the expert IDs")"#;
+        assert_eq!(without_shape, expected(reason));
     }
 
     /// ik_llama.cpp reports one expert at a time, from any compute thread.
@@ -880,17 +904,13 @@ mod tests {
         let after_an_error = messages(vec![list(0)], &events);
         assert_eq!(
             after_an_error[2..],
-            [
-                "1: Some(0) tokens",
-                "2: Some(0) tokens",
-                "2 took 0: [([], None)]"
-            ]
+            ["1: Some(0) tokens", "2: Some(0) tokens", "2 took 0: []"]
         );
     }
 
     #[test]
     fn call_that_ends_before_its_probe_is_attached_counts_as_lost() {
-        let last = "3 took 0: [([], None)]";
+        let last = "3 took 0: []";
         for (event, lists) in [(begin(2), 1), (reset(1), 2)] {
             let log = messages(
                 (0..lists).map(|_| list(0)).collect(),

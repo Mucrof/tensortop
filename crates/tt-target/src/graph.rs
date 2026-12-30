@@ -2,9 +2,14 @@
 //! how.
 //!
 //! The engine keeps computing in the meantime. The `ggml_tensor` structs of a graph are allocated
-//! one after the other, so we can copy them with a single read. Structs outside of that block
+//! one after the other, so we can copy them with a single read. Most structs outside of that block
 //! belong to the model or the KV cache. They are the same in every graph, so each of them is only
 //! read once.
+//!
+//! With a GPU, some operations need data from the memory of another device. The scheduler copies
+//! it, and the operation refers to the copy, whose name is `BACKEND#NAME OF THE ORIGINAL#NUMBER`.
+//! The structs of the copies are overwritten for every new graph, so they are read again each time.
+//! ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_sched_split_graph
 
 use std::{
     collections::{HashMap, HashSet},
@@ -15,7 +20,7 @@ use std::{
 use tt_session::Access;
 
 use crate::{
-    buffer::{Buffer, BufferData},
+    buffer::{Buffer, BufferData, Memory},
     ggml::{Layout, USAGE_WEIGHTS, Variant},
     memory::{Address, MemoryRange, Process},
     raw_struct::{RawStruct, RawTensor, Weight, to_u32},
@@ -61,6 +66,9 @@ pub struct Selection {
     /// The first tensor that `MUL_MAT_ID` reads with this choice: the address of the first expert,
     /// and the size of each in bytes.
     pub matrices: Option<(Address, u64)>,
+    /// Whether all operations with these experts are computed by a GPU, or by another device that
+    /// isn't the CPU.
+    pub is_on_gpu: bool,
 }
 
 impl Selection {
@@ -130,14 +138,17 @@ struct Sample {
     bytes: Vec<u8>,
 }
 
-/// What is needed about a weight to find an expert in it.
-#[derive(Clone, Copy)]
-struct ExpertStack {
-    /// `None` if unknown.
-    address: Option<Address>,
-    size_bytes: u64,
-    experts: u32,
+/// A tensor that the scheduler has copied for an operation.
+struct CopiedTensor {
+    /// `None` if the original isn't a weight.
+    weight: Option<WeightId>,
+    sizes: [u64; 4],
 }
+
+/// The scheduler's copies in one graph, by the address of their struct.
+type Copies = HashMap<Address, CopiedTensor, BuildHasherDefault<AddressHasher>>;
+/// Buffers by the address of their struct.
+type Buffers = HashMap<Address, (Buffer, BufferData)>;
 
 /// What is known about the structs outside of the graphs.
 #[derive(Default)]
@@ -146,7 +157,7 @@ struct KnownStructs {
     /// part of the KV cache.
     weights: HashMap<Address, Option<WeightId>, BuildHasherDefault<AddressHasher>>,
     /// Indexed by `WeightId`.
-    stacks: Vec<ExpertStack>,
+    by_id: Vec<Weight>,
     /// One weight per buffer. As long as these structs don't change, the same models are loaded.
     samples: Vec<Sample>,
     /// The buffers of the KV cache and their sizes.
@@ -194,16 +205,17 @@ impl GraphReader {
         }
     }
 
-    /// Reads the compute graph at this address. `whole` is called right after copying it and
-    /// returns whether the engine has left the graph alone until then. The rest isn't
-    /// time-critical, because the structs of the model don't change.
+    /// Reads the compute graph at this address. `whole` returns whether the engine has left the
+    /// graph alone until now. It is called after everything was copied that the engine overwrites
+    /// with the next graph. The rest isn't time-critical, because the structs of the model don't
+    /// change.
     ///
     /// Returns an error if the graph can't be read or is inconsistent, which happens if the engine
     /// is already writing the next one. The returned [`WeightChanges`] is valid even then.
     pub fn read(
         &mut self,
         at: Address,
-        whole: impl FnOnce() -> bool,
+        whole: impl Fn() -> bool,
     ) -> (Result<Graph, String>, WeightChanges) {
         let mut changes = WeightChanges::default();
         (self.read_at(at, whole, &mut changes), changes)
@@ -212,7 +224,7 @@ impl GraphReader {
     fn read_at(
         &mut self,
         at: Address,
-        whole: impl FnOnce() -> bool,
+        whole: impl Fn() -> bool,
         changes: &mut WeightChanges,
     ) -> Result<Graph, String> {
         let (nodes, leaves) = self.read_header(at)?;
@@ -235,17 +247,13 @@ impl GraphReader {
         let read = self.process.read_pieces(&[(low, size)], &mut room[..size]);
         let read = read.map_err(|error| format!("cannot read the graph's tensors: {error}"));
         let graph = read.and_then(|()| {
-            if !whole() {
-                return Err("the engine has started a new graph".into());
-            }
-            changes.removed = self.remove_unloaded();
             let block = StructBlock {
                 start: low,
                 bytes: &room[..size],
                 struct_bytes: bytes,
                 variant: self.layout.variant,
             };
-            self.read_block(&block, &nodes, &leaves, changes)
+            self.read_block(&block, &nodes, &leaves, &whole, changes)
         });
         self.buffer = room;
         graph
@@ -256,6 +264,7 @@ impl GraphReader {
         block: &StructBlock<'_>,
         nodes: &[Address],
         leaves: &[Address],
+        whole: &impl Fn() -> bool,
         changes: &mut WeightChanges,
     ) -> Result<Graph, String> {
         let record = |at: &Address| {
@@ -271,10 +280,18 @@ impl GraphReader {
             }
         };
         let nodes: Vec<RawTensor<'_>> = nodes.iter().map(record).collect::<Result<_, _>>()?;
-        let (mut graph, unknown) = self.reads(block, &nodes);
+        // The result of an operation is in the memory of the device that computes it.
+        let operations = &self.layout.operations;
+        let uses_experts = |node: &&RawTensor<'_>| operations.uses_experts(node.operation());
+        let results = nodes.iter().filter(uses_experts).map(RawTensor::buffer);
+        let results = self.read_buffers(results)?;
+        check_whole(whole)?;
+        changes.removed = self.remove_unloaded();
+        let (mut graph, unknown) = self.reads(block, &nodes, &results, &Copies::default());
         if !unknown.is_empty() {
-            self.read_unknown(block, unknown, changes)?;
-            graph = self.reads(block, &nodes).0;
+            let copies = self.read_unknown(block, unknown, whole, changes)?;
+            let copies = self.find_originals(block, leaves, copies, whole, changes)?;
+            graph = self.reads(block, &nodes, &results, &copies).0;
         }
         // ENGINE(llama.cpp b13710): src/llama-graph.cpp build_inp_embd, build_inp_out_ids
         let input = |name: &[u8]| {
@@ -325,12 +342,18 @@ impl GraphReader {
     }
 
     /// Returns what these nodes read, and the addresses of structs outside of the graph that are
-    /// still unknown.
-    fn reads(&self, block: &StructBlock<'_>, nodes: &[RawTensor<'_>]) -> (Graph, Vec<Address>) {
+    /// still unknown. `results` contains the buffers of all operations that use experts.
+    fn reads(
+        &self,
+        block: &StructBlock<'_>,
+        nodes: &[RawTensor<'_>],
+        results: &Buffers,
+        copies: &Copies,
+    ) -> (Graph, Vec<Address>) {
         let operations = &self.layout.operations;
         let (mut graph, mut unknown) = (Graph::default(), Vec::new());
         // The kinds of access found so far for each weight, one bit per kind.
-        let mut named = vec![0_u8; self.known_structs.stacks.len()];
+        let mut named = vec![0_u8; self.known_structs.by_id.len()];
         let marked = nodes.iter().any(RawTensor::is_computed);
         for node in nodes {
             let operation = node.operation();
@@ -350,14 +373,14 @@ impl GraphReader {
                     .map(|r| r.view_of())
                     .filter(|v| !v.is_none())
                     .unwrap_or(source);
-                if block
-                    .struct_at(base)
-                    .is_some_and(|r| !self.may_be_weight(&r))
-                {
+                let copy = copies.get(&base);
+                if copy.is_none() && !self.may_be_weight(block, base) {
                     continue;
                 }
-                let weight = match self.known_structs.weights.get(&base) {
-                    Some(Some(weight)) => *weight,
+                let known = copy.map(|copy| copy.weight);
+                let known = known.or_else(|| self.known_structs.weights.get(&base).copied());
+                let weight = match known {
+                    Some(Some(weight)) => weight,
                     Some(None) => continue,
                     None => {
                         unknown.push(base);
@@ -382,7 +405,10 @@ impl GraphReader {
                     named[weight.0] |= bit;
                     graph.reads.push((weight, access));
                 }
-                let other = |i: usize| block.struct_at(node.source(i)).map(|r| r.sizes());
+                let other = |i: usize| {
+                    let copy = copies.get(&node.source(i)).map(|copy| copy.sizes);
+                    copy.or_else(|| Some(block.struct_at(node.source(i))?.sizes()))
+                };
                 match access {
                     Access::Whole => {}
                     Access::Rows => {
@@ -396,15 +422,17 @@ impl GraphReader {
                     Access::Experts => {
                         let ids_source = if is_moe_up_gate { 3 } else { 2 };
                         let ids = node.source(ids_source);
-                        let stack = self.known_structs.stacks[weight.0];
+                        let stack = &self.known_structs.by_id[weight.0];
                         let bytes = stack.size_bytes.checked_div(u64::from(stack.experts));
-                        let matrices = stack
-                            .address
-                            .filter(|_| operation == operations.mul_mat_id)
-                            .zip(bytes);
+                        let is_in_place = operation == operations.mul_mat_id && copy.is_none();
+                        let matrices = stack.address().filter(|_| is_in_place).zip(bytes);
+                        let is_on_gpu = results
+                            .get(&node.buffer())
+                            .is_some_and(|(_, at)| at.memory_of(node.data()) != Some(Memory::Cpu));
                         let mut selections = graph.selections.iter_mut().rev();
                         if let Some(known) = selections.find(|known| known.ids == ids) {
                             known.matrices = known.matrices.or(matrices);
+                            known.is_on_gpu &= is_on_gpu;
                             continue;
                         }
                         let [used, tokens, ..] = other(ids_source).unwrap_or_default().map(to_u32);
@@ -415,6 +443,7 @@ impl GraphReader {
                             experts: stack.experts,
                             tokens,
                             matrices,
+                            is_on_gpu,
                         });
                     }
                 }
@@ -423,21 +452,69 @@ impl GraphReader {
         (graph, unknown)
     }
 
-    /// Returns whether a struct in the block can be a weight. The model's structs can be right
+    /// Returns whether the struct at this address can be a weight. The model's structs can be right
     /// before those of the graph, and then some of them are taken for graph inputs.
-    fn may_be_weight(&self, source_struct: &RawTensor<'_>) -> bool {
-        let buffer = source_struct.buffer();
-        let is_input = buffer.is_none() || self.known_structs.input_buffers.contains(&buffer);
-        source_struct.operation() == self.layout.operations.none && !is_input
+    fn may_be_weight(&self, block: &StructBlock<'_>, at: Address) -> bool {
+        block.struct_at(at).is_none_or(|tensor| {
+            let buffer = tensor.buffer();
+            let is_input = buffer.is_none() || self.known_structs.input_buffers.contains(&buffer);
+            tensor.operation() == self.layout.operations.none && !is_input
+        })
+    }
+
+    /// Finds the originals of the scheduler's copies. The operations no longer refer to them, but
+    /// they are still leafs of the graph.
+    /// ENGINE(llama.cpp b13710): ggml/src/ggml.c ggml_visit_parents_graph
+    fn find_originals(
+        &mut self,
+        block: &StructBlock<'_>,
+        leaves: &[Address],
+        copies: HashMap<Address, Vec<u8>>,
+        whole: &impl Fn() -> bool,
+        changes: &mut WeightChanges,
+    ) -> Result<Copies, String> {
+        if copies.is_empty() {
+            return Ok(Copies::default());
+        }
+        let is_unknown = |at: &Address| {
+            !self.known_structs.weights.contains_key(at) && self.may_be_weight(block, *at)
+        };
+        let unknown: Vec<Address> = leaves.iter().copied().filter(is_unknown).collect();
+        if !unknown.is_empty() {
+            self.read_unknown(block, unknown, whole, changes)?;
+        }
+        let mut by_name: HashMap<&[u8], WeightId> = HashMap::new();
+        for leaf in leaves {
+            let Some(Some(id)) = self.known_structs.weights.get(leaf) else {
+                continue;
+            };
+            let weight = &self.known_structs.by_id[id.0];
+            // The engine can have an embedding table twice, for the CPU and as the output matrix in
+            // GPU memory. Only the first one has to be copied for the GPU.
+            if weight.memory == Some(Memory::Cpu) {
+                by_name.insert(weight.name.as_bytes(), *id);
+            } else {
+                by_name.entry(weight.name.as_bytes()).or_insert(*id);
+            }
+        }
+        let copies = copies.into_iter().map(|(at, bytes)| {
+            let tensor = RawTensor::new(&bytes, self.layout.variant);
+            let weight = tensor.original_name().and_then(|name| by_name.get(name));
+            let (weight, sizes) = (weight.copied(), tensor.sizes());
+            (at, CopiedTensor { weight, sizes })
+        });
+        Ok(copies.collect())
     }
 
     /// Reads the unknown structs that a graph refers to, and finds out which of them are weights.
+    /// Returns the structs of copies that the scheduler has made, by their address.
     fn read_unknown(
         &mut self,
         block: &StructBlock<'_>,
         mut unknown: Vec<Address>,
+        whole: &impl Fn() -> bool,
         changes: &mut WeightChanges,
-    ) -> Result<(), String> {
+    ) -> Result<HashMap<Address, Vec<u8>>, String> {
         let (bytes, variant) = (self.layout.tensor_bytes, self.layout.variant);
         let mut found: HashMap<Address, Vec<u8>> = HashMap::new();
         unknown.sort_unstable();
@@ -476,10 +553,17 @@ impl GraphReader {
             let view_of = |bytes: &Vec<u8>| RawTensor::new(bytes, variant).view_of();
             unknown = found.values().map(view_of).collect();
         }
-        let buffers = self
-            .read_buffers(&found)
-            .map_err(|error| format!("cannot read the buffers: {error}"))?;
+        let tensors = found.values().map(|bytes| RawTensor::new(bytes, variant));
+        let buffers = self.read_buffers(tensors.clone().map(|tensor| tensor.buffer()))?;
+        // The structs of the model are never overwritten. But if the scheduler has begun the next
+        // graph, a copy may have been replaced by another one, or by a view of a weight.
+        let is_from_scheduler =
+            |tensor: RawTensor<'_>| tensor.original_name().is_some() || !tensor.view_of().is_none();
+        if tensors.clone().any(is_from_scheduler) {
+            check_whole(whole)?;
+        }
 
+        let mut copies = HashMap::new();
         for at in requested {
             let mut base = at;
             // Limited like the loop above, because the views of an invalid graph can form a cycle.
@@ -496,6 +580,12 @@ impl GraphReader {
                 let bytes = found.get(&base)?;
                 self.add_weight(base, bytes, &buffers, changes)
             });
+            let tensor = found.get(&base).map(|bytes| RawTensor::new(bytes, variant));
+            if weight.is_none() && tensor.is_some_and(|tensor| tensor.original_name().is_some()) {
+                // The next graph has another copy at this address.
+                copies.extend(found.get(&base).map(|bytes| (at, bytes.clone())));
+                continue;
+            }
             if weight.is_none()
                 && let Some(input) = block.struct_at(at)
             {
@@ -509,7 +599,7 @@ impl GraphReader {
         }
         let sizes = self.known_structs.cache_buffers.values().copied();
         changes.cache_bytes = Some(sizes.fold(0, u64::saturating_add));
-        Ok(())
+        Ok(copies)
     }
 
     /// Assigns a number to the tensor if it is a weight.
@@ -517,7 +607,7 @@ impl GraphReader {
         &mut self,
         at: Address,
         bytes: &[u8],
-        buffers: &HashMap<Address, (Buffer, BufferData)>,
+        buffers: &Buffers,
         changes: &mut WeightChanges,
     ) -> Option<WeightId> {
         let variant = self.layout.variant;
@@ -537,13 +627,9 @@ impl GraphReader {
             }
             return None;
         }
-        let number = WeightId(self.known_structs.stacks.len());
+        let number = WeightId(self.known_structs.by_id.len());
         let weight = record.weight(known.and_then(|(_, data)| data.memory_of(record.data())));
-        self.known_structs.stacks.push(ExpertStack {
-            address: weight.address(),
-            size_bytes: weight.size_bytes,
-            experts: weight.experts,
-        });
+        self.known_structs.by_id.push(weight.clone());
         let is_new = |known: &Sample| RawTensor::new(&known.bytes, variant).buffer() != buffer;
         if self.known_structs.samples.iter().all(is_new) {
             self.known_structs.samples.push(Sample {
@@ -629,25 +715,25 @@ impl GraphReader {
         Ok(records)
     }
 
-    /// Reads the buffers that these structs refer to.
-    fn read_buffers(
-        &self,
-        records: &HashMap<Address, Vec<u8>>,
-    ) -> io::Result<HashMap<Address, (Buffer, BufferData)>> {
-        let buffer_of = |r: &Vec<u8>| RawTensor::new(r, self.layout.variant).buffer();
-        let mut buffers: Vec<Address> = records
-            .values()
-            .map(buffer_of)
-            .filter(|b| !b.is_none())
-            .collect();
-        buffers.sort_unstable();
-        buffers.dedup();
+    /// Reads the buffers at these addresses. The same one can occur more than once.
+    fn read_buffers(&self, addresses: impl Iterator<Item = Address>) -> Result<Buffers, String> {
+        let mut addresses: Vec<Address> = addresses.filter(|at| !at.is_none()).collect();
+        addresses.sort_unstable();
+        addresses.dedup();
         let one = |at: Address| {
             let buffer = Buffer::read(self.process, &self.layout, at)?;
             let data = buffer.data(self.process, &self.layout)?;
             Ok((at, (buffer, data)))
         };
-        buffers.into_iter().map(one).collect()
+        let buffers: io::Result<Buffers> = addresses.into_iter().map(one).collect();
+        buffers.map_err(|error| format!("cannot read the buffers: {error}"))
+    }
+}
+
+fn check_whole(whole: &impl Fn() -> bool) -> Result<(), String> {
+    match whole() {
+        true => Ok(()),
+        false => Err("the engine has started a new graph".to_owned()),
     }
 }
 
@@ -657,12 +743,11 @@ fn as_u64(bytes: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
     use crate::{
-        buffer::{
-            Memory,
-            tests::{CONTEXT, SIZE, USAGE, VULKAN, layout},
-        },
+        buffer::tests::{CONTEXT, SIZE, USAGE, VULKAN, layout},
         ggml::{IK_LLAMA_CPP, LLAMA_CPP, Operations, tensor},
     };
 
@@ -943,6 +1028,7 @@ mod tests {
                 experts: 16,
                 tokens: 5,
                 matrices: Some((DATA, 4 * 8 * 4)),
+                is_on_gpu: false,
             }],
             rows: vec![(id_of("table"), 5)],
             token_ids: Some(tokens),
@@ -995,6 +1081,73 @@ mod tests {
         let selections = graph.unwrap().selections;
         let matrices: Vec<_> = selections.iter().map(|known| known.matrices).collect();
         assert_eq!(matrices, [None]);
+    }
+
+    /// The engine keeps the experts in main memory (`--cpu-moe`), and the GPU computes them.
+    #[test]
+    fn copy_of_the_scheduler_counts_as_the_original() {
+        const USAGE_COMPUTE: u32 = 2;
+        let mut memory = TestMemory::new();
+        let model = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
+        let gpu = memory.add_buffer(4096, USAGE_COMPUTE);
+        let get_base = memory.append(&VULKAN);
+        let function = memory.index(gpu) + LLAMA_CPP.buffer_functions[1];
+        memory.write(function, &get_base.0.to_le_bytes());
+        let new = |name, sizes, buffer| NewTensor {
+            name,
+            sizes,
+            buffer,
+            ..NewTensor::default()
+        };
+        let sizes = [8, 4, 16, 1];
+        let originals =
+            ["up_exps", "down_exps"].map(|name| memory.add_tensor(&new(name, sizes, model)));
+        // The structs of the scheduler are neither next to those of the model nor to the graph.
+        memory.used += 80 << 10;
+        let copy = memory.add_tensor(&new("Vulkan0#up_exps#s1", sizes, gpu));
+        let ids = memory.add_tensor(&new("Vulkan0#ids#0", [3, 5, 1, 1], gpu));
+        memory.used += 80 << 10;
+        let tokens = memory.add_tensor(&new("inp_tokens", [5, 1, 1, 1], gpu));
+        let node = memory.add_tensor(&NewTensor {
+            operation: EXPERTS,
+            sources: &[copy, tokens, ids],
+            ..new("result", [1; 4], gpu)
+        });
+        let graph = memory.add_graph(&[node], &[originals[0], originals[1], tokens]);
+        let mut graphs = graph_reader();
+        let (first, changes) = graphs.read(graph, || true);
+        let names: Vec<&str> = changes.added.iter().map(|weight| &*weight.name).collect();
+        assert_eq!(names, ["up_exps", "down_exps"]);
+        let first = first.unwrap();
+        assert_eq!(first.reads, [(WeightId(0), Access::Experts)]);
+        let selection = Selection {
+            ids,
+            weight: WeightId(0),
+            used_per_token: 3,
+            experts: 16,
+            tokens: 5,
+            matrices: None,
+            is_on_gpu: true,
+        };
+        assert_eq!(first.selections, [selection]);
+
+        // The engine overwrites the copy while it is being read. A view of a weight can be at the
+        // same address.
+        let copy = memory.index(copy);
+        let set_name = |memory: &mut TestMemory, name: &[u8]| {
+            memory.write(copy + LLAMA_CPP.name_at, name);
+        };
+        set_name(&mut memory, b"up_exps (view)\0");
+        memory.write(copy + LLAMA_CPP.view_of, &originals[0].0.to_le_bytes());
+        let calls = Cell::new(0);
+        let whole = || calls.replace(calls.get() + 1) == 0;
+        assert!(graphs.read(graph, whole).0.is_err());
+        // The next graph has a copy of another weight there.
+        set_name(&mut memory, b"Vulkan0#down_exps#s1\0");
+        memory.write(copy + LLAMA_CPP.view_of, &[0; 8]);
+        let (second, changes) = graphs.read(graph, || true);
+        assert_eq!(second.unwrap().reads, [(WeightId(1), Access::Experts)]);
+        assert!(changes.added.is_empty() && changes.removed.is_empty());
     }
 
     /// ik_llama.cpp has larger structs, multiplies two matrices of an expert in one operation, and

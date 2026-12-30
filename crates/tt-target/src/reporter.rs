@@ -2059,6 +2059,7 @@ mod tests {
             experts: 8,
             tokens: 2,
             matrices: None,
+            is_on_gpu: false,
         };
         let accesses = [
             Access::Rows,
@@ -2197,6 +2198,7 @@ mod tests {
                 experts: 130,
                 tokens: 1,
                 matrices: None,
+                is_on_gpu: false,
             }],
             ..graph_reading(&[])
         };

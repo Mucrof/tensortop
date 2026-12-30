@@ -176,6 +176,14 @@ pub struct Operations {
     pub views: Vec<u32>,
 }
 
+impl Operations {
+    /// Whether this operation only reads the parts of a tensor that belong to the chosen experts.
+    pub fn uses_experts(&self, operation: u32) -> bool {
+        let all = [Some(self.mul_mat_id), self.add_id, self.moe_up_gate];
+        all.contains(&Some(operation))
+    }
+}
+
 /// What an accessor function returns.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Accessor {

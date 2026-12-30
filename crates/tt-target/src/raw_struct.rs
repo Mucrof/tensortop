@@ -123,6 +123,20 @@ impl<'a> RawTensor<'a> {
         &field[..field.iter().position(|b| *b == 0).unwrap_or(field.len())]
     }
 
+    /// If this is a copy that the scheduler has made for another backend, such as
+    /// `Vulkan0#blk.0.ffn_up_exps.weight#s3`, returns the name of the original. The result is empty
+    /// if the name was too long and its end is missing.
+    /// ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_sched_split_graph
+    pub fn original_name(&self) -> Option<&'a [u8]> {
+        let name = self.name();
+        let is_separator = |byte: &u8| *byte == b'#';
+        let (first, last) = (
+            name.iter().position(is_separator)?,
+            name.iter().rposition(is_separator)?,
+        );
+        Some(name.get(first + 1..last).unwrap_or_default())
+    }
+
     /// `memory` depends on the buffer that contains the tensor.
     pub fn weight(&self, memory: Option<Memory>) -> Weight {
         Weight {
