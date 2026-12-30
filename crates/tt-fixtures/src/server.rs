@@ -43,6 +43,11 @@ fn server_path() -> Result<PathBuf> {
 /// Returns the program and the options of a llama-server that isn't running yet, and a client for
 /// it. The program is in the directory `TENSORTOP_ENGINE_DIR`.
 pub fn server_command() -> Result<(PathBuf, Vec<String>, Client)> {
+    let (options, client) = server_options()?;
+    Ok((server_path()?, options, client))
+}
+
+fn server_options() -> Result<(Vec<String>, Client)> {
     // Binding port 0 and closing the socket again gives us a port that is currently free.
     let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
     let options = ["-t", "2", "-c", "4096", "-np", "1", "--port"];
@@ -52,7 +57,7 @@ pub fn server_command() -> Result<(PathBuf, Vec<String>, Client)> {
         // Otherwise the server writes the file llama.log into the current directory.
         options.push("--log-disable".to_owned());
     }
-    Ok((server_path()?, options, Client { port }))
+    Ok((options, Client { port }))
 }
 
 /// Returns whether the engine in `TENSORTOP_ENGINE_DIR` is ik_llama.cpp. It has no `--load-mode`,
@@ -101,6 +106,26 @@ impl Server {
         Server::run(|server| server.arg("-m").arg(model).args(options).envs(variables))
     }
 
+    /// Starts the llama-server in the directory `TENSORTOP_GPU_ENGINE_DIR`, which needs a build
+    /// with Vulkan, and waits until it accepts requests. All layers are on the first device. Without
+    /// a GPU, this can also be the software driver of Mesa.
+    pub fn start_on_gpu(model: &Path, options: &[&str]) -> Result<Server> {
+        let engine = std::env::var_os("TENSORTOP_GPU_ENGINE_DIR");
+        let engine = engine.ok_or_else(|| Error::other("TENSORTOP_GPU_ENGINE_DIR is not set"))?;
+        // ENGINE(llama.cpp b13710): .github/workflows/build-vulkan.yml disables these two functions
+        // for the software driver. It is only used if its device is selected explicitly.
+        let variables = [
+            ("GGML_VK_VISIBLE_DEVICES", "0"),
+            ("GGML_VK_DISABLE_F16", "1"),
+            ("GGML_VK_DISABLE_COOPMAT", "1"),
+            ("LP_NUM_THREADS", "2"),
+        ];
+        Server::run_program(&Path::new(&engine).join("llama-server"), |server| {
+            let server = server.arg("-m").arg(model).args(["--gpu-layers", "99"]);
+            server.args(options).envs(variables)
+        })
+    }
+
     /// Like [`Server::start`], but passes the model in an environment variable instead of on the
     /// command line. Its path can then only be found while the server has the file open or mapped.
     pub fn start_unnamed(model: &Path, options: &[&str]) -> Result<Server> {
@@ -126,7 +151,14 @@ impl Server {
     }
 
     fn run(with: impl FnOnce(&mut Command) -> &mut Command) -> Result<Server> {
-        let (program, options, client) = server_command()?;
+        Server::run_program(&server_path()?, with)
+    }
+
+    fn run_program(
+        program: &Path,
+        with: impl FnOnce(&mut Command) -> &mut Command,
+    ) -> Result<Server> {
+        let (options, client) = server_options()?;
         let mut program = Command::new(program);
         program
             .args(options)

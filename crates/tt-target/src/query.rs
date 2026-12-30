@@ -15,7 +15,7 @@ use tt_probe::{MappedFile, PageProbes};
 use tt_session::Reason;
 
 use crate::{
-    memory::{Address, Process},
+    memory::{Address, Mapping, Process},
     page_cache::{BlockId, BlockResult, QueriedPages},
     system,
 };
@@ -88,8 +88,19 @@ impl QueryRunner<'_> {
     }
 
     fn copies(&self, pieces: &[(Address, u64)]) -> io::Result<Vec<Vec<ByteOffsets>>> {
-        let map = File::open(self.process.file("pagemap"))?;
-        let piece = |piece: &_| resident_ranges(&map, *piece, self.page_bytes, self.cancelled);
+        let (maps, map) = (
+            self.process.mappings()?,
+            File::open(self.process.file("pagemap"))?,
+        );
+        let piece = |piece: &(Address, u64)| {
+            let mapping = maps.at(piece.0);
+            // The driver keeps this memory in RAM, but `pagemap` never lists it as present.
+            // KERNEL(7.0, 7.4): mm/pagewalk.c walk_page_test, VM_PFNMAP
+            if mapping.is_some_and(Mapping::is_from_gpu_driver) {
+                return Ok(vec![(0, piece.1)]);
+            }
+            resident_ranges(&map, *piece, self.page_bytes, self.cancelled)
+        };
         pieces.iter().map(piece).collect()
     }
 

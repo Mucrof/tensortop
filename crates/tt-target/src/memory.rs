@@ -46,6 +46,15 @@ pub struct FileId {
     pub inode: u64,
 }
 
+/// Device files of GPU drivers.
+const GPU_DEVICES: [&str; 3] = ["/dev/dri/", "/dev/kfd", "/dev/nvidia"];
+/// Names of memory that the kernel implements with an internal file, so that it has an inode:
+/// `memfd_create`, `MAP_SHARED | MAP_ANONYMOUS` and `MAP_ANONYMOUS | MAP_HUGETLB`. GPU drivers use
+/// the first two for host memory, ik_llama.cpp uses the third with `-thp`.
+/// KERNEL(7.0, 7.4): mm/memfd.c MFD_NAME_PREFIX, mm/shmem.c __shmem_zero_setup,
+/// mm/mmap.c ksys_mmap_pgoff
+const INTERNAL_FILES: [&str; 3] = ["/memfd:", "/dev/zero", "/anon_hugepage"];
+
 /// One line of `/proc/PID/maps`.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Mapping {
@@ -63,6 +72,17 @@ pub struct Mapping {
 impl Mapping {
     pub fn contains(&self, address: Address) -> bool {
         (self.start..self.end).contains(&address)
+    }
+
+    /// Whether a GPU driver has allocated this memory. It can be on the GPU or in RAM.
+    pub fn is_from_gpu_driver(&self) -> bool {
+        GPU_DEVICES.iter().any(|name| self.path.starts_with(name))
+    }
+
+    /// Whether this is memory, as opposed to a mapped file.
+    pub fn is_memory(&self) -> bool {
+        let is_internal = |name: &&str| self.path.starts_with(name);
+        self.file.is_none() || self.is_from_gpu_driver() || INTERNAL_FILES.iter().any(is_internal)
     }
 
     /// Converts an address in this mapping to a file offset.

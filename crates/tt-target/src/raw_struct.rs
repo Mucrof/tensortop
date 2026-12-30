@@ -1,6 +1,7 @@
 //! Parses structs that were copied from the engine's memory.
 
 use crate::{
+    buffer::Memory,
     ggml::{Variant, tensor, type_before_repacking},
     memory::Address,
 };
@@ -12,11 +13,26 @@ pub struct Weight {
     /// The `ggml_type` number. For a repacked tensor, this is the type in the model file.
     pub ty: u32,
     pub size_bytes: u64,
+    /// The field of the struct. Depending on `memory`, it isn't an address. See
+    /// [`Weight::address`].
     pub data: Address,
+    /// `None` if unknown.
+    pub memory: Option<Memory>,
     /// The engine has repacked it into a faster layout.
     pub is_repacked: bool,
     /// Size of the third dimension, which is the number of experts in a stacked expert tensor.
     pub experts: u32,
+}
+
+impl Weight {
+    /// Returns the address of the data. If a GPU uses this address, the engine doesn't necessarily
+    /// have memory there. Returns `None` if the address is unknown.
+    pub fn address(&self) -> Option<Address> {
+        match self.memory? {
+            Memory::Cpu | Memory::GpuAddress => Some(self.data),
+            Memory::GpuOffset => None,
+        }
+    }
 }
 
 /// Bytes of a struct that was copied from the engine's memory.
@@ -107,12 +123,14 @@ impl<'a> RawTensor<'a> {
         &field[..field.iter().position(|b| *b == 0).unwrap_or(field.len())]
     }
 
-    pub fn weight(&self) -> Weight {
+    /// `memory` depends on the buffer that contains the tensor.
+    pub fn weight(&self, memory: Option<Memory>) -> Weight {
         Weight {
             name: String::from_utf8_lossy(self.name()).into_owned(),
             ty: self.ty(),
             size_bytes: self.size_bytes(),
             data: self.data(),
+            memory,
             is_repacked: self.is_repacked(),
             experts: to_u32(self.sizes()[2]),
         }

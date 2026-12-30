@@ -25,13 +25,14 @@ use crate::{
     IdleReason,
     access_tracker::AccessTracker,
     accessed::CheckResult,
+    buffer::Memory,
     calls::Message,
     counters::anonymous_bytes,
     files::{Files, ModelOnDisk},
     ggml::type_before_repacking,
     graph::{Graph, WeightChanges, WeightId},
     load_state::{Check, LoadTracker},
-    memory::{Address, Mappings, Process},
+    memory::{Address, Mapping, Mappings, Process},
     merged::{merged_by_ollama, tensors_in},
     ram::RamTracker,
     raw_struct::Weight,
@@ -129,7 +130,7 @@ impl GraphInfo {
         let is_mapped = |(at, location): &(Address, Location)| {
             maps.at(*at).is_some_and(|mapping| match location {
                 Location::File => on_disk.file_at(mapping).is_some(),
-                _ => mapping.file.is_none(),
+                _ => mapping.is_memory(),
             })
         };
         (!self.samples.is_empty()).then(|| self.samples.values().all(is_mapped))
@@ -463,7 +464,9 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             }));
             if let Some(ram) = &mut self.ram {
                 let copies = new().filter(|(_, location, _)| is_copy(*location));
-                let copies = copies.map(|(id, _, weight)| (*id, (weight.data, weight.size_bytes)));
+                let copies = copies.filter_map(|(id, _, weight)| {
+                    Some((*id, (weight.address()?, weight.size_bytes)))
+                });
                 ram.add_found_copies(*on_disk, copies, now_ns);
             }
         }
@@ -1199,20 +1202,20 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         };
         for (id, _, _, weight, location) in graph.reads.iter().filter_map(resolve).flatten() {
             reported.graph_info.weights.insert(id);
-            let mapping = self.maps.at(weight.data);
             let is_in_file =
                 |mapping| location == Location::File && model.file_at(mapping).is_some();
-            if let Some(mapping) =
-                mapping.filter(|mapping| is_copy(location) || is_in_file(mapping))
+            if let Some((address, mapping)) = mapping_of(&weight, &self.maps)
+                && (is_copy(location) || is_in_file(mapping))
             {
                 let sample = reported.graph_info.samples.entry(mapping.start);
-                sample.or_insert((weight.data, location));
+                sample.or_insert((address, location));
             }
         }
         if let Some(ram) = &mut self.ram {
             let named = graph.reads.iter().filter_map(resolve).flatten();
             let named = named.map(|(_, tensor, access, weight, location)| {
-                let copy = is_copy(location).then_some((weight.data, weight.size_bytes));
+                let copy = weight.address().filter(|_| is_copy(location));
+                let copy = copy.map(|address| (address, weight.size_bytes));
                 (tensor, access, copy)
             });
             ram.handle_graph(on_disk, named, now_ns);
@@ -1323,8 +1326,8 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
     ) -> (usize, usize) {
         let model = &on_disk.model;
         weights.fold((0, 0), |(found, equal), weight| {
-            let mapping = self.maps.at(weight.data);
-            let is_inside = mapping.is_some_and(|mapping| on_disk.file_at(mapping).is_some());
+            let mapping = mapping_of(weight, &self.maps);
+            let is_inside = mapping.is_some_and(|(_, mapping)| on_disk.file_at(mapping).is_some());
             let tensors = tensors_in(weight, model).into_iter();
             let same = tensors.filter(|(tensor, weight)| matches_file(weight, model, *tensor));
             (found + usize::from(is_inside), equal + same.count())
@@ -1333,8 +1336,10 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
 
     /// Returns `location`, or `Unknown` if the tensor is mapped from another model's file.
     fn location_of(&self, weight: &Weight, location: Location, model: &ModelOnDisk) -> Location {
-        match self.maps.at(weight.data) {
-            Some(mapping) if location == Location::File && model.file_at(mapping).is_none() => {
+        match mapping_of(weight, &self.maps) {
+            Some((_, mapping))
+                if location == Location::File && model.file_at(mapping).is_none() =>
+            {
                 Location::Unknown
             }
             _ => location,
@@ -1363,10 +1368,12 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         let mut checked: Vec<Address> = Vec::new();
         graph.reads.iter().find_map(|(id, _)| {
             let weight = &self.weights.get(id.0)?.0;
-            let mapping = self.maps.at(weight.data)?;
-            mapping.file.as_ref()?;
+            let (_, mapping) = mapping_of(weight, &self.maps)?;
             on_disk.model.find(&weight.name)?;
-            if checked.contains(&mapping.start) || on_disk.file_at(mapping).is_some() {
+            if mapping.is_memory()
+                || checked.contains(&mapping.start)
+                || on_disk.file_at(mapping).is_some()
+            {
                 return None;
             }
             checked.push(mapping.start);
@@ -1404,7 +1411,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
 
     /// Whether the data is in one of the model's files, but not at the offset given there.
     fn is_misplaced(&self, weight: &Weight, on_disk: &ModelOnDisk) -> bool {
-        let Some(mapping) = self.maps.at(weight.data) else {
+        let Some((address, mapping)) = mapping_of(weight, &self.maps) else {
             return false;
         };
         let Some(file) = on_disk.file_at(mapping) else {
@@ -1416,7 +1423,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             .and_then(|t| on_disk.model.tensor(t));
         !tensor.is_some_and(|t| {
             usize::try_from(t.range.file.0) == Ok(file)
-                && t.range.start == mapping.file_offset(weight.data)
+                && t.range.start == mapping.file_offset(address)
         })
     }
 }
@@ -1455,13 +1462,32 @@ fn is_copy(location: Location) -> bool {
     matches!(location, Location::Repacked | Location::Copied)
 }
 
-/// Determines a tensor's location from the mapping at its address. The names of llama.cpp's buffers
-/// can't be relied on for this.
+/// Returns the address of the tensor's data and the mapping that contains it. Returns `None` if the
+/// address is unknown or not mapped.
+fn mapping_of<'a>(weight: &Weight, maps: &'a Mappings) -> Option<(Address, &'a Mapping)> {
+    let address = weight.address()?;
+    Some((address, maps.at(address)?))
+}
+
+/// Determines a tensor's location from its buffer and the mapping at its address. The names of
+/// llama.cpp's buffers can't be relied on for this.
 fn locate(weight: &Weight, maps: &Mappings, files: &Files) -> Location {
-    match maps.at(weight.data) {
-        Some(mapping) if files.model_at(mapping).is_some() => Location::File,
-        Some(mapping) if mapping.file.is_none() && weight.is_repacked => Location::Repacked,
-        Some(mapping) if mapping.file.is_none() => Location::Copied,
+    let mapping = mapping_of(weight, maps).map(|(_, mapping)| mapping);
+    let is_in_ram = |mapping: &Mapping| match weight.memory {
+        // An integrated GPU can use anonymous memory of the engine. Otherwise, the driver maps the
+        // memory of the GPU, or only reserves the address range, which isn't writable then.
+        Some(Memory::GpuAddress) => mapping.writable && !mapping.is_from_gpu_driver(),
+        _ => true,
+    };
+    match (mapping, weight.memory) {
+        (Some(mapping), _) if files.model_at(mapping).is_some() => Location::File,
+        (Some(mapping), _) if mapping.is_memory() && is_in_ram(mapping) => {
+            match weight.is_repacked {
+                true => Location::Repacked,
+                false => Location::Copied,
+            }
+        }
+        (_, Some(Memory::GpuAddress | Memory::GpuOffset)) => Location::Gpu,
         _ => Location::Unknown,
     }
 }
@@ -1537,6 +1563,7 @@ mod tests {
             ty: 0,
             size_bytes: 4096,
             data: Address(0),
+            memory: None,
             is_repacked: false,
             experts: 1,
         };
@@ -1589,6 +1616,7 @@ mod tests {
             ty: 0,
             size_bytes: 4096,
             data: Address(0),
+            memory: None,
             is_repacked: false,
             experts: 1,
         };
@@ -1717,6 +1745,7 @@ mod tests {
             ty: 0,
             size_bytes: 4096,
             data: Address(0),
+            memory: None,
             is_repacked: false,
             experts: 1,
         };
@@ -1860,6 +1889,7 @@ mod tests {
                 ty: tensor.type_number,
                 size_bytes: tensor.size_bytes,
                 data: self.mapping.address().plus(tensor.offset_bytes),
+                memory: Some(Memory::Cpu),
                 is_repacked: false,
                 experts: 0,
             }
@@ -1938,6 +1968,61 @@ mod tests {
             _ => None,
         };
         observations.iter().filter_map(model).collect()
+    }
+
+    #[test]
+    fn location_depends_on_the_buffer_and_on_the_mapping() {
+        let maps = Mappings::parse(
+            "10000-11000 rw-p 00000000 00:00 0 [heap]\n\
+             20000-21000 rw-s 00000000 00:01 7 /dev/zero (deleted)\n\
+             30000-31000 rw-s 00000000 00:01 8 /memfd:allocation fd (deleted)\n\
+             40000-41000 rw-p 00000000 00:10 9 /anon_hugepage (deleted)\n\
+             50000-51000 rw-s 00000000 00:06 10 /dev/dri/renderD128\n\
+             60000-61000 ---p 00000000 00:00 0 \n\
+             70000-71000 r--p 00000000 08:01 11 /usr/lib/libggml.so\n",
+        );
+        let (cpu, address) = (Some(Memory::Cpu), Some(Memory::GpuAddress));
+        let offset = Some(Memory::GpuOffset);
+        let cases = [
+            (cpu, 0x10000, Location::Copied),
+            (cpu, 0x20000, Location::Copied),
+            (cpu, 0x30000, Location::Copied),
+            (cpu, 0x40000, Location::Copied),
+            // RAM that a GPU driver has allocated for weights that the CPU uses.
+            (cpu, 0x50000, Location::Copied),
+            (cpu, 0x70000, Location::Unknown),
+            (cpu, 0x80000, Location::Unknown),
+            // An integrated GPU that uses anonymous memory of the engine.
+            (address, 0x10000, Location::Copied),
+            (address, 0x20000, Location::Copied),
+            (address, 0x50000, Location::Gpu),
+            // The driver has only reserved the address.
+            (address, 0x60000, Location::Gpu),
+            (address, 0x80000, Location::Gpu),
+            // This is not the address of the heap.
+            (offset, 0x10000, Location::Gpu),
+            (None, 0x10000, Location::Unknown),
+        ];
+        let shell = Shell::new(&[]);
+        let files = Files::new(shell.process(), &[]).unwrap();
+        for (memory, data, expected) in cases {
+            let weight = |is_repacked| Weight {
+                name: "output.weight".to_owned(),
+                ty: 0,
+                size_bytes: 64,
+                data: Address(data),
+                memory,
+                is_repacked,
+                experts: 1,
+            };
+            let case = format!("{memory:?} at {data:#x}");
+            assert_eq!(locate(&weight(false), &maps, &files), expected, "{case}");
+            let expected = match expected {
+                Location::Copied => Location::Repacked,
+                other => other,
+            };
+            assert_eq!(locate(&weight(true), &maps, &files), expected, "{case}");
+        }
     }
 
     #[test]
@@ -2676,6 +2761,7 @@ mod tests {
             ty: 0,
             size_bytes: 64,
             data: heap.start,
+            memory: Some(Memory::Cpu),
             is_repacked: false,
             experts: 1,
         }
@@ -2903,6 +2989,7 @@ mod tests {
             ty: 0,
             size_bytes: 8288,
             data: Address(u64::try_from((&raw const *memory).addr()).unwrap()),
+            memory: Some(Memory::Cpu),
             is_repacked: false,
             experts: 1,
         };
@@ -2976,6 +3063,7 @@ mod tests {
             ty: 0,
             size_bytes: 8224,
             data,
+            memory: Some(Memory::Cpu),
             is_repacked: index == 3,
             experts: 1,
         };
@@ -3073,6 +3161,7 @@ mod tests {
             ty: 0,
             size_bytes: tensor_bytes,
             data: Address(0),
+            memory: None,
             is_repacked: false,
             experts: 1,
         };

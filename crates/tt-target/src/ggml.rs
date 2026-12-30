@@ -149,9 +149,10 @@ pub fn type_before_repacking(ty: u32) -> u32 {
 pub struct Layout {
     pub variant: &'static Variant,
     pub tensor_bytes: usize,
-    /// Offsets of the usage flag and of the size in `ggml_backend_buffer`.
+    /// Offsets of the usage flag, the size and the backend's own data in `ggml_backend_buffer`.
     pub buffer_usage: usize,
     pub buffer_size: usize,
+    pub buffer_context: usize,
     pub operations: Operations,
     /// Version reported by the library.
     pub version: Option<String>,
@@ -177,14 +178,25 @@ pub struct Operations {
 
 /// What an accessor function returns.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Accessor {
+pub enum Accessor {
     /// The field at this offset, or its address.
     Field(u32),
-    Constant(u32),
+    /// The field at the second offset of another struct. The field at the first offset points to it.
+    Indirect(u32, u32),
+    Constant(u64),
     /// The address of static data, such as a string.
     Fixed(Address),
     /// An entry of the table at this address.
     Table(Address),
+}
+
+/// Number of bytes to read of an accessor function. Many are shorter, but reading past their end is
+/// fine, because more of the library's code follows.
+const ACCESSOR_BYTES: usize = 32;
+
+/// Returns what the function at this address returns, or `None` if it isn't a simple accessor.
+pub fn read_accessor(process: Process, address: Address) -> Option<Accessor> {
+    decode(&process.read::<ACCESSOR_BYTES>(address).ok()?, address)
 }
 
 /// Decodes the machine code of an accessor function that is loaded at `address`. Returns `None` if
@@ -199,6 +211,10 @@ fn decode(code: &[u8], address: Address) -> Option<Accessor> {
         let distance = i64::from(u32_at(at + 3)?.cast_signed());
         let next_instruction = address.0.checked_add(u64::try_from(at + 7).ok()?)?;
         next_instruction.checked_add_signed(distance).map(Address)
+    };
+    let follow = |found: Option<Accessor>, offset| match found {
+        Some(Accessor::Field(pointer)) => Some(Accessor::Indirect(pointer, offset)),
+        _ => None,
     };
     let mut at = 0;
     let mut found = None;
@@ -217,6 +233,19 @@ fn decode(code: &[u8], address: Address) -> Option<Accessor> {
             [0x48, 0x63, 0xff, ..] => 3,
             // ret
             [0xc3, ..] => return found,
+            // mov N(%rax),%rax with an 8-bit, a 32-bit and no displacement, after a field was read
+            [0x48, 0x8b, 0x40, offset, ..] => {
+                found = Some(follow(found, u32::from(*offset))?);
+                4
+            }
+            [0x48, 0x8b, 0x80, ..] => {
+                found = Some(follow(found, u32_at(at + 3)?)?);
+                7
+            }
+            [0x48, 0x8b, 0x00, ..] => {
+                found = Some(follow(found, 0)?);
+                3
+            }
             // An accessor returns right after the read, so this is something else.
             _ if found.is_some() => return None,
             // mov N(%rdi),%eax with an 8-bit, a 32-bit and no displacement
@@ -241,10 +270,15 @@ fn decode(code: &[u8], address: Address) -> Option<Accessor> {
                 found = Some(Accessor::Field(u32_at(at + 3)?));
                 7
             }
-            // mov $N,%eax
+            // mov $N,%eax and movabs $N,%rax
             [0xb8, ..] => {
-                found = Some(Accessor::Constant(u32_at(at + 1)?));
+                found = Some(Accessor::Constant(u32_at(at + 1)?.into()));
                 5
+            }
+            [0x48, 0xb8, ..] => {
+                let (low, high) = (u32_at(at + 2)?, u32_at(at + 6)?);
+                found = Some(Accessor::Constant(u64::from(high) << 32 | u64::from(low)));
+                10
             }
             // lea TABLE(%rip),%rax; mov (%rax,%rdi,8),%rax
             [0x48, 0x8d, 0x05, _, _, _, _, 0x48, 0x8b, 0x04, 0xf8, ..] => {
@@ -272,9 +306,7 @@ pub fn detect_layout(process: Process, library: &Image) -> Result<Layout, String
 fn compare(process: Process, library: &Image, variant: &'static Variant) -> Result<Layout, String> {
     let code = |name: &str| {
         let address = library.function(process, name).ok()??;
-        // Many of these functions are shorter than 32 bytes. Reading past their end is fine,
-        // because more of the library's code follows.
-        Some((process.read::<32>(address).ok()?, address))
+        Some((process.read::<ACCESSOR_BYTES>(address).ok()?, address))
     };
     let decode_accessor =
         |name: &str| code(name).and_then(|(code, address)| decode(&code, address));
@@ -353,9 +385,17 @@ fn compare(process: Process, library: &Image, variant: &'static Variant) -> Resu
         .filter(is_plausible)
         .ok_or("unexpected code in ggml_tensor_overhead")?;
 
-    // The layout of `ggml_backend_buffer` varies between versions, so these two offsets are taken
-    // from the accessors instead of being compared.
+    // The layout of `ggml_backend_buffer` varies between versions, so these offsets are taken from
+    // the accessors instead of being compared.
     let buffer = |name: &str| field(name).ok_or_else(|| format!("unexpected code in {name}"));
+    let buffer_size = buffer("ggml_backend_buffer_get_size")?;
+    // `context` has no accessor. It is the only field between the buffer type and the size.
+    // ENGINE(llama.cpp b13710, ik_llama.cpp 34eb4f67): ggml/src/ggml-backend-impl.h struct
+    // ggml_backend_buffer
+    let buffer_context = buffer("ggml_backend_buffer_get_type")? + 8;
+    if buffer_context + 8 != buffer_size {
+        return Err("unexpected layout of ggml_backend_buffer".into());
+    }
     let table = match decode_accessor("ggml_op_name") {
         Some(Accessor::Table(table)) => table,
         _ => return Err("unexpected code in ggml_op_name".into()),
@@ -371,7 +411,8 @@ fn compare(process: Process, library: &Image, variant: &'static Variant) -> Resu
         variant,
         tensor_bytes,
         buffer_usage: buffer("ggml_backend_buffer_get_usage")?,
-        buffer_size: buffer("ggml_backend_buffer_get_size")?,
+        buffer_size,
+        buffer_context,
         operations: operations(process, table)?,
         version: version("ggml_version")
             .map(|v| format!("ggml {v}{commit}"))
@@ -450,6 +491,29 @@ mod tests {
                 ],
                 Some(Accessor::Table(Address(0xff9))),
             ),
+            // The start of a buffer: CUDA, Vulkan, several GPUs, and a CPU buffer, which rounds the
+            // address up.
+            (
+                &[0x48, 0x8b, 0x47, 0x78, 0x48, 0x8b, 0x40, 0x08, 0xc3],
+                Some(Accessor::Indirect(0x78, 8)),
+            ),
+            (
+                &[0xb8, 0, 0x10, 0, 0, 0xc3],
+                Some(Accessor::Constant(0x1000)),
+            ),
+            (
+                &[0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0x10, 0xc3],
+                Some(Accessor::Constant(0x1000_0000_0000_0000)),
+            ),
+            (
+                &[
+                    0x48, 0x8b, 0x47, 0x78, 0x48, 0x8d, 0x50, 0x1f, 0x48, 0x83, 0xe2, 0xe0, 0xa8,
+                    0x1f, 0x48, 0x0f, 0x45, 0xc2, 0xc3,
+                ],
+                None,
+            ),
+            // Reads a field of a constant address.
+            (&[0xb8, 0, 0x10, 0, 0, 0x48, 0x8b, 0x40, 0x08, 0xc3], None),
             // Modifies the value after reading it, so it isn't an accessor.
             (&[0x8b, 0x47, 0x04, 0x83, 0xc0, 0x01, 0xc3], None),
             (&[0x55, 0x48, 0x89, 0xe5, 0xc3], None),

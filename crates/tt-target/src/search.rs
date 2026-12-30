@@ -18,10 +18,11 @@ use std::{
 };
 
 use crate::{
+    buffer::{Buffer, BufferData, Memory},
     ggml::{Layout, USAGE_WEIGHTS},
     memory::{Address, Mapping, Mappings, Process},
     query::resident_ranges,
-    raw_struct::{RawStruct, RawTensor, Weight},
+    raw_struct::{RawTensor, Weight},
     system,
 };
 
@@ -37,10 +38,6 @@ const CHUNK_BYTES: usize = 4 << 20;
 /// ggml allocates tensor structs at multiples of this.
 /// ENGINE(llama.cpp b13710): ggml/include/ggml.h GGML_MEM_ALIGN
 const STRUCT_ALIGNMENT: usize = 16;
-/// The context pointer of a buffer is stored right before its size. For a CPU buffer, the context
-/// is the address of the buffer's data.
-/// ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_cpu_buffer_get_base
-const CONTEXT_BEFORE_SIZE: usize = 8;
 
 /// Identifies a tensor by its properties in the model file.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -115,26 +112,16 @@ impl Searcher<'_> {
         }
         let cancelled = self.cancelled.load(Ordering::Relaxed);
         let found = scan.found.into_values();
-        (!cancelled).then(|| {
-            found
-                .map(|weights| without_leftovers(weights, &maps))
-                .collect()
-        })
+        (!cancelled).then(|| found.map(without_overlaps).collect())
     }
 }
 
-/// Removes the tensors of an earlier load from those that were found in a buffer. The struct of a
-/// buffer is often allocated at the address of the previous one, and then the old tensors seem to
-/// be in the new buffer.
-fn without_leftovers(weights: BTreeSet<Weight>, maps: &Mappings) -> Vec<Weight> {
+/// Removes tensors that overlap others in the same buffer. The struct of a buffer is often
+/// allocated at the address of the previous one, and then the tensors of an earlier model seem to
+/// be in the new buffer. The live tensors of a buffer never overlap. If two of them do, one is
+/// stale. We can't tell which one, so remove both.
+fn without_overlaps(weights: BTreeSet<Weight>) -> Vec<Weight> {
     let mut weights: Vec<Weight> = weights.into_iter().collect();
-    // Of a buffer in CPU memory, all tensors are mapped. Of a GPU buffer, none are.
-    let is_mapped = |weight: &Weight| maps.at(weight.data).is_some();
-    if weights.iter().any(is_mapped) {
-        weights.retain(is_mapped);
-    }
-    // The tensors of a buffer don't overlap. If two of them do, one is stale. We can't tell which
-    // one, so remove both.
     weights.sort_by_key(|weight| weight.data);
     let mut overlaps = vec![false; weights.len()];
     let (mut end, mut last) = (0, 0);
@@ -183,9 +170,8 @@ struct Scan<'a> {
     types: Vec<u32>,
     /// Required tensors that have not been found yet.
     missing: HashSet<TensorKey>,
-    /// Address range of each buffer seen so far, or `None` if the buffer is not a live weight
-    /// buffer.
-    buffers: HashMap<Address, Option<Range<u64>>>,
+    /// The buffers seen so far, or `None` for one that is not a live weight buffer.
+    buffers: HashMap<Address, Option<BufferData>>,
     /// The tensors found in each buffer. A set, because the engine can have several copies of the
     /// same struct.
     found: BTreeMap<Address, BTreeSet<Weight>>,
@@ -250,7 +236,7 @@ impl Scan<'_> {
 
     /// Adds the tensor to `found` if it is one of the wanted ones and its buffer is live.
     fn check(&mut self, tensor: &RawTensor<'_>) {
-        let mut weight = tensor.weight();
+        let mut weight = tensor.weight(None);
         let key = TensorKey {
             name: weight.name.clone(),
             ty: weight.ty,
@@ -259,53 +245,47 @@ impl Scan<'_> {
         if !self.wanted.contains(&key) {
             return;
         }
-        let buffer = tensor.buffer();
-        let known = self.buffers.get(&buffer).cloned();
-        let range = known.unwrap_or_else(|| {
-            let range = self.buffer_range(buffer);
-            self.buffers.insert(buffer, range.clone());
-            range
-        });
-        // CPU buffers must contain the data. For GPU buffers the context is not an address, and the
-        // data isn't mapped into the process. Data inside a buffer that is no longer mapped is
-        // stale.
-        let is_mapped = self.maps.at(weight.data).is_some();
-        if range.is_some_and(|range| range.contains(&weight.data.0) == is_mapped) {
-            // Repacking a merged tensor doesn't change the structs of its views.
-            if !tensor.view_of().is_none() {
-                weight.is_repacked = self.is_repacked(tensor.view_of());
-            }
-            self.missing.remove(&key);
-            self.found.entry(buffer).or_default().insert(weight);
+        let at = tensor.buffer();
+        if !self.buffers.contains_key(&at) {
+            let buffer = self.live_weight_buffer(at);
+            self.buffers.insert(at, buffer);
         }
+        // If the data is outside of the buffer, the tensor struct is a leftover of an earlier model.
+        let buffer = self.buffers.get(&at).and_then(Option::as_ref);
+        let buffer = buffer.filter(|buffer| buffer.contains(weight.data));
+        let Some(memory) = buffer.and_then(|buffer| buffer.memory_of(weight.data)) else {
+            return;
+        };
+        // The memory was freed, but the structs weren't overwritten yet.
+        if memory == Memory::Cpu && self.maps.at(weight.data).is_none() {
+            return;
+        }
+        weight.memory = Some(memory);
+        // Repacking a merged tensor doesn't change the structs of its views.
+        if !tensor.view_of().is_none() {
+            weight.is_repacked = self.is_repacked(tensor.view_of());
+        }
+        self.missing.remove(&key);
+        self.found.entry(at).or_default().insert(weight);
     }
 
-    /// Returns the address range of a weight buffer. Returns `None` for other buffers and for freed
-    /// ones, whose function pointers have usually been overwritten.
-    fn buffer_range(&self, buffer: Address) -> Option<Range<u64>> {
+    /// Returns `None` for buffers without weights and for freed ones, whose function pointers have
+    /// usually been overwritten.
+    fn live_weight_buffer(&self, at: Address) -> Option<BufferData> {
         // ggml allocates these structs on the heap, so an address in a mapped file is stale. Reading
         // it could load a page of the model into RAM.
-        if self.maps.at(buffer)?.file.is_some() {
+        if self.maps.at(at)?.file.is_some() {
             return None;
         }
-        let layout = &self.searcher.layout;
-        let size = layout.buffer_size;
-        let context = size.checked_sub(CONTEXT_BEFORE_SIZE)?;
-        let mut bytes = vec![0; layout.buffer_usage.max(size) + 8];
-        let full_range = [(buffer, bytes.len())];
-        self.searcher
-            .process
-            .read_pieces(&full_range, &mut bytes)
-            .ok()?;
-        let fields = RawStruct(&bytes);
+        let (process, layout) = (self.searcher.process, &self.searcher.layout);
+        let buffer = Buffer::read(process, layout, at).ok()?;
         let is_code = |at: Address| self.maps.at(at).is_some_and(|mapping| mapping.executable);
-        let functions = layout.variant.buffer_functions;
-        let [free_buffer, get_base] = functions.map(|at| fields.address(at));
+        let [free_buffer, get_base] = buffer.functions;
         let is_live = (free_buffer.is_none() || is_code(free_buffer)) && is_code(get_base);
-        let has_weights = fields.u32(layout.buffer_usage) == USAGE_WEIGHTS;
-        let start = fields.u64(context);
-        let end = start.saturating_add(fields.u64(size));
-        (is_live && has_weights).then_some(start..end)
+        match is_live && buffer.usage == USAGE_WEIGHTS {
+            true => buffer.data(process, layout).ok(),
+            false => None,
+        }
     }
 }
 
@@ -313,22 +293,24 @@ impl Scan<'_> {
 mod tests {
     use std::{
         fmt::Write,
+        fs,
         sync::{Mutex, atomic::AtomicU64},
     };
 
     use super::*;
     use crate::{
-        ggml::{LLAMA_CPP, Operations, Variant, tensor},
-        system::FreshMemory,
+        buffer::{
+            self,
+            tests::{CONTEXT, SIZE, USAGE, VULKAN, layout},
+        },
+        files::tests::Directory,
+        ggml::{LLAMA_CPP, Variant, tensor},
+        system::{FreshMemory, map_code},
     };
 
     const PAGE: usize = 4096;
     const TENSOR_BYTES: usize = 336;
-    // Field offsets in the fake buffer struct.
-    const CONTEXT: usize = 16;
-    const SIZE: usize = 24;
-    const USAGE: usize = 32;
-    const BUFFER_BYTES: usize = 48;
+    const BUFFER_BYTES: usize = USAGE + 8;
     /// A buffer struct in the data section, which is a private mapping of the program's file.
     static IN_PROGRAM_FILE: [AtomicU64; BUFFER_BYTES / 8] =
         [const { AtomicU64::new(1) }; BUFFER_BYTES / 8];
@@ -343,25 +325,9 @@ mod tests {
     static SERIAL: Mutex<()> = Mutex::new(());
 
     fn searcher(cancelled: &AtomicBool) -> Searcher<'_> {
-        let operations = Operations {
-            count: 3,
-            none: 0,
-            get_rows: 1,
-            mul_mat_id: 1,
-            add_id: None,
-            moe_up_gate: None,
-            views: vec![2],
-        };
         Searcher {
             process: Process::current(),
-            layout: Layout {
-                variant: &LLAMA_CPP,
-                tensor_bytes: TENSOR_BYTES,
-                buffer_usage: USAGE,
-                buffer_size: SIZE,
-                operations,
-                version: None,
-            },
+            layout: layout(),
             page_bytes: PAGE as u64,
             cancelled,
         }
@@ -468,9 +434,6 @@ mod tests {
             ("data outside of its buffer", false, |memory, at| {
                 memory.write_u64(at + LLAMA_CPP.data, memory.address(at + DATA).0 + 64);
             }),
-            ("data on a GPU", true, |memory, at| {
-                memory.write_u64(at + LLAMA_CPP.data, 16)
-            }),
             ("buffer no longer mapped", false, |memory, at| {
                 memory.write_u64(at + LLAMA_CPP.data, 16);
                 memory.write_u64(at + BUFFER + CONTEXT, 16);
@@ -486,7 +449,7 @@ mod tests {
             }),
             ("buffer in a mapped file", false, |memory, at| {
                 let (data, usage) = (memory.address(at + DATA).0, USAGE_WEIGHTS.into());
-                let fields = [code(), code(), data, 64, usage];
+                let fields = [code(), code(), 0, data, 64, usage];
                 for (field, value) in IN_PROGRAM_FILE.iter().zip(fields) {
                     field.store(value, Ordering::Relaxed);
                 }
@@ -531,6 +494,30 @@ mod tests {
         let expected = cases.iter().filter(|(_, is_found, _)| *is_found);
         let expected: Vec<&str> = expected.map(|(name, ..)| *name).collect();
         assert_eq!(names(&search(&all, &[])), expected);
+    }
+
+    /// With Vulkan, the data of a tensor is given as an offset.
+    #[test]
+    fn tensors_in_gpu_memory_are_found() {
+        let _serial = SERIAL.lock();
+        let dir = Directory::new("gpu-code");
+        let path = dir.0.join("code");
+        fs::write(&path, VULKAN).unwrap();
+        let get_base = map_code(&File::open(&path).unwrap(), None).unwrap();
+        let mut memory = Memory::new(2);
+        let (buffer, private) = (memory.address(0), memory.address(PAGE - 8));
+        memory.buffer(0, (private, 128));
+        memory.write_u64(LLAMA_CPP.buffer_functions[1], get_base.0);
+        // The last one is a leftover of a larger model.
+        let tensors = [("first", 0x1000), ("second", 0x1040), ("outside", 0x1080)];
+        for ((name, data), at) in tensors.into_iter().zip((PAGE..).step_by(TENSOR_BYTES)) {
+            memory.weight(at, name, buffer, Address(data));
+        }
+        let all = tensors.map(|(name, _)| name);
+        let found = search(&all, &[]);
+        assert_eq!(names(&found), ["first", "second"]);
+        let is_offset = |weight: &Weight| weight.memory == Some(buffer::Memory::GpuOffset);
+        assert!(found.iter().flatten().all(is_offset));
     }
 
     /// ik_llama.cpp has merged two tensors, and has repacked the result.

@@ -26,7 +26,7 @@ fn load_options() -> Vec<&'static [&'static str]> {
 }
 
 /// Traces an idle engine until `has_enough` returns true or the time is over.
-fn trace_until(
+pub fn trace_until(
     server: &Server,
     timeout: Duration,
     mut has_enough: impl FnMut(&Observation) -> bool,
@@ -52,13 +52,27 @@ fn trace_until(
     observations
 }
 
-fn found_locations(observations: &[Observation]) -> Vec<(TensorId, Location)> {
+/// Returns the tensor locations that the memory search has found.
+pub fn found_locations(observations: &[Observation]) -> Vec<(TensorId, Location)> {
     let tensors = |observation: &Observation| match observation {
         Observation::LocationsFound(found) => Some(found.tensors.clone()),
         _ => None,
     };
     let mut locations: Vec<_> = observations.iter().filter_map(tensors).flatten().collect();
     locations.sort_unstable_by_key(|(tensor, _)| *tensor);
+    locations
+}
+
+/// Returns the tensor locations in the compute graphs.
+pub fn locations_in_graphs(observations: &[Observation]) -> Vec<(TensorId, Location)> {
+    let mut locations: Vec<(TensorId, Location)> = Vec::new();
+    for observation in observations {
+        if let Observation::Graph(graph) = observation {
+            locations.extend(graph.reads.iter().map(|read| (read.tensor, read.location)));
+        }
+    }
+    locations.sort_unstable_by_key(|(tensor, _)| *tensor);
+    locations.dedup();
     locations
 }
 
@@ -97,14 +111,7 @@ fn root_memory_search_finds_the_same_locations_as_the_compute_graph() {
         assert_same_as_kernel(&session, &[File::open(&routed.file).unwrap()]);
 
         let trace = trace(&server, vec![engine(&server)], || {}).remove(0);
-        let mut named: Vec<(TensorId, Location)> = Vec::new();
-        for observation in &trace.all {
-            if let Observation::Graph(graph) = observation {
-                named.extend(graph.reads.iter().map(|read| (read.tensor, read.location)));
-            }
-        }
-        named.sort_unstable_by_key(|(tensor, _)| *tensor);
-        named.dedup();
+        let named = locations_in_graphs(&trace.all);
         assert_eq!(named.len(), all.len());
         assert_eq!(found_locations(&observations), named, "{options:?}");
     }

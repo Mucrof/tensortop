@@ -106,6 +106,7 @@ mod tests {
     use tt_model::{FileIndex, ModelFile, TableEntry, TensorTable, TensorType};
 
     use super::*;
+    use crate::buffer::Memory;
 
     const F32: u32 = 0;
 
@@ -146,6 +147,7 @@ mod tests {
             ty: F32,
             size_bytes,
             data: Address(1000),
+            memory: Some(Memory::Cpu),
             is_repacked: false,
             experts: 1,
         };

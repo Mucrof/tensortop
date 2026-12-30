@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, reason = "panicking is fine in tests")]
 
 mod files;
+mod gpu;
 mod idle;
 mod loads;
 mod mapped;

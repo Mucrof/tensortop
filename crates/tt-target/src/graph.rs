@@ -15,6 +15,7 @@ use std::{
 use tt_session::Access;
 
 use crate::{
+    buffer::{Buffer, BufferData},
     ggml::{Layout, USAGE_WEIGHTS, Variant},
     memory::{Address, MemoryRange, Process},
     raw_struct::{RawStruct, RawTensor, Weight, to_u32},
@@ -132,7 +133,8 @@ struct Sample {
 /// What is needed about a weight to find an expert in it.
 #[derive(Clone, Copy)]
 struct ExpertStack {
-    data: Address,
+    /// `None` if unknown.
+    address: Option<Address>,
     size_bytes: u64,
     experts: u32,
 }
@@ -396,9 +398,10 @@ impl GraphReader {
                         let ids = node.source(ids_source);
                         let stack = self.known_structs.stacks[weight.0];
                         let bytes = stack.size_bytes.checked_div(u64::from(stack.experts));
-                        let matrices = bytes
+                        let matrices = stack
+                            .address
                             .filter(|_| operation == operations.mul_mat_id)
-                            .map(|bytes| (stack.data, bytes));
+                            .zip(bytes);
                         let mut selections = graph.selections.iter_mut().rev();
                         if let Some(known) = selections.find(|known| known.ids == ids) {
                             known.matrices = known.matrices.or(matrices);
@@ -514,30 +517,30 @@ impl GraphReader {
         &mut self,
         at: Address,
         bytes: &[u8],
-        buffers: &HashMap<Address, (u32, u64)>,
+        buffers: &HashMap<Address, (Buffer, BufferData)>,
         changes: &mut WeightChanges,
     ) -> Option<WeightId> {
         let variant = self.layout.variant;
         let record = RawTensor::new(bytes, variant);
-        let buffer = record.buffer();
-        let (usage, size_bytes) = buffers.get(&buffer).copied().unwrap_or_default();
+        let (buffer, known) = (record.buffer(), buffers.get(&record.buffer()));
         let name = record.name();
         // The buffers of LoRA adapters don't have the usage flag, so their weights are recognized
         // by name.
         // ENGINE(llama.cpp b13710): src/llama-adapter.cpp llama_adapter_lora_init_impl
         let adapter = name.ends_with(b".lora_a") || name.ends_with(b".lora_b");
-        let marked = usage == USAGE_WEIGHTS || adapter;
+        let marked = known.is_some_and(|(buffer, _)| buffer.usage == USAGE_WEIGHTS) || adapter;
         if record.operation() != self.layout.operations.none || !marked {
             // ENGINE(llama.cpp b13710): src/llama-kv-cache.cpp "cache_k_l%d", "cache_v_l%d"
             if name.starts_with(b"cache_") {
+                let size_bytes = known.map_or(0, |(buffer, _)| buffer.size_bytes);
                 self.known_structs.cache_buffers.insert(buffer, size_bytes);
             }
             return None;
         }
         let number = WeightId(self.known_structs.stacks.len());
-        let weight = record.weight();
+        let weight = record.weight(known.and_then(|(_, data)| data.memory_of(record.data())));
         self.known_structs.stacks.push(ExpertStack {
-            data: weight.data,
+            address: weight.address(),
             size_bytes: weight.size_bytes,
             experts: weight.experts,
         });
@@ -626,11 +629,11 @@ impl GraphReader {
         Ok(records)
     }
 
-    /// Returns the usage flag and the size of the buffers that these structs refer to.
+    /// Reads the buffers that these structs refer to.
     fn read_buffers(
         &self,
         records: &HashMap<Address, Vec<u8>>,
-    ) -> io::Result<HashMap<Address, (u32, u64)>> {
+    ) -> io::Result<HashMap<Address, (Buffer, BufferData)>> {
         let buffer_of = |r: &Vec<u8>| RawTensor::new(r, self.layout.variant).buffer();
         let mut buffers: Vec<Address> = records
             .values()
@@ -639,13 +642,10 @@ impl GraphReader {
             .collect();
         buffers.sort_unstable();
         buffers.dedup();
-        let (usage, size) = (
-            as_u64(self.layout.buffer_usage),
-            as_u64(self.layout.buffer_size),
-        );
         let one = |at: Address| {
-            let sizes = self.process.u64(at.plus(size))?;
-            Ok((at, (self.process.u32(at.plus(usage))?, sizes)))
+            let buffer = Buffer::read(self.process, &self.layout, at)?;
+            let data = buffer.data(self.process, &self.layout)?;
+            Ok((at, (buffer, data)))
         };
         buffers.into_iter().map(one).collect()
     }
@@ -658,7 +658,13 @@ fn as_u64(bytes: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ggml::{IK_LLAMA_CPP, LLAMA_CPP, Operations, tensor};
+    use crate::{
+        buffer::{
+            Memory,
+            tests::{CONTEXT, SIZE, USAGE, VULKAN, layout},
+        },
+        ggml::{IK_LLAMA_CPP, LLAMA_CPP, Operations, tensor},
+    };
 
     const NONE: u32 = 0;
     const LOOK_UP: u32 = 1;
@@ -669,9 +675,8 @@ mod tests {
     const UP_AND_GATE: u32 = 6;
     /// `GGML_TENSOR_FLAG_COMPUTE` in llama.cpp, but `GGML_TENSOR_FLAG_CROSS_SPLIT` in ik_llama.cpp.
     const FLAG: u32 = 16;
-    /// Field offsets in the buffer struct that the tests use.
-    const SIZE: usize = 0;
-    const USAGE: usize = 8;
+    /// The data of all tensors.
+    const DATA: Address = Address(0x1000);
 
     fn graph_reader() -> GraphReader {
         graph_reader_for(&LLAMA_CPP)
@@ -690,10 +695,8 @@ mod tests {
         let layout = Layout {
             variant,
             tensor_bytes: *variant.tensor_bytes.start(),
-            buffer_usage: USAGE,
-            buffer_size: SIZE,
             operations,
-            version: None,
+            ..layout()
         };
         GraphReader::new(Process::current(), layout)
     }
@@ -749,8 +752,13 @@ mod tests {
             self.address(at)
         }
 
+        /// Adds a buffer in CPU memory.
         fn add_buffer(&mut self, size: u64, usage: u32) -> Address {
-            self.append(&[&size.to_le_bytes()[..], &usage.to_le_bytes()].concat())
+            let mut bytes = [0; USAGE + 8];
+            bytes[CONTEXT..][..8].copy_from_slice(&DATA.0.to_le_bytes());
+            bytes[SIZE..][..8].copy_from_slice(&size.to_le_bytes());
+            bytes[USAGE..][..4].copy_from_slice(&usage.to_le_bytes());
+            self.append(&bytes)
         }
 
         fn add_tensor(&mut self, new: &NewTensor<'_>) -> Address {
@@ -770,7 +778,7 @@ mod tests {
             }
             set(tensor::BUFFER, &new.buffer.0.to_le_bytes());
             set(variant.view_of, &new.view_of.0.to_le_bytes());
-            set(variant.data, &0x1000_u64.to_le_bytes());
+            set(variant.data, &DATA.0.to_le_bytes());
             set(variant.name_at, new.name.as_bytes());
             for (i, source) in new.sources.iter().enumerate() {
                 set(variant.sources + 8 * i, &source.0.to_le_bytes());
@@ -934,7 +942,7 @@ mod tests {
                 used_per_token: 3,
                 experts: 16,
                 tokens: 5,
-                matrices: Some((Address(0x1000), 4 * 8 * 4)),
+                matrices: Some((DATA, 4 * 8 * 4)),
             }],
             rows: vec![(id_of("table"), 5)],
             token_ids: Some(tokens),
@@ -951,6 +959,42 @@ mod tests {
             graphs.read(graph, || true),
             (Ok(expected), WeightChanges::default())
         );
+    }
+
+    /// With Vulkan, the data of a tensor is given as an offset, which isn't an address.
+    #[test]
+    fn experts_in_gpu_memory_have_no_address() {
+        let mut memory = TestMemory::new();
+        let get_base = memory.append(&VULKAN);
+        let buffer = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
+        let function = memory.index(buffer) + LLAMA_CPP.buffer_functions[1];
+        memory.write(function, &get_base.0.to_le_bytes());
+        let tensors = [
+            ("gate_exps", [8, 4, 16, 1], buffer),
+            ("inp_tokens", [5, 1, 1, 1], Address::NONE),
+            ("ids", [3, 5, 1, 1], Address::NONE),
+        ];
+        let sources = tensors.map(|(name, sizes, buffer)| {
+            memory.add_tensor(&NewTensor {
+                name,
+                sizes,
+                buffer,
+                ..NewTensor::default()
+            })
+        });
+        let node = memory.add_tensor(&NewTensor {
+            operation: EXPERTS,
+            sizes: [1; 4],
+            sources: &sources,
+            ..NewTensor::default()
+        });
+        let graph = memory.add_graph(&[node], &sources[1..]);
+        let (graph, changes) = graph_reader().read(graph, || true);
+        let memory: Vec<_> = changes.added.iter().map(|weight| weight.memory).collect();
+        assert_eq!(memory, [Some(Memory::GpuOffset)]);
+        let selections = graph.unwrap().selections;
+        let matrices: Vec<_> = selections.iter().map(|known| known.matrices).collect();
+        assert_eq!(matrices, [None]);
     }
 
     /// ik_llama.cpp has larger structs, multiplies two matrices of an expert in one operation, and

@@ -6,7 +6,7 @@ use tt_probe::{FileEvents, PageInterval, PageProbes};
 use tt_session::{ProcessCounters, Time};
 
 use crate::{
-    memory::{Mappings, Process},
+    memory::{Mapping, Mappings, Process},
     system,
 };
 
@@ -26,11 +26,7 @@ pub fn process_counters(process: Process, at: Time) -> Option<ProcessCounters> {
 /// memory isn't counted anywhere, so for a process that uses a GPU this returns `u64::MAX`.
 /// KERNEL(7.0, 7.4): fs/proc/task_mmu.c task_mem, mm/hugetlb.c hugetlb_report_usage
 pub fn anonymous_bytes(process: Process, maps: &Mappings) -> u64 {
-    let gpu_devices = ["/dev/dri/", "/dev/kfd", "/dev/nvidia"];
-    if maps
-        .iter()
-        .any(|mapping| gpu_devices.iter().any(|gpu| mapping.path.starts_with(gpu)))
-    {
+    if maps.iter().any(Mapping::is_from_gpu_driver) {
         return u64::MAX;
     }
     let status = process.read_text("status").unwrap_or_default();

@@ -6,7 +6,8 @@
 #   ./check --root   also the tests that load eBPF programs and trace a running engine. They use sudo.
 #                    After changing an eBPF program, run them in a virtual machine first.
 #
-# The engine tests expect the programs of llama.cpp in the directory TENSORTOP_ENGINE_DIR.
+# The engine tests expect the programs of llama.cpp in the directory TENSORTOP_ENGINE_DIR. Those with a
+# GPU expect a build with Vulkan in TENSORTOP_GPU_ENGINE_DIR. The software driver of Mesa is enough.
 # The complete output is stored in target/check.
 set -u -o pipefail
 
@@ -16,8 +17,10 @@ case "$*" in
     --root) full=yes root=yes ;;
     *) echo "ERROR  ./check takes no option but --full or --root."; exit 2 ;;
 esac
-# Tests run in other directories, so this path must be absolute.
+# Tests run in other directories, so these paths must be absolute.
 [ -z "${TENSORTOP_ENGINE_DIR:-}" ] || export TENSORTOP_ENGINE_DIR=$(realpath "$TENSORTOP_ENGINE_DIR")
+[ -z "${TENSORTOP_GPU_ENGINE_DIR:-}" ] ||
+    export TENSORTOP_GPU_ENGINE_DIR=$(realpath "$TENSORTOP_GPU_ENGINE_DIR")
 cd "$(dirname "$0")" || exit 1
 export CARGO_TERM_COLOR=never
 target=${CARGO_TARGET_DIR:-target}
@@ -144,16 +147,29 @@ engine_tests() {
     has_engine && tests -- --ignored --skip root_ engine_
 }
 
-# The names of these tests start with root_. Only the test programs run as root, not cargo. The tests
-# of a program run one at a time, because a probe on a function of the test program sees the calls of
-# all its tests.
-root_tests() {
-    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo --preserve-env=TENSORTOP_ENGINE_DIR"
+# as_root ARGUMENTS...: runs the tests with these names as root, but not cargo. The tests of a program
+# run one at a time, because a probe on a function of the test program sees the calls of all its tests.
+as_root() {
+    local variables=TENSORTOP_ENGINE_DIR,TENSORTOP_GPU_ENGINE_DIR
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo --preserve-env=$variables"
     local status=0
-    has_engine && tests -- --ignored --test-threads=1 root_ || status=1
+    has_engine && tests -- --ignored --test-threads=1 "$@" || status=1
     # The files they created belong to root, and "cargo clean" couldn't delete them.
     sudo chown -R "$(id -u):$(id -g)" "$target/tmp"
     return $status
+}
+
+# The names of these tests start with root_.
+root_tests() {
+    as_root --skip root_gpu_ root_
+}
+
+gpu_tests() {
+    if [ -z "${TENSORTOP_GPU_ENGINE_DIR:-}" ]; then
+        echo "TENSORTOP_GPU_ENGINE_DIR is not set. It must contain a llama-server with Vulkan."
+        return $SKIPPED
+    fi
+    as_root root_gpu_
 }
 
 oldest_compiler() {
@@ -180,6 +196,7 @@ builds() {
     check tests tests || failed=1
     [ -z "$full" ] || check "engine tests" engine_tests || failed=1
     [ -z "$root" ] || check "root tests" root_tests || failed=1
+    [ -z "$root" ] || check "gpu tests" gpu_tests || failed=1
     return $failed
 }
 
