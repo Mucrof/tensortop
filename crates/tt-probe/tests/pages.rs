@@ -741,6 +741,35 @@ fn root_direct_reads_are_recorded() {
     assert_eq!(result.events.direct_bytes, PAGE);
 }
 
+/// The reads of several threads overlap, like those of llama.cpp's expert cache. If the programs
+/// store the reads in progress in an LRU map, this fails on kernels before 6.16 with more than eight
+/// CPUs.
+#[test]
+#[ignore = "needs root"]
+fn root_direct_reads_of_several_threads_are_counted_once() {
+    const THREADS: u64 = 32;
+    const READS: u64 = 128;
+    let file = SparseFile::new("direct_threads", THREADS * READS);
+    file.fill(THREADS * READS * PAGE);
+    let direct = file.open_again(OpenOptions::new().read(true).custom_flags(libc::O_DIRECT));
+    let read_all = || {
+        let read_part = |thread: u64| {
+            for page in thread * READS..(thread + 1) * READS {
+                assert_eq!(read_direct(&direct, page * PAGE, PAGE, PAGE).unwrap(), 4096);
+            }
+        };
+        thread::scope(|scope| {
+            for thread in 0..THREADS {
+                scope.spawn(move || read_part(thread));
+            }
+        });
+    };
+    let result = trace_steps(&file, own_pid(), &[&read_all]).remove(0);
+    let file_bytes = THREADS * READS * PAGE;
+    assert_eq!(result.events.direct_bytes, file_bytes);
+    assert_eq!(result.direct_bytes, file_bytes);
+}
+
 /// Runs a shell script.
 fn shell(lines: &str) -> bool {
     let mut shell = process::Command::new("sh");

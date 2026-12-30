@@ -50,12 +50,14 @@ struct {
 	__type(value, struct tt_file);
 } files SEC(".maps");
 
-/* The reads with direct I/O that the target has begun, by thread. If a read ends without an event,
- * its entry is replaced by the next read of the thread, or by those of other threads. */
+/* The read with direct I/O that a thread of the target has begun. If it ends without an event, the
+ * next read of the thread replaces it. This isn't an LRU map, because with more than eight CPUs,
+ * kernels before 6.16 replace entries that are still in use.
+ * KERNEL(6.12): kernel/bpf/bpf_lru_list.c bpf_common_lru_pop_free */
 struct {
-	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, 1024);
-	__type(key, __u64);
+	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
 	__type(value, struct tt_direct_read);
 } direct_reads SEC(".maps");
 
@@ -252,9 +254,9 @@ static __always_inline __u64 round_up(__u64 bytes, __u64 page_bytes)
 SEC("tp/iomap/iomap_dio_rw_begin")
 int on_direct_read_begin(struct trace_event_raw_iomap_dio_rw_begin *ctx)
 {
-	__u64 thread = bpf_get_current_pid_tgid(), left, failed = 0;
 	struct tt_intervals *state = get_intervals();
-	struct tt_direct_read read, *last;
+	__u64 left, requested, failed = 0;
+	struct tt_direct_read *read;
 	struct tt_file_id id;
 
 	/* These events exist since Linux 6.4, but an older kernel with backported BPF features can lack
@@ -268,16 +270,19 @@ int on_direct_read_begin(struct trace_event_raw_iomap_dio_rw_begin *ctx)
 		return 0;
 	/* The last block of the file is read completely. */
 	left = round_up(ctx->isize, state->page_bytes) - ctx->pos;
-	read.requested = ctx->count < left ? ctx->count : left;
-	read.done_before = ctx->done_before;
+	requested = ctx->count < left ? ctx->count : left;
 	/* The end of an asynchronous read is reported in any thread. */
 	if (!ctx->aio) {
-		last = bpf_map_lookup_elem(&direct_reads, &thread);
-		if (last)
-			failed = last->requested;
-		bpf_map_update_elem(&direct_reads, &thread, &read, BPF_ANY);
+		read = bpf_task_storage_get(&direct_reads, bpf_get_current_task_btf(), 0,
+					    BPF_LOCAL_STORAGE_GET_F_CREATE);
+		/* If there is no memory for it, the read only counts when it ends. */
+		if (!read)
+			return 0;
+		failed = read->requested;
+		read->requested = requested;
+		read->done_before = ctx->done_before;
 	}
-	add_ordered(&state->direct_bytes, read.requested - failed);
+	add_ordered(&state->direct_bytes, requested - failed);
 	return 0;
 }
 
@@ -325,15 +330,16 @@ static __noinline void count_direct(__u32 index, __u64 interval, __u64 bytes, bo
  * after the end of the file. Returns how many bytes were read since the last event. */
 static __noinline __u64 finish_direct_read(struct tt_intervals *state, __u64 bytes, __u64 rest)
 {
-	__u64 thread = bpf_get_current_pid_tgid(), requested = 0;
-	struct tt_direct_read *read = bpf_map_lookup_elem(&direct_reads, &thread);
+	struct tt_direct_read *read =
+		bpf_task_storage_get(&direct_reads, bpf_get_current_task_btf(), 0, 0);
+	__u64 requested = 0;
 
-	/* There is no entry if the read began before it was traced. */
+	/* Both values are 0 if the read began before it was traced. */
 	if (read) {
 		requested = read->requested;
 		/* The result contains what earlier attempts have read. */
 		bytes -= bytes < read->done_before ? bytes : read->done_before;
-		bpf_map_delete_elem(&direct_reads, &thread);
+		read->requested = read->done_before = 0;
 	}
 	add_ordered(&state->direct_bytes, (bytes ? bytes + rest : 0) - requested);
 	return bytes;
