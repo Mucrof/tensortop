@@ -48,6 +48,7 @@ __u64 lost_lookups = 0;    /* those with a dropped event */
 /* A tensor that the engine copies from GPU memory to main memory. */
 struct download {
 	__u64 tensor; /* the ggml_tensor, or 0 if the copy isn't needed anymore */
+	__u64 shape;  /* the ggml_tensor with the shape [n_used, n_tokens], usually the same one */
 	__u64 data;   /* address of the copy */
 	__u64 stack;  /* stack pointer at the start of the function that copies it */
 };
@@ -276,7 +277,10 @@ int on_return(struct pt_regs *ctx)
 /* Data for all events of one GET_ROWS, or of the expert IDs that a GPU has chosen. Its 48 bytes are all
  * the stack that a program may use. */
 struct lookup {
-	__u64 table;  /* the ggml_tensor whose rows are read */
+	union {
+		__u64 table; /* the ggml_tensor whose rows are read, until it has been checked */
+		__u64 shape; /* the ggml_tensor with the shape of the row indices, usually `ids` */
+	};
 	__u64 ids;    /* the ggml_tensor with the row indices */
 	__u64 data;   /* address of the row indices, or 0 to read it from `ids` */
 	__u64 stride; /* distance between the indices of two tokens in bytes */
@@ -381,24 +385,24 @@ static long send_large(__u64 index, struct lookup *lookup)
 }
 
 /*
- * Reads the shape of the row indices from their ggml_tensor, and their address if it is unknown. For
- * experts, the shape is [n_used, n_tokens]. Token IDs are a vector with one number per token.
+ * Reads the shape of the row indices, and their address if it is unknown. For experts, the shape is
+ * [n_used, n_tokens]. Token IDs are a vector with one number per token.
  */
 static __always_inline bool read_shape(struct lookup *lookup, bool experts)
 {
-	void *ids = (void *)lookup->ids;
+	void *shape = (void *)lookup->shape;
 	__u32 skip = experts ? 8 : 0;
 
 	lookup->ids_per_token = 1;
 	/* Both sizes are far below 2^32, so the lower halves are enough. */
 	return !(experts && bpf_probe_read_user(&lookup->ids_per_token, sizeof(lookup->ids_per_token),
-						ids + ne_offset)) &&
+						shape + ne_offset)) &&
 	       !bpf_probe_read_user(&lookup->n_tokens, sizeof(lookup->n_tokens),
-				    ids + ne_offset + skip) &&
+				    shape + ne_offset + skip) &&
 	       !bpf_probe_read_user(&lookup->stride, sizeof(lookup->stride),
-				    ids + nb_offset + skip) &&
-	       (lookup->data ||
-		!bpf_probe_read_user(&lookup->data, sizeof(lookup->data), ids + data_offset));
+				    shape + nb_offset + skip) &&
+	       (lookup->data || !bpf_probe_read_user(&lookup->data, sizeof(lookup->data),
+						     (void *)lookup->ids + data_offset));
 }
 
 static __always_inline void count_lookup(struct lookup *lookup)
@@ -454,6 +458,7 @@ int on_get_rows(struct pt_regs *ctx)
 		if (!with_text)
 			return 0;
 	}
+	lookup.shape = lookup.ids;
 	lookup.data = 0;
 	send_lookup(&lookup, experts);
 	return 0;
@@ -507,6 +512,7 @@ int on_cpu_graph(struct pt_regs *ctx)
 	lookup.ids = find_expert_ids((void *)PT_REGS_PARM1(ctx));
 	if (!lookup.ids)
 		return 0;
+	lookup.shape = lookup.ids;
 	lookup.data = 0;
 	count_lookup(&lookup);
 	send_lookup(&lookup, true);
@@ -514,22 +520,41 @@ int on_cpu_graph(struct pt_regs *ctx)
 }
 
 /*
+ * Returns the address of the ggml_tensor with the shape [n_used, n_tokens] if this tensor can contain
+ * expert IDs, and 0 if not. They have few numbers per token, unlike most other tensors that the
+ * engine downloads, such as the logits. With an expert cache (--moe-cache-mib), the tensor is a
+ * vector with the IDs of all tokens. The one that it was made from has the shape.
+ * ENGINE(llama.cpp b13710): src/llama-moe-cache.cpp build_lookup
+ */
+static __always_inline __u64 find_id_shape(__u64 tensor)
+{
+	__u64 source = 0, sizes[2] = {}, total;
+
+	if (bpf_probe_read_user(sizes, sizeof(sizes), (void *)tensor + ne_offset))
+		return 0;
+	total = sizes[0];
+	if (sizes[1] == 1 &&
+	    !bpf_probe_read_user(&source, sizeof(source), (void *)tensor + src_offset) &&
+	    !bpf_probe_read_user(sizes, sizeof(sizes), (void *)source + ne_offset) &&
+	    sizes[0] <= TT_MAX_USED && sizes[0] * sizes[1] == total)
+		return source;
+	return total <= TT_MAX_USED ? tensor : 0;
+}
+
+/*
  * ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp
  * ggml_backend_tensor_get_async(backend, tensor, data, offset, size)
  *
- * Copies a tensor from GPU memory to main memory. Expert IDs have few numbers per token, unlike
- * most other tensors for which the engine calls this, such as the logits.
+ * Copies a tensor from GPU memory to main memory.
  */
 SEC("uprobe")
 int on_download(struct pt_regs *ctx)
 {
 	__u64 tensor = PT_REGS_PARM2(ctx);
+	__u64 shape = PT_REGS_PARM4(ctx) ? 0 : find_id_shape(tensor);
 	struct download *download;
-	__u32 n_used = 0;
 
-	if (PT_REGS_PARM4(ctx) ||
-	    bpf_probe_read_user(&n_used, sizeof(n_used), (void *)tensor + ne_offset) ||
-	    n_used > TT_MAX_USED)
+	if (!shape)
 		return 0;
 	download = bpf_task_storage_get(&downloads, bpf_get_current_task_btf(), 0,
 					BPF_LOCAL_STORAGE_GET_F_CREATE);
@@ -537,6 +562,7 @@ int on_download(struct pt_regs *ctx)
 	if (!download)
 		return 0;
 	download->tensor = tensor;
+	download->shape = shape;
 	download->data = PT_REGS_PARM3(ctx);
 	download->stack = entry_stack(ctx);
 	return 0;
@@ -549,7 +575,12 @@ int on_download(struct pt_regs *ctx)
  * If a GPU computes experts that are in main memory, the engine uploads only those that the pass
  * uses. To find them, it downloads the expert IDs of the layer and waits until they have arrived.
  * They are complete at the first upload.
- * ENGINE(llama.cpp b13710): src/llama-context.cpp sched_copy_experts
+ * ENGINE(llama.cpp b13710): src/llama-context.cpp sched_copy_experts, src/llama-moe-cache.cpp copy
+ *
+ * If the engine has an expert cache, it doesn't upload anything if the cache contains all experts, or
+ * leaves the uploads to another function. This program is therefore also attached to a function that
+ * is always called at the end:
+ * ENGINE(llama.cpp b13710): src/llama-moe-cache.cpp llama_moe_cache::flush_uploads(this, backend)
  *
  * Both calls come from the same function, so the stack pointer is the same. The scheduler also
  * downloads the inputs of the CPU ahead of time. These may not have arrived at the next upload, but
@@ -565,6 +596,7 @@ int on_upload(struct pt_regs *ctx)
 
 	if (!download || !download->tensor || download->stack != entry_stack(ctx))
 		return 0;
+	lookup.shape = download->shape;
 	lookup.ids = download->tensor;
 	lookup.data = download->data;
 	/* The next uploads belong to the same experts. */

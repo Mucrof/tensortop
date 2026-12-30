@@ -200,11 +200,11 @@ impl Engine {
             None => SourceState::Working,
             Some(reason) => SourceState::Unavailable(reason),
         };
-        let expert_probes = self.ggml.as_ref().ok();
-        let expert_probes = expert_probes.map(|ggml| ggml.layout.variant.expert_probes);
+        let variant = self.ggml.as_ref().ok().map(|ggml| ggml.layout.variant);
         // The probe on GET_ROWS provides the experts and the text. Others only provide the experts.
         let is_for_both = |(program, _): &(Probe, &str)| *program == Probe::RowLookup;
-        let has_only_experts = expert_probes.is_some_and(|all| !all.iter().any(is_for_both));
+        let has_only_experts =
+            variant.is_some_and(|variant| !variant.expert_probes.iter().any(is_for_both));
         let text_state = || match rows_state(text) {
             SourceState::Working if has_only_experts => {
                 let function = LLAMA_CPP.expert_probes[0].1.to_owned();
@@ -369,9 +369,9 @@ impl Engine {
                 let probe = location.attach(programs, program, process);
                 probe.map_err(|error| probe_error_reason(&error))
             };
-            let mut on_experts = expert_probes
+            let mut on_experts = variant
                 .filter(|_| experts)
-                .map(|programs| ExpertProbes::new(process, programs, &expert_status));
+                .map(|variant| ExpertProbes::new(process, variant, &expert_status));
             if let Some(probes) = &mut on_experts {
                 let maps = process.mappings().unwrap_or_default();
                 probes.update(&maps, attach_for_experts);

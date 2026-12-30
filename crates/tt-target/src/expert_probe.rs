@@ -18,6 +18,7 @@ use tt_session::Reason;
 
 use crate::{
     engine::{find_function, find_images},
+    ggml::Variant,
     image::Image,
     memory::{Address, Mapping, Mappings, Process},
     probe_location::{self, ProbeLocation},
@@ -48,8 +49,8 @@ impl ExpertStatus {
 
 pub struct ExpertProbes<'a> {
     process: Process,
-    /// The eBPF programs, and the names of the functions that they belong to.
-    programs: &'static [(Probe, &'static str)],
+    /// Contains the eBPF programs, and the names of the functions that they belong to.
+    variant: &'static Variant,
     status: &'a ExpertStatus,
     /// The code that was mapped at the last search for the functions. Empty if the search has to be
     /// repeated in any case.
@@ -61,12 +62,12 @@ pub struct ExpertProbes<'a> {
 impl ExpertProbes<'_> {
     pub fn new<'a>(
         process: Process,
-        programs: &'static [(Probe, &'static str)],
+        variant: &'static Variant,
         status: &'a ExpertStatus,
     ) -> ExpertProbes<'a> {
         ExpertProbes {
             process,
-            programs,
+            variant,
             status,
             searched_code: Vec::new(),
             probes: Vec::new(),
@@ -89,12 +90,16 @@ impl ExpertProbes<'_> {
         }
         self.searched_code = code;
         let (images, _) = find_images(self.process, maps);
-        let probes = self.programs.iter().map(|(program, function)| {
+        let attached = |(program, function): &(Probe, &'static str)| {
             let (library, location) = find(self.process, &images, function, maps)?;
             Ok((library, attach(*program, &location)?))
-        });
-        let probes: Result<Vec<_>, Reason> = probes.collect();
-        if probes.is_err() {
+        };
+        let probes = self.variant.expert_probes.iter().map(attached);
+        let mut probes: Result<Vec<_>, Reason> = probes.collect();
+        if let Ok(probes) = &mut probes {
+            let optional = self.variant.optional_expert_probes.iter();
+            probes.extend(optional.filter_map(|one| attached(one).ok()));
+        } else {
             let now = self.process.mappings().unwrap_or_default();
             // An exiting process has no mappings left. Don't report that as an error.
             if now.is_empty() {
@@ -175,7 +180,7 @@ mod tests {
         let (outdated, current) = (with_moved_library(process), process.mappings().unwrap());
         let status = ExpertStatus::new(None);
         let function = LLAMA_CPP.expert_probes[0].1;
-        let mut probes = ExpertProbes::new(process, LLAMA_CPP.expert_probes, &status);
+        let mut probes = ExpertProbes::new(process, &LLAMA_CPP, &status);
         let was_found = Reason::KernelRejected("the function was found".to_owned());
         let mut reason = |maps: &Mappings| {
             probes.update(maps, |_, _| Err(was_found.clone()));

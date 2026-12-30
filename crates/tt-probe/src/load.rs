@@ -171,8 +171,9 @@ pub enum Probe {
     /// Entry of the function that copies a tensor from GPU memory to main memory. The engine calls
     /// it for the expert IDs before it uploads experts.
     Download,
-    /// Entry of the function that copies data from main memory to GPU memory. It reports the experts
-    /// after a download of their IDs.
+    /// Entry of the function that copies data from main memory to GPU memory, or of another one that
+    /// the engine calls after a download of expert IDs from the same function. It reports these
+    /// experts.
     Upload,
     /// Entry of the function with which ik_llama.cpp multiplies a part of an expert's matrix.
     ExpertMatrix,

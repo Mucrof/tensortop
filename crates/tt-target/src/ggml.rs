@@ -57,6 +57,8 @@ pub struct Variant {
     pub keeps_merged_parts: bool,
     /// The probes that report the experts, and the functions where they are attached.
     pub expert_probes: &'static [(Probe, &'static str)],
+    /// The same for functions that not every version of the engine has.
+    pub optional_expert_probes: &'static [(Probe, &'static str)],
     /// Offsets of `free_buffer` and `get_base` in `ggml_backend_buffer`. The first one is null if
     /// the memory belongs to something else, for example a file mapping.
     pub buffer_functions: [usize; 2],
@@ -94,6 +96,11 @@ pub static LLAMA_CPP: Variant = Variant {
         (Probe::Download, "ggml_backend_tensor_get_async"),
         (Probe::Upload, "ggml_backend_tensor_set_async"),
     ],
+    // llama_moe_cache::flush_uploads(ggml_backend *)
+    optional_expert_probes: &[(
+        Probe::Upload,
+        "_ZN15llama_moe_cache13flush_uploadsEP12ggml_backend",
+    )],
     buffer_functions: [0, 8],
     // cmpq $0,0xe8(%rdi): checks whether view_src is null.
     view_accessor: ("ggml_is_view", &[0x48, 0x83, 0xbf]),
@@ -123,6 +130,7 @@ pub static IK_LLAMA_CPP: Variant = Variant {
     keeps_merged_parts: true,
     // This one reports all experts that the CPU computes, even if a GPU has selected them.
     expert_probes: &[(Probe::ExpertMatrix, "iqk_mul_mat_moe")],
+    optional_expert_probes: &[],
     // The struct begins with `get_name`.
     buffer_functions: [8, 16],
     // mov 0x120(%rdi),%rax: asserts that view_src isn't null. ggml_is_view isn't exported.

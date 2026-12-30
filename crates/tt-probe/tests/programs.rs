@@ -102,6 +102,18 @@ fn copy_experts(ids: &Tensor, to: &[i32], offset: u64, before_upload: &dyn Fn())
     black_box(upload(1, 2, 3, 6, 7));
 }
 
+#[inline(never)]
+extern "C" fn flush_uploads(cache: u64, backend: u64) -> u64 {
+    black_box(cache ^ backend)
+}
+
+/// Does the same if all experts are in the engine's expert cache: there is nothing to upload.
+#[inline(never)]
+fn copy_cached_experts(ids: &Tensor, to: &[i32]) {
+    black_box(download(1, ids, to.as_ptr(), 0, 64));
+    black_box(flush_uploads(2, 1));
+}
+
 /// Stands in for `ggml_compute_params`. The first field is the index of the compute thread.
 #[repr(C)]
 struct Parameters {
@@ -357,6 +369,19 @@ fn root_experts_uploaded_to_a_gpu_are_reported() {
     let numbers = row_ids(300);
     let on_gpu = |used, tokens| Tensor::new([used, tokens], 16, 0x1000);
     let (two, many, logits) = (on_gpu(2, 2), on_gpu(2, 300), on_gpu(17, 2));
+    // With an expert cache, the IDs are a vector. The tensor that it was made from has no gaps
+    // between the tokens.
+    let dense_numbers = numbers.chunks(4).flat_map(|token| &token[..2]);
+    let dense_numbers: Vec<i32> = dense_numbers.copied().collect();
+    let dense = |tokens| Tensor::new([2, tokens], 8, 0x1000);
+    let (dense_two, dense_many) = (dense(2), dense(300));
+    let vector_of = |tensor, count| {
+        let vector = Tensor::new([count, 1], 4 * count, 0x1000);
+        vector.with_sources([tensor, tensor])
+    };
+    let two_as_vector = vector_of(&dense_two, 4);
+    let many_as_vector = vector_of(&dense_many, 600);
+    let logits_as_vector = vector_of(&logits, 34);
     let no_nodes = Graph {
         leafs: 0,
         nodes: 0,
@@ -366,16 +391,23 @@ fn root_experts_uploaded_to_a_gpu_are_reported() {
         black_box(download(1, &two, numbers[4..].as_ptr(), 0, 64));
     };
 
-    let log = RefCell::new(Vec::new());
+    let received = RefCell::new(Vec::new());
     let counts = with_programs(LAYOUT, TokenIds::Ignore, BUFFER_BYTES, |programs| {
         let events = programs.events().unwrap();
-        let reader = events.reader(|event| log.borrow_mut().push(describe(&event)));
+        let reader = events.reader(|event| {
+            if let EventKind::RowLookup(e) = event.kind {
+                let ids: Vec<Vec<i32>> = e.by_token().map(Iterator::collect).collect();
+                let event = (e.lookup, e.tensor, e.first_token, ids);
+                received.borrow_mut().push(event);
+            }
+        });
         let reader = reader.unwrap();
         let functions = [
             (Probe::Compute, compute as *const ()),
             (Probe::CpuGraph, compute_on_cpu as *const ()),
             (Probe::Download, download as *const ()),
             (Probe::Upload, upload as *const ()),
+            (Probe::Upload, flush_uploads as *const ()),
         ];
         let attached = functions.map(|(program, at)| attach(programs, program, at as u64));
         copy_experts(&two, &numbers, 0, &|| ());
@@ -383,6 +415,9 @@ fn root_experts_uploaded_to_a_gpu_are_reported() {
         copy_experts(&two, &numbers, 0, &|| {
             thread::scope(|scope| scope.spawn(download_others).join().unwrap());
         });
+        copy_experts(&two_as_vector, &dense_numbers, 0, &|| ());
+        copy_experts(&many_as_vector, &dense_numbers, 0, &|| ());
+        copy_cached_experts(&two, &numbers);
         // The last download comes from a different function, like those that the scheduler starts
         // ahead of time.
         copy_experts(&two, &numbers, 0, &download_others);
@@ -395,29 +430,32 @@ fn root_experts_uploaded_to_a_gpu_are_reported() {
         copy_experts(&two, &numbers, 8, &|| ());
         // No model uses 17 experts per token.
         copy_experts(&logits, &numbers, 0, &|| ());
+        copy_experts(&logits_as_vector, &numbers, 0, &|| ());
         reader.read().unwrap();
         drop(attached);
         programs.counts()
     });
 
-    let log = log.into_inner();
-    let pieces = log.iter().map(|s| s.split(", 0) [[0, 1]").next().unwrap());
-    let pieces: Vec<&str> = pieces.collect();
-    let expected = [
-        "call 0 look-up 1 (2, 2",
-        "call 0 look-up 2 (2, 300",
-        "call 0 look-up 2 (2, 300, 128) ",
-        "call 0 look-up 2 (2, 300, 256) ",
-        "call 0 look-up 3 (2, 2",
-        "call 1 5 6 after 0 resets",
+    let mut expected = Vec::new();
+    let copies = [
+        (&two, 2),
+        (&many, 300),
+        (&two, 2),
+        (&two_as_vector, 2),
+        (&many_as_vector, 300),
+        (&two, 2),
     ];
-    assert_eq!(pieces.len(), expected.len(), "{log:?}");
-    for (piece, expected) in pieces.iter().zip(expected) {
-        assert!(piece.starts_with(expected), "{piece} instead of {expected}");
+    for (lookup, (ids, tokens)) in (1..).zip(copies) {
+        // An event contains up to 128 tokens.
+        for (event, numbers) in (0..).zip(dense_numbers[..2 * tokens].chunks(2 * 128)) {
+            let numbers: Vec<Vec<i32>> = numbers.chunks(2).map(<[i32]>::to_vec).collect();
+            expected.push((lookup, ids.address(), 128 * event, numbers));
+        }
     }
+    assert_eq!(received.into_inner(), expected);
     let expected = EventCounts {
         compute_calls: 1,
-        lookups: 3,
+        lookups: 6,
         ..EventCounts::default()
     };
     assert_eq!(counts.unwrap(), expected);

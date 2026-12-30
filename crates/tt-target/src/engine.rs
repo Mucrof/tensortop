@@ -28,8 +28,8 @@ const RESET_FUNCTION: &str = "ggml_backend_sched_reset";
 /// Waits until all backends of a scheduler have finished their work.
 const SYNCHRONIZE_FUNCTION: &str = "ggml_backend_sched_synchronize";
 /// Start of the names of all functions that we look up. The ones with `iqk_` only exist in
-/// ik_llama.cpp.
-const FUNCTION_PREFIXES: [&str; 2] = ["ggml_", "iqk_"];
+/// ik_llama.cpp. The last one is the class `llama_moe_cache`.
+const FUNCTION_PREFIXES: [&str; 3] = ["ggml_", "iqk_", "_ZN15llama_moe_cache"];
 
 /// Locations of the probes that are attached from the start.
 pub struct ProbeLocations {
@@ -338,7 +338,8 @@ mod tests {
     #[test]
     fn expert_functions_have_one_of_the_searched_prefixes() {
         let variants = [&LLAMA_CPP, &IK_LLAMA_CPP];
-        for (_, function) in variants.iter().flat_map(|variant| variant.expert_probes) {
+        let lists = variants.map(|all| [all.expert_probes, all.optional_expert_probes]);
+        for (_, function) in lists.iter().flatten().copied().flatten() {
             let mut prefixes = FUNCTION_PREFIXES.iter();
             assert!(prefixes.any(|p| function.starts_with(p)), "{function}");
         }
