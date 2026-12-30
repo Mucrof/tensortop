@@ -239,17 +239,17 @@ fn expected_experts(model: &Routed, tokens: &[u32]) -> Vec<UsedExperts> {
 fn trace_a_known_model(options: &[&str], prompt: usize, written: usize) {
     let routed = model(&format!("{prompt}-{}", options.len()));
     let server = Server::start(&routed.file, options, &[]).unwrap();
-    compare_with_known_routing(&routed, &server, prompt, written);
+    let prompt: Vec<u32> = (0..prompt)
+        .map(|i| u32::try_from(i * 7 % 128).unwrap())
+        .collect();
+    compare_with_known_routing(&routed, &server, &prompt, written);
 }
 
 /// Lets the engine process a prompt and generate `written` tokens, and compares the observations
 /// with what the model must have done.
-fn compare_with_known_routing(routed: &Routed, server: &Server, prompt: usize, written: usize) {
-    let prompt: Vec<u32> = (0..prompt)
-        .map(|i| u32::try_from(i * 7 % 128).unwrap())
-        .collect();
+fn compare_with_known_routing(routed: &Routed, server: &Server, prompt: &[u32], written: usize) {
     let mut traces = trace(server, vec![engine(server)], || {
-        assert!(server.complete(&prompt, written).unwrap());
+        assert!(server.complete(prompt, written).unwrap());
     });
     let trace = traces.remove(0);
 
@@ -268,14 +268,14 @@ fn compare_with_known_routing(routed: &Routed, server: &Server, prompt: usize, w
     );
     let mut token = *prompt.last().unwrap();
     for (i, (graph, begin, end)) in passes.iter().enumerate() {
-        let tokens = if i == 0 { prompt.clone() } else { vec![token] };
+        let tokens = if i == 0 { prompt } else { &[token] };
         assert_eq!(
             (begin.tokens as usize, begin.outputs),
             (tokens.len(), 1),
             "pass {i}"
         );
         let end = end.unwrap();
-        assert_eq!(end.experts, expected_experts(routed, &tokens), "pass {i}");
+        assert_eq!(end.experts, expected_experts(routed, tokens), "pass {i}");
         assert_eq!(end.text, None, "text wasn't requested");
         assert_eq!(end.rows.len(), 1, "pass {i}");
         assert_eq!(end.rows[0].rows, u64::from(begin.tokens), "pass {i}");

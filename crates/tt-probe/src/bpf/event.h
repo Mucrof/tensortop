@@ -37,9 +37,9 @@ struct tt_event {
 
 /*
  * Row indices of a GET_ROWS for some of its tokens: either the IDs of the experts selected for each
- * token, or the token IDs themselves, with one number per token. If a GPU has selected the experts
- * and the CPU computes them, their IDs are sent without a GET_ROWS. The struct is followed by
- * TT_MAX_USED numbers per token, of which the first ids_per_token are valid.
+ * token, or the token IDs themselves, with one number per token. If a GPU has selected the experts,
+ * their IDs are sent without a GET_ROWS. The struct is followed by TT_MAX_USED numbers per token, of
+ * which the first ids_per_token are valid.
  */
 struct tt_row_lookup {
 	struct tt_event event;

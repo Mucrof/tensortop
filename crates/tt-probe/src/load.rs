@@ -168,6 +168,12 @@ pub enum Probe {
     /// Entry of the function that computes a graph, or a part of one, on the CPU. It reports the
     /// experts if a GPU has selected them.
     CpuGraph,
+    /// Entry of the function that copies a tensor from GPU memory to main memory. The engine calls
+    /// it for the expert IDs before it uploads experts.
+    Download,
+    /// Entry of the function that copies data from main memory to GPU memory. It reports the experts
+    /// after a download of their IDs.
+    Upload,
     /// Entry of the function with which ik_llama.cpp multiplies a part of an expert's matrix.
     ExpertMatrix,
 }
@@ -190,8 +196,8 @@ pub struct EventCounts {
     /// Events dropped because the buffer was full, not counting the ones below.
     pub lost: u64,
     /// `GET_ROWS` operations, how many of them have nothing to do with experts, and how many had a
-    /// dropped event. The experts that [`Probe::CpuGraph`] and [`Probe::ExpertMatrix`] report are
-    /// counted here too.
+    /// dropped event. The experts that [`Probe::CpuGraph`], [`Probe::Upload`] and
+    /// [`Probe::ExpertMatrix`] report are counted here too.
     pub lookups: u64,
     pub other_lookups: u64,
     pub lost_lookups: u64,
@@ -276,6 +282,8 @@ impl Programs<'_> {
             Probe::Synchronize => (&all.on_synchronize, "the probe on the wait for the GPU"),
             Probe::RowLookup => (&all.on_get_rows, "the probe on GET_ROWS"),
             Probe::CpuGraph => (&all.on_cpu_graph, "the probe on graphs on the CPU"),
+            Probe::Download => (&all.on_download, "the probe on copies from the GPU"),
+            Probe::Upload => (&all.on_upload, "the probe on copies to the GPU"),
             Probe::ExpertMatrix => (&all.on_expert_matrix, "the probe on the expert matrices"),
         };
         let options = UprobeOpts {

@@ -9,7 +9,7 @@
 
 mod common;
 
-use std::{cell::RefCell, hint::black_box};
+use std::{cell::RefCell, hint::black_box, thread};
 
 use common::{attach, attach_inside};
 use tt_probe::{
@@ -81,6 +81,25 @@ struct Graph {
 #[inline(never)]
 extern "C" fn compute_on_cpu(graph: &Graph, threads: u64) -> u64 {
     black_box(u64::from(graph.nodes) + threads)
+}
+
+#[inline(never)]
+extern "C" fn download(backend: u64, ids: &Tensor, to: *const i32, offset: u64, bytes: u64) -> u64 {
+    black_box(backend + ids.address() + to as u64 + offset + bytes)
+}
+
+#[inline(never)]
+extern "C" fn upload(backend: u64, tensor: u64, from: u64, offset: u64, bytes: u64) -> u64 {
+    black_box(backend ^ tensor ^ from ^ offset ^ bytes)
+}
+
+/// Downloads the IDs of experts and uploads two of the experts, from the same stack frame.
+#[inline(never)]
+fn copy_experts(ids: &Tensor, to: &[i32], offset: u64, before_upload: &dyn Fn()) {
+    black_box(download(1, ids, to.as_ptr(), offset, 64));
+    before_upload();
+    black_box(upload(1, 2, 3, 4, 5));
+    black_box(upload(1, 2, 3, 6, 7));
 }
 
 /// Stands in for `ggml_compute_params`. The first field is the index of the compute thread.
@@ -324,6 +343,80 @@ fn root_experts_chosen_by_a_gpu_are_reported() {
     let expected = [0, 128, 256].map(|first| format!("call 0 look-up 3 (2, 300, {first}"));
     assert_eq!(pieces, expected);
     let expected = EventCounts {
+        lookups: 3,
+        ..EventCounts::default()
+    };
+    assert_eq!(counts.unwrap(), expected);
+}
+
+/// If a GPU computes experts that are in main memory, the engine downloads their IDs before it
+/// uploads the first of them. The `ggml_tensor` of the IDs contains an address on the GPU.
+#[test]
+#[ignore = "needs root"]
+fn root_experts_uploaded_to_a_gpu_are_reported() {
+    let numbers = row_ids(300);
+    let on_gpu = |used, tokens| Tensor::new([used, tokens], 16, 0x1000);
+    let (two, many, logits) = (on_gpu(2, 2), on_gpu(2, 300), on_gpu(17, 2));
+    let no_nodes = Graph {
+        leafs: 0,
+        nodes: 0,
+        first_node: std::ptr::null(),
+    };
+    let download_others = || {
+        black_box(download(1, &two, numbers[4..].as_ptr(), 0, 64));
+    };
+
+    let log = RefCell::new(Vec::new());
+    let counts = with_programs(LAYOUT, TokenIds::Ignore, BUFFER_BYTES, |programs| {
+        let events = programs.events().unwrap();
+        let reader = events.reader(|event| log.borrow_mut().push(describe(&event)));
+        let reader = reader.unwrap();
+        let functions = [
+            (Probe::Compute, compute as *const ()),
+            (Probe::CpuGraph, compute_on_cpu as *const ()),
+            (Probe::Download, download as *const ()),
+            (Probe::Upload, upload as *const ()),
+        ];
+        let attached = functions.map(|(program, at)| attach(programs, program, at as u64));
+        copy_experts(&two, &numbers, 0, &|| ());
+        copy_experts(&many, &numbers, 0, &|| ());
+        copy_experts(&two, &numbers, 0, &|| {
+            thread::scope(|scope| scope.spawn(download_others).join().unwrap());
+        });
+        // The last download comes from a different function, like those that the scheduler starts
+        // ahead of time.
+        copy_experts(&two, &numbers, 0, &download_others);
+        // The CPU may overwrite the downloaded numbers in the meantime.
+        copy_experts(&two, &numbers, 0, &|| {
+            black_box(compute_on_cpu(black_box(&no_nodes), 3));
+        });
+        copy_experts(&two, &numbers, 0, &|| pass(&[]));
+        // The first numbers are missing.
+        copy_experts(&two, &numbers, 8, &|| ());
+        // No model uses 17 experts per token.
+        copy_experts(&logits, &numbers, 0, &|| ());
+        reader.read().unwrap();
+        drop(attached);
+        programs.counts()
+    });
+
+    let log = log.into_inner();
+    let pieces = log.iter().map(|s| s.split(", 0) [[0, 1]").next().unwrap());
+    let pieces: Vec<&str> = pieces.collect();
+    let expected = [
+        "call 0 look-up 1 (2, 2",
+        "call 0 look-up 2 (2, 300",
+        "call 0 look-up 2 (2, 300, 128) ",
+        "call 0 look-up 2 (2, 300, 256) ",
+        "call 0 look-up 3 (2, 2",
+        "call 1 5 6 after 0 resets",
+    ];
+    assert_eq!(pieces.len(), expected.len(), "{log:?}");
+    for (piece, expected) in pieces.iter().zip(expected) {
+        assert!(piece.starts_with(expected), "{piece} instead of {expected}");
+    }
+    let expected = EventCounts {
+        compute_calls: 1,
         lookups: 3,
         ..EventCounts::default()
     };

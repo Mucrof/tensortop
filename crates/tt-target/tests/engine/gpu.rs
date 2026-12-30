@@ -57,18 +57,21 @@ fn root_gpu_locations_of_all_tensors_are_reported() {
     }
 }
 
-/// The GPU chooses the experts, and the CPU computes them. The GPU would also compute the experts of
-/// a prompt with 32 tokens or more, unless this is turned off.
+/// The GPU chooses the experts. The CPU computes them if the pass has less than 32 tokens, or with
+/// `--no-op-offload`. Otherwise the engine uploads them, and the GPU computes them.
 #[test]
 #[ignore = "needs root and an engine with Vulkan"]
 fn root_gpu_experts_in_cpu_memory_are_reported() {
     for (options, prompt) in [
         (&["--cpu-moe"][..], 31),
+        (&["--cpu-moe"], 300),
         (&["--cpu-moe", "--no-op-offload"], 300),
     ] {
-        let routed = model(&format!("gpu-cpu-moe-{prompt}"));
+        let routed = model(&format!("gpu-cpu-moe-{prompt}-{}", options.len()));
         let server = Server::start_on_gpu(&routed.file, options).unwrap();
-        compare_with_known_routing(&routed, &server, prompt, 20);
+        // The three different tokens only use some of the experts.
+        let prompt: Vec<u32> = [3, 50, 101].into_iter().cycle().take(prompt).collect();
+        compare_with_known_routing(&routed, &server, &prompt, 20);
     }
 }
 
@@ -79,21 +82,26 @@ fn root_gpu_experts_in_cpu_memory_are_reported() {
 fn root_gpu_experts_in_gpu_memory_are_unknown() {
     let routed = model("gpu-experts");
     let server = Server::start_on_gpu(&routed.file, &["--n-cpu-moe", "3"]).unwrap();
-    let mut tokens = vec![1, 2, 3];
+    let prompts = [vec![1, 2, 3], [1, 2, 3].repeat(20)];
     let trace = trace(&server, vec![engine(&server)], || {
-        assert!(server.complete(&tokens, 5).unwrap());
+        for prompt in &prompts {
+            assert!(server.complete(prompt, 5).unwrap());
+        }
     });
     let passes = trace[0].passes();
-    assert_eq!(passes.len(), 5);
+    assert_eq!(passes.len(), 10);
     let unknown = UsedExperts {
         experts: Vec::new(),
         incomplete: Some(Reason::ComputedOnGpu),
     };
-    for (_, _, end) in passes {
-        let mut expected = expected_experts(&routed, &tokens);
-        expected[3..].fill(unknown.clone());
-        assert_eq!(end.unwrap().experts, expected);
-        tokens = vec![routed.next(tokens[tokens.len() - 1])];
+    for (prompt, passes) in prompts.into_iter().zip(passes.chunks(5)) {
+        let mut tokens = prompt;
+        for (_, _, end) in passes {
+            let mut expected = expected_experts(&routed, &tokens);
+            expected[3..].fill(unknown.clone());
+            assert_eq!(end.unwrap().experts, expected);
+            tokens = vec![routed.next(tokens[tokens.len() - 1])];
+        }
     }
 }
 

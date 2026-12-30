@@ -91,6 +91,8 @@ pub static LLAMA_CPP: Variant = Variant {
     expert_probes: &[
         (Probe::RowLookup, "ggml_compute_forward_get_rows"),
         (Probe::CpuGraph, "ggml_graph_compute"),
+        (Probe::Download, "ggml_backend_tensor_get_async"),
+        (Probe::Upload, "ggml_backend_tensor_set_async"),
     ],
     buffer_functions: [0, 8],
     // cmpq $0,0xe8(%rdi): checks whether view_src is null.

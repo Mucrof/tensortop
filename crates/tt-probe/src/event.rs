@@ -45,9 +45,9 @@ pub enum EventKind<'a> {
     /// The engine starts to wait until the GPU has finished all work of this scheduler. Not sent if
     /// the scheduler only uses the CPU.
     Wait { scheduler: u64, returns_to: u64 },
-    /// The engine is about to run a `GET_ROWS` with the IDs of selected experts, or the CPU is about
-    /// to compute experts that a GPU has selected. With text enabled, every other `GET_ROWS` is
-    /// reported too, including the one with the token IDs.
+    /// The engine is about to run a `GET_ROWS` with the IDs of selected experts, or to compute
+    /// experts that a GPU has selected. With text enabled, every other `GET_ROWS` is reported too,
+    /// including the one with the token IDs.
     RowLookup(RowIds<'a>),
     /// ik_llama.cpp is about to multiply the matrix of an expert with the inputs that have chosen
     /// this expert. Every compute thread can send this.

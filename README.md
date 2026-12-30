@@ -252,8 +252,8 @@ it can't determine are shown as unknown. It never guesses.
 | ik_llama.cpp on the CPU | yes | yes | yes | yes, but with `-rtr` only while loading |
 | Ollama 0.30 or newer without a GPU | yes | yes | yes, but almost everything is a copy | only while loading |
 | llama.cpp or Ollama with the whole model on a GPU | as listed in the compute graph | no | only that they are on the GPU | only while loading |
-| llama.cpp with a MoE model that doesn't fit on the GPU. By default it keeps the experts of some layers on the CPU | yes | in these layers, while generating | for these experts | for these experts |
-| llama.cpp with `--cpu-moe` (all experts on the CPU, everything else on the GPU) | yes | while generating | for the experts | for the experts, with `--load-mode mmap` |
+| llama.cpp with a MoE model that doesn't fit on the GPU. By default it keeps the experts of some layers in RAM | yes | in these layers | for these experts | for these experts |
+| llama.cpp with `--cpu-moe` (all experts in RAM, everything else on the GPU) | yes | yes | for the experts | for the experts, with `--load-mode mmap` |
 | Any other program that maps a GGUF file, and llama.cpp without symbols | with [`--accessed-bits`](#engines-whose-passes-cant-be-traced) | with `--accessed-bits` | only the file, not copies of its tensors | yes, per second instead of per pass |
 
 The rows without a GPU are tested: llama.cpp with four builds (built from source,
@@ -315,10 +315,10 @@ kernel uses the same bits to decide which pages to evict.
   only lists these programs if their name contains `llama` or `ggml`, but you can
   attach to any of them by name or PID.
 - **No GPU memory accesses.** AMD's driver has no interface to monitor them. If
-  the GPU computes the experts, tensortop can't tell which ones were used. With
-  `--cpu-moe`, llama.cpp computes the experts on the CPU and everything else on
-  the GPU. They are then visible while the model generates text. Prompts of 32
-  tokens or more still run on the GPU unless you also use `--no-op-offload`.
+  the experts are in GPU memory, tensortop can't tell which ones were used. With
+  `--cpu-moe`, llama.cpp keeps them in RAM, and tensortop shows which ones a pass
+  uses. This includes prompts of 32 tokens or more, for which llama.cpp uploads
+  the used experts to the GPU.
 - **No times for the parts of a long prompt on a GPU.** llama.cpp splits a long
   prompt into several passes and hands them to the GPU without waiting in
   between, so tensortop can't see when the GPU finishes each of them. The passes

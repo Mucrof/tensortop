@@ -1,13 +1,14 @@
 //! Manages the probes that report the chosen experts of a pass. In llama.cpp, one is on the
 //! implementation of `GET_ROWS` and also reports the input tokens. This operation reads rows of an
 //! embedding table, and llama.cpp also uses it to look up the routing weights of the chosen
-//! experts. If a GPU has chosen the experts, it has also done this lookup. The other probe then
-//! reports the experts when the CPU starts to compute them.
+//! experts. If a GPU has chosen the experts, it has also done this lookup. The other probes then
+//! report the experts when the CPU starts to compute them, or when the engine uploads them for the
+//! GPU.
 //!
-//! The functions are in the CPU backend library, and an engine can ship a dozen variants of that
-//! library. At startup, it loads one after the other to find the best one for this CPU. If we
-//! attach that early, the library may not be there yet, or the engine may unload it again, so the
-//! probes have to move with it.
+//! Most of these functions are in the CPU backend library, and an engine can ship a dozen variants
+//! of that library. At startup, it loads one after the other to find the best one for this CPU. If
+//! we attach that early, the library may not be there yet, or the engine may unload it again, so
+//! the probes have to move with it.
 //! ENGINE(llama.cpp b13710): ggml/src/ggml-backend-reg.cpp ggml_backend_load_best
 
 use std::sync::{Mutex, PoisonError};

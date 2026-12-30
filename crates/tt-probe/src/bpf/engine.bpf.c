@@ -38,12 +38,27 @@ __u64 lost_events = 0; /* events dropped because the buffer was full, not counti
  * call. */
 __u64 resets = 0;
 
-/* GET_ROWS operations, counted on the first compute thread only, graphs on the CPU with experts that
- * a GPU has chosen, and experts of ik_llama.cpp. */
+/* GET_ROWS operations, counted on the first compute thread only, layers whose experts a GPU has
+ * chosen, and experts of ik_llama.cpp. */
 __u64 lookups = 0;
 __u64 lookups_in_call = 0; /* since the last compute call began */
 __u64 other_lookups = 0;   /* those that have nothing to do with experts */
 __u64 lost_lookups = 0;    /* those with a dropped event */
+
+/* A tensor that the engine copies from GPU memory to main memory. */
+struct download {
+	__u64 tensor; /* the ggml_tensor, or 0 if the copy isn't needed anymore */
+	__u64 data;   /* address of the copy */
+	__u64 stack;  /* stack pointer at the start of the function that copies it */
+};
+
+/* The last download of each thread that may contain expert IDs. */
+struct {
+	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, struct download);
+} downloads SEC(".maps");
 
 /* The last compute call after which the engine has started to wait for the GPU. */
 __u64 last_waited_call = 0;
@@ -130,6 +145,15 @@ static __always_inline bool end_interval(struct tt_intervals *state, __u64 time_
 	return false;
 }
 
+static __always_inline void forget_download(void)
+{
+	struct download *download =
+		bpf_task_storage_get(&downloads, bpf_get_current_task_btf(), 0, 0);
+
+	if (download)
+		download->tensor = 0;
+}
+
 /* ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp
  * ggml_backend_sched_graph_compute_async(sched, graph) */
 SEC("uprobe")
@@ -148,6 +172,7 @@ int on_compute(struct pt_regs *ctx)
 	if (is_writer)
 		ended_interval = end_interval(state, bpf_ktime_get_ns(), &first_interval);
 	lookups_in_call = 0;
+	forget_download();
 	e = reserve_event(ctx, TT_BEGIN);
 	if (e) {
 		e->call = call;
@@ -253,7 +278,7 @@ int on_return(struct pt_regs *ctx)
 struct lookup {
 	__u64 table;  /* the ggml_tensor whose rows are read */
 	__u64 ids;    /* the ggml_tensor with the row indices */
-	__u64 data;   /* address of the row indices */
+	__u64 data;   /* address of the row indices, or 0 to read it from `ids` */
 	__u64 stride; /* distance between the indices of two tokens in bytes */
 	__u32 ids_per_token;
 	__u32 n_tokens;
@@ -356,8 +381,8 @@ static long send_large(__u64 index, struct lookup *lookup)
 }
 
 /*
- * Reads the shape of the row indices from their ggml_tensor. For experts it is [n_used, n_tokens].
- * Token IDs are a vector with one number per token.
+ * Reads the shape of the row indices from their ggml_tensor, and their address if it is unknown. For
+ * experts, the shape is [n_used, n_tokens]. Token IDs are a vector with one number per token.
  */
 static __always_inline bool read_shape(struct lookup *lookup, bool experts)
 {
@@ -372,7 +397,8 @@ static __always_inline bool read_shape(struct lookup *lookup, bool experts)
 				    ids + ne_offset + skip) &&
 	       !bpf_probe_read_user(&lookup->stride, sizeof(lookup->stride),
 				    ids + nb_offset + skip) &&
-	       !bpf_probe_read_user(&lookup->data, sizeof(lookup->data), ids + data_offset);
+	       (lookup->data ||
+		!bpf_probe_read_user(&lookup->data, sizeof(lookup->data), ids + data_offset));
 }
 
 static __always_inline void count_lookup(struct lookup *lookup)
@@ -428,6 +454,7 @@ int on_get_rows(struct pt_regs *ctx)
 		if (!with_text)
 			return 0;
 	}
+	lookup.data = 0;
 	send_lookup(&lookup, experts);
 	return 0;
 }
@@ -475,9 +502,73 @@ int on_cpu_graph(struct pt_regs *ctx)
 {
 	struct lookup lookup;
 
+	/* The CPU can overwrite its inputs from now on, including those that were downloaded. */
+	forget_download();
 	lookup.ids = find_expert_ids((void *)PT_REGS_PARM1(ctx));
 	if (!lookup.ids)
 		return 0;
+	lookup.data = 0;
+	count_lookup(&lookup);
+	send_lookup(&lookup, true);
+	return 0;
+}
+
+/*
+ * ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp
+ * ggml_backend_tensor_get_async(backend, tensor, data, offset, size)
+ *
+ * Copies a tensor from GPU memory to main memory. Expert IDs have few numbers per token, unlike
+ * most other tensors for which the engine calls this, such as the logits.
+ */
+SEC("uprobe")
+int on_download(struct pt_regs *ctx)
+{
+	__u64 tensor = PT_REGS_PARM2(ctx);
+	struct download *download;
+	__u32 n_used = 0;
+
+	if (PT_REGS_PARM4(ctx) ||
+	    bpf_probe_read_user(&n_used, sizeof(n_used), (void *)tensor + ne_offset) ||
+	    n_used > TT_MAX_USED)
+		return 0;
+	download = bpf_task_storage_get(&downloads, bpf_get_current_task_btf(), 0,
+					BPF_LOCAL_STORAGE_GET_F_CREATE);
+	/* If there is no memory for it, the experts of this layer are unknown. */
+	if (!download)
+		return 0;
+	download->tensor = tensor;
+	download->data = PT_REGS_PARM3(ctx);
+	download->stack = entry_stack(ctx);
+	return 0;
+}
+
+/*
+ * ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp
+ * ggml_backend_tensor_set_async(backend, tensor, data, offset, size)
+ *
+ * If a GPU computes experts that are in main memory, the engine uploads only those that the pass
+ * uses. To find them, it downloads the expert IDs of the layer and waits until they have arrived.
+ * They are complete at the first upload.
+ * ENGINE(llama.cpp b13710): src/llama-context.cpp sched_copy_experts
+ *
+ * Both calls come from the same function, so the stack pointer is the same. The scheduler also
+ * downloads the inputs of the CPU ahead of time. These may not have arrived at the next upload, but
+ * their stack pointer is different.
+ * ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_sched_prefetch_inputs
+ */
+SEC("uprobe")
+int on_upload(struct pt_regs *ctx)
+{
+	struct download *download =
+		bpf_task_storage_get(&downloads, bpf_get_current_task_btf(), 0, 0);
+	struct lookup lookup;
+
+	if (!download || !download->tensor || download->stack != entry_stack(ctx))
+		return 0;
+	lookup.ids = download->tensor;
+	lookup.data = download->data;
+	/* The next uploads belong to the same experts. */
+	download->tensor = 0;
 	count_lookup(&lookup);
 	send_lookup(&lookup, true);
 	return 0;
