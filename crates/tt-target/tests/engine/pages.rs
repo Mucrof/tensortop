@@ -328,7 +328,8 @@ fn root_reads_from_other_files_are_reported_separately() {
     assert!(passes >= 10);
     // Any other reads are parts of its own code that it needs for the first time. This can also
     // happen while it is idle.
-    assert!((passes * BYTES..(passes + 1) * BYTES).contains(&read));
+    let expected = passes * BYTES..(passes + 1) * BYTES;
+    assert!(expected.contains(&read), "{read}, expected {expected:?}");
     let (reread_pages, other_bytes) = other_reads(&traces[0]);
     let model_bytes = reported_read_bytes(&traces[0], ModelId(1));
     assert_eq!((model_bytes, reread_pages), (0, 0));
