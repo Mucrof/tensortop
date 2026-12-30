@@ -991,6 +991,12 @@ impl<'a> ModelView<'a> {
         self.graph()?.cache_bytes
     }
 
+    /// Whether the engine computes with copies of the experts in its expert cache, according to the
+    /// compute graph of this pass.
+    pub fn uses_expert_cache(&self) -> bool {
+        self.graph().is_some_and(|graph| graph.uses_expert_cache)
+    }
+
     /// How many bytes the kernel reads at once if a page of the model files is missing. `None` if
     /// unknown.
     pub fn read_ahead_bytes(&self) -> Option<u64> {

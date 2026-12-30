@@ -30,6 +30,9 @@ pub enum Memory {
     /// Memory of a GPU. The field contains an offset in the buffer. It can look like a valid
     /// address if the program isn't position-independent.
     GpuOffset,
+    /// The engine's expert cache in GPU memory, which contains only some experts of the tensor. The
+    /// field isn't used, and the location of the complete tensor is unknown.
+    ExpertCache,
 }
 
 /// The fields of a `ggml_backend_buffer` struct that we need.
@@ -143,7 +146,8 @@ pub mod tests {
             mul_mat_id: 1,
             add_id: None,
             moe_up_gate: None,
-            views: vec![2],
+            views: [2; 4],
+            same_values: [2; 2],
         };
         Layout {
             variant: &LLAMA_CPP,

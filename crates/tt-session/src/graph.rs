@@ -40,6 +40,7 @@ pub(crate) struct Graph {
     pub tables: Vec<usize>,
     pub matched: GraphMatch,
     pub cache_bytes: Option<u64>,
+    pub uses_expert_cache: bool,
     /// Total size of the tensors in the graph.
     pub bytes: u64,
     pub uses_gpu: bool,
@@ -104,6 +105,7 @@ impl Graph {
                 matched: graph.matched,
             },
             cache_bytes: graph.cache_bytes,
+            uses_expert_cache: graph.uses_expert_cache,
             bytes: layouts.map(|tensor| tensor.size_bytes).sum(),
             uses_gpu: access
                 .iter()

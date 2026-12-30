@@ -1,7 +1,7 @@
 //! The state of the engine: a short label in the title line, and messages below the map that help
 //! to interpret it.
 
-use tt_model::Model;
+use tt_model::{Model, Piece};
 use tt_session::{
     Accessed, EngineState, LoadState, Pass, PassEnd, PassNumber, Reason, Session, Source,
     SourceState, Stats,
@@ -264,6 +264,10 @@ pub(crate) fn model_messages(
         let hint = key_hint(frame, "m to switch");
         lines.push(format!("Model {index} of {several}.{hint}"));
     }
+    if shown.uses_expert_cache {
+        let message = "Used experts that aren't in RAM can be in the engine's expert cache.";
+        lines.push(message.to_owned());
+    }
     if total.disk.is_some_and(|disk| disk.read_bytes > 0) {
         let read_ahead_bytes = shown.read_ahead_bytes;
         lines.extend(
@@ -477,6 +481,10 @@ fn exit_message(frame: &FrameData) -> String {
 
 fn expert_messages(frame: &FrameData, reason: &Reason) -> Vec<String> {
     match reason {
+        Reason::ComputedOnGpu if frame.model.as_ref().is_some_and(gpu_uses_expert_cache) => vec![
+            "The GPU looks up the experts in its cache, so their usage is unknown.".to_owned(),
+            "Set LLAMA_MOE_CACHE_IN_GRAPH=0 to see it. This changes the speed.".to_owned(),
+        ],
         Reason::ComputedOnGpu => vec![
             "The GPU computes the experts, so their usage is unknown.".to_owned(),
             "Start the engine with --cpu-moe to see it. This changes the speed.".to_owned(),
@@ -486,6 +494,18 @@ fn expert_messages(frame: &FrameData, reason: &Reason) -> Vec<String> {
         Reason::NotEnded | Reason::RowsRevealText => Vec::new(),
         _ => vec![with_reason(frame, "Expert usage is unknown", reason)],
     }
+}
+
+/// Whether the experts that a GPU computes are in the engine's expert cache. With `--n-cpu-moe`, the
+/// experts of some layers can be in GPU memory instead.
+fn gpu_uses_expert_cache(shown: &ShownModel) -> bool {
+    let tensors = shown
+        .model
+        .expert_sets()
+        .iter()
+        .flat_map(|set| &set.tensors);
+    let experts: Vec<Piece> = tensors.copied().map(Piece::Tensor).collect();
+    shown.uses_expert_cache && (shown.stats)(&experts).locations.gpu.bytes() == 0
 }
 
 /// Adds the reason to a sentence. If the result doesn't fit into one line of the smallest window,

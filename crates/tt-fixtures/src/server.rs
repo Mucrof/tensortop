@@ -109,12 +109,16 @@ impl Server {
     /// Starts the llama-server in the directory `TENSORTOP_GPU_ENGINE_DIR`, which needs a build
     /// with Vulkan, and waits until it accepts requests. All layers are on the first device. Without
     /// a GPU, this can also be the software driver of Mesa.
-    pub fn start_on_gpu(model: &Path, options: &[&str]) -> Result<Server> {
+    pub fn start_on_gpu(
+        model: &Path,
+        options: &[&str],
+        variables: &[(&str, &str)],
+    ) -> Result<Server> {
         let engine = std::env::var_os("TENSORTOP_GPU_ENGINE_DIR");
         let engine = engine.ok_or_else(|| Error::other("TENSORTOP_GPU_ENGINE_DIR is not set"))?;
         // ENGINE(llama.cpp b13710): .github/workflows/build-vulkan.yml disables these two functions
         // for the software driver. It is only used if its device is selected explicitly.
-        let variables = [
+        let for_driver = [
             ("GGML_VK_VISIBLE_DEVICES", "0"),
             ("GGML_VK_DISABLE_F16", "1"),
             ("GGML_VK_DISABLE_COOPMAT", "1"),
@@ -122,7 +126,8 @@ impl Server {
         ];
         Server::run_program(&Path::new(&engine).join("llama-server"), |server| {
             let server = server.arg("-m").arg(model).args(["--gpu-layers", "99"]);
-            server.args(options).envs(variables)
+            let server = server.args(options).envs(for_driver);
+            server.envs(variables.iter().copied())
         })
     }
 

@@ -13,6 +13,7 @@ mod doctor;
 mod engine;
 mod engine_search;
 mod error;
+mod expert_cache;
 mod expert_probe;
 mod files;
 mod find;

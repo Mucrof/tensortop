@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use tt_fixtures::Server;
 use tt_model::{Model, TensorKind};
-use tt_session::{Location, Observation, Reason, UsedExperts};
+use tt_session::{Access, Location, Observation, Reason, UsedExperts};
 
 use crate::{
     compare_with_known_routing, engine, expected_experts,
@@ -20,7 +20,7 @@ fn root_gpu_locations_of_all_tensors_are_reported() {
     for (mode, in_cpu_memory) in [("mmap", Location::File), ("none", Location::Copied)] {
         let routed = model(&format!("gpu-{mode}"));
         let options = ["--cpu-moe", "--load-mode", mode];
-        let server = Server::start_on_gpu(&routed.file, &options).unwrap();
+        let server = Server::start_on_gpu(&routed.file, &options, &[]).unwrap();
         let idle = trace_until(&server, Duration::from_secs(10), |observation| {
             matches!(observation, Observation::LocationsFound(_))
         });
@@ -68,10 +68,47 @@ fn root_gpu_experts_in_cpu_memory_are_reported() {
         (&["--cpu-moe", "--no-op-offload"], 300),
     ] {
         let routed = model(&format!("gpu-cpu-moe-{prompt}-{}", options.len()));
-        let server = Server::start_on_gpu(&routed.file, options).unwrap();
+        let server = Server::start_on_gpu(&routed.file, options, &[]).unwrap();
         // The three different tokens only use some of the experts.
         let prompt: Vec<u32> = [3, 50, 101].into_iter().cycle().take(prompt).collect();
         compare_with_known_routing(&routed, &server, &prompt, 20);
+    }
+}
+
+/// The engine's expert cache has room for a part of the experts. A pass with up to 32 tokens computes
+/// with the copies in the cache. In a longer one, only the last layer does, because it only
+/// processes the last token.
+#[test]
+#[ignore = "needs root and an engine with Vulkan"]
+fn root_gpu_cached_experts_are_reported() {
+    let cache = ["--cpu-moe", "--moe-cache-mib", "1"];
+    // The CPU computes some of the experts that aren't in the cache.
+    let share = [&cache[..], &["--moe-cache-cpu-share", "0.5"]].concat();
+    // ENGINE(llama.cpp b13710): src/llama-moe-cache.cpp LLAMA_MOE_CACHE_DIRECT_IO. The engine then
+    // fills the cache with other functions.
+    let direct_io = [("LLAMA_MOE_CACHE_DIRECT_IO", "1")];
+    for (options, variables, prompt) in [
+        (&cache[..], &[][..], 32),
+        (&cache, &[], 100),
+        (&cache, &direct_io, 100),
+        (&share, &[], 32),
+    ] {
+        let test = format!("{prompt}-{}-{}", options.len(), variables.len());
+        let routed = model(&format!("gpu-cache-{test}"));
+        let server = Server::start_on_gpu(&routed.file, options, variables).unwrap();
+        let prompt: Vec<u32> = [3, 50, 101].into_iter().cycle().take(prompt).collect();
+        let trace = compare_with_known_routing(&routed, &server, &prompt, 20);
+        for (graph, ..) in trace.passes() {
+            assert!(graph.uses_expert_cache, "{test}");
+            for read in &graph.reads {
+                // The experts have the location of the tensors that the cache is filled from.
+                let expected = match read.access {
+                    Access::Experts | Access::Rows => Location::File,
+                    Access::Whole => Location::Gpu,
+                };
+                assert_eq!(read.location, expected, "{test}: {:?}", read.tensor);
+            }
+        }
     }
 }
 
@@ -81,7 +118,7 @@ fn root_gpu_experts_in_cpu_memory_are_reported() {
 #[ignore = "needs root and an engine with Vulkan"]
 fn root_gpu_experts_in_gpu_memory_are_unknown() {
     let routed = model("gpu-experts");
-    let server = Server::start_on_gpu(&routed.file, &["--n-cpu-moe", "3"]).unwrap();
+    let server = Server::start_on_gpu(&routed.file, &["--n-cpu-moe", "3"], &[]).unwrap();
     let prompts = [vec![1, 2, 3], [1, 2, 3].repeat(20)];
     let trace = trace(&server, vec![engine(&server)], || {
         for prompt in &prompts {
@@ -113,7 +150,7 @@ fn root_gpu_passes_last_until_the_gpu_has_finished() {
     // If the CPU computes the last layer, the compute call itself waits for the GPU.
     let output_on_cpu = ["-ub", "300", "--override-tensor", "output.weight=CPU"];
     for (options, unknown) in [(&output_on_cpu[..2], 3), (&output_on_cpu, 0)] {
-        let server = Server::start_on_gpu(&routed.file, options).unwrap();
+        let server = Server::start_on_gpu(&routed.file, options, &[]).unwrap();
         let trace = trace(&server, vec![engine(&server)], || {
             assert!(server.complete(&[3; 700], 30).unwrap());
         });

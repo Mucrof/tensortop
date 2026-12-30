@@ -108,7 +108,9 @@
 //! which they are computed. The entry contains one tensor of the set and the number of experts that
 //! one token uses, or 0 if that's unknown. `matched` is the number of distinct tensors in `reads`
 //! that the file contains with the same name, type and size. A tensor that is read in two ways
-//! counts once. `cache` is the size of the KV cache and is optional.
+//! counts once. `cache` is the size of the KV cache and is optional. `"expert_cache":true` means
+//! that the engine computes with copies of the experts in its expert cache, for example on a GPU.
+//! `home` is then the location from which it fills this cache.
 //!
 //! A number never refers to two different models or graphs. A graph that is used again keeps its
 //! number and doesn't need another line, even if the model was reloaded in between. After each

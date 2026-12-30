@@ -246,8 +246,13 @@ fn trace_a_known_model(options: &[&str], prompt: usize, written: usize) {
 }
 
 /// Lets the engine process a prompt and generate `written` tokens, and compares the observations
-/// with what the model must have done.
-fn compare_with_known_routing(routed: &Routed, server: &Server, prompt: &[u32], written: usize) {
+/// with what the model must have done. Returns the observations.
+fn compare_with_known_routing(
+    routed: &Routed,
+    server: &Server,
+    prompt: &[u32],
+    written: usize,
+) -> Trace {
     let mut traces = trace(server, vec![engine(server)], || {
         assert!(server.complete(prompt, written).unwrap());
     });
@@ -316,6 +321,7 @@ fn compare_with_known_routing(routed: &Routed, server: &Server, prompt: &[u32], 
     let read = Reader::new(&recording[..]).unwrap();
     let read: Vec<Observation> = read.map(Result::unwrap).collect();
     assert!(read == trace.all, "{read:#?}");
+    trace
 }
 
 #[test]

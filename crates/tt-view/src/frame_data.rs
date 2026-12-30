@@ -71,6 +71,9 @@ pub struct ShownModel<'a> {
     /// text.
     pub prompt: Option<RangeUsage>,
     pub cache_bytes: Option<u64>,
+    /// Whether the engine computes with copies of the experts in its expert cache. The locations are
+    /// those of the originals.
+    pub uses_expert_cache: bool,
     /// How many bytes the kernel reads at once if a page of the model files is missing. `None` if
     /// unknown.
     pub read_ahead_bytes: Option<u64>,
@@ -318,6 +321,7 @@ impl<'a> ShownModel<'a> {
             window: total(window.clone()),
             prompt: reads_prompt.then(|| total(after.prompt())),
             cache_bytes: after.cache_bytes(),
+            uses_expert_cache: after.uses_expert_cache(),
             read_ahead_bytes: after.read_ahead_bytes(),
             graph_match: after.graph_match(),
             stats: Box::new(stats),

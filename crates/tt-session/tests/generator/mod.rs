@@ -365,6 +365,7 @@ impl Generator {
             reads,
             selections: experts,
             cache_bytes: Some(random.below(999)).filter(|bytes| *bytes > 99),
+            uses_expert_cache: random.one_in(3),
         })
     }
 

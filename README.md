@@ -319,6 +319,12 @@ kernel uses the same bits to decide which pages to evict.
   `--cpu-moe`, llama.cpp keeps them in RAM, and tensortop shows which ones a pass
   uses. This includes prompts of 32 tokens or more, for which llama.cpp uploads
   the used experts to the GPU.
+- **The contents of llama.cpp's expert cache are unknown.** With
+  `--moe-cache-mib`, the engine keeps copies of some experts in GPU memory.
+  tensortop shows which experts a pass uses, but not which of them are in this
+  cache. "In RAM" refers to the tensors from which the engine fills it. With
+  CUDA or ROCm, the GPU can look up the experts of a short pass itself. They are
+  then unknown, unless the engine runs with `LLAMA_MOE_CACHE_IN_GRAPH=0`.
 - **No times for the parts of a long prompt on a GPU.** llama.cpp splits a long
   prompt into several passes and hands them to the GPU without waiting in
   between, so tensortop can't see when the GPU finishes each of them. The passes

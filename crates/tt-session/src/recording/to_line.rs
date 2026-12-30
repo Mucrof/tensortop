@@ -155,6 +155,9 @@ fn write_graph(line: &mut Object, graph: &ComputeGraph) {
     if let Some(bytes) = graph.cache_bytes {
         line.number("cache", bytes);
     }
+    if graph.uses_expert_cache {
+        line.word_value("expert_cache", "true");
+    }
 }
 
 fn write_found_locations(line: &mut Object, found: &FoundLocations) {

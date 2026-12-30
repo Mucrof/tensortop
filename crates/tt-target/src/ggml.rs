@@ -176,7 +176,7 @@ pub struct Layout {
 }
 
 /// The `ggml_op` numbers that we need. They differ between versions.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Operations {
     pub count: u32,
     /// `GGML_OP_NONE`: the tensor isn't the result of an operation, but a weight, an input or part
@@ -190,7 +190,10 @@ pub struct Operations {
     /// ENGINE(ik_llama.cpp 34eb4f67): ggml/src/ggml.c ggml_moe_up_gate_ext
     pub moe_up_gate: Option<u32>,
     /// Operations that only create a view and don't read any data.
-    pub views: Vec<u32>,
+    pub views: [u32; 4],
+    /// Operations whose result contains all values of their source in the same order: `RESHAPE`
+    /// and `CONT`.
+    pub same_values: [u32; 2],
 }
 
 impl Operations {
@@ -472,7 +475,7 @@ fn operations(process: Process, table: Address) -> Result<Operations, String> {
             .and_then(|n| u32::try_from(n).ok());
         index.ok_or_else(|| format!("operation {name} not found"))
     };
-    let views = ["VIEW", "RESHAPE", "PERMUTE", "TRANSPOSE"];
+    let reshape = number("RESHAPE")?;
     Ok(Operations {
         count: u32::try_from(names.len()).unwrap_or(0),
         none: number("NONE")?,
@@ -480,7 +483,13 @@ fn operations(process: Process, table: Address) -> Result<Operations, String> {
         mul_mat_id: number("MUL_MAT_ID")?,
         add_id: number("ADD_ID").ok(),
         moe_up_gate: number("MOE_FUSED_UP_GATE").ok(),
-        views: views.into_iter().map(number).collect::<Result<_, _>>()?,
+        views: [
+            reshape,
+            number("VIEW")?,
+            number("PERMUTE")?,
+            number("TRANSPOSE")?,
+        ],
+        same_values: [reshape, number("CONT")?],
     })
 }
 

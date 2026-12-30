@@ -113,6 +113,7 @@ pub struct Scene {
     /// The oldest and the latest pass that are kept.
     pub kept: Option<(u64, u64)>,
     pub cache_bytes: Option<u64>,
+    pub uses_expert_cache: bool,
     pub read_ahead_bytes: Option<u64>,
     /// Why it's unknown which experts were used. `None` if it's known.
     pub experts_hidden: Option<Reason>,
@@ -191,6 +192,7 @@ impl Scene {
             load_state: Some(LoadState::Loaded),
             kept: None,
             cache_bytes: Some(123 << 20),
+            uses_expert_cache: false,
             read_ahead_bytes: Some(128 << 10),
             experts_hidden: None,
             disk_uncertain: false,
@@ -565,6 +567,7 @@ impl Scene {
             window: self.range_usage(self.window()),
             prompt: prompt.map(|pass| self.range_usage(pass)),
             cache_bytes: self.cache_bytes,
+            uses_expert_cache: self.uses_expert_cache,
             read_ahead_bytes: self.read_ahead_bytes,
             graph_match: latest.map(|_| GraphMatch {
                 tensors: 190,

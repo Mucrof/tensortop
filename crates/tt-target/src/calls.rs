@@ -555,7 +555,7 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
         // `GET_ROWS` is used for many things. The tensor that contains the row numbers shows which
         // one this is.
         let record = Address(ids.tensor);
-        let is_it = |product: &Selection| product.ids == record;
+        let is_it = |product: &Selection| product.ids.contains(&record);
         if let Some(at) = run.graph.selections.iter().position(is_it) {
             run.experts[at].add(&run.graph.selections[at], ids);
         } else if run.graph.token_ids == Some(record) {
@@ -669,7 +669,10 @@ impl ExpertBits {
             Some(Reason::UnknownLayout("shape of the expert IDs".to_owned()))
         } else if self.tokens >= product.tokens || self.inputs >= expected_inputs {
             None
-        } else if product.is_on_gpu && self.tokens == 0 && self.inputs == 0 {
+        } else if (product.is_on_gpu || product.ids.is_empty())
+            && self.tokens == 0
+            && self.inputs == 0
+        {
             Some(Reason::ComputedOnGpu)
         } else if self.inputs > 0 {
             // An event contains at most one input per token.
@@ -727,7 +730,7 @@ mod tests {
     fn list(tokens: u32) -> Option<Graph> {
         let (ids, weight) = (Address(NUMBERS), WeightId(0));
         let selection = Selection {
-            ids,
+            ids: vec![ids],
             weight,
             used_per_token: 2,
             experts: 100,
@@ -912,6 +915,22 @@ mod tests {
         assert_eq!(messages(vec![list(3)], &events)[1], lost);
     }
 
+    /// The scheduler can copy the expert IDs for operations on another device.
+    #[test]
+    fn copied_expert_ids_belong_to_the_same_selection() {
+        const COPY: u64 = NUMBERS + 0x100;
+        let mut graph = list(3).unwrap();
+        graph.selections[0].ids.push(Address(COPY));
+        let (first, second) = (padded(&[[3, 70]]), padded(&[[99, 3], [0, 70]]));
+        let ids = |first, ids| {
+            let ids = RowIds::new((5, COPY), (2, 3, first), ids);
+            event(1, STACK - 64, EventKind::RowLookup(ids))
+        };
+        let events = [begin(1), ids(0, &first), ids(1, &second), back(1)];
+        let expected = "1 took 0: [([0, 3, 70, 99], None)]";
+        assert_eq!(messages(vec![Some(graph)], &events)[1], expected);
+    }
+
     /// Without events, there is no reason to assume that the pass has used no experts.
     #[test]
     fn unknown_experts_have_a_reason() {
@@ -924,6 +943,9 @@ mod tests {
         assert_eq!(used(|_| ()), expected("Lost { events: 2 }"));
         let on_gpu = used(|selection| selection.is_on_gpu = true);
         assert_eq!(on_gpu, expected("ComputedOnGpu"));
+        // A GPU looks up the experts in the expert cache.
+        let without_ids = used(|selection| selection.ids.clear());
+        assert_eq!(without_ids, expected("ComputedOnGpu"));
         let without_shape = used(|selection| selection.tokens = 0);
         let reason = r#"UnknownLayout("shape of the expert IDs")"#;
         assert_eq!(without_shape, expected(reason));

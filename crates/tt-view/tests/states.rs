@@ -694,6 +694,36 @@ fn missing_and_unknown_accesses_are_explained() {
     );
 }
 
+/// With `--moe-cache-mib`, the engine keeps copies of some experts in GPU memory.
+#[test]
+fn expert_cache_is_explained() {
+    let mut scene = scenes::experts_on_the_cpu();
+    let without_cache = messages(&scene);
+    scene.uses_expert_cache = true;
+    let explanation = "Used experts that aren't in RAM can be in the engine's expert cache.";
+    let expected = [vec![explanation.to_owned()], without_cache].concat();
+    assert_eq!(messages(&scene), expected);
+    let text = sources_text(&scene);
+    let unknown = "It's unknown which ones are in its expert cache.";
+    assert!(text.contains(unknown), "{text}");
+
+    scene.experts_hidden = Some(Reason::ComputedOnGpu);
+    let looked_up_by_gpu = [
+        "The GPU looks up the experts in its cache, so their usage is unknown.",
+        "Set LLAMA_MOE_CACHE_IN_GRAPH=0 to see it. This changes the speed.",
+    ];
+    assert_eq!(messages(&scene)[..2], looked_up_by_gpu);
+
+    // The experts of some layers are in GPU memory, so the engine doesn't have to look them up.
+    let mut scene = scenes::on_the_gpu();
+    scene.uses_expert_cache = true;
+    let computed_on_gpu = [
+        "The GPU computes the experts, so their usage is unknown.",
+        "Start the engine with --cpu-moe to see it. This changes the speed.",
+    ];
+    assert_eq!(messages(&scene)[..2], computed_on_gpu);
+}
+
 /// Returns the words of the sources page.
 fn sources_text(scene: &Scene) -> String {
     let mut settings = ViewSettings::default();

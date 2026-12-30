@@ -143,7 +143,14 @@ fn source_text(source: Source, frame: &FrameData, stats: Option<&Stats>) -> Stri
         }
         Source::Experts => match frame.model.as_ref().and_then(no_experts_text) {
             Some(reason) => reason,
-            None => "Read from the engine while it computes each layer.".to_owned(),
+            None => {
+                let text = "Read from the engine while it computes each layer.";
+                let shown = frame.model.as_ref();
+                match shown.is_some_and(|shown| shown.uses_expert_cache) {
+                    true => format!("{text} It's unknown which ones are in its expert cache."),
+                    false => text.to_owned(),
+                }
+            }
         },
         Source::Ram => match stats.and_then(locations) {
             Some(locations) => locations,

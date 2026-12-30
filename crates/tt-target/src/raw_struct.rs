@@ -30,7 +30,7 @@ impl Weight {
     pub fn address(&self) -> Option<Address> {
         match self.memory? {
             Memory::Cpu | Memory::GpuAddress => Some(self.data),
-            Memory::GpuOffset => None,
+            Memory::GpuOffset | Memory::ExpertCache => None,
         }
     }
 }

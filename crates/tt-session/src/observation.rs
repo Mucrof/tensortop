@@ -220,6 +220,9 @@ pub struct ComputeGraph {
     pub matched: u32,
     /// Size of the KV cache.
     pub cache_bytes: Option<u64>,
+    /// Whether the engine computes with copies of the experts in its expert cache, for example on a
+    /// GPU. `reads` contains the tensors from which it fills this cache.
+    pub uses_expert_cache: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

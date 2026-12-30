@@ -107,6 +107,11 @@ impl Pair {
             graph.and_then(|graph| graph.cache_bytes),
             "{label}"
         );
+        assert_eq!(
+            fast.uses_expert_cache(),
+            graph.is_some_and(|graph| graph.uses_expert_cache),
+            "{label}"
+        );
         assert_eq!(fast.graph_match(), all.graph_match(slow), "{label}");
         assert_eq!(fast.folio_sizes(), all.folio_sizes(slow), "{label}");
         let stats = fast.stats(pieces);

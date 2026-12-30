@@ -10,6 +10,8 @@
 //! it, and the operation refers to the copy, whose name is `BACKEND#NAME OF THE ORIGINAL#NUMBER`.
 //! The structs of the copies are overwritten for every new graph, so they are read again each time.
 //! ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_sched_split_graph
+//!
+//! llama.cpp can also multiply matrices from its expert cache, see [`expert_cache`].
 
 use std::{
     collections::{HashMap, HashSet},
@@ -21,16 +23,17 @@ use tt_session::Access;
 
 use crate::{
     buffer::{Buffer, BufferData, Memory},
+    expert_cache,
     ggml::{Layout, USAGE_WEIGHTS, Variant},
     memory::{Address, MemoryRange, Process},
     raw_struct::{RawStruct, RawTensor, Weight, to_u32},
 };
 
-/// The inputs of a graph are allocated right before its nodes. Leafs at most this far before the
-/// first node are taken for inputs and copied together with the nodes.
+/// The inputs of a graph are allocated right before its nodes. Leafs at most this far before a node
+/// are taken for inputs and copied together with the nodes.
 const INPUTS_BYTES: u64 = 64 << 10;
 /// Structs that are closer together than this are read in one piece, including the gap between
-/// them.
+/// them. The gap is always mapped, because it is smaller than a page.
 const MAX_GAP_BYTES: u64 = 1024;
 /// Size limits for a graph, because any process can pretend to be an engine. Real graphs have a few
 /// thousand nodes.
@@ -50,11 +53,13 @@ pub struct WeightId(pub usize);
 
 /// The stacked expert tensors of a graph that are used with the same choice of experts, usually
 /// those of one layer.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Selection {
-    /// Address of the tensor that contains the numbers of the chosen experts (`ids` in
-    /// `ggml_mul_mat_id`).
-    pub ids: Address,
+    /// Addresses of the tensors from which the engine reads the numbers of the chosen experts. This
+    /// is `ids` in `ggml_mul_mat_id`, or the input of a lookup in the expert cache. There can be
+    /// more than one, because the scheduler copies the numbers for operations on another device.
+    /// Empty if a GPU looks up the experts in the cache.
+    pub ids: Vec<Address>,
     /// The first weight that is used with this choice.
     pub weight: WeightId,
     /// Number of experts that each token uses.
@@ -66,8 +71,8 @@ pub struct Selection {
     /// The first tensor that `MUL_MAT_ID` reads with this choice: the address of the first expert,
     /// and the size of each in bytes.
     pub matrices: Option<(Address, u64)>,
-    /// Whether all operations with these experts are computed by a GPU, or by another device that
-    /// isn't the CPU.
+    /// Whether all multiplications with these experts are computed by a GPU, or by another device
+    /// that isn't the CPU.
     pub is_on_gpu: bool,
 }
 
@@ -101,6 +106,8 @@ pub struct Graph {
     /// the CPU, the call has waited for the GPU, because it needs the results in main memory.
     /// ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_sched_compute_splits
     pub ends_on_gpu: bool,
+    /// Whether it multiplies matrices from the engine's expert cache.
+    pub uses_expert_cache: bool,
 }
 
 /// What was learned while reading a graph.
@@ -147,9 +154,22 @@ struct Sample {
 struct CopiedTensor {
     /// `None` if the original isn't a weight.
     weight: Option<WeightId>,
+    /// The original if it's the result of an operation.
+    result: Option<Address>,
     sizes: [u64; 4],
 }
 
+/// The numbers of the chosen experts, as an operation uses them.
+struct ExpertIds {
+    /// The result of the router. Operations with the same one use the same experts.
+    chosen: Address,
+    /// The tensor from which the engine reads all of these numbers, or `None` if only a GPU reads
+    /// them.
+    read_from: Option<Address>,
+}
+
+/// A node of a graph and its address in the engine.
+type Node<'a> = (Address, RawTensor<'a>);
 /// The scheduler's copies in one graph, by the address of their struct.
 type Copies = HashMap<Address, CopiedTensor, BuildHasherDefault<AddressHasher>>;
 /// Buffers by the address of their struct.
@@ -161,6 +181,10 @@ struct KnownStructs {
     /// The weight that a struct describes or is a view of. `None` if it isn't a weight, for example
     /// part of the KV cache.
     weights: HashMap<Address, Option<WeightId>, BuildHasherDefault<AddressHasher>>,
+    /// The expert tensors that were used through the expert cache, by their name and the size of an
+    /// expert. The structs in the graph don't identify them, because several layers can share a
+    /// matrix.
+    cached: HashMap<(String, u64), WeightId>,
     /// Indexed by `WeightId`.
     by_id: Vec<Weight>,
     /// One weight per buffer. As long as these structs don't change, the same models are loaded.
@@ -181,20 +205,46 @@ pub struct GraphReader {
     known_structs: KnownStructs,
 }
 
-/// Contiguous copy of the structs of one graph.
+/// Copy of the memory that contains the structs of a graph.
 struct StructBlock<'a> {
-    start: Address,
-    bytes: &'a [u8],
+    /// In ascending order of the address in the engine.
+    pieces: Vec<(Address, &'a [u8])>,
     struct_bytes: usize,
     variant: &'static Variant,
 }
 
 impl<'a> StructBlock<'a> {
+    /// `bytes` contains the content of these memory ranges, one after the other.
+    fn new(ranges: &[MemoryRange], mut bytes: &'a [u8], layout: &Layout) -> StructBlock<'a> {
+        let cut = |(start, length): &MemoryRange| {
+            let (piece, rest) = bytes.split_at(*length);
+            bytes = rest;
+            (*start, piece)
+        };
+        StructBlock {
+            pieces: ranges.iter().map(cut).collect(),
+            struct_bytes: layout.tensor_bytes,
+            variant: layout.variant,
+        }
+    }
+
+    fn bytes_at(&self, at: Address) -> Option<&'a [u8]> {
+        let next = self.pieces.partition_point(|(start, _)| *start <= at);
+        let (start, bytes) = self.pieces.get(next.checked_sub(1)?)?;
+        let from = usize::try_from(at.0 - start.0).ok()?;
+        bytes.get(from..from.checked_add(self.struct_bytes)?)
+    }
+
     fn struct_at(&self, at: Address) -> Option<RawTensor<'a>> {
-        let start = usize::try_from(at.0.checked_sub(self.start.0)?).ok()?;
-        self.bytes
-            .get(start..start.checked_add(self.struct_bytes)?)
-            .map(|bytes| RawTensor::new(bytes, self.variant))
+        let bytes = self.bytes_at(at)?;
+        Some(RawTensor::new(bytes, self.variant))
+    }
+
+    /// Returns the operation that looks up the slots of the chosen experts in the expert cache, if
+    /// `ids` contains slot numbers. It's then a view of the operation's result.
+    /// ENGINE(llama.cpp b13710): src/llama-moe-cache.cpp llama_moe_cache::build_lookup
+    fn slot_lookup(&self, ids: Address) -> Option<RawTensor<'a>> {
+        self.struct_at(self.struct_at(ids)?.view_of())
     }
 }
 
@@ -233,31 +283,19 @@ impl GraphReader {
         changes: &mut WeightChanges,
     ) -> Result<Graph, String> {
         let (nodes, leaves) = self.read_header(at)?;
-        let bytes = self.layout.tensor_bytes;
-        let (Some(first), Some(last)) = (nodes.iter().min(), nodes.iter().max()) else {
-            return Err("the graph is empty".into());
-        };
-        let is_near = |a: &&Address| **a < *first && first.0 - a.0 < INPUTS_BYTES;
-        let low = *leaves.iter().filter(is_near).min().unwrap_or(first);
-        let size = usize::try_from(last.0 - low.0)
-            .ok()
-            .and_then(|s| s.checked_add(bytes));
-        let size = size
-            .filter(|s| *s <= MAX_BYTES)
-            .ok_or("the tensor structs are not contiguous")?;
+        let ranges = graph_ranges(&nodes, &leaves, self.layout.tensor_bytes);
+        let size = ranges.iter().map(|(_, bytes)| bytes).sum();
+        if size > MAX_BYTES {
+            return Err("the graph's tensors take too much memory".to_owned());
+        }
         if self.buffer.len() < size {
             self.buffer.resize(size, 0);
         }
         let mut room = std::mem::take(&mut self.buffer);
-        let read = self.process.read_pieces(&[(low, size)], &mut room[..size]);
+        let read = self.process.read_pieces(&ranges, &mut room[..size]);
         let read = read.map_err(|error| format!("cannot read the graph's tensors: {error}"));
         let graph = read.and_then(|()| {
-            let block = StructBlock {
-                start: low,
-                bytes: &room[..size],
-                struct_bytes: bytes,
-                variant: self.layout.variant,
-            };
+            let block = StructBlock::new(&ranges, &room[..size], &self.layout);
             self.read_block(&block, &nodes, &leaves, &whole, changes)
         });
         self.buffer = room;
@@ -279,32 +317,33 @@ impl GraphReader {
             // A node without a data address hasn't been allocated yet.
             let is_plausible = record.operation() < self.layout.operations.count;
             if is_plausible && !record.data().is_none() {
-                Ok(record)
+                Ok((*at, record))
             } else {
                 Err("an operation is not allocated yet")
             }
         };
-        let nodes: Vec<RawTensor<'_>> = nodes.iter().map(record).collect::<Result<_, _>>()?;
+        let nodes: Vec<Node<'_>> = nodes.iter().map(record).collect::<Result<_, _>>()?;
         // The result of an operation is in the memory of the device that computes it. We only need
         // to know this for the operations with experts and for the last one. Reading the buffers of
         // all nodes would take too long, because the engine may be about to overwrite the graph.
-        let operations = &self.layout.operations;
-        let uses_experts = |node: &&RawTensor<'_>| operations.uses_experts(node.operation());
+        let operations = self.layout.operations;
+        let uses_experts = |(_, node): &&Node<'_>| operations.uses_experts(node.operation());
         // The scheduler assigns every operation to a device except for views, even if the result is
         // empty.
         // ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_sched_split_graph
-        let is_computed = |node: &&RawTensor<'_>| !operations.views.contains(&node.operation());
+        let is_computed = |(_, node): &&Node<'_>| !operations.views.contains(&node.operation());
         let last = nodes.iter().rfind(is_computed);
         let results = nodes.iter().filter(uses_experts).chain(last);
-        let results = self.read_buffers(results.map(RawTensor::buffer))?;
+        let results = self.read_buffers(results.map(|(_, node)| node.buffer()))?;
         check_whole(whole)?;
-        let ends_on_gpu = last.is_some_and(|node| is_on_gpu(node, &results));
+        let ends_on_gpu = last.is_some_and(|(_, node)| is_on_gpu(node, &results));
         changes.removed = self.remove_unloaded();
-        let (mut graph, unknown) = self.reads(block, &nodes, &results, &Copies::default());
+        let copies = Copies::default();
+        let (mut graph, unknown) = self.reads(block, &nodes, &results, &copies, changes);
         if !unknown.is_empty() {
             let copies = self.read_unknown(block, unknown, whole, changes)?;
-            let copies = self.find_originals(block, leaves, copies, whole, changes)?;
-            graph = self.reads(block, &nodes, &results, &copies).0;
+            let copies = self.find_originals(block, &nodes, leaves, copies, whole, changes)?;
+            graph = self.reads(block, &nodes, &results, &copies, changes).0;
         }
         graph.ends_on_gpu = ends_on_gpu;
         // ENGINE(llama.cpp b13710): src/llama-graph.cpp build_inp_embd, build_inp_out_ids
@@ -326,18 +365,13 @@ impl GraphReader {
     /// tokens. So we look for the last operation that takes rows, chosen by an input, from a
     /// computed matrix with one row per token.
     /// ENGINE(llama.cpp b8681): src/llama-graph.cpp build_inp_out_ids
-    fn output_rows(
-        &self,
-        block: &StructBlock<'_>,
-        nodes: &[RawTensor<'_>],
-        tokens: u32,
-    ) -> Option<u32> {
+    fn output_rows(&self, block: &StructBlock<'_>, nodes: &[Node<'_>], tokens: u32) -> Option<u32> {
         let operations = &self.layout.operations;
         let is_computed = |at: Address| {
             let tensor = block.struct_at(at);
             tensor.is_some_and(|tensor| tensor.operation() != operations.none)
         };
-        let takes_outputs = |node: &&RawTensor<'_>| {
+        let takes_outputs = |(_, node): &&Node<'_>| {
             let (all, ids) = (node.source(0), node.source(1));
             let Some(matrix) = block.struct_at(all) else {
                 return false;
@@ -353,7 +387,7 @@ impl GraphReader {
                 && is_computed(owner.unwrap_or(all))
                 && !is_computed(ids)
         };
-        let node = nodes.iter().rfind(takes_outputs)?;
+        let (_, node) = nodes.iter().rfind(takes_outputs)?;
         Some(to_u32(node.sizes()[1]))
     }
 
@@ -395,18 +429,21 @@ impl GraphReader {
     /// Returns what these nodes read, and the addresses of structs outside of the graph that are
     /// still unknown. `results` contains the buffers of all operations that use experts.
     fn reads(
-        &self,
+        &mut self,
         block: &StructBlock<'_>,
-        nodes: &[RawTensor<'_>],
+        nodes: &[Node<'_>],
         results: &Buffers,
         copies: &Copies,
+        changes: &mut WeightChanges,
     ) -> (Graph, Vec<Address>) {
-        let operations = &self.layout.operations;
+        let operations = self.layout.operations;
         let (mut graph, mut unknown) = (Graph::default(), Vec::new());
+        // The result of the router for each selection of the graph.
+        let mut chosen: Vec<Address> = Vec::new();
         // The kinds of access found so far for each weight, one bit per kind.
         let mut named = vec![0_u8; self.known_structs.by_id.len()];
-        let marked = nodes.iter().any(RawTensor::is_computed);
-        for node in nodes {
+        let marked = nodes.iter().any(|(_, node)| node.is_computed());
+        for (_, node) in nodes {
             let operation = node.operation();
             // ggml skips nodes without the compute flag, and nodes with an empty result, as in the
             // last layer if no token requests logits.
@@ -417,27 +454,32 @@ impl GraphReader {
                 continue;
             }
             for (i, source) in node.sources().enumerate().filter(|(_, s)| !s.is_none()) {
+                let source_struct = block.struct_at(source);
+                let is_cached = (i, operation) == (0, operations.mul_mat_id)
+                    && source_struct.is_some_and(|matrix| expert_cache::is_cached(matrix.name()));
                 // If the source is a view in the graph, its `view_src` is the tensor that owns the
                 // memory.
-                let source_struct = block.struct_at(source);
                 let base = source_struct
                     .map(|r| r.view_of())
                     .filter(|v| !v.is_none())
                     .unwrap_or(source);
                 let copy = copies.get(&base);
-                if copy.is_none() && !self.may_be_weight(block, base) {
-                    continue;
-                }
-                let known = copy.map(|copy| copy.weight);
-                let known = known.or_else(|| self.known_structs.weights.get(&base).copied());
-                let weight = match known {
-                    Some(Some(weight)) => weight,
-                    Some(None) => continue,
-                    None => {
+                let weight = if is_cached {
+                    self.cached_weight(block, node, copies, changes)
+                } else if copy.is_none() && !self.may_be_weight(block, base) {
+                    None
+                } else {
+                    let known = copy.map(|copy| copy.weight);
+                    let known = known.or_else(|| self.known_structs.weights.get(&base).copied());
+                    known.unwrap_or_else(|| {
                         unknown.push(base);
-                        continue;
-                    }
+                        None
+                    })
                 };
+                let Some(weight) = weight else {
+                    continue;
+                };
+                graph.uses_expert_cache |= is_cached;
                 let is_moe_up_gate = Some(operation) == operations.moe_up_gate;
                 let access = match i {
                     0 if operation == operations.get_rows => Access::Rows,
@@ -452,6 +494,7 @@ impl GraphReader {
                     Access::Rows => 2,
                     Access::Experts => 4,
                 };
+                named.resize(self.known_structs.by_id.len(), 0);
                 if named[weight.0] & bit == 0 {
                     named[weight.0] |= bit;
                     graph.reads.push((weight, access));
@@ -473,20 +516,26 @@ impl GraphReader {
                     Access::Experts => {
                         let ids_source = if is_moe_up_gate { 3 } else { 2 };
                         let ids = node.source(ids_source);
+                        let ids = self.expert_ids(block, copies, ids, is_cached);
                         let stack = &self.known_structs.by_id[weight.0];
                         let bytes = stack.size_bytes.checked_div(u64::from(stack.experts));
                         let is_in_place = operation == operations.mul_mat_id && copy.is_none();
                         let matrices = stack.address().filter(|_| is_in_place).zip(bytes);
-                        let is_on_gpu = is_on_gpu(node, results);
-                        let mut selections = graph.selections.iter_mut().rev();
-                        if let Some(known) = selections.find(|known| known.ids == ids) {
+                        // The biases of the experts can be on another device than the matrices.
+                        let is_on_gpu =
+                            Some(operation) == operations.add_id || is_on_gpu(node, results);
+                        if let Some(known) = chosen.iter().rposition(|known| *known == ids.chosen) {
+                            let known = &mut graph.selections[known];
                             known.matrices = known.matrices.or(matrices);
                             known.is_on_gpu &= is_on_gpu;
+                            let new = ids.read_from.filter(|new| !known.ids.contains(new));
+                            known.ids.extend(new);
                             continue;
                         }
                         let [used, tokens, ..] = other(ids_source).unwrap_or_default().map(to_u32);
+                        chosen.push(ids.chosen);
                         graph.selections.push(Selection {
-                            ids,
+                            ids: ids.read_from.into_iter().collect(),
                             weight,
                             used_per_token: used,
                             experts: stack.experts,
@@ -501,6 +550,83 @@ impl GraphReader {
         (graph, unknown)
     }
 
+    /// Returns the expert tensor that this multiplication reads from the expert cache. `None` if it
+    /// is unknown, for example because `copies` doesn't contain the table with the slots yet.
+    fn cached_weight(
+        &mut self,
+        block: &StructBlock<'_>,
+        node: &RawTensor<'_>,
+        copies: &Copies,
+        changes: &mut WeightChanges,
+    ) -> Option<WeightId> {
+        let matrix = block.struct_at(node.source(0))?;
+        let lookup = block.slot_lookup(node.source(2))?;
+        let name = expert_cache::original_name(matrix.name(), lookup.name())?;
+        let expert_bytes = matrix.size_bytes().checked_div(matrix.sizes()[2])?;
+        let key = (name, expert_bytes);
+        if let Some(known) = self.known_structs.cached.get(&key) {
+            return Some(*known);
+        }
+        // The matrix only has as many experts as the cache has slots. But the table with the slot of
+        // each expert shows how many experts there are.
+        // ENGINE(llama.cpp b13710): src/llama-moe-cache.cpp `slot_map`, init_dev
+        let experts = if lookup.operation() == self.layout.operations.get_rows {
+            copies.get(&lookup.source(0))?.sizes[1]
+        } else {
+            // A GPU that looks up the slots itself has one table for all layers.
+            let table = self.read_structs(&[lookup.source(1)]).ok()?;
+            RawTensor::new(&table, self.layout.variant).sizes()[0]
+        };
+        let number = WeightId(self.known_structs.by_id.len());
+        if number.0 >= MAX_KNOWN_STRUCTS {
+            return None;
+        }
+        let weight = Weight {
+            name: key.0.clone(),
+            size_bytes: expert_bytes.saturating_mul(experts),
+            experts: to_u32(experts),
+            data: Address::NONE,
+            ..matrix.weight(Some(Memory::ExpertCache))
+        };
+        self.known_structs.by_id.push(weight.clone());
+        self.known_structs.cached.insert(key, number);
+        changes.added.push(weight);
+        Some(number)
+    }
+
+    /// Finds out where the numbers of the chosen experts come from. `ids` is the operand of the
+    /// operation. If its matrix is in the expert cache, `is_cached` is set.
+    fn expert_ids(
+        &self,
+        block: &StructBlock<'_>,
+        copies: &Copies,
+        ids: Address,
+        is_cached: bool,
+    ) -> ExpertIds {
+        let operations = &self.layout.operations;
+        let (input, read_from) = match block.slot_lookup(ids) {
+            // The engine downloads the input of this lookup to upload the missing experts. With
+            // `--moe-cache-cpu-share`, the CPU computes some of them instead. It looks up their
+            // numbers in the same way, but they aren't all that were chosen.
+            Some(lookup) if lookup.operation() == operations.get_rows => {
+                let input = lookup.source(1);
+                (input, is_cached.then_some(input))
+            }
+            // A GPU looks up the slots.
+            Some(lookup) if is_cached => (lookup.source(0), None),
+            _ => (ids, Some(ids)),
+        };
+        let original = copies.get(&input).and_then(|copy| copy.result);
+        let mut chosen = original.unwrap_or(input);
+        // For a lookup, the numbers were converted to a contiguous tensor with one dimension.
+        for _ in 0..2 {
+            let tensor = block.struct_at(chosen);
+            let tensor = tensor.filter(|t| operations.same_values.contains(&t.operation()));
+            chosen = tensor.map_or(chosen, |tensor| tensor.source(0));
+        }
+        ExpertIds { chosen, read_from }
+    }
+
     /// Returns whether the struct at this address can be a weight. The model's structs can be right
     /// before those of the graph, and then some of them are taken for graph inputs.
     fn may_be_weight(&self, block: &StructBlock<'_>, at: Address) -> bool {
@@ -512,11 +638,12 @@ impl GraphReader {
     }
 
     /// Finds the originals of the scheduler's copies. The operations no longer refer to them, but
-    /// they are still leafs of the graph.
+    /// they are still leafs or nodes of the graph.
     /// ENGINE(llama.cpp b13710): ggml/src/ggml.c ggml_visit_parents_graph
     fn find_originals(
         &mut self,
         block: &StructBlock<'_>,
+        nodes: &[Node<'_>],
         leaves: &[Address],
         copies: HashMap<Address, Vec<u8>>,
         whole: &impl Fn() -> bool,
@@ -546,11 +673,33 @@ impl GraphReader {
                 by_name.entry(weight.name.as_bytes()).or_insert(*id);
             }
         }
-        let copies = copies.into_iter().map(|(at, bytes)| {
-            let tensor = RawTensor::new(&bytes, self.layout.variant);
-            let weight = tensor.original_name().and_then(|name| by_name.get(name));
-            let (weight, sizes) = (weight.copied(), tensor.sizes());
-            (at, CopiedTensor { weight, sizes })
+        let name_of = |bytes| {
+            let name = RawTensor::new(bytes, self.layout.variant).original_name();
+            name.filter(|name| !name.is_empty())
+        };
+        let mut results: HashMap<&[u8], Vec<Address>> = HashMap::new();
+        results.extend(
+            copies
+                .values()
+                .filter_map(|b| Some((name_of(b)?, Vec::new()))),
+        );
+        for (at, node) in nodes {
+            if let Some(found) = results.get_mut(node.name()) {
+                found.push(*at);
+            }
+        }
+        let copies = copies.iter().map(|(at, bytes)| {
+            let name = name_of(bytes);
+            let copy = CopiedTensor {
+                weight: name.and_then(|name| by_name.get(name)).copied(),
+                // A name that occurs twice doesn't show which of the two was copied.
+                result: name.and_then(|name| match results[name][..] {
+                    [only] => Some(only),
+                    _ => None,
+                }),
+                sizes: RawTensor::new(bytes, self.layout.variant).sizes(),
+            };
+            (*at, copy)
         });
         Ok(copies.collect())
     }
@@ -663,6 +812,10 @@ impl GraphReader {
         let record = RawTensor::new(bytes, variant);
         let (buffer, known) = (record.buffer(), buffers.get(&record.buffer()));
         let name = record.name();
+        // The buffers of the expert cache have the same usage flag as those of the model.
+        if expert_cache::is_cached(name) {
+            return None;
+        }
         // The buffers of LoRA adapters don't have the usage flag, so their weights are recognized
         // by name.
         // ENGINE(llama.cpp b13710): src/llama-adapter.cpp llama_adapter_lora_init_impl
@@ -726,40 +879,14 @@ impl GraphReader {
     /// Reads the structs at these addresses and returns them one after the other. The addresses
     /// must be in ascending order.
     fn read_structs(&self, addresses: &[Address]) -> io::Result<Vec<u8>> {
-        let bytes = self.layout.tensor_bytes;
-        let mut pieces: Vec<MemoryRange> = Vec::new();
+        let ranges = struct_ranges(addresses, self.layout.tensor_bytes);
+        let mut buffer = vec![0; ranges.iter().map(|(_, bytes)| bytes).sum()];
+        self.process.read_pieces(&ranges, &mut buffer)?;
+        let block = StructBlock::new(&ranges, &buffer, &self.layout);
+        let mut records = Vec::with_capacity(self.layout.tensor_bytes * addresses.len());
         for at in addresses {
-            match pieces.last_mut() {
-                Some((start, length)) if at.0 - start.0 <= as_u64(*length) + MAX_GAP_BYTES => {
-                    let to =
-                        usize::try_from(at.0 - start.0).map_err(|_| io::ErrorKind::InvalidData)?;
-                    *length = to + bytes;
-                }
-                _ => pieces.push((*at, bytes)),
-            }
-        }
-        let mut buffer = vec![0; pieces.iter().map(|p| p.1).sum()];
-        if self.process.read_pieces(&pieces, &mut buffer).is_err() {
-            // The gap between two structs may not be mapped, so read each one on its own.
-            let alone: Vec<MemoryRange> = addresses.iter().map(|at| (*at, bytes)).collect();
-            let mut records = vec![0; bytes * addresses.len()];
-            self.process.read_pieces(&alone, &mut records)?;
-            return Ok(records);
-        }
-        let mut records = Vec::with_capacity(bytes * addresses.len());
-        let mut before = 0;
-        let mut pieces = pieces.iter().peekable();
-        for at in addresses {
-            while let Some((start, length)) = pieces.peek()
-                && at.0 - start.0 >= as_u64(*length)
-            {
-                before += length;
-                pieces.next();
-            }
-            let start = pieces.peek().map_or(0, |p| p.0.0);
-            let from = usize::try_from(at.0 - start).map_err(|_| io::ErrorKind::InvalidData)?;
-            let record = buffer.get(before + from..before + from + bytes);
-            records.extend_from_slice(record.ok_or(io::ErrorKind::InvalidData)?);
+            let record = block.bytes_at(*at).ok_or(io::ErrorKind::InvalidData)?;
+            records.extend_from_slice(record);
         }
         Ok(records)
     }
@@ -777,6 +904,40 @@ impl GraphReader {
         let buffers: io::Result<Buffers> = addresses.into_iter().map(one).collect();
         buffers.map_err(|error| format!("cannot read the buffers: {error}"))
     }
+}
+
+/// Returns the memory ranges that contain the nodes of a graph and its inputs. Usually that's a
+/// single one, but the views of the matrices in the expert cache are in another part of the memory.
+/// ENGINE(llama.cpp b13710): src/llama-moe-cache.cpp init_ctx
+fn graph_ranges(nodes: &[Address], leaves: &[Address], struct_bytes: usize) -> Vec<MemoryRange> {
+    let mut nodes = nodes.to_vec();
+    nodes.sort_unstable();
+    let is_input = |leaf: &&Address| {
+        let next = nodes.get(nodes.partition_point(|node| node < *leaf));
+        next.is_some_and(|node| node.0 - leaf.0 < INPUTS_BYTES)
+    };
+    let inputs: Vec<Address> = leaves.iter().filter(is_input).copied().collect();
+    nodes.extend(inputs);
+    nodes.sort_unstable();
+    struct_ranges(&nodes, struct_bytes)
+}
+
+/// Returns the memory ranges that contain the structs at these addresses, which must be in
+/// ascending order.
+fn struct_ranges(addresses: &[Address], struct_bytes: usize) -> Vec<MemoryRange> {
+    let mut ranges: Vec<MemoryRange> = Vec::new();
+    for at in addresses {
+        if let Some((start, length)) = ranges.last_mut()
+            && let distance = at.0 - start.0
+            && distance <= as_u64(*length) + MAX_GAP_BYTES
+            && let Ok(distance) = usize::try_from(distance)
+        {
+            *length = distance + struct_bytes;
+        } else {
+            ranges.push((*at, struct_bytes));
+        }
+    }
+    ranges
 }
 
 /// Returns whether a GPU computes this operation, or another device that isn't the CPU. The result
@@ -814,6 +975,9 @@ mod tests {
     const VIEW: u32 = 4;
     const MULTIPLY: u32 = 5;
     const UP_AND_GATE: u32 = 6;
+    const RESHAPE: u32 = 7;
+    const CONTINUOUS: u32 = 8;
+    const CUSTOM: u32 = 9;
     /// `GGML_TENSOR_FLAG_COMPUTE` in llama.cpp, but `GGML_TENSOR_FLAG_CROSS_SPLIT` in ik_llama.cpp.
     const FLAG: u32 = 16;
     /// The data of all tensors.
@@ -825,13 +989,14 @@ mod tests {
 
     fn graph_reader_for(variant: &'static Variant) -> GraphReader {
         let operations = Operations {
-            count: 7,
+            count: 10,
             none: NONE,
             get_rows: LOOK_UP,
             mul_mat_id: EXPERTS,
             add_id: Some(ADD_EXPERTS),
             moe_up_gate: Some(UP_AND_GATE),
-            views: vec![VIEW],
+            views: [VIEW, RESHAPE, VIEW, VIEW],
+            same_values: [RESHAPE, CONTINUOUS],
         };
         let layout = Layout {
             variant,
@@ -1087,7 +1252,7 @@ mod tests {
                 (id_of("table"), Access::Whole),
             ],
             selections: vec![Selection {
-                ids,
+                ids: vec![ids],
                 weight: id_of("gate_exps"),
                 used_per_token: 3,
                 experts: 16,
@@ -1100,6 +1265,7 @@ mod tests {
             tokens: Some(5),
             outputs: Some(2),
             ends_on_gpu: false,
+            uses_expert_cache: false,
         };
         assert_eq!(read.as_ref(), Ok(&expected));
         assert_eq!(
@@ -1181,7 +1347,7 @@ mod tests {
         let first = first.unwrap();
         assert_eq!(first.reads, [(WeightId(0), Access::Experts)]);
         let selection = Selection {
-            ids,
+            ids: vec![ids],
             weight: WeightId(0),
             used_per_token: 3,
             experts: 16,
@@ -1208,6 +1374,298 @@ mod tests {
         let (second, changes) = graphs.read(graph, || true);
         assert_eq!(second.unwrap().reads, [(WeightId(1), Access::Experts)]);
         assert!(changes.added.is_empty() && changes.removed.is_empty());
+    }
+
+    /// Builds graphs with the expert cache (`--moe-cache-mib`). Layer 3 has 16 experts, and the cache
+    /// has room for six of them. Five tokens use three experts each.
+    struct CacheGraph {
+        memory: TestMemory,
+        /// Buffers in GPU memory, for the cache and for the results of the operations.
+        cache: Address,
+        gpu: Address,
+        /// The matrix with the original experts in main memory.
+        original: Address,
+        /// The part of the cache that belongs to the layer.
+        cached: Address,
+        tokens: Address,
+        /// The result of the router, and the same numbers as a vector.
+        chosen: Address,
+        vector: Address,
+        /// The scheduler's copies of the slot numbers for the GPU and of `vector` for the CPU.
+        slot_map: Address,
+        copied_vector: Address,
+        nodes: Vec<Address>,
+    }
+
+    const MATRICES: [u64; 4] = [8, 4, 16, 1];
+    const IDS: [u64; 4] = [3, 5, 1, 1];
+    const VECTOR: [u64; 4] = [15, 1, 1, 1];
+    const LOOKED_UP: [u64; 4] = [1, 15, 1, 1];
+
+    impl CacheGraph {
+        fn new() -> CacheGraph {
+            let mut memory = TestMemory::new();
+            let model = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
+            let cache = memory.add_gpu_buffer(1 << 20, USAGE_WEIGHTS);
+            let gpu = memory.add_gpu_buffer(4096, 0);
+            let cpu = memory.add_buffer(4096, 0);
+            let new = |name, sizes, buffer| NewTensor {
+                name,
+                sizes,
+                buffer,
+                ..NewTensor::default()
+            };
+            let original = memory.add_tensor(&new("blk.3.up_exps.weight", MATRICES, model));
+            let all_layers = new("moe_cache.0.blk.2.up_exps.weight", [8, 4, 7, 1], cache);
+            let all_layers = memory.add_tensor(&all_layers);
+            let cached = memory.add_tensor(&NewTensor {
+                operation: VIEW,
+                view_of: all_layers,
+                sources: &[all_layers],
+                ..new("moe_cache.blk.3.up_exps.weight", [8, 4, 6, 1], cache)
+            });
+            memory.used += 80 << 10;
+            let slot_map = new("Vulkan0#moe_cache.slot_map-3#s1", [1, 16, 1, 1], gpu);
+            let slot_map = memory.add_tensor(&slot_map);
+            let copied_vector = new("CPU#ffn_moe_topk-3 (reshaped)#0", VECTOR, cpu);
+            let copied_vector = memory.add_tensor(&copied_vector);
+            memory.used += 80 << 10;
+            let tokens = memory.add_tensor(&new("inp_tokens", [5, 1, 1, 1], gpu));
+            let mut graph = CacheGraph {
+                memory,
+                cache,
+                gpu,
+                original,
+                cached,
+                tokens,
+                chosen: Address::NONE,
+                vector: Address::NONE,
+                slot_map,
+                copied_vector,
+                nodes: vec![cached],
+            };
+            graph.chosen = graph.add("ffn_moe_topk-3", MULTIPLY, IDS, &[tokens]);
+            graph
+        }
+
+        fn add(
+            &mut self,
+            name: &str,
+            operation: u32,
+            sizes: [u64; 4],
+            sources: &[Address],
+        ) -> Address {
+            let is_view = [VIEW, RESHAPE].contains(&operation);
+            let node = self.memory.add_tensor(&NewTensor {
+                name,
+                operation,
+                sizes,
+                buffer: self.gpu,
+                view_of: if is_view { sources[0] } else { Address::NONE },
+                sources,
+                ..NewTensor::default()
+            });
+            self.nodes.push(node);
+            node
+        }
+
+        /// Adds the lookup of the slots by the engine, and returns the slots.
+        fn add_lookup(&mut self) -> Address {
+            let name = "ffn_moe_topk-3 (reshaped)";
+            self.vector = self.add(name, RESHAPE, VECTOR, &[self.chosen]);
+            let sources = [self.slot_map, self.vector];
+            let slots = self.add("ffn_moe_slots-3", LOOK_UP, LOOKED_UP, &sources);
+            self.add("", RESHAPE, IDS, &[slots])
+        }
+
+        fn read(&mut self) -> (Graph, Vec<Weight>) {
+            let graph = self.memory.add_graph(&self.nodes, &[self.tokens]);
+            let mut graphs = graph_reader();
+            let (first, changes) = graphs.read(graph, || true);
+            // Nothing is new when the same graph is read again.
+            let (second, nothing) = graphs.read(graph, || true);
+            assert_eq!(first, second);
+            assert!(nothing.added.is_empty() && nothing.removed.is_empty());
+            (first.unwrap(), changes.added)
+        }
+    }
+
+    /// What is expected for the experts of layer 3 if a GPU computes them.
+    fn cached_selection(ids: Vec<Address>) -> Selection {
+        Selection {
+            ids,
+            weight: WeightId(0),
+            used_per_token: 3,
+            experts: 16,
+            tokens: 5,
+            matrices: None,
+            is_on_gpu: true,
+        }
+    }
+
+    #[test]
+    fn matrix_in_the_expert_cache_counts_as_the_original() {
+        let mut new = CacheGraph::new();
+        let slots = new.add_lookup();
+        new.add("", EXPERTS, [1; 4], &[new.cached, new.tokens, slots]);
+        let (graph, added) = new.read();
+        let weight = Weight {
+            name: "blk.3.up_exps.weight".to_owned(),
+            ty: 0,
+            size_bytes: 8 * 4 * 4 * 16,
+            data: Address::NONE,
+            memory: Some(Memory::ExpertCache),
+            is_repacked: false,
+            experts: 16,
+        };
+        assert_eq!(added, [weight]);
+        assert_eq!(graph.reads, [(WeightId(0), Access::Experts)]);
+        assert_eq!(graph.selections, [cached_selection(vec![new.vector])]);
+        assert!(graph.uses_expert_cache);
+    }
+
+    /// In passes with a few tokens, CUDA looks up the slots without the engine. The experts that were
+    /// missing are multiplied separately.
+    #[test]
+    fn experts_looked_up_by_a_gpu_have_no_ids_in_main_memory() {
+        let mut new = CacheGraph::new();
+        let table = new.memory.add_tensor(&NewTensor {
+            name: "moe_cache.0.map",
+            sizes: [16, 24, 1, 1],
+            buffer: new.cache,
+            ..NewTensor::default()
+        });
+        // The numbers of the experts aren't contiguous.
+        let ids = new.add("", CONTINUOUS, IDS, &[new.chosen]);
+        let slots = new.add("ffn_moe_slots-3", CUSTOM, [15, 4, 1, 1], &[ids, table]);
+        for _ in 0..2 {
+            let part = new.add("", VIEW, IDS, &[slots]);
+            new.add("", EXPERTS, [1; 4], &[new.cached, new.tokens, part]);
+        }
+        let (graph, added) = new.read();
+        let added: Vec<_> = added.iter().map(|w| (&*w.name, w.experts)).collect();
+        assert_eq!(added, [("blk.3.up_exps.weight", 16)]);
+        assert_eq!(graph.selections, [cached_selection(Vec::new())]);
+    }
+
+    /// With CUDA, some layers keep their cache in the compute buffer. They share a matrix, whose name
+    /// contains the first of these layers.
+    #[test]
+    fn layer_of_a_shared_matrix_comes_from_the_lookup() {
+        let mut new = CacheGraph::new();
+        let shared = NewTensor {
+            name: "moe_cache.1.blk.1.up_exps.weight",
+            sizes: [8, 4, 7, 1],
+            buffer: new.gpu,
+            ..NewTensor::default()
+        };
+        let shared = new.memory.add_tensor(&shared);
+        let slots = new.add_lookup();
+        new.add("", EXPERTS, [1; 4], &[shared, new.tokens, slots]);
+        let (_, added) = new.read();
+        let names: Vec<_> = added.iter().map(|weight| &*weight.name).collect();
+        assert_eq!(names, ["blk.3.up_exps.weight"]);
+    }
+
+    /// With `--moe-cache-cpu-share`, the CPU computes some of the experts that aren't in the cache.
+    #[test]
+    fn cached_and_original_matrices_have_the_same_selection() {
+        let mut new = CacheGraph::new();
+        let table = new.memory.add_tensor(&NewTensor {
+            name: "moe_cache.cpu_map-3",
+            sizes: [1, 16, 1, 1],
+            ..NewTensor::default()
+        });
+        let slots = new.add_lookup();
+        let sources = [table, new.copied_vector];
+        let on_cpu = new.add("", LOOK_UP, LOOKED_UP, &sources);
+        let on_cpu = new.add("", RESHAPE, IDS, &[on_cpu]);
+        new.add("", EXPERTS, [1; 4], &[new.cached, new.tokens, slots]);
+        new.add("", EXPERTS, [1; 4], &[new.original, new.tokens, on_cpu]);
+        let (graph, added) = new.read();
+        let memory: Vec<_> = added.iter().map(|w| (&*w.name, w.memory)).collect();
+        let name = "blk.3.up_exps.weight";
+        let expected = [Some(Memory::Cpu), Some(Memory::ExpertCache)].map(|memory| (name, memory));
+        assert_eq!(memory, expected);
+        let expected = Selection {
+            weight: WeightId(1),
+            matrices: Some((DATA, 8 * 4 * 4)),
+            ..cached_selection(vec![new.vector])
+        };
+        assert_eq!(graph.selections, [expected]);
+    }
+
+    /// The scheduler can choose another device for the biases of the experts than for the matrices.
+    /// It then copies the expert IDs, so that a layer has them twice.
+    #[test]
+    fn biases_on_another_device_belong_to_the_same_selection() {
+        let mut memory = TestMemory::new();
+        let model = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
+        let (cpu, gpu) = (memory.add_buffer(4096, 0), memory.add_gpu_buffer(4096, 0));
+        let new = |name, sizes, buffer| NewTensor {
+            name,
+            sizes,
+            buffer,
+            ..NewTensor::default()
+        };
+        let matrix = memory.add_tensor(&new("up_exps", MATRICES, model));
+        let biases = memory.add_tensor(&new("up_exps_b", [8, 16, 1, 1], model));
+        memory.used += 80 << 10;
+        let copied_ids = memory.add_tensor(&new("CPU#ffn_moe_topk-3#0", IDS, cpu));
+        let copied_biases = memory.add_tensor(&new("Vulkan0#up_exps_b#s2", [8, 16, 1, 1], gpu));
+        memory.used += 80 << 10;
+        let tokens = memory.add_tensor(&new("inp_tokens", [5, 1, 1, 1], gpu));
+        let ids = memory.add_tensor(&NewTensor {
+            operation: MULTIPLY,
+            sources: &[tokens],
+            ..new("ffn_moe_topk-3", IDS, gpu)
+        });
+        let product = memory.add_tensor(&NewTensor {
+            operation: EXPERTS,
+            sources: &[matrix, tokens, copied_ids],
+            ..new("", [1; 4], cpu)
+        });
+        let sum = memory.add_tensor(&NewTensor {
+            operation: ADD_EXPERTS,
+            sources: &[product, copied_biases, ids],
+            ..new("", [1; 4], gpu)
+        });
+        let leaves = [matrix, biases, tokens];
+        let graph = memory.add_graph(&[ids, product, sum], &leaves);
+        let (graph, changes) = graph_reader().read(graph, || true);
+        let graph = graph.unwrap();
+        let names: Vec<_> = changes.added.iter().map(|weight| &*weight.name).collect();
+        assert_eq!(names, ["up_exps", "up_exps_b"]);
+        assert_eq!(graph.reads.len(), 2);
+        let expected = Selection {
+            matrices: Some((DATA, 8 * 4 * 4)),
+            is_on_gpu: false,
+            ..cached_selection(vec![copied_ids, ids])
+        };
+        assert_eq!(graph.selections, [expected]);
+    }
+
+    #[test]
+    fn distant_nodes_are_read_separately() {
+        const BYTES: usize = 0x100;
+        let at = |addresses: &[u64]| addresses.iter().copied().map(Address).collect::<Vec<_>>();
+        let nodes = at(&[0x50_0000, 0x10_0000, 0x10_0100, 0x10_0600, 0x10_0b01]);
+        let leaves = at(&[
+            // Not further away from the next node than the inputs of a graph can be.
+            0x10_0000 - INPUTS_BYTES + 1,
+            0x10_0000 - 0x100,
+            // These belong to the model.
+            0x10_0000 - INPUTS_BYTES,
+            0x50_0100,
+        ]);
+        let ranges = [
+            (0x0f_0001, BYTES),
+            (0x0f_ff00, 0x800),
+            (0x10_0b01, BYTES),
+            (0x50_0000, BYTES),
+        ];
+        let ranges = ranges.map(|(start, bytes)| (Address(start), bytes));
+        assert_eq!(graph_ranges(&nodes, &leaves, BYTES), ranges);
     }
 
     #[test]
@@ -1273,6 +1731,7 @@ mod tests {
         let selected = node(MULTIPLY, [3, 1], Address::NONE, &[all]);
         let groups = node(MULTIPLY, [8, 6], Address::NONE, &[all]);
         let product = node(MULTIPLY, [8, 3], Address::NONE, &[all, ids]);
+        let parents = [reshaped, states, probabilities, selected, groups];
         let mut look_up = |rows, table, ids| {
             let columns = if table == probabilities { 1 } else { 8 };
             node(LOOK_UP, [columns, rows], Address::NONE, &[table, ids])
@@ -1294,7 +1753,7 @@ mod tests {
         ];
         let cases = cases.map(|(node, expected)| (vec![all, earlier, node], expected));
         for (i, (first, expected)) in cases.into_iter().chain([(vec![all], None)]).enumerate() {
-            let nodes = [&first[..], &others].concat();
+            let nodes = [&first[..1], &parents, &first[1..], &others].concat();
             let graph = memory.add_graph(&nodes, &[tokens, ids]);
             let (graph, _) = graph_reader().read(graph, || true);
             assert_eq!(graph.unwrap().outputs, expected, "case {i}");
@@ -1371,7 +1830,8 @@ mod tests {
         let [selection] = &graph.selections[..] else {
             panic!("{:?}", graph.selections);
         };
-        assert_eq!((selection.ids, name(&selection.weight)), (ids, "up_exps"));
+        assert_eq!(selection.ids, [ids]);
+        assert_eq!(name(&selection.weight), "up_exps");
         assert_eq!(
             (
                 selection.used_per_token,
@@ -1399,7 +1859,7 @@ mod tests {
             ("more nodes than capacity", |s| {
                 s.write_header(LLAMA_CPP.n_nodes, 65)
             }),
-            ("unknown operation", |s| s.write_node(tensor::OPERATION, 7)),
+            ("unknown operation", |s| s.write_node(tensor::OPERATION, 10)),
             ("no data address", |s| s.write_node(LLAMA_CPP.data, 0)),
             ("unmapped source address", |s| {
                 s.write_node(LLAMA_CPP.sources, 0x10)

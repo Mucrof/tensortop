@@ -122,6 +122,9 @@ struct GraphInfo {
     /// One sample tensor per memory mapping that contains tensors, keyed by the start of the
     /// mapping.
     samples: BTreeMap<Address, (Address, Location)>,
+    /// A graph reads tensors from the expert cache, and the location of the originals is unknown. A
+    /// memory search can find them.
+    lacks_originals: bool,
 }
 
 impl GraphInfo {
@@ -134,6 +137,47 @@ impl GraphInfo {
             })
         };
         (!self.samples.is_empty()).then(|| self.samples.values().all(is_mapped))
+    }
+}
+
+/// The tensors that compute graphs have named, and their locations.
+#[derive(Default)]
+struct NamedWeights {
+    /// Indexed by `WeightId`.
+    all: Vec<(Weight, Location)>,
+    /// Expert tensors in main memory, by model and name. If the engine uses its expert cache, the
+    /// graph only contains the matrices in the cache. These are the tensors that the cache is filled
+    /// from.
+    originals: HashMap<(usize, String), (Weight, Location)>,
+}
+
+impl NamedWeights {
+    fn get(&self, id: WeightId) -> Option<&Weight> {
+        Some(&self.all.get(id.0)?.0)
+    }
+
+    /// Remembers the expert tensors in main memory that a graph reads. The next graph may only read
+    /// them from the expert cache.
+    fn remember_originals(&mut self, graph: &Graph, on_disk: usize) {
+        for (id, access) in &graph.reads {
+            if let (Access::Experts, Some(named)) = (access, self.all.get(id.0))
+                && named.0.memory == Some(Memory::Cpu)
+            {
+                let key = (on_disk, named.0.name.clone());
+                self.originals.insert(key, named.clone());
+            }
+        }
+    }
+
+    /// Returns a tensor from a graph of this model, and its location. If the graph reads it from the
+    /// expert cache, this is the original, unless it hasn't been found yet.
+    fn original(&self, id: WeightId, on_disk: usize) -> Option<&(Weight, Location)> {
+        let named = self.all.get(id.0)?;
+        let original = match named.0.memory {
+            Some(Memory::ExpertCache) => self.originals.get(&(on_disk, named.0.name.clone())),
+            _ => None,
+        };
+        Some(original.unwrap_or(named))
     }
 }
 
@@ -150,8 +194,7 @@ pub struct Reporter<'a, T> {
     report: T,
     /// Start of the session (`CLOCK_MONOTONIC`).
     start_ns: u64,
-    /// The tensors seen in compute graphs and their locations, indexed by `WeightId`.
-    weights: Vec<(Weight, Location)>,
+    weights: NamedWeights,
     maps: Mappings,
     cache_bytes: Option<u64>,
     schedulers: HashMap<Address, Scheduler>,
@@ -218,7 +261,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             files,
             report,
             start_ns,
-            weights: Vec::new(),
+            weights: NamedWeights::default(),
             maps: Mappings::default(),
             cache_bytes: None,
             schedulers: HashMap::new(),
@@ -351,7 +394,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             // The engine may already use the new model. llama.cpp reuses its graph for many passes,
             // so match the last one again.
             self.last_graphs.clear();
-            for (weight, location) in &mut self.weights {
+            for (weight, location) in &mut self.weights.all {
                 if *location == Location::Unknown {
                     *location = locate(weight, &self.maps, &self.files);
                 }
@@ -366,11 +409,13 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         loaded.map(|(on_disk, model)| (*on_disk, model))
     }
 
-    /// Requests a memory search if it is due for a loaded model that no compute graph has named
-    /// yet.
+    /// Requests a memory search if it is due for a loaded model whose tensor locations no compute
+    /// graph has shown yet.
     fn search_if_due(&mut self, now_ns: u64) {
         let is_due = |model: &ReportedModel| {
-            let search = model.search.filter(|_| model.graph_info.graphs.is_empty());
+            let graph_info = &model.graph_info;
+            let is_needed = graph_info.graphs.is_empty() || graph_info.lacks_originals;
+            let search = model.search.filter(|_| is_needed);
             search.is_some_and(|search| search.next_ns <= now_ns)
         };
         let is_wanted = self.loaded_models().any(|(_, model)| is_due(model));
@@ -422,15 +467,27 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
     fn report_locations(&mut self, buffers: Vec<Vec<Weight>>, now_ns: u64) {
         let mut found: BTreeMap<usize, Vec<(TensorId, Location, Weight)>> = BTreeMap::new();
         for weights in buffers {
-            if let Some(on_disk) = self.model_of(&weights) {
-                let locations = found.entry(on_disk).or_default();
-                let tensors = weights
-                    .iter()
-                    .map(|weight| self.find_tensors(weight, on_disk));
-                locations.extend(tensors.flatten());
+            let Some(on_disk) = self.model_of(&weights) else {
+                continue;
+            };
+            let locations = found.entry(on_disk).or_default();
+            for weight in weights {
+                let tensors = self.find_tensors(&weight, on_disk);
+                let model = &self.files.models[on_disk].model;
+                let has_experts = |(tensor, ..): &(TensorId, Location, Weight)| {
+                    let tensor = model.tensor(*tensor);
+                    tensor.is_some_and(|tensor| tensor.expert_set.is_some())
+                };
+                if weight.memory == Some(Memory::Cpu) && tensors.iter().any(has_experts) {
+                    let location = locate(&weight, &self.maps, &self.files);
+                    let key = (on_disk, weight.name.clone());
+                    self.weights.originals.insert(key, (weight, location));
+                }
+                locations.extend(tensors);
             }
         }
         let at = self.time(now_ns);
+        let mut incomplete = Vec::new();
         for (on_disk, reported) in &mut self.models {
             let Some(search) = &mut reported.search else {
                 continue;
@@ -444,9 +501,12 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
                 continue;
             };
             reported.search = None;
+            if mem::take(&mut reported.graph_info.lacks_originals) {
+                incomplete.push(*on_disk);
+            }
             let model = &self.files.models[*on_disk].model;
             let named = reported.graph_info.weights.iter();
-            let named = named.filter_map(|id| Some(&self.weights.get(id.0)?.0));
+            let named = named.filter_map(|id| self.weights.get(*id));
             let named = named.flat_map(|weight| tensors_in(weight, model));
             let named: HashSet<TensorId> = named.map(|(tensor, _)| tensor).collect();
             let new = || found.iter().filter(|(tensor, ..)| !named.contains(tensor));
@@ -469,6 +529,25 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
                 });
                 ram.add_found_copies(*on_disk, copies, now_ns);
             }
+        }
+        for on_disk in incomplete {
+            self.match_graphs_again(on_disk, now_ns);
+        }
+    }
+
+    /// Matches the last graphs of a model again after a search has found the originals of tensors in
+    /// the expert cache.
+    fn match_graphs_again(&mut self, on_disk: usize, now_ns: u64) {
+        let schedulers = self.schedulers.iter();
+        let schedulers = schedulers.filter(|(_, scheduler)| scheduler.model_index == on_disk);
+        let schedulers: Vec<Address> = schedulers.map(|(at, _)| *at).collect();
+        for scheduler in schedulers {
+            let Some((graph, _)) = self.last_graphs.get(&scheduler) else {
+                continue;
+            };
+            let graph = graph.clone();
+            let matched = self.match_graph(scheduler, &graph, now_ns, now_ns);
+            self.last_graphs.insert(scheduler, (graph, matched));
         }
     }
 
@@ -610,6 +689,8 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         if let Some(model) = self.models.get_mut(&on_disk) {
             model.graph_info = GraphInfo::default();
         }
+        let originals = &mut self.weights.originals;
+        originals.retain(|(model, _), _| *model != on_disk);
         let own = |_: &Address, scheduler: &mut Scheduler| scheduler.model_index == on_disk;
         for (scheduler, _) in self.schedulers.extract_if(own) {
             self.last_graphs.remove(&scheduler);
@@ -853,7 +934,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             }
             // The tensors are numbered from 0 again, including those of models that are still
             // loaded.
-            self.weights.clear();
+            self.weights.all.clear();
             self.last_graphs.clear();
             for model in self.models.values_mut() {
                 model.graph_info = GraphInfo::default();
@@ -867,7 +948,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         self.scan_files(now_ns);
         for weight in changes.added {
             let location = locate(&weight, &self.maps, &self.files);
-            self.weights.push((weight, location));
+            self.weights.all.push((weight, location));
         }
     }
 
@@ -1092,18 +1173,24 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         let reported = self.models.get_mut(&on_disk)?;
         // A pass that began before the last unload doesn't show that the model is loaded.
         if at_ns >= reported.load_changed_ns {
+            if reported.load.state() != LoadState::Loaded {
+                // No check has seen that the model was loaded, so no search is scheduled yet.
+                reported.search = Some(PendingSearch::default());
+            }
             reported.load.set(LoadState::Loaded);
         }
         if let Some(name) = self.other_file(graph, &self.files.models[on_disk]) {
             self.disable_page_sources(Reason::OtherFile(name), at);
         }
+        // With `--moe-cache-cpu-share`, the same graph also contains the tensors in the cache.
+        self.weights.remember_originals(graph, on_disk);
 
         let found = &self.files.models[on_disk];
         let model = &found.model;
         let mut experts: Vec<(SetId, ExpertSelection)> = Vec::new();
         let mut selections = Vec::new();
         for product in &graph.selections {
-            let tensors = tensors_in(&self.weights.get(product.weight.0)?.0, model);
+            let tensors = tensors_in(self.weights.get(product.weight)?, model);
             let tensor = tensors.first().map(|(tensor, _)| *tensor);
             let set = tensor.and_then(|t| Some((t, model.tensor(t)?.expert_set?)));
             selections.push(set.map(|(tensor, set)| {
@@ -1122,7 +1209,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         }
         let (mut reads, mut tables, mut matched) = (Vec::new(), Vec::new(), Vec::new());
         for (id, access) in &graph.reads {
-            let (weight, location) = self.weights.get(id.0)?;
+            let (weight, location) = self.weights.original(*id, on_disk)?;
             // There are none for the few tensors that llama.cpp creates itself.
             for (tensor, weight) in tensors_in(weight, model) {
                 let is_own_set = |(set, _): &(SetId, ExpertSelection)| {
@@ -1163,6 +1250,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             selections: experts,
             matched: u32::try_from(matched.len()).unwrap_or(u32::MAX),
             cache_bytes: self.cache_bytes,
+            uses_expert_cache: graph.uses_expert_cache,
         };
         // If the same graph was reported before, reuse its number.
         let is_known = self.graphs.iter().any(|old| {
@@ -1195,19 +1283,21 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             return;
         }
         let resolve = |(id, access): &(WeightId, Access)| {
-            let (weight, location) = self.weights.get(id.0)?;
+            let (weight, location) = self.weights.original(*id, on_disk)?;
             let (id, access, location) = (*id, *access, *location);
             let tensors = tensors_in(weight, &model.model).into_iter();
             Some(tensors.map(move |(tensor, weight)| (id, tensor, access, weight, location)))
         };
         for (id, _, _, weight, location) in graph.reads.iter().filter_map(resolve).flatten() {
-            reported.graph_info.weights.insert(id);
+            let graph_info = &mut reported.graph_info;
+            graph_info.weights.insert(id);
+            graph_info.lacks_originals |= weight.memory == Some(Memory::ExpertCache);
             let is_in_file =
                 |mapping| location == Location::File && model.file_at(mapping).is_some();
             if let Some((address, mapping)) = mapping_of(&weight, &self.maps)
                 && (is_copy(location) || is_in_file(mapping))
             {
-                let sample = reported.graph_info.samples.entry(mapping.start);
+                let sample = graph_info.samples.entry(mapping.start);
                 sample.or_insert((address, location));
             }
         }
@@ -1298,7 +1388,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             graph
                 .reads
                 .iter()
-                .filter_map(|(id, _)| Some(&self.weights.get(id.0)?.0))
+                .filter_map(|(id, _)| self.weights.get(*id))
         };
         let match_quality = |(index, on_disk): (usize, &ModelOnDisk)| {
             let reported = self.models.get(&index);
@@ -1367,7 +1457,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         self.ram.as_ref()?;
         let mut checked: Vec<Address> = Vec::new();
         graph.reads.iter().find_map(|(id, _)| {
-            let weight = &self.weights.get(id.0)?.0;
+            let weight = self.weights.get(*id)?;
             let (_, mapping) = mapping_of(weight, &self.maps)?;
             on_disk.model.find(&weight.name)?;
             if mapping.is_memory()
@@ -1404,7 +1494,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         let mut weights = graph
             .reads
             .iter()
-            .filter_map(|(id, _)| Some(&self.weights.get(id.0)?.0));
+            .filter_map(|(id, _)| self.weights.get(*id));
         let wrong = weights.find(|weight| self.is_misplaced(weight, on_disk));
         wrong.map(|weight| weight.name.clone())
     }
@@ -1502,7 +1592,7 @@ mod tests {
         sync::mpsc::channel,
     };
 
-    use tt_fixtures::{GeneratedModel, Mapper};
+    use tt_fixtures::{GeneratedModel, GeneratedTensor, Mapper};
     use tt_model::{PageSize, Piece};
     use tt_probe::{FileEvents, PageWord};
     use tt_session::{PassNumber, Session, TableTraffic};
@@ -2053,7 +2143,7 @@ mod tests {
             own,
         ];
         let all = |weight, ids| Selection {
-            ids: Address(ids),
+            ids: vec![Address(ids)],
             weight: WeightId(weight),
             used_per_token: 3,
             experts: 8,
@@ -2129,6 +2219,7 @@ mod tests {
                 }],
                 matched: 4,
                 cache_bytes: None,
+                uses_expert_cache: false,
             }),
             Observation::PassBegan(PassBegan {
                 call: CallId(7),
@@ -2192,7 +2283,7 @@ mod tests {
                 (WeightId(2), Access::Whole),
             ],
             selections: vec![Selection {
-                ids: Address(0x10),
+                ids: vec![Address(0x10)],
                 weight: WeightId(0),
                 used_per_token: 5,
                 experts: 130,
@@ -2751,9 +2842,9 @@ mod tests {
         first
     }
 
-    /// The tensor of a 64-byte sparse model, located in the heap of the shell process.
-    fn in_the_heap(shell: &Shell) -> Weight {
-        let maps = shell.process().mappings().unwrap();
+    /// The tensor of a 64-byte sparse model, located in the heap of this process.
+    fn in_the_heap(process: Process) -> Weight {
+        let maps = process.mappings().unwrap();
         let heap = maps
             .iter()
             .find(|mapping| mapping.path == "[heap]")
@@ -2904,6 +2995,145 @@ mod tests {
         assert_eq!(found_locations(&observations)[0].tensors, expected);
     }
 
+    enum CacheStep {
+        /// The graph of a long pass contains the expert tensor itself.
+        LongPass,
+        /// The graph only contains the expert tensor in the cache.
+        ShortPass,
+        /// The CPU computes some of the experts, so the graph contains both.
+        SharedPass,
+        /// The search finds the expert tensor in main memory.
+        Search,
+        Reload,
+    }
+
+    /// Runs the steps with an expert tensor that the engine has copied from the file. Returns the
+    /// locations of the tensor in each reported graph, and the graphs of the passes.
+    fn run_with_expert_cache(
+        test: &str,
+        steps: &[CacheStep],
+    ) -> (Vec<Vec<Location>>, Vec<GraphId>) {
+        let dir = Directory::new(test);
+        let generated = tt_fixtures::model(&dir.0, "experts").unwrap();
+        // Other tests in this process use the same model.
+        let mut engine = Mapper::start(&generated.files[0], &[]).unwrap();
+        engine.close_file().unwrap();
+        let process = Process(i32::try_from(engine.pid()).unwrap());
+        let is_it = |tensor: &&GeneratedTensor| tensor.name == "blk.0.ffn_up_exps.weight";
+        let tensor = generated.tensors.iter().find(is_it).unwrap();
+        let original = Weight {
+            name: tensor.name.clone(),
+            ty: tensor.type_number,
+            size_bytes: tensor.size_bytes,
+            ..in_the_heap(process)
+        };
+        let cached = Weight {
+            data: Address::NONE,
+            memory: Some(Memory::ExpertCache),
+            ..original.clone()
+        };
+        let piece = (original.data, original.size_bytes);
+        let graph = |weights: &[usize]| Graph {
+            selections: vec![Selection {
+                ids: vec![Address(0x10)],
+                weight: WeightId(weights[0]),
+                used_per_token: 3,
+                experts: 8,
+                tokens: 1,
+                matrices: None,
+                is_on_gpu: false,
+            }],
+            reads: weights
+                .iter()
+                .map(|index| (WeightId(*index), Access::Experts))
+                .collect(),
+            uses_expert_cache: weights.contains(&1),
+            ..graph_reading(&[])
+        };
+
+        let files = Files::new(process, &generated.files).unwrap();
+        let (search, searches) = channel();
+        let (queries, query_receiver) = channel();
+        let ram = RamTracker::new(PageSize::new(4096).unwrap(), queries);
+        let tracer = TestTracer::since(1000);
+        let mut observations = Vec::new();
+        let reporter = Reporter::new(process, files, 1000, |observation| {
+            observations.push(observation)
+        });
+        let mut reporter = reporter.with_search(search).with_ram(ram, &tracer);
+        reporter.start(start(&[Source::Tensors, Source::Ram]), 1000);
+        let weights = || vec![original.clone(), cached.clone()];
+        reporter.handle(weights_message(weights()), 1000);
+        for (step, call) in steps.iter().zip(1..) {
+            let weights_read: &[usize] = match step {
+                CacheStep::LongPass => &[0],
+                CacheStep::ShortPass => &[1],
+                CacheStep::SharedPass => &[1, 0],
+                CacheStep::Search => {
+                    reporter.search_if_due(1000 + call);
+                    assert_eq!(searches.try_iter().count(), 1, "a search is needed");
+                    reporter.report_locations(vec![vec![original.clone()]], 1000 + call);
+                    continue;
+                }
+                CacheStep::Reload => {
+                    reporter.handle(unload_message(&[0, 1], weights(), call), 1000 + call);
+                    continue;
+                }
+            };
+            reporter.handle(begin_message(call, 1, &graph(weights_read)), 1000 + call);
+        }
+        let is_known = !reporter.models[&0].graph_info.lacks_originals;
+        reporter.search_if_due(2000);
+        assert_eq!(searches.try_iter().count(), usize::from(!is_known));
+        drop(reporter);
+        let queried = query_receiver.try_iter().any(|query| match query {
+            RamQuery::Copies { pieces, .. } => pieces == [piece],
+            RamQuery::Pages { .. } => false,
+        });
+        assert!(queried, "the copy isn't checked");
+
+        let graphs = reported_graphs(&observations).into_iter().map(|graph| {
+            assert_eq!(graph.matched, 1);
+            let locations = graph.reads.iter().map(|read| {
+                assert_eq!(read.access, Access::Experts);
+                read.location
+            });
+            locations.collect()
+        });
+        let graph_of_pass = |observation: &Observation| match observation {
+            Observation::PassBegan(pass) => Some(pass.graph),
+            _ => None,
+        };
+        let passes = observations.iter().filter_map(graph_of_pass).collect();
+        (graphs.collect(), passes)
+    }
+
+    #[test]
+    fn experts_in_the_cache_have_the_location_of_the_original() {
+        use CacheStep::{LongPass, Reload, Search, SharedPass, ShortPass};
+        let (copied, unknown) = (vec![Location::Copied], vec![Location::Unknown]);
+        let graphs = |numbers: &[u32]| numbers.iter().copied().map(GraphId).collect::<Vec<_>>();
+
+        let after_search = run_with_expert_cache("cache-1", &[Search, ShortPass]);
+        assert_eq!(after_search, (vec![copied.clone()], graphs(&[1])));
+
+        let steps = [ShortPass, Search, ShortPass];
+        let before_search = run_with_expert_cache("cache-2", &steps);
+        let expected = vec![unknown.clone(), copied.clone()];
+        assert_eq!(before_search, (expected, graphs(&[1, 2])));
+
+        let after_long_pass = run_with_expert_cache("cache-3", &[LongPass, ShortPass]);
+        let expected = vec![copied.clone(), copied.clone()];
+        assert_eq!(after_long_pass, (expected, graphs(&[1, 2])));
+
+        let shared = run_with_expert_cache("cache-4", &[SharedPass, ShortPass]);
+        assert_eq!(shared, (vec![copied.clone()], graphs(&[1, 1])));
+
+        // The engine can have allocated the tensor at another address.
+        let reloaded = run_with_expert_cache("cache-5", &[LongPass, Reload, ShortPass]);
+        assert_eq!(reloaded, (vec![copied, unknown], graphs(&[1, 2])));
+    }
+
     #[test]
     fn search_result_is_discarded_if_a_model_was_reloaded_meanwhile() {
         let dir = Directory::new("found");
@@ -2912,7 +3142,7 @@ mod tests {
         let mut shell = Shell::new(&["-m", path.to_str().unwrap()]);
         let files = Files::new(shell.process(), &[]).unwrap();
         let (search, searches) = channel();
-        let weight = in_the_heap(&shell);
+        let weight = in_the_heap(shell.process());
         let found = || Message::SearchResult(vec![vec![weight.clone()]]);
         let mut observations = Vec::new();
         let reporter = Reporter::new(shell.process(), files, 0, |observation| {
