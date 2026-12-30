@@ -1,11 +1,13 @@
-//! Manages the probe that reports the chosen experts of a pass. In llama.cpp, it is on the
+//! Manages the probes that report the chosen experts of a pass. In llama.cpp, one is on the
 //! implementation of `GET_ROWS` and also reports the input tokens. This operation reads rows of an
-//! embedding table, and llama.cpp also uses it to look up the routing weights of the chosen experts.
+//! embedding table, and llama.cpp also uses it to look up the routing weights of the chosen
+//! experts. If a GPU has chosen the experts, it has also done this lookup. The other probe then
+//! reports the experts when the CPU starts to compute them.
 //!
-//! The function is in the CPU backend library, and an engine can ship a dozen variants of that
+//! The functions are in the CPU backend library, and an engine can ship a dozen variants of that
 //! library. At startup, it loads one after the other to find the best one for this CPU. If we
 //! attach that early, the library may not be there yet, or the engine may unload it again, so the
-//! probe has to move with it.
+//! probes have to move with it.
 //! ENGINE(llama.cpp b13710): ggml/src/ggml-backend-reg.cpp ggml_backend_load_best
 
 use std::sync::{Mutex, PoisonError};
@@ -15,11 +17,12 @@ use tt_session::Reason;
 
 use crate::{
     engine::{find_function, find_images},
+    image::Image,
     memory::{Address, Mapping, Mappings, Process},
     probe_location::{self, ProbeLocation},
 };
 
-/// Why the experts can't be traced. `None` if the probe is attached.
+/// Why the experts can't be traced. `None` if the probes are attached.
 #[derive(Default)]
 pub struct ExpertStatus(Mutex<Option<Reason>>);
 
@@ -42,54 +45,55 @@ impl ExpertStatus {
     }
 }
 
-pub struct ExpertProbe<'a> {
+pub struct ExpertProbes<'a> {
     process: Process,
-    /// The eBPF program, and the name of the function that it belongs to.
-    program: (Probe, &'static str),
+    /// The eBPF programs, and the names of the functions that they belong to.
+    programs: &'static [(Probe, &'static str)],
     status: &'a ExpertStatus,
-    /// The code that was mapped at the last search for the function. Empty if the search has to be
+    /// The code that was mapped at the last search for the functions. Empty if the search has to be
     /// repeated in any case.
     searched_code: Vec<Mapping>,
-    /// The library that contains the function, and the probe.
-    probe: Option<(Mapping, AttachedProbe)>,
+    /// The probes, with the library that contains the function. Empty if one can't be attached.
+    probes: Vec<(Mapping, AttachedProbe)>,
 }
 
-impl ExpertProbe<'_> {
+impl ExpertProbes<'_> {
     pub fn new<'a>(
         process: Process,
-        program: (Probe, &'static str),
+        programs: &'static [(Probe, &'static str)],
         status: &'a ExpertStatus,
-    ) -> ExpertProbe<'a> {
-        ExpertProbe {
+    ) -> ExpertProbes<'a> {
+        ExpertProbes {
             process,
-            program,
+            programs,
             status,
             searched_code: Vec::new(),
-            probe: None,
+            probes: Vec::new(),
         }
     }
 
-    /// Moves the probe if the engine has loaded or unloaded libraries since the last call. Returns
+    /// Moves the probes if the engine has loaded or unloaded libraries since the last call. Returns
     /// whether the reason in `status` has changed.
     pub fn update(
         &mut self,
         maps: &Mappings,
-        attach: impl FnOnce(Probe, &ProbeLocation) -> Result<AttachedProbe, Reason>,
+        attach: impl Fn(Probe, &ProbeLocation) -> Result<AttachedProbe, Reason>,
     ) -> bool {
         let is_mapped =
             |(library, _): &(Mapping, AttachedProbe)| maps.at(library.start) == Some(library);
+        let are_attached = !self.probes.is_empty() && self.probes.iter().all(is_mapped);
         let code = maps.code();
-        if code == self.searched_code || self.probe.as_ref().is_some_and(is_mapped) {
+        if code == self.searched_code || are_attached {
             return false;
         }
         self.searched_code = code;
-        let (program, function) = self.program;
-        let found = find(self.process, function, maps);
-        let probe = found.and_then(|(library, location)| {
-            let probe = attach(program, &location)?;
-            Ok((library, probe))
+        let (images, _) = find_images(self.process, maps);
+        let probes = self.programs.iter().map(|(program, function)| {
+            let (library, location) = find(self.process, &images, function, maps)?;
+            Ok((library, attach(*program, &location)?))
         });
-        if probe.is_err() {
+        let probes: Result<Vec<_>, Reason> = probes.collect();
+        if probes.is_err() {
             let now = self.process.mappings().unwrap_or_default();
             // An exiting process has no mappings left. Don't report that as an error.
             if now.is_empty() {
@@ -101,24 +105,24 @@ impl ExpertProbe<'_> {
                 self.searched_code.clear();
             }
         }
-        let is_new = self.status.set(probe.as_ref().err().cloned());
-        // This drops the old probe. It comes last because detaching takes a while.
-        self.probe = probe.ok();
+        let is_new = self.status.set(probes.as_ref().err().cloned());
+        // This drops the old probes. It comes last because detaching takes a while.
+        self.probes = probes.unwrap_or_default();
         is_new
     }
 
-    /// Returns the probe, so that the caller can detach it together with the others.
-    pub fn into_probe(self) -> Option<AttachedProbe> {
-        self.probe.map(|(_, probe)| probe)
+    /// Returns the probes, so that the caller can detach them together with the others.
+    pub fn into_probes(self) -> impl Iterator<Item = AttachedProbe> {
+        self.probes.into_iter().map(|(_, probe)| probe)
     }
 }
 
 fn find(
     process: Process,
+    images: &[Image],
     function: &str,
     maps: &Mappings,
 ) -> Result<(Mapping, ProbeLocation), Reason> {
-    let (images, _) = find_images(process, maps);
     let functions = images
         .iter()
         .filter_map(|image| find_function(process, image, function));
@@ -169,11 +173,11 @@ mod tests {
         let process = Process(server.pid().cast_signed());
         let (outdated, current) = (with_moved_library(process), process.mappings().unwrap());
         let status = ExpertStatus::new(None);
-        let function = LLAMA_CPP.expert_probe.1;
-        let mut probe = ExpertProbe::new(process, LLAMA_CPP.expert_probe, &status);
+        let function = LLAMA_CPP.expert_probes[0].1;
+        let mut probes = ExpertProbes::new(process, LLAMA_CPP.expert_probes, &status);
         let was_found = Reason::KernelRejected("the function was found".to_owned());
         let mut reason = |maps: &Mappings| {
-            probe.update(maps, |_, _| Err(was_found.clone()));
+            probes.update(maps, |_, _| Err(was_found.clone()));
             status.reason()
         };
         let not_found = Reason::EngineLacks(function.to_owned());

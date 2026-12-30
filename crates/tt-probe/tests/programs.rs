@@ -13,15 +13,20 @@ use std::{cell::RefCell, hint::black_box};
 
 use common::{attach, attach_inside};
 use tt_probe::{
-    EntryStack, Event, EventCounts, EventKind, FieldOffsets, Probe, RowIds, TokenIds, with_programs,
+    EngineLayout, EntryStack, Event, EventCounts, EventKind, Probe, RowIds, TokenIds, with_programs,
 };
 
-/// Different from the real offsets, to catch hard-coded ones.
-const FIELDS: FieldOffsets = FieldOffsets {
+/// Different from the real values, to catch hard-coded ones.
+const LAYOUT: EngineLayout = EngineLayout {
     sources: 40,
     sizes: 8,
     strides: 72,
     data: 104,
+    operation: 112,
+    none: 6,
+    mul_mat_id: 7,
+    nodes: 8,
+    n_nodes: 4,
     backends: 12,
 };
 const BUFFER_BYTES: u32 = 1 << 20;
@@ -49,9 +54,33 @@ impl Tensor {
         self
     }
 
+    fn with_operation(mut self, operation: u32) -> Tensor {
+        self.0[14] = operation.into();
+        self
+    }
+
+    /// Makes this tensor the result of a `MUL_MAT_ID` with these expert IDs.
+    fn with_experts(mut self, ids: &Tensor) -> Tensor {
+        self.0[7] = ids.address();
+        self.with_operation(LAYOUT.mul_mat_id)
+    }
+
     fn address(&self) -> u64 {
         std::ptr::from_ref(self) as u64
     }
+}
+
+/// Stands in for `ggml_cgraph`.
+#[repr(C)]
+struct Graph {
+    leafs: u32,
+    nodes: u32,
+    first_node: *const u64,
+}
+
+#[inline(never)]
+extern "C" fn compute_on_cpu(graph: &Graph, threads: u64) -> u64 {
+    black_box(u64::from(graph.nodes) + threads)
 }
 
 /// Stands in for `ggml_compute_params`. The first field is the index of the compute thread.
@@ -162,7 +191,7 @@ fn root_passes_and_their_experts_are_reported() {
     );
 
     let (log, passes_back) = (RefCell::new(Vec::new()), RefCell::new(0));
-    let counts = with_programs(FIELDS, TokenIds::Ignore, BUFFER_BYTES, |programs| {
+    let counts = with_programs(LAYOUT, TokenIds::Ignore, BUFFER_BYTES, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|event| {
             if let EventKind::Begin { returns_to, .. } = event.kind {
@@ -231,6 +260,76 @@ fn root_passes_and_their_experts_are_reported() {
     assert_eq!(counts.unwrap(), known);
 }
 
+/// If a GPU has chosen the experts, the graph on the CPU uses a copy of their IDs, which isn't the
+/// result of an operation.
+#[test]
+#[ignore = "needs root"]
+fn root_experts_chosen_by_a_gpu_are_reported() {
+    let numbers = row_ids(300);
+    let ids = |tokens, operation| {
+        let ids = Tensor::new([2, tokens], 16, numbers.as_ptr() as u64);
+        ids.with_operation(operation)
+    };
+    let (one, two, many) = (
+        ids(1, LAYOUT.none),
+        ids(2, LAYOUT.none),
+        ids(300, LAYOUT.none),
+    );
+    let computed = ids(2, 5);
+    let [one, two, many, computed] =
+        [&one, &two, &many, &computed].map(|ids| Tensor::new([1, 1], 4, 0).with_experts(ids));
+    let other = Tensor::new([1, 1], 4, 0);
+
+    let log = RefCell::new(Vec::new());
+    let counts = with_programs(LAYOUT, TokenIds::Ignore, BUFFER_BYTES, |programs| {
+        let events = programs.events().unwrap();
+        let reader = events.reader(|event| log.borrow_mut().push(describe(&event)));
+        let reader = reader.unwrap();
+        let function = compute_on_cpu as *const () as u64;
+        let attached = attach(programs, Probe::CpuGraph, function);
+        let compute = |nodes: &[&Tensor], count: u32| {
+            let nodes: Vec<u64> = nodes.iter().map(|node| node.address()).collect();
+            let graph = Graph {
+                leafs: 99,
+                nodes: count,
+                first_node: nodes.as_ptr(),
+            };
+            black_box(compute_on_cpu(black_box(&graph), 3));
+        };
+        // Only the first multiplication counts, because the others use the same experts.
+        compute(&[&other, &other, &two, &one], 4);
+        // The graph computes these IDs itself, so they aren't there yet.
+        compute(&[&other, &computed, &two], 3);
+        // The third node doesn't belong to the graph.
+        compute(&[&other, &other, &two], 2);
+        // Only 16 nodes are checked.
+        let others = [&other; 16];
+        compute(&[&others[..], &[&two]].concat(), 17);
+        compute(&[&others[..15], &[&one]].concat(), 16);
+        compute(&[], 0);
+        compute(&[&many], 1);
+        reader.read().unwrap();
+        drop(attached);
+        programs.counts()
+    });
+
+    let log = log.into_inner();
+    let expected = [
+        "call 0 look-up 1 (2, 2, 0) [[0, 1], [1, 2]]",
+        "call 0 look-up 2 (2, 1, 0) [[0, 1]]",
+    ];
+    assert_eq!(log[..2], expected);
+    let pieces = log[2..].iter().map(|s| s.split(") ").next().unwrap());
+    let pieces: Vec<&str> = pieces.collect();
+    let expected = [0, 128, 256].map(|first| format!("call 0 look-up 3 (2, 300, {first}"));
+    assert_eq!(pieces, expected);
+    let expected = EventCounts {
+        lookups: 3,
+        ..EventCounts::default()
+    };
+    assert_eq!(counts.unwrap(), expected);
+}
+
 /// Token IDs are one row index per token. They are only sent with text enabled.
 #[test]
 #[ignore = "needs root"]
@@ -241,7 +340,7 @@ fn root_token_ids_are_only_sent_with_text_enabled() {
     let look_up = Tensor::new([64, 300], 4, 0).with_sources([&table, &ids]);
     let received = |text| {
         let received = RefCell::new(Vec::new());
-        with_programs(FIELDS, text, BUFFER_BYTES, |programs| {
+        with_programs(LAYOUT, text, BUFFER_BYTES, |programs| {
             let events = programs.events().unwrap();
             let reader = events.reader(|event| {
                 if let EventKind::RowLookup(row_ids) = event.kind {
@@ -340,7 +439,7 @@ mod realigned {
 fn root_waits_are_only_reported_with_a_gpu() {
     let [cpu, gpu]: [Scheduler; 2] = [1, 2].map(|backends| [7, 7, 7, backends]);
     let (log, last) = (RefCell::new(Vec::new()), RefCell::new((0, 0)));
-    let result = with_programs(FIELDS, TokenIds::Ignore, BUFFER_BYTES, |programs| {
+    let result = with_programs(LAYOUT, TokenIds::Ignore, BUFFER_BYTES, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|event| {
             log.borrow_mut().push(describe(&event));
@@ -381,7 +480,7 @@ fn root_each_expert_matrix_is_reported_once() {
     let at_entry = multiply_expert as *const () as u64;
     let after_realignment = multiply_expert_realigned as *const () as u64 + FIRST_PUSH;
     let log = RefCell::new(Vec::new());
-    let counts = with_programs(FIELDS, TokenIds::Ignore, BUFFER_BYTES, |programs| {
+    let counts = with_programs(LAYOUT, TokenIds::Ignore, BUFFER_BYTES, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|event| log.borrow_mut().push(describe(&event)));
         let reader = reader.unwrap();
@@ -419,7 +518,7 @@ fn root_events_dropped_from_a_full_buffer_are_counted() {
     let one = Tensor::new([1, 1], 4, 0).with_sources([&gates, &one]);
     let received = RefCell::new((0, 0, 0));
     // The smallest possible ring buffer: one page.
-    let counts = with_programs(FIELDS, TokenIds::Ignore, 4096, |programs| {
+    let counts = with_programs(LAYOUT, TokenIds::Ignore, 4096, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|event| {
             let mut received = received.borrow_mut();
@@ -463,7 +562,7 @@ fn root_expert_events_leave_room_for_call_events() {
     let layer = Tensor::new([1, 1], 4, 0).with_sources([&gates, &ids]);
     let received = RefCell::new((0, 0));
     // The buffer is too small for the experts of all these passes, and it isn't read until the end.
-    let counts = with_programs(FIELDS, TokenIds::Ignore, 1 << 16, |programs| {
+    let counts = with_programs(LAYOUT, TokenIds::Ignore, 1 << 16, |programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|event| {
             let mut received = received.borrow_mut();
@@ -493,7 +592,7 @@ fn root_expert_events_leave_room_for_call_events() {
 #[test]
 fn loading_without_root_returns_not_allowed() {
     // As root, the programs load successfully, which is fine too.
-    if let Err(error) = with_programs(FIELDS, TokenIds::Ignore, BUFFER_BYTES, |_| ()) {
+    if let Err(error) = with_programs(LAYOUT, TokenIds::Ignore, BUFFER_BYTES, |_| ()) {
         assert_eq!(error, tt_probe::Error::PermissionDenied);
     }
     assert_eq!(RowIds::MAX_EXPERTS_PER_TOKEN, 16);

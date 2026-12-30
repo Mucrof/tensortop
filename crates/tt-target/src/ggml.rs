@@ -55,8 +55,8 @@ pub struct Variant {
     pub output_ids: &'static [u8],
     /// Whether the parts of a merged tensor still have a struct each, as views of the merged one.
     pub keeps_merged_parts: bool,
-    /// The probe that reports the experts, and the function where it is attached.
-    pub expert_probe: (Probe, &'static str),
+    /// The probes that report the experts, and the functions where they are attached.
+    pub expert_probes: &'static [(Probe, &'static str)],
     /// Offsets of `free_buffer` and `get_base` in `ggml_backend_buffer`. The first one is null if
     /// the memory belongs to something else, for example a file mapping.
     pub buffer_functions: [usize; 2],
@@ -88,7 +88,10 @@ pub static LLAMA_CPP: Variant = Variant {
     output_ids: b"out_ids",
     // Only Ollama's build merges tensors, while it reads them from the file.
     keeps_merged_parts: false,
-    expert_probe: (Probe::RowLookup, "ggml_compute_forward_get_rows"),
+    expert_probes: &[
+        (Probe::RowLookup, "ggml_compute_forward_get_rows"),
+        (Probe::CpuGraph, "ggml_graph_compute"),
+    ],
     buffer_functions: [0, 8],
     // cmpq $0,0xe8(%rdi): checks whether view_src is null.
     view_accessor: ("ggml_is_view", &[0x48, 0x83, 0xbf]),
@@ -116,7 +119,8 @@ pub static IK_LLAMA_CPP: Variant = Variant {
     compute_flag: None,
     output_ids: b"inp_out_ids",
     keeps_merged_parts: true,
-    expert_probe: (Probe::ExpertMatrix, "iqk_mul_mat_moe"),
+    // This one reports all experts that the CPU computes, even if a GPU has selected them.
+    expert_probes: &[(Probe::ExpertMatrix, "iqk_mul_mat_moe")],
     // The struct begins with `get_name`.
     buffer_functions: [8, 16],
     // mov 0x120(%rdi),%rax: asserts that view_src isn't null. ggml_is_view isn't exported.

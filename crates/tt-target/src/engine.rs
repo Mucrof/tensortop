@@ -337,8 +337,8 @@ mod tests {
     /// Otherwise the function isn't found in a statically linked engine.
     #[test]
     fn expert_functions_have_one_of_the_searched_prefixes() {
-        for variant in [&LLAMA_CPP, &IK_LLAMA_CPP] {
-            let (_, function) = variant.expert_probe;
+        let variants = [&LLAMA_CPP, &IK_LLAMA_CPP];
+        for (_, function) in variants.iter().flat_map(|variant| variant.expert_probes) {
             let mut prefixes = FUNCTION_PREFIXES.iter();
             assert!(prefixes.any(|p| function.starts_with(p)), "{function}");
         }

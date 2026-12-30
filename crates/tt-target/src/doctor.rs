@@ -19,7 +19,7 @@ use std::{
 };
 
 use tt_probe::{
-    EventKind, FieldOffsets, MappedFile, PageProbes, PageTables, Probe, Programs, TokenIds,
+    EngineLayout, EventKind, MappedFile, PageProbes, PageTables, Probe, Programs, TokenIds,
 };
 use tt_session::{Reason, Source};
 
@@ -146,7 +146,7 @@ pub struct SourceTests {
 /// the same arguments and a file in place of a model, so the expected results are known.
 pub fn test_sources() -> SourceTests {
     let results = test_memory_access().and_then(|()| {
-        let tried = tt_probe::with_programs(FIELDS, TokenIds::Ignore, 1 << 20, |programs| {
+        let tried = tt_probe::with_programs(LAYOUT, TokenIds::Ignore, 1 << 20, |programs| {
             let both =
                 temporary_file().and_then(|(file, bytes)| test_pages(programs, &file, bytes));
             let (ram, disk) = both.unwrap_or_else(|error| (Err(error.clone()), Err(error)));
@@ -154,7 +154,7 @@ pub fn test_sources() -> SourceTests {
         });
         let [tensors, experts, ram, disk] = tried?;
         // With text enabled, the kernel verifies different code, so this is a separate test.
-        let text = tt_probe::with_programs(FIELDS, TokenIds::Read, 1 << 20, test_text);
+        let text = tt_probe::with_programs(LAYOUT, TokenIds::Read, 1 << 20, test_text);
         let text = text.unwrap_or_else(|error| Err(error.into()));
         Ok([tensors, experts, ram, disk, test_accessed_bits(), text])
     });
@@ -212,12 +212,17 @@ struct TestTensor {
     data: u64,
 }
 
-const FIELDS: FieldOffsets = FieldOffsets {
+const LAYOUT: EngineLayout = EngineLayout {
     sources: 0,
     sizes: 16,
     strides: 48,
     data: 80,
     // Not used by the programs that are tested here.
+    operation: 0,
+    none: 0,
+    mul_mat_id: 0,
+    nodes: 0,
+    n_nodes: 0,
     backends: 0,
 };
 const _: () = assert!(
@@ -592,7 +597,7 @@ mod tests {
         let file = file.unwrap();
         file.set_len(PAGES * page_bytes).unwrap();
         let (ram, disk, calls) =
-            tt_probe::with_programs(FIELDS, TokenIds::Ignore, 1 << 20, |programs| {
+            tt_probe::with_programs(LAYOUT, TokenIds::Ignore, 1 << 20, |programs| {
                 let (ram, disk) = test_pages(programs, &file, page_bytes).unwrap();
                 let compute = [(Probe::Compute, compute as *const ())];
                 (ram, disk, traced_events(programs, &compute).unwrap())

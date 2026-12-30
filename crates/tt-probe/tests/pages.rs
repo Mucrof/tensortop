@@ -29,18 +29,16 @@ use std::{
 
 use common::attach;
 use tt_probe::{
-    EventKind, EventReader, FieldOffsets, FileEvents, MappedFile, PageInterval, PageProbes,
-    PageWord, Probe, Programs, TokenIds, with_programs,
+    EngineLayout, Error, EventKind, EventReader, FileEvents, MappedFile, PageInterval, PageProbes,
+    PageWord, Probe, Programs, TokenIds,
 };
 
-const FIELDS: FieldOffsets = FieldOffsets {
-    sources: 0,
-    sizes: 0,
-    strides: 0,
-    data: 0,
-    backends: 0,
-};
 const PAGE: u64 = 4096;
+
+/// Loads the programs. Those that need the layout of the engine's structs aren't used here.
+fn with_programs<R>(callback: impl FnOnce(&Programs<'_>) -> R) -> Result<R, Error> {
+    tt_probe::with_programs(EngineLayout::default(), TokenIds::Ignore, 1 << 16, callback)
+}
 
 /// A sparse file with read-ahead turned off. None of its pages is cached at the start.
 struct SparseFile {
@@ -247,7 +245,7 @@ fn root_pages_are_recorded_in_the_interval_of_their_call() {
     small.read(9, 1);
     let calls = RefCell::new(Vec::new());
     let passes_back = RefCell::new(0);
-    let result = with_programs(FIELDS, TokenIds::Ignore, 1 << 16, |programs| {
+    let result = with_programs(|programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|event| match event.kind {
             EventKind::Begin {
@@ -360,7 +358,7 @@ fn root_pages_are_recorded_in_the_interval_of_their_call() {
 #[ignore = "needs root"]
 fn root_files_added_later_are_traced() {
     let [one, two, three] = ["one", "two", "three"].map(|name| SparseFile::new(name, 5000));
-    let result = with_programs(FIELDS, TokenIds::Ignore, 1 << 16, |programs| {
+    let result = with_programs(|programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|_| {}).unwrap();
         let pages = programs.page_probes(own_pid(), PAGE).unwrap();
@@ -414,7 +412,7 @@ fn root_files_added_later_are_traced() {
 #[ignore = "needs root"]
 fn root_removed_files_are_no_longer_traced() {
     let [kept, removed] = ["kept", "removed"].map(|name| SparseFile::new(name, 5000));
-    let result = with_programs(FIELDS, TokenIds::Ignore, 1 << 16, |programs| {
+    let result = with_programs(|programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|_| {}).unwrap();
         // The file had 4,096 pages at first.
@@ -477,7 +475,7 @@ fn root_adding_files_during_reads_loses_no_events() {
         .collect();
     let (read, added) = (AtomicU64::new(0), AtomicU64::new(0));
     let pause = || thread::sleep(Duration::from_micros(300));
-    let result = with_programs(FIELDS, TokenIds::Ignore, 1 << 16, |programs| {
+    let result = with_programs(|programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|_| {}).unwrap();
         let pages = programs.page_probes(own_pid(), PAGE).unwrap();
@@ -548,7 +546,7 @@ fn root_adding_files_during_reads_loses_no_events() {
 fn root_folios_match_the_page_cache() {
     let file = SparseFile::new("units", 3000);
     file.advise(0, 3000, libc::POSIX_FADV_SEQUENTIAL);
-    let result = with_programs(FIELDS, TokenIds::Ignore, 1 << 16, |programs| {
+    let result = with_programs(|programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|_| {}).unwrap();
         // PID 1 as the target, as if another process read the file.
@@ -618,7 +616,7 @@ fn trace_steps(file: &SparseFile, pid: i32, steps: &[&dyn Fn()]) -> Vec<StepResu
     steps.iter().for_each(|step| step());
     disk_reads();
     file.drop(0, file.mapping.pages);
-    let result = with_programs(FIELDS, TokenIds::Ignore, 1 << 16, |programs| {
+    let result = with_programs(|programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|_| {}).unwrap();
         let pages = trace(programs, pid, &[file.mapping]);
@@ -846,7 +844,7 @@ fn root_btrfs_files_with_the_same_inode_are_distinguished() {
     let number = |file: &SparseFile| file.file.metadata().unwrap().ino();
     assert_eq!(number(one), number(two));
 
-    let result = with_programs(FIELDS, TokenIds::Ignore, 1 << 16, |programs| {
+    let result = with_programs(|programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|_| {}).unwrap();
         let pages = trace(programs, 1, &[one.mapping]);
@@ -905,7 +903,7 @@ fn disk_read_ahead(file: &File) -> Option<u64> {
 fn root_read_ahead_window_is_reported() {
     let [plain, advised] = ["plain", "advised"].map(|name| SparseFile::new(name, 8));
     advised.advise(0, 8, libc::POSIX_FADV_SEQUENTIAL);
-    let result = with_programs(FIELDS, TokenIds::Ignore, 1 << 16, |programs| {
+    let result = with_programs(|programs| {
         let files = [plain.mapping, advised.mapping];
         let pages = trace(programs, 1, &files);
         let set = pages.read_ahead_pages(0).unwrap();
@@ -924,7 +922,7 @@ fn root_read_ahead_window_is_reported() {
 fn root_evicted_folios_are_not_reported_as_present() {
     let file = SparseFile::new("evicted", 3000);
     file.advise(0, 3000, libc::POSIX_FADV_SEQUENTIAL);
-    let result = with_programs(FIELDS, TokenIds::Ignore, 1 << 16, |programs| {
+    let result = with_programs(|programs| {
         let events = programs.events().unwrap();
         let reader = events.reader(|_| {}).unwrap();
         let pages = trace(programs, 1, &[file.mapping]);

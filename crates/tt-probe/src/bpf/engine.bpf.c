@@ -25,6 +25,9 @@ struct {
 } events SEC(".maps");
 
 #define MAX_LARGE_EVENTS 128 /* 16,384 tokens per pass */
+/* Number of nodes at the start of a graph that are checked for a MUL_MAT_ID. In a part of a graph that
+ * begins with experts, at most two views come before it. */
+#define MAX_CHECKED_NODES 16
 
 /* User space reads these counters through mmap, because the kernel skips tracepoint programs on a
  * CPU that is executing a map syscall. */
@@ -35,7 +38,8 @@ __u64 lost_events = 0; /* events dropped because the buffer was full, not counti
  * call. */
 __u64 resets = 0;
 
-/* GET_ROWS operations, counted on the first compute thread only, and experts of ik_llama.cpp. */
+/* GET_ROWS operations, counted on the first compute thread only, graphs on the CPU with experts that
+ * a GPU has chosen, and experts of ik_llama.cpp. */
 __u64 lookups = 0;
 __u64 lookups_in_call = 0; /* since the last compute call began */
 __u64 other_lookups = 0;   /* those that have nothing to do with experts */
@@ -44,11 +48,13 @@ __u64 lost_lookups = 0;    /* those with a dropped event */
 /* The last compute call after which the engine has started to wait for the GPU. */
 __u64 last_waited_call = 0;
 
-/* Set before loading: the offsets of some ggml_tensor fields and of the number of backends in
- * ggml_backend_sched, the amount of unread data at which the reader is woken up, and the amount
- * above which no more row lookups are sent. */
-const volatile __u32 src_offset = 0, ne_offset = 0, nb_offset = 0, data_offset = 0;
+/* Set before loading: the offsets of some fields in ggml_tensor, ggml_cgraph and ggml_backend_sched,
+ * the numbers of two operations, the amount of unread data at which the reader is woken up, and the
+ * amount above which no more row lookups are sent. */
+const volatile __u32 src_offset = 0, ne_offset = 0, nb_offset = 0, data_offset = 0, op_offset = 0;
+const volatile __u32 nodes_offset = 0, n_nodes_offset = 0;
 const volatile __u32 n_backends_offset = 0;
+const volatile __u32 op_none = 0, op_mul_mat_id = 0;
 const volatile __u64 wakeup_bytes = 0, max_lookup_bytes = 0;
 /* Whether to send token IDs. If not, the verifier removes the code that reads them. */
 const volatile bool with_text = false;
@@ -242,7 +248,8 @@ int on_return(struct pt_regs *ctx)
 	return 0;
 }
 
-/* Data for all events of one GET_ROWS. Its 48 bytes are all the stack that a program may use. */
+/* Data for all events of one GET_ROWS, or of the expert IDs that a GPU has chosen. Its 48 bytes are all
+ * the stack that a program may use. */
 struct lookup {
 	__u64 table;  /* the ggml_tensor whose rows are read */
 	__u64 ids;    /* the ggml_tensor with the row indices */
@@ -250,7 +257,7 @@ struct lookup {
 	__u64 stride; /* distance between the indices of two tokens in bytes */
 	__u32 ids_per_token;
 	__u32 n_tokens;
-	__u32 index;       /* number of the GET_ROWS within its compute call, starting at 1 */
+	__u32 index;       /* number within the compute call, starting at 1 */
 	__u32 lost_events; /* how many of its events were dropped */
 };
 
@@ -368,6 +375,25 @@ static __always_inline bool read_shape(struct lookup *lookup, bool experts)
 	       !bpf_probe_read_user(&lookup->data, sizeof(lookup->data), ids + data_offset);
 }
 
+static __always_inline void count_lookup(struct lookup *lookup)
+{
+	__sync_fetch_and_add(&lookups, 1);
+	lookup->index = (__u32)__sync_fetch_and_add(&lookups_in_call, 1) + 1;
+	lookup->lost_events = 0;
+}
+
+static __always_inline void send_lookup(struct lookup *lookup, bool experts)
+{
+	if (!read_shape(lookup, experts))
+		lookup->n_tokens = lookup->stride = 0; /* user space notices that the event has no tokens */
+	if (lookup->n_tokens <= TT_SMALL_EVENT_TOKENS)
+		send_small(lookup);
+	else
+		bpf_loop(MAX_LARGE_EVENTS, send_large, lookup, 0);
+	if (lookup->lost_events)
+		__sync_fetch_and_add(&lost_lookups, 1);
+}
+
 /*
  * ENGINE(llama.cpp b13710): ggml/src/ggml-cpu/ops.cpp ggml_compute_forward_get_rows(params, dst)
  *
@@ -387,9 +413,7 @@ int on_get_rows(struct pt_regs *ctx)
 	if (bpf_probe_read_user(&lookup.index, sizeof(lookup.index), (void *)PT_REGS_PARM1(ctx)) ||
 	    lookup.index)
 		return 0;
-	__sync_fetch_and_add(&lookups, 1);
-	lookup.index = (__u32)__sync_fetch_and_add(&lookups_in_call, 1) + 1;
-	lookup.lost_events = 0;
+	count_lookup(&lookup);
 	/* Router probabilities have one value per row, which identifies the GET_ROWS of the
 	 * experts. All others stop here, including the one that reads the token embeddings, so
 	 * token IDs are never read unless text is enabled.
@@ -404,14 +428,58 @@ int on_get_rows(struct pt_regs *ctx)
 		if (!with_text)
 			return 0;
 	}
-	if (!read_shape(&lookup, experts))
-		lookup.n_tokens = lookup.stride = 0; /* user space notices that the event has no tokens */
-	if (lookup.n_tokens <= TT_SMALL_EVENT_TOKENS)
-		send_small(&lookup);
-	else
-		bpf_loop(MAX_LARGE_EVENTS, send_large, &lookup, 0);
-	if (lookup.lost_events)
-		__sync_fetch_and_add(&lost_lookups, 1);
+	send_lookup(&lookup, experts);
+	return 0;
+}
+
+/*
+ * Returns the address of the ggml_tensor with the expert IDs for the first MUL_MAT_ID in this graph.
+ * Returns 0 if there is none among the first nodes, or if the IDs are the result of an operation,
+ * because they may not have been computed yet.
+ *
+ * ENGINE(llama.cpp b13710): ggml/src/ggml.c ggml_mul_mat_id(ctx, as, b, ids)
+ */
+static __noinline __u64 find_expert_ids(void *graph)
+{
+	__u64 nodes = 0, tensor = 0;
+	__u32 n_nodes = 0, operation = 0, i;
+
+	if (bpf_probe_read_user(&n_nodes, sizeof(n_nodes), graph + n_nodes_offset) ||
+	    bpf_probe_read_user(&nodes, sizeof(nodes), graph + nodes_offset))
+		return 0;
+	for (i = 0; i < MAX_CHECKED_NODES && i < n_nodes; i++) {
+		if (bpf_probe_read_user(&tensor, sizeof(tensor), (void *)nodes + i * sizeof(tensor)) ||
+		    bpf_probe_read_user(&operation, sizeof(operation), (void *)tensor + op_offset))
+			return 0;
+		if (operation != op_mul_mat_id)
+			continue;
+		if (bpf_probe_read_user(&tensor, sizeof(tensor),
+					(void *)tensor + src_offset + 2 * sizeof(tensor)) ||
+		    bpf_probe_read_user(&operation, sizeof(operation), (void *)tensor + op_offset))
+			return 0;
+		return operation == op_none ? tensor : 0;
+	}
+	return 0;
+}
+
+/*
+ * ENGINE(llama.cpp b13710): ggml/src/ggml-cpu/ggml-cpu.c ggml_graph_compute(cgraph, cplan)
+ *
+ * If a GPU chooses the experts and the CPU computes them (--cpu-moe), the GPU also executes the
+ * GET_ROWS above. The scheduler then copies the expert IDs of a layer to main memory and lets the CPU
+ * compute the next part of the graph, which begins with the experts of this layer.
+ * ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_sched_compute_splits
+ */
+SEC("uprobe")
+int on_cpu_graph(struct pt_regs *ctx)
+{
+	struct lookup lookup;
+
+	lookup.ids = find_expert_ids((void *)PT_REGS_PARM1(ctx));
+	if (!lookup.ids)
+		return 0;
+	count_lookup(&lookup);
+	send_lookup(&lookup, true);
 	return 0;
 }
 

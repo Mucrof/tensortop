@@ -7,7 +7,7 @@ use tt_model::{Model, TensorKind};
 use tt_session::{Location, Observation, Reason, UsedExperts};
 
 use crate::{
-    engine,
+    compare_with_known_routing, engine, expected_experts,
     idle::{found_locations, locations_in_graphs, trace_until},
     model, trace,
 };
@@ -57,14 +57,31 @@ fn root_gpu_locations_of_all_tensors_are_reported() {
     }
 }
 
-/// The GPU chooses the experts and computes them, so the CPU never sees which ones.
+/// The GPU chooses the experts, and the CPU computes them. The GPU would also compute the experts of
+/// a prompt with 32 tokens or more, unless this is turned off.
+#[test]
+#[ignore = "needs root and an engine with Vulkan"]
+fn root_gpu_experts_in_cpu_memory_are_reported() {
+    for (options, prompt) in [
+        (&["--cpu-moe"][..], 31),
+        (&["--cpu-moe", "--no-op-offload"], 300),
+    ] {
+        let routed = model(&format!("gpu-cpu-moe-{prompt}"));
+        let server = Server::start_on_gpu(&routed.file, options).unwrap();
+        compare_with_known_routing(&routed, &server, prompt, 20);
+    }
+}
+
+/// The GPU chooses the experts. It also computes those of the last three layers, so the CPU never
+/// sees which ones they are.
 #[test]
 #[ignore = "needs root and an engine with Vulkan"]
 fn root_gpu_experts_in_gpu_memory_are_unknown() {
     let routed = model("gpu-experts");
-    let server = Server::start_on_gpu(&routed.file, &[]).unwrap();
+    let server = Server::start_on_gpu(&routed.file, &["--n-cpu-moe", "3"]).unwrap();
+    let mut tokens = vec![1, 2, 3];
     let trace = trace(&server, vec![engine(&server)], || {
-        assert!(server.complete(&[1, 2, 3], 5).unwrap());
+        assert!(server.complete(&tokens, 5).unwrap());
     });
     let passes = trace[0].passes();
     assert_eq!(passes.len(), 5);
@@ -73,7 +90,10 @@ fn root_gpu_experts_in_gpu_memory_are_unknown() {
         incomplete: Some(Reason::ComputedOnGpu),
     };
     for (_, _, end) in passes {
-        assert_eq!(end.unwrap().experts, vec![unknown.clone(); 6]);
+        let mut expected = expected_experts(&routed, &tokens);
+        expected[3..].fill(unknown.clone());
+        assert_eq!(end.unwrap().experts, expected);
+        tokens = vec![routed.next(tokens[tokens.len() - 1])];
     }
 }
 

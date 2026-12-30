@@ -5,7 +5,7 @@ enum tt_event_kind {
 	TT_BEGIN = 0,      /* the engine has entered the compute function */
 	TT_RETURN = 1,     /* a compute call or a wait has returned */
 	TT_RESET = 2,      /* the engine resets a scheduler before it writes a new graph */
-	TT_ROW_LOOKUP = 3, /* row indices of a GET_ROWS, see tt_row_lookup */
+	TT_ROW_LOOKUP = 3, /* row indices of a GET_ROWS or expert IDs, see tt_row_lookup */
 	TT_EXPERT = 4,     /* ik_llama.cpp multiplies the matrix of an expert */
 	TT_WAIT = 5,       /* the engine starts to wait until the GPU has finished */
 };
@@ -37,12 +37,13 @@ struct tt_event {
 
 /*
  * Row indices of a GET_ROWS for some of its tokens: either the IDs of the experts selected for each
- * token, or the token IDs themselves, with one number per token. The struct is followed by
+ * token, or the token IDs themselves, with one number per token. If a GPU has selected the experts
+ * and the CPU computes them, their IDs are sent without a GET_ROWS. The struct is followed by
  * TT_MAX_USED numbers per token, of which the first ids_per_token are valid.
  */
 struct tt_row_lookup {
 	struct tt_event event;
-	__u32 lookup;        /* number of the GET_ROWS within its compute call, starting at 1 */
+	__u32 lookup;        /* number within the compute call, starting at 1 */
 	__u32 ids_per_token; /* experts per token, or 1 for token IDs */
 	__u32 n_tokens;      /* tokens in the whole operation */
 	__u32 first_token;   /* first token in this event */

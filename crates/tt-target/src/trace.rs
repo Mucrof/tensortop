@@ -27,7 +27,7 @@ use std::{
 
 use tt_model::PageSize;
 use tt_probe::{
-    AttachedProbe, EventBuffer, FieldOffsets, MappedFile, PageProbes, PageTables, Probe, Programs,
+    AttachedProbe, EngineLayout, EventBuffer, MappedFile, PageProbes, PageTables, Probe, Programs,
     ResetCounter, TokenIds, detach_all,
 };
 use tt_session::{Observation, Reason, Source, SourceState};
@@ -39,7 +39,7 @@ use crate::{
     calls::{self, Calls, Message},
     counters::{OtherReads, process_counters},
     engine::{Engine, Ggml},
-    expert_probe::{ExpertProbe, ExpertStatus},
+    expert_probe::{ExpertProbes, ExpertStatus},
     files::ModelOnDisk,
     ggml::{LLAMA_CPP, tensor},
     graph::{Graph, GraphReader, WeightChanges},
@@ -155,15 +155,21 @@ impl Engine {
             u32::try_from(bytes)
                 .map_err(|_| Error::UnknownLayout("field offset out of range".to_owned()))
         };
-        // Without ggml, the programs that use these offsets are loaded but never attached.
+        // Without ggml, the programs that use this layout are loaded but never attached.
         let layout = self.ggml.as_ref().ok().map(|ggml| &ggml.layout);
         let variant = layout.map_or(&LLAMA_CPP, |layout| layout.variant);
+        let operations = layout.map(|layout| &layout.operations);
         let backends = layout.and_then(|layout| layout.scheduler_backends);
-        let fields = FieldOffsets {
+        let layout = EngineLayout {
             sources: offset(variant.sources)?,
             sizes: offset(tensor::SIZES)?,
             strides: offset(tensor::STRIDES)?,
             data: offset(variant.data)?,
+            operation: offset(tensor::OPERATION)?,
+            none: operations.map_or(0, |operations| operations.none),
+            mul_mat_id: operations.map_or(0, |operations| operations.mul_mat_id),
+            nodes: offset(variant.nodes)?,
+            n_nodes: offset(variant.n_nodes)?,
             // If it's unknown, the program that uses it isn't attached.
             backends: offset(backends.unwrap_or(0))?,
         };
@@ -171,7 +177,7 @@ impl Engine {
             true => TokenIds::Read,
             false => TokenIds::Ignore,
         };
-        tt_probe::with_programs(fields, text, BUFFER_BYTES, |programs| {
+        tt_probe::with_programs(layout, text, BUFFER_BYTES, |programs| {
             self.watch(programs, stop, &wants_break, report, leave)
         })?
     }
@@ -194,13 +200,14 @@ impl Engine {
             None => SourceState::Working,
             Some(reason) => SourceState::Unavailable(reason),
         };
-        let expert_probe = self.ggml.as_ref().ok();
-        let expert_probe = expert_probe.map(|ggml| ggml.layout.variant.expert_probe);
+        let expert_probes = self.ggml.as_ref().ok();
+        let expert_probes = expert_probes.map(|ggml| ggml.layout.variant.expert_probes);
         // The probe on GET_ROWS provides the experts and the text. Others only provide the experts.
-        let has_only_experts = expert_probe.is_some_and(|(program, _)| program != Probe::RowLookup);
+        let is_for_both = |(program, _): &(Probe, &str)| *program == Probe::RowLookup;
+        let has_only_experts = expert_probes.is_some_and(|all| !all.iter().any(is_for_both));
         let text_state = || match rows_state(text) {
             SourceState::Working if has_only_experts => {
-                let function = LLAMA_CPP.expert_probe.1.to_owned();
+                let function = LLAMA_CPP.expert_probes[0].1.to_owned();
                 SourceState::Unavailable(Reason::EngineLacks(function))
             }
             state => state,
@@ -350,23 +357,24 @@ impl Engine {
             };
             // Attach the reset probe first, because no reset may be missed after the first compute
             // call. The same is true for the probe on the wait for the GPU. It is optional, because
-            // it only provides the time of the passes. The row lookup probe comes next, so that we
-            // see the experts of every call that we trace.
+            // it only provides the time of the passes. The probes for the experts come next, so
+            // that we see the experts of every call that we trace.
             let probe_locations = ggml.as_ref().ok().map(|ggml| &ggml.probe_locations);
             let on_reset = probe_locations.map(|all| attach(Probe::Reset, &all.reset));
             let on_reset = on_reset.transpose()?;
             let synchronize = probe_locations.and_then(|all| all.synchronize.as_ref());
             let on_wait = synchronize.and_then(|at| attach(Probe::Synchronize, at).ok());
-            // This probe is optional. Passes can be traced without it.
-            let attach_rows = |program, location: &ProbeLocation| {
+            // These probes are optional. Passes can be traced without them.
+            let attach_for_experts = |program, location: &ProbeLocation| {
                 let probe = location.attach(programs, program, process);
                 probe.map_err(|error| probe_error_reason(&error))
             };
-            let mut rows = expert_probe
+            let mut on_experts = expert_probes
                 .filter(|_| experts)
-                .map(|program| ExpertProbe::new(process, program, &expert_status));
-            if let Some(rows) = &mut rows {
-                rows.update(&process.mappings().unwrap_or_default(), attach_rows);
+                .map(|programs| ExpertProbes::new(process, programs, &expert_status));
+            if let Some(probes) = &mut on_experts {
+                let maps = process.mappings().unwrap_or_default();
+                probes.update(&maps, attach_for_experts);
             }
             let on_compute = probe_locations.map(|all| attach(Probe::Compute, &all.compute));
             let on_compute = on_compute.transpose()?;
@@ -427,8 +435,9 @@ impl Engine {
                     let pause = reporter.poll(now_ns);
                     is_loading.store(reporter.is_loading(), Ordering::Relaxed);
                     next_counters = Instant::now() + pause;
-                    let rows = rows.as_mut();
-                    if rows.is_some_and(|rows| rows.update(reporter.maps(), attach_rows)) {
+                    let probes = on_experts.as_mut();
+                    let maps = reporter.maps();
+                    if probes.is_some_and(|probes| probes.update(maps, attach_for_experts)) {
                         let at = reporter.time(now_ns());
                         let states = [
                             (Source::Experts, rows_state(experts)),
@@ -470,8 +479,8 @@ impl Engine {
                 }
             };
 
-            let on_rows = rows.and_then(ExpertProbe::into_probe);
-            let starts = on_compute.into_iter().chain(on_rows);
+            let on_experts = on_experts.into_iter().flat_map(ExpertProbes::into_probes);
+            let starts = on_compute.into_iter().chain(on_experts);
             let others = on_reset.into_iter().chain(on_wait).chain(returns);
             if ended {
                 // The engine is gone, so all probes can be detached at the same time.

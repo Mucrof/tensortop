@@ -260,8 +260,10 @@ The rows without a GPU are tested: llama.cpp with four builds (built from source
 statically linked, the official release, and the Ubuntu package), ik_llama.cpp
 with commit 34eb4f67, and Ollama with version 0.40.26. For the last row, it was a
 statically linked llama.cpp without symbols and a small test program. The rows
-with a GPU are based on the source code of llama.cpp, Ollama and AMD's driver.
-Other GPU drivers have not been examined.
+with a GPU have not been tested on a real one, only with a software driver for
+Vulkan, llama.cpp b13710 and a small generated model. For Ollama and AMD's
+driver, they are based on the source code. Other GPU drivers have not been
+examined.
 
 An engine that runs from an AppImage works too. If it is statically linked, it
 counts as an engine without symbols.
@@ -315,9 +317,8 @@ kernel uses the same bits to decide which pages to evict.
 - **No GPU memory accesses.** AMD's driver has no interface to monitor them. If
   the GPU computes the experts, tensortop can't tell which ones were used. With
   `--cpu-moe`, llama.cpp computes the experts on the CPU and everything else on
-  the GPU. They should then be visible while the model generates text. Prompts
-  of 32 tokens or more still run on the GPU unless you also use
-  `--no-op-offload`.
+  the GPU. They are then visible while the model generates text. Prompts of 32
+  tokens or more still run on the GPU unless you also use `--no-op-offload`.
 - **No times for the parts of a long prompt on a GPU.** llama.cpp splits a long
   prompt into several passes and hands them to the GPU without waiting in
   between, so tensortop can't see when the GPU finishes each of them. The passes

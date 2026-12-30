@@ -545,7 +545,8 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
     }
 
     /// Handles a row lookup. Only those of the first compute thread are reported. That is the
-    /// thread that called the compute function, so they belong to the call running on it.
+    /// thread that called the compute function, so they belong to the call running on it. The same
+    /// is true for experts that a GPU has chosen, because this thread starts the others.
     /// ENGINE(llama.cpp b13710): ggml/src/ggml-cpu/ggml-cpu.c ggml_graph_compute, `workers[0]`
     fn handle_lookup(&mut self, thread: u32, ids: &RowIds<'_>) {
         let Some(run) = self.running.get_mut(&thread) else {

@@ -13,7 +13,7 @@ mod shared;
 
 pub use event::{Event, EventKind, RowIds};
 pub use load::{
-    AttachedProbe, EntryStack, Error, EventBuffer, EventCounts, EventReader, FieldOffsets, Probe,
+    AttachedProbe, EngineLayout, EntryStack, Error, EventBuffer, EventCounts, EventReader, Probe,
     Programs, ResetCounter, TokenIds, detach_all, with_programs,
 };
 pub use page_table::{MappedPage, PageEntries, PageEntry, PageTables};

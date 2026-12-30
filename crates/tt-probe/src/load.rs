@@ -122,15 +122,23 @@ pub(crate) fn run_program(
     Ok(output.return_value.cast_signed())
 }
 
-/// Byte offsets of the fields that the eBPF programs read in this engine.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct FieldOffsets {
+/// What the eBPF programs have to know about the structs of this engine. Except for the numbers of the
+/// operations, these are byte offsets of fields.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct EngineLayout {
     /// `src` in `ggml_tensor`.
     pub sources: u32,
     /// `ne`, the four dimensions, and `nb`, their strides in bytes.
     pub sizes: u32,
     pub strides: u32,
     pub data: u32,
+    /// `op`, and the numbers of `GGML_OP_NONE` and `GGML_OP_MUL_MAT_ID`.
+    pub operation: u32,
+    pub none: u32,
+    pub mul_mat_id: u32,
+    /// `nodes` and `n_nodes` in `ggml_cgraph`.
+    pub nodes: u32,
+    pub n_nodes: u32,
     /// `n_backends` in `ggml_backend_sched`. Only used by [`Probe::Synchronize`].
     pub backends: u32,
 }
@@ -157,6 +165,9 @@ pub enum Probe {
     Synchronize,
     /// Entry of the function that computes a `GET_ROWS`.
     RowLookup,
+    /// Entry of the function that computes a graph, or a part of one, on the CPU. It reports the
+    /// experts if a GPU has selected them.
+    CpuGraph,
     /// Entry of the function with which ik_llama.cpp multiplies a part of an expert's matrix.
     ExpertMatrix,
 }
@@ -179,7 +190,8 @@ pub struct EventCounts {
     /// Events dropped because the buffer was full, not counting the ones below.
     pub lost: u64,
     /// `GET_ROWS` operations, how many of them have nothing to do with experts, and how many had a
-    /// dropped event. The experts of ik_llama.cpp are counted here too.
+    /// dropped event. The experts that [`Probe::CpuGraph`] and [`Probe::ExpertMatrix`] report are
+    /// counted here too.
     pub lookups: u64,
     pub other_lookups: u64,
     pub lost_lookups: u64,
@@ -210,7 +222,7 @@ pub fn detach_all(probes: impl IntoIterator<Item = AttachedProbe>) {
 /// Loads the programs, calls `callback` with them, and unloads them. `room_bytes` is the size of
 /// the ring buffer: a power of two and a multiple of the page size.
 pub fn with_programs<R>(
-    fields: FieldOffsets,
+    layout: EngineLayout,
     text: TokenIds,
     buffer_bytes: u32,
     callback: impl FnOnce(&Programs<'_>) -> R,
@@ -225,11 +237,16 @@ pub fn with_programs<R>(
         .set_max_entries(buffer_bytes)
         .map_err(rejected("the ring buffer size"))?;
     if let Some(constants) = open.maps.rodata_data.as_deref_mut() {
-        constants.src_offset = fields.sources;
-        constants.ne_offset = fields.sizes;
-        constants.nb_offset = fields.strides;
-        constants.data_offset = fields.data;
-        constants.n_backends_offset = fields.backends;
+        constants.src_offset = layout.sources;
+        constants.ne_offset = layout.sizes;
+        constants.nb_offset = layout.strides;
+        constants.data_offset = layout.data;
+        constants.op_offset = layout.operation;
+        constants.op_none = layout.none;
+        constants.op_mul_mat_id = layout.mul_mat_id;
+        constants.nodes_offset = layout.nodes;
+        constants.n_nodes_offset = layout.n_nodes;
+        constants.n_backends_offset = layout.backends;
         constants.with_text = text == TokenIds::Read;
         // The rest is headroom for events that arrive before the reader wakes up.
         constants.wakeup_bytes = u64::from(buffer_bytes / 4);
@@ -258,6 +275,7 @@ impl Programs<'_> {
             Probe::Reset => (&all.on_reset, "the probe on the scheduler reset"),
             Probe::Synchronize => (&all.on_synchronize, "the probe on the wait for the GPU"),
             Probe::RowLookup => (&all.on_get_rows, "the probe on GET_ROWS"),
+            Probe::CpuGraph => (&all.on_cpu_graph, "the probe on graphs on the CPU"),
             Probe::ExpertMatrix => (&all.on_expert_matrix, "the probe on the expert matrices"),
         };
         let options = UprobeOpts {
