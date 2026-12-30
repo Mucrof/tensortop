@@ -94,7 +94,7 @@ pub struct Graph {
     pub token_ids: Option<Address>,
     /// Number of input tokens. `None` if the graph doesn't have this input.
     pub tokens: Option<u32>,
-    /// Number of tokens that request logits. `None` if the graph doesn't have this input.
+    /// Number of tokens that request logits. `None` if the graph computes those of all tokens.
     pub outputs: Option<u32>,
     /// Whether a GPU computes the last operation, or another device that isn't the CPU. The compute
     /// call can then return before that device has finished. If the last operation is computed by
@@ -316,8 +316,45 @@ impl GraphReader {
             Some((at, to_u32(record.sizes()[0])))
         };
         (graph.token_ids, graph.tokens) = input(b"inp_tokens").unzip();
-        graph.outputs = input(self.layout.variant.output_ids).map(|(_, outputs)| outputs);
+        let outputs = input(self.layout.variant.output_ids).map(|(_, outputs)| outputs);
+        graph.outputs = outputs.or_else(|| self.output_rows(block, &nodes, graph.tokens?));
         Ok(graph)
+    }
+
+    /// Returns the number of tokens that request logits if the input with their positions has no
+    /// name, as in llama.cpp before b11093. In the last layer, the engine continues only with these
+    /// tokens. So we look for the last operation that takes rows, chosen by an input, from a
+    /// computed matrix with one row per token.
+    /// ENGINE(llama.cpp b8681): src/llama-graph.cpp build_inp_out_ids
+    fn output_rows(
+        &self,
+        block: &StructBlock<'_>,
+        nodes: &[RawTensor<'_>],
+        tokens: u32,
+    ) -> Option<u32> {
+        let operations = &self.layout.operations;
+        let is_computed = |at: Address| {
+            let tensor = block.struct_at(at);
+            tensor.is_some_and(|tensor| tensor.operation() != operations.none)
+        };
+        let takes_outputs = |node: &&RawTensor<'_>| {
+            let (all, ids) = (node.source(0), node.source(1));
+            let Some(matrix) = block.struct_at(all) else {
+                return false;
+            };
+            let has_all_tokens = match matrix.sizes() {
+                [columns, rows, 1, 1] => columns > 1 && to_u32(rows) == tokens,
+                _ => false,
+            };
+            // The states of a recurrent model are a view of the memory that contains them.
+            let owner = Some(matrix.view_of()).filter(|v| !v.is_none());
+            node.operation() == operations.get_rows
+                && has_all_tokens
+                && is_computed(owner.unwrap_or(all))
+                && !is_computed(ids)
+        };
+        let node = nodes.iter().rfind(takes_outputs)?;
+        Some(to_u32(node.sizes()[1]))
     }
 
     /// Reads the addresses of a graph's nodes and leafs.
@@ -1202,6 +1239,66 @@ mod tests {
         // without outputs.
         assert!(ends_on_gpu(&[on_gpu, (VIEW, 1, cpu)]));
         assert!(!ends_on_gpu(&[on_gpu, (MULTIPLY, 0, cpu)]));
+    }
+
+    #[test]
+    fn outputs_are_counted_if_their_input_has_no_name() {
+        let mut memory = TestMemory::new();
+        let gpu = memory.add_gpu_buffer(4096, 0);
+        let new = |name, operation, [columns, rows]: [u64; 2]| NewTensor {
+            name,
+            operation,
+            sizes: [columns, rows, 1, 1],
+            ..NewTensor::default()
+        };
+        let copy = memory.add_tensor(&NewTensor {
+            buffer: gpu,
+            ..new("Vulkan0#leaf_1#0", NONE, [2, 1])
+        });
+        memory.used += 80 << 10;
+        let tokens = memory.add_tensor(&new("inp_tokens", NONE, [5, 1]));
+        let ids = memory.add_tensor(&new("leaf_1", NONE, [2, 1]));
+        let states = memory.add_tensor(&new("cache_r_l0", NONE, [40, 1]));
+        let mut node = |operation, sizes, view_of, sources: &[Address]| {
+            memory.add_tensor(&NewTensor {
+                view_of,
+                sources,
+                ..new("", operation, sizes)
+            })
+        };
+        let all = node(MULTIPLY, [8, 5], Address::NONE, &[tokens]);
+        let reshaped = node(VIEW, [8, 5], all, &[all]);
+        let states = node(VIEW, [8, 5], states, &[states]);
+        let probabilities = node(VIEW, [1, 5], all, &[all]);
+        let selected = node(MULTIPLY, [3, 1], Address::NONE, &[all]);
+        let groups = node(MULTIPLY, [8, 6], Address::NONE, &[all]);
+        let product = node(MULTIPLY, [8, 3], Address::NONE, &[all, ids]);
+        let mut look_up = |rows, table, ids| {
+            let columns = if table == probabilities { 1 } else { 8 };
+            node(LOOK_UP, [columns, rows], Address::NONE, &[table, ids])
+        };
+        let earlier = look_up(4, all, ids);
+        let others = [
+            look_up(1, states, ids),
+            look_up(3, probabilities, ids),
+            look_up(3, all, selected),
+            look_up(3, groups, ids),
+            product,
+        ];
+        let cases = [
+            (look_up(2, all, ids), Some(2)),
+            (look_up(2, reshaped, ids), Some(2)),
+            (look_up(2, all, copy), Some(2)),
+            // No token of this pass requests logits.
+            (look_up(0, all, ids), Some(0)),
+        ];
+        let cases = cases.map(|(node, expected)| (vec![all, earlier, node], expected));
+        for (i, (first, expected)) in cases.into_iter().chain([(vec![all], None)]).enumerate() {
+            let nodes = [&first[..], &others].concat();
+            let graph = memory.add_graph(&nodes, &[tokens, ids]);
+            let (graph, _) = graph_reader().read(graph, || true);
+            assert_eq!(graph.unwrap().outputs, expected, "case {i}");
+        }
     }
 
     /// ik_llama.cpp has larger structs, multiplies two matrices of an expert in one operation, and
