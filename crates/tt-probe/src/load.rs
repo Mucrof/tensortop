@@ -122,14 +122,17 @@ pub(crate) fn run_program(
     Ok(output.return_value.cast_signed())
 }
 
-/// Byte offsets of the fields of `ggml_tensor` in this engine.
+/// Byte offsets of the fields that the eBPF programs read in this engine.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct TensorOffsets {
+pub struct FieldOffsets {
+    /// `src` in `ggml_tensor`.
     pub sources: u32,
     /// `ne`, the four dimensions, and `nb`, their strides in bytes.
     pub sizes: u32,
     pub strides: u32,
     pub data: u32,
+    /// `n_backends` in `ggml_backend_sched`. Only used by [`Probe::Synchronize`].
+    pub backends: u32,
 }
 
 /// Whether to read the token IDs of each pass. They reveal the text.
@@ -145,10 +148,13 @@ pub enum TokenIds {
 pub enum Probe {
     /// Entry of the function that computes a graph.
     Compute,
-    /// Return address of that function.
+    /// Return address of a function.
     Return,
     /// Entry of the function that resets a scheduler.
     Reset,
+    /// Entry of the function that waits for the GPU. The program for its return address is
+    /// [`Probe::Return`] as well.
+    Synchronize,
     /// Entry of the function that computes a `GET_ROWS`.
     RowLookup,
     /// Entry of the function with which ik_llama.cpp multiplies a part of an expert's matrix.
@@ -204,7 +210,7 @@ pub fn detach_all(probes: impl IntoIterator<Item = AttachedProbe>) {
 /// Loads the programs, calls `callback` with them, and unloads them. `room_bytes` is the size of
 /// the ring buffer: a power of two and a multiple of the page size.
 pub fn with_programs<R>(
-    fields: TensorOffsets,
+    fields: FieldOffsets,
     text: TokenIds,
     buffer_bytes: u32,
     callback: impl FnOnce(&Programs<'_>) -> R,
@@ -223,6 +229,7 @@ pub fn with_programs<R>(
         constants.ne_offset = fields.sizes;
         constants.nb_offset = fields.strides;
         constants.data_offset = fields.data;
+        constants.n_backends_offset = fields.backends;
         constants.with_text = text == TokenIds::Read;
         // The rest is headroom for events that arrive before the reader wakes up.
         constants.wakeup_bytes = u64::from(buffer_bytes / 4);
@@ -247,8 +254,9 @@ impl Programs<'_> {
         let all = &self.skeleton.progs;
         let (program, what) = match program {
             Probe::Compute => (&all.on_compute, "the probe on the compute function"),
-            Probe::Return => (&all.on_return, "the probe on its return address"),
+            Probe::Return => (&all.on_return, "the probe on a return address"),
             Probe::Reset => (&all.on_reset, "the probe on the scheduler reset"),
+            Probe::Synchronize => (&all.on_synchronize, "the probe on the wait for the GPU"),
             Probe::RowLookup => (&all.on_get_rows, "the probe on GET_ROWS"),
             Probe::ExpertMatrix => (&all.on_expert_matrix, "the probe on the expert matrices"),
         };

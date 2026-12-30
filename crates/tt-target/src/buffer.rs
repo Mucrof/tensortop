@@ -149,6 +149,7 @@ pub mod tests {
             variant: &LLAMA_CPP,
             tensor_bytes: *LLAMA_CPP.tensor_bytes.start(),
             buffer_context: CONTEXT,
+            scheduler_backends: None,
             buffer_size: SIZE,
             buffer_usage: USAGE,
             operations,

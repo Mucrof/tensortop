@@ -187,7 +187,9 @@ fn pass(session: &Session, expected: &ExpectedPass) -> ExpectedPass {
         began_ns: pass.began.0,
         ended: match pass.end {
             PassEnd::Running => ExpectedEnd::Running,
-            PassEnd::Completed { ns } => ExpectedEnd::Completed { ns },
+            PassEnd::Completed { ns } => ExpectedEnd::Completed {
+                ns: ns.expect("the generated recordings contain all times"),
+            },
             PassEnd::Missing => ExpectedEnd::Missing,
         },
         tokens: pass.tokens,

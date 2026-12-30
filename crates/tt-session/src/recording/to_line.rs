@@ -193,7 +193,9 @@ fn write_begin(line: &mut Object, pass: &PassBegan) {
 
 fn write_end(line: &mut Object, pass: &PassEnded) {
     line.number("pass", pass.call.0);
-    line.number("ns", pass.duration_ns);
+    if let Some(ns) = pass.duration_ns {
+        line.number("ns", ns);
+    }
     line.list("experts", &pass.experts, write_experts);
     line.list("rows", &pass.rows, |text, table| {
         push(text, format_args!("[{},{}]", table.tensor.0, table.rows));

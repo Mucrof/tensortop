@@ -703,7 +703,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         }
         match message {
             // Handled in `Engine::watch`, which attaches the probe.
-            Message::ReturnAddress(_) => {}
+            Message::ReturnAddress { .. } => {}
             Message::Weights { changes, at_ns } => {
                 self.handle_weight_changes(changes, at_ns, now_ns)
             }
@@ -1010,7 +1010,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
     fn end_pass(
         &mut self,
         call: u64,
-        duration_ns: u64,
+        duration_ns: Option<u64>,
         experts: &[UsedExperts],
         tokens: Option<&[u32]>,
     ) {
@@ -2087,7 +2087,7 @@ mod tests {
             begin_message(7, 1, &graph),
             Message::Ended {
                 call: 7,
-                duration_ns: 300,
+                duration_ns: Some(300),
                 experts,
                 tokens: None,
             },
@@ -2139,7 +2139,7 @@ mod tests {
             }),
             Observation::PassEnded(PassEnded {
                 call: CallId(7),
-                duration_ns: 300,
+                duration_ns: Some(300),
                 experts: vec![used_experts(&[1, 2, 4])],
                 rows: vec![TableRows {
                     tensor: find(table),
@@ -2244,7 +2244,7 @@ mod tests {
             messages.push(begin_message(call, *scheduler, &graph));
             messages.push(Message::Ended {
                 call,
-                duration_ns: 1,
+                duration_ns: Some(1),
                 experts: Vec::new(),
                 tokens: tokens.map(<[u32]>::to_vec),
             });
@@ -2273,7 +2273,7 @@ mod tests {
             messages.push(begin_message(call, call, &graph_reading(&[weight])));
             messages.push(Message::Ended {
                 call,
-                duration_ns: 1,
+                duration_ns: Some(1),
                 experts: Vec::new(),
                 tokens: Some(vec![20]),
             });

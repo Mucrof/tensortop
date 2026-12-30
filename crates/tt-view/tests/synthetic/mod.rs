@@ -373,7 +373,7 @@ impl Scene {
                 kind: like.kind,
                 began: start,
                 end: PassEnd::Completed {
-                    ns: like.duration_ns,
+                    ns: Some(like.duration_ns),
                 },
                 tokens: like.tokens,
                 outputs: 1,

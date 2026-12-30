@@ -488,7 +488,9 @@ impl Session {
             return Err("the pass ended twice".into());
         }
         let end = convert_end(line, &event, pass, graph, &model.layout)?;
-        let ended_at = pass.pass.began.0.saturating_add(event.duration_ns);
+        // If the duration is unknown, all we know is that the pass was running at its start.
+        let ended_at = pass.pass.began.0;
+        let ended_at = ended_at.saturating_add(event.duration_ns.unwrap_or(0));
         let is_current = model.is_current_load(pass.pass.began);
         if let Some(activity) = model.pass_activity.as_mut().filter(|_| is_current) {
             activity.last_event = activity.last_event.max(ended_at);

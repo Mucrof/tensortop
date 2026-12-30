@@ -33,8 +33,8 @@ pub enum EventKind<'a> {
         interval: u64,
         ended_interval: bool,
     },
-    /// The engine is at the return address of a compute call. `interval` is the running interval of
-    /// page events.
+    /// The engine is at the return address of a compute call or a [`EventKind::Wait`]. `interval` is
+    /// the running interval of page events.
     Return {
         address: u64,
         status: i32,
@@ -42,6 +42,9 @@ pub enum EventKind<'a> {
     },
     /// The engine has entered the function that resets a scheduler.
     Reset { scheduler: u64 },
+    /// The engine starts to wait until the GPU has finished all work of this scheduler. Not sent if
+    /// the scheduler only uses the CPU.
+    Wait { scheduler: u64, returns_to: u64 },
     /// The engine is about to run a `GET_ROWS` with the IDs of selected experts. With text enabled,
     /// every other `GET_ROWS` is reported too, including the one with the token IDs.
     RowLookup(RowIds<'a>),
@@ -146,6 +149,10 @@ pub(crate) fn read(bytes: &[u8]) -> Option<Event<'_>> {
         },
         tt_event_kind::TT_RESET => EventKind::Reset {
             scheduler: e.scheduler,
+        },
+        tt_event_kind::TT_WAIT => EventKind::Wait {
+            scheduler: e.scheduler,
+            returns_to: e.address,
         },
         tt_event_kind::TT_ROW_LOOKUP => {
             let (lookup, rest) = split_value::<tt_row_lookup>(bytes)?;

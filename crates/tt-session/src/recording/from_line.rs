@@ -464,7 +464,7 @@ fn read_end(json: &mut Json) -> Result<PassEnded> {
     })?;
     Ok(PassEnded {
         call: need(call, "pass")?,
-        duration_ns: need(took_ns, "ns")?,
+        duration_ns: took_ns,
         experts: need(experts, "experts")?,
         rows: need(rows, "rows")?,
         text,

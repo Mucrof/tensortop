@@ -477,6 +477,45 @@ fn disk_reads_are_partial_until_last_interval_is_reported() {
     assert_eq!(both, Some(wanted));
 }
 
+/// If it's unknown when a pass ended, its disk reads are complete when an interval without this pass
+/// has been reported.
+#[test]
+fn disk_reads_without_a_duration_are_partial_until_next_interval() {
+    let mut session = session_after(&[START, MODEL, GRAPH]);
+    for (line, wanted) in [
+        (
+            r#"{"begin":1,"at":1000,"list":7,"tokens":1,"outputs":1}"#,
+            None,
+        ),
+        (
+            r#"{"disk":[1],"at":3000001000,"model":1,"read":[[0,9,2,0]],"gone":[],"tables":[]}"#,
+            Some((8192, true)),
+        ),
+        (
+            r#"{"pass":1,"experts":[[0,2]],"rows":[[0,1]]}"#,
+            Some((8192, true)),
+        ),
+        (
+            r#"{"begin":2,"at":5000002000,"list":7,"tokens":1,"outputs":1}"#,
+            Some((8192, true)),
+        ),
+        (
+            r#"{"disk":[1],"at":5000001900,"model":1,"read":[[0,11,2,0]],"gone":[],"tables":[]}"#,
+            Some((16384, true)),
+        ),
+        (
+            r#"{"disk":[2],"at":5000002500,"model":1,"read":[],"gone":[],"tables":[]}"#,
+            Some((16384, false)),
+        ),
+    ] {
+        play(&mut session, line);
+        let pass = session.at_pass(THIS_PASS, PassNumber(1)).unwrap();
+        let disk = pass.disk(&whole_model());
+        let reads = disk.map(|disk| (disk.read_bytes, disk.is_partial));
+        assert_eq!(reads, wanted, "after {line}");
+    }
+}
+
 /// The engine reads the rows of the embedding table from a copy. At first it's unknown how much of
 /// the table is also in the page cache. After a snapshot, only the total is known.
 #[test]

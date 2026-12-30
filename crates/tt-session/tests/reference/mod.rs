@@ -168,7 +168,7 @@ impl ReferenceSession {
                     .iter()
                     .find(|(_, begin)| begin.call == pass.call);
                 let start = began.map_or(0, |(_, begin)| begin.at.0);
-                time = Time(start.saturating_add(pass.duration_ns));
+                time = Time(start.saturating_add(pass.duration_ns.unwrap_or(0)));
                 self.ends.insert(pass.call, (line, pass));
             }
             Observation::Disk(interval) => {
@@ -1929,22 +1929,31 @@ impl ReferenceSession {
     }
 
     /// Returns whether more disk intervals can follow for this pass: either it's still running, or
-    /// no interval reaches its end.
+    /// no interval reaches its end. If the time of its end is unknown, the pass is over when an
+    /// interval doesn't contain it.
     fn is_partial(&self, index: usize) -> bool {
         let begin = &self.begins[index].1;
-        let Some((_, end)) = self.ends.get(&begin.call) else {
-            let graph = self.graph_of(begin);
+        let graph = self.graph_of(begin);
+        let end = self.ends.get(&begin.call);
+        if end.is_none() {
             let is_last = self
                 .passes_of_context((graph.model, graph.scheduler))
                 .last()
                 == Some(&index);
-            return is_last && !self.is_abandoned(begin);
-        };
-        let ended_at = begin.at.0.saturating_add(end.duration_ns);
+            if is_last && !self.is_abandoned(begin) {
+                return true;
+            }
+        }
         let intervals = self.intervals_of(index);
-        intervals
-            .iter()
-            .all(|(_, interval)| interval.end.0 < ended_at)
+        if let Some(duration_ns) = end.and_then(|(_, end)| end.duration_ns) {
+            let ended_at = begin.at.0.saturating_add(duration_ns);
+            return intervals
+                .iter()
+                .all(|(_, interval)| interval.end.0 < ended_at);
+        }
+        let mut of_model = self.intervals.iter().rev();
+        let newest = of_model.find(|(_, interval)| interval.model == graph.model);
+        intervals.last().map(|(line, _)| line) == newest.map(|(line, _)| line)
     }
 
     /// Returns the sizes of the folios in RAM, each with the number of bytes in such folios.
@@ -2283,7 +2292,9 @@ impl ReferenceSession {
             let known = begins.iter().filter(|(at, _)| *at <= line);
             let known = known.filter(|(_, begin)| self.graph_of(begin).model == model);
             let last_activity = known.map(|(_, begin)| match self.ends.get(&begin.call) {
-                Some((at, end)) if *at <= line => begin.at.0.saturating_add(end.duration_ns),
+                Some((at, end)) if *at <= line => {
+                    begin.at.0.saturating_add(end.duration_ns.unwrap_or(0))
+                }
                 _ => begin.at.0,
             });
             last_activity.max()

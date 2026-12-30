@@ -76,3 +76,41 @@ fn root_gpu_experts_in_gpu_memory_are_unknown() {
         assert_eq!(end.unwrap().experts, vec![unknown.clone(); 6]);
     }
 }
+
+/// With a GPU, the compute call can return long before the pass is over.
+#[test]
+#[ignore = "needs root and an engine with Vulkan"]
+fn root_gpu_passes_last_until_the_gpu_has_finished() {
+    let routed = model("gpu-times");
+    // If the CPU computes the last layer, the compute call itself waits for the GPU.
+    let output_on_cpu = ["-ub", "300", "--override-tensor", "output.weight=CPU"];
+    for (options, unknown) in [(&output_on_cpu[..2], 3), (&output_on_cpu, 0)] {
+        let server = Server::start_on_gpu(&routed.file, options).unwrap();
+        let trace = trace(&server, vec![engine(&server)], || {
+            assert!(server.complete(&[3; 700], 30).unwrap());
+        });
+        let passes = trace[0].passes();
+        assert_eq!(passes.len(), 3 + 29);
+        let times = passes.iter().map(|(_, begin, end)| {
+            let start_ns = begin.at.0;
+            (start_ns, end.unwrap().duration_ns)
+        });
+        let times: Vec<(u64, Option<u64>)> = times.collect();
+        // The engine doesn't wait for the GPU between the three passes of the prompt.
+        let (prompt, generated) = times.split_at(3);
+        let without_time = prompt.iter().filter(|(_, time)| time.is_none()).count();
+        assert_eq!(without_time, unknown, "{options:?}: {times:?}");
+        if let [(_, Some(first)), (_, Some(second)), _] = prompt {
+            // Both have 300 tokens. If the first call hadn't waited, the second one would have.
+            assert!(*first > second / 4, "{times:?}");
+        }
+        // Between these passes, the engine only chooses the next token. If it's interrupted between
+        // the call and the wait, the time of a pass is unknown.
+        for ((start, time), (next, _)) in generated.iter().zip(&generated[1..]) {
+            assert!(start + time.unwrap_or(0) <= *next, "{times:?}");
+        }
+        let covered: u64 = generated.iter().filter_map(|(_, time)| *time).sum();
+        let (first, last) = (generated[0].0, generated[generated.len() - 1].0);
+        assert!(covered > (last - first) / 2, "{options:?}: {times:?}");
+    }
+}

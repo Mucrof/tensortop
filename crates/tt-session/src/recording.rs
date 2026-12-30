@@ -22,7 +22,7 @@
 //! ## Start line
 //!
 //! ```json
-//! {"tensortop":2,"version":"0.1.0","date":"1970-01-01T00:00:00Z","made_up":true,"page":4096,
+//! {"tensortop":3,"version":"0.1.0","date":"1970-01-01T00:00:00Z","made_up":true,"page":4096,
 //!  "machine":{"kernel":"7.0.0","processor":"a name","memory":137438953472,"gpu":0},
 //!  "target":{"program":"llama-server","pid":4711},
 //!  "engine":{"name":"llama.cpp","version":"b13710","options":[["--threads","7"],["--api-key"]]},
@@ -31,11 +31,12 @@
 //! ```
 //!
 //! (Long lines are wrapped in this description. In a file, each of them is a single line.)
-//! `tensortop` is the format version. Version 1 is the same, except that it doesn't have the reason
-//! `unsupported_engine`, that the source `accessed` is named `touched` and always off, and that
-//! `other` in a `disk` line includes direct I/O. `date`, `machine`, `target` and `engine` are
-//! optional. `made_up` is only present if the data is synthetic and not a measurement. An option is
-//! listed without a value if it has none, or if the value was left out because it could be private.
+//! `tensortop` is the format version. In version 2, every `pass` line has the key `ns`, and the time
+//! is too short if the engine used a GPU. Version 1 also doesn't have the reason
+//! `unsupported_engine`, its source `accessed` is named `touched` and always off, and `other` in a
+//! `disk` line includes direct I/O. `date`, `machine`, `target` and `engine` are optional. `made_up`
+//! is only present if the data is synthetic and not a measurement. An option is listed without a
+//! value if it has none, or if the value was left out because it could be private.
 //!
 //! A recording can contain several engines, because some programs start a separate engine for each
 //! model and stop it after some time without requests. The part of each engine begins with a start
@@ -135,6 +136,9 @@
 //! starts and a `pass` line when it ends, so the recording also contains passes that are still
 //! running or whose end was missed. The `pass` line contains what the pass used. Without it, it's
 //! unknown how much of its graph was computed.
+//!
+//! `ns` is the time that the pass took. The key is missing if that's unknown: a GPU can still be
+//! computing when the engine starts the next pass, for example during a long prompt.
 //!
 //! `experts` has one entry for each entry in `experts` of the graph: the numbers of the experts
 //! that were used, in ascending order. An empty list means that none was used. If some are unknown,
@@ -273,7 +277,7 @@ pub use to_line::to_line;
 pub use writer::Writer;
 
 /// Version of the format that this crate writes. It can also read all earlier ones.
-pub const VERSION: u64 = 2;
+pub const VERSION: u64 = 3;
 
 /// Error for a line that can't be read. The message is lowercase and has no full stop, because
 /// callers print it after "line 12: ".

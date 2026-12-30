@@ -192,10 +192,11 @@ impl<R: Read> Player<R> {
             Observation::LocationsFound(placed) => placed.at,
             Observation::Ram(ram) => ram.at,
             Observation::PassBegan(pass) => pass.at,
-            Observation::PassEnded(pass) => match self.start_times.get(&pass.call) {
-                Some(start) => Time(start.0.saturating_add(pass.duration_ns)),
-                None => self.now,
-            },
+            Observation::PassEnded(pass) => {
+                let start = self.start_times.get(&pass.call);
+                let end = start.zip(pass.duration_ns);
+                end.map_or(self.now, |(start, ns)| Time(start.0.saturating_add(ns)))
+            }
             Observation::Disk(interval) => interval.end,
             Observation::Accessed(window) => window.end,
             Observation::Counters(counters) => counters.at,

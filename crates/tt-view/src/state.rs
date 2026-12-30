@@ -203,6 +203,7 @@ pub(crate) fn page_messages(frame: &FrameData, findings: Option<PageFindings>) -
                 lines.push("This model has been unloaded.".to_owned());
             }
             lines.extend(shown.pass.and_then(missing_end_message));
+            lines.extend(shown.pass.and_then(unknown_time_message));
         }
         _ if is_detached(frame) => {}
         _ => lines.extend(engine_message(frame)),
@@ -369,7 +370,10 @@ fn engine_message(frame: &FrameData) -> Option<String> {
         reason => with_reason(frame, NO_TENSORS, reason),
     });
     Some(match frame.engine.state {
-        EngineState::Live => return pass.and_then(missing_end_message),
+        EngineState::Live => {
+            return pass
+                .and_then(|pass| missing_end_message(pass).or_else(|| unknown_time_message(pass)));
+        }
         // The map has its own message about this.
         EngineState::Waiting | EngineState::NoPasses if shows_accesses(frame) => return None,
         EngineState::Waiting | EngineState::NoPasses | EngineState::NoModel
@@ -434,6 +438,13 @@ fn loading_message(frame: &FrameData, shown: Option<&ShownModel>) -> String {
 fn missing_end_message(pass: &Pass) -> Option<String> {
     (pass.end == PassEnd::Missing)
         .then(|| "The end of this pass was not recorded, so its usage is unknown.".to_owned())
+}
+
+/// llama.cpp hands the parts of a long prompt to the GPU one after another, and only waits for the
+/// last one. The time of the first pass after attaching can be unknown as well.
+fn unknown_time_message(pass: &Pass) -> Option<String> {
+    let message = "It's unknown when the GPU started or finished this pass.";
+    (pass.end == PassEnd::Completed { ns: None }).then(|| message.to_owned())
 }
 
 fn exit_message(frame: &FrameData) -> String {

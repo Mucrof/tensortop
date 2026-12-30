@@ -13,7 +13,7 @@ use std::collections::HashSet;
 
 use ratatui::{buffer::Buffer, style::Color};
 use synthetic::{ONE_TOKEN, PassParams, Scene, models, scenes};
-use tt_session::{EngineState, Location, PassKind, Reason, Source, SourceState};
+use tt_session::{EngineState, Location, PassEnd, PassKind, Reason, Source, SourceState};
 use tt_view::{ColorSupport, Origin, Page, ViewSettings, draw, recording_messages};
 
 /// The bars for the amounts of disk reads.
@@ -337,6 +337,32 @@ fn missed_pass_end_is_not_reported_as_an_error() {
     let pass = rows.iter().find(|row| row.starts_with(">")).unwrap();
     let words: Vec<&str> = pass.split_whitespace().take(4).collect();
     assert_eq!(words, [">", "122", "missing", "1"], "{pass}");
+}
+
+/// With a GPU, the engine can start the next pass of a long prompt before this one is over. Only the
+/// time is unknown then.
+#[test]
+fn unknown_time_of_a_pass_is_explained() {
+    let mut scene = scenes::low_memory();
+    let before = drawn(&scene)[1].clone();
+    let (_, usage) = before.split_once(" 2.5 tokens/s ").unwrap();
+    scene.latest().end = PassEnd::Completed { ns: None };
+    let head = &drawn(&scene)[1];
+    let words: Vec<&str> = head.split_whitespace().take(6).collect();
+    assert_eq!(words, ["pass", "122", "time", "unknown", "1", "token"]);
+    assert!(head.ends_with(usage), "{head}");
+    for paused in [false, true] {
+        scene.paused = paused;
+        let text = draw_rows(&scene, &mut ViewSettings::default(), 80, 30).join("\n");
+        let message = "It's unknown when the GPU started or finished this pass.";
+        assert!(text.contains(message), "{text}");
+    }
+    let mut settings = ViewSettings::default();
+    settings.page = Page::Passes;
+    let rows = draw_rows(&scene, &mut settings, 80, 24);
+    let pass = rows.iter().find(|row| row.starts_with(">")).unwrap();
+    let words: Vec<&str> = pass.split_whitespace().take(4).collect();
+    assert_eq!(words, [">", "122", "unknown", "1"], "{pass}");
 }
 
 /// The last disk reads of a pass are reported after its end. Until then, the amount is marked as

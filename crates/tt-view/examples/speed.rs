@@ -306,7 +306,7 @@ impl Engine<'_> {
             disk_reads(Vec::new(), Time(start), Vec::new(), Vec::new()),
             Observation::PassEnded(PassEnded {
                 call: CallId(self.call),
-                duration_ns: DURATION_NS,
+                duration_ns: Some(DURATION_NS),
                 experts,
                 rows: vec![TableRows {
                     tensor: TensorId(0),

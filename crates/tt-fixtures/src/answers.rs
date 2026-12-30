@@ -81,7 +81,8 @@ fn until_last_of<'a>(events: &'a [Event], model: &Model, passes: &[RecordedPass]
 
 /// The lines up to the last one that affects an answer about these passes. If they share an
 /// interval with another pass, this includes the end of that pass, because it shows how much of the
-/// data read in the interval was used.
+/// data read in the interval was used. If the end of a pass was missed, it includes the next
+/// interval, which shows that no more reads of this pass will follow.
 fn until_last_about<'a>(
     events: &'a [Event],
     model: &Model,
@@ -97,7 +98,23 @@ fn until_last_about<'a>(
     let last_end = events
         .iter()
         .rposition(|event| matches!(event, Event::End(end) if shared.contains(&end.call)));
-    &events[..own.len().max(last_end.map_or(0, |last| last + 1))]
+    let interval_after_missed_end = |pass: &RecordedPass| {
+        let mut intervals = events
+            .iter()
+            .enumerate()
+            .filter_map(|(line, event)| match event {
+                Event::Disk(disk) if disk.model == model.number => Some((line, disk)),
+                _ => None,
+            });
+        let contains_pass =
+            |(_, disk): &(usize, &DiskInterval)| disk.calls.contains(&pass.begin.call);
+        intervals.by_ref().find(contains_pass)?;
+        let next = intervals.find(|interval| !contains_pass(interval))?;
+        pass.end.is_none().then_some(next.0)
+    };
+    let last_missed = passes.iter().filter_map(interval_after_missed_end).max();
+    let last = last_end.max(last_missed);
+    &events[..own.len().max(last.map_or(0, |last| last + 1))]
 }
 
 impl<'a> ModelHistory<'a> {
@@ -283,23 +300,24 @@ impl<'a> ModelHistory<'a> {
     }
 }
 
-/// Whether the pass may have read more than its intervals show up to this point.
+/// Whether the pass may have read more than its intervals show up to this point. `intervals` are
+/// all intervals of the model.
 fn is_partial(
     events: &[Event],
     model: &Model,
     pass: &RecordedPass,
     intervals: &[&DiskInterval],
 ) -> bool {
+    let call = pass.begin.call;
+    let is_own = |interval: &&&DiskInterval| interval.calls.contains(&call);
     let Some(end) = pass.end else {
-        // A pass is no longer running once the next one has begun.
+        // A pass is no longer running once the next one has begun. If its end was missed, its reads
+        // are complete when an interval doesn't contain it.
         let passes = passes::of_scheduler(events, model.number, pass.graph.scheduler);
-        return passes
-            .last()
-            .is_some_and(|last| last.begin.call == pass.begin.call);
+        return passes.last().is_some_and(|last| last.begin.call == call)
+            || intervals.last().filter(is_own).is_some();
     };
-    let own_intervals = intervals
-        .iter()
-        .filter(|interval| interval.calls.contains(&pass.begin.call));
+    let own_intervals = intervals.iter().filter(is_own);
     own_intervals.map(|interval| interval.at).max() < Some(pass.begin.at + end.ns)
 }
 
@@ -406,9 +424,10 @@ fn unattributed_reads(
     pass: &RecordedPass,
 ) -> Option<UnattributedTraffic> {
     let mut intervals = disk::intervals(events, model.number);
+    let is_partial = is_partial(events, model, pass, &intervals);
     intervals.retain(|interval| interval.calls.contains(&pass.begin.call));
     Some(UnattributedTraffic {
-        is_partial: is_partial(events, model, pass, &intervals),
+        is_partial,
         ..sum_unattributed(&intervals)?
     })
 }

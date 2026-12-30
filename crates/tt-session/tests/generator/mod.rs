@@ -457,10 +457,11 @@ impl Generator {
             tensor,
             rows: *random.pick(&[0, 1, 1, 2, 7, 1_000]),
         });
+        let duration_ns = self.now.saturating_sub(pass.start_ns);
         Observation::PassEnded(PassEnded {
             call: pass.call,
             rows: rows.collect(),
-            duration_ns: self.now.saturating_sub(pass.start_ns),
+            duration_ns: (!random.one_in(6)).then_some(duration_ns),
             experts,
             text: random.one_in(5).then(|| "word".to_owned()),
         })

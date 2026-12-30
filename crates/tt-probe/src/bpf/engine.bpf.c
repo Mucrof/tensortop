@@ -17,8 +17,8 @@
 #include "intervals.h"
 
 /* A pass over one token sends two or three events of 88 bytes, including the ring buffer's header,
- * and one of 368 bytes per layer with experts. A pass over 2,048 tokens sends 16 events of 8,304
- * bytes per layer. User space sets the size. */
+ * and one of 368 bytes per layer with experts. With a GPU, it sends about 14 more small events. A
+ * pass over 2,048 tokens sends 16 events of 8,304 bytes per layer. User space sets the size. */
 struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
 	__uint(max_entries, 4 * 1024 * 1024);
@@ -41,9 +41,14 @@ __u64 lookups_in_call = 0; /* since the last compute call began */
 __u64 other_lookups = 0;   /* those that have nothing to do with experts */
 __u64 lost_lookups = 0;    /* those with a dropped event */
 
-/* Set before loading: the offsets of some ggml_tensor fields, the amount of unread data at which
- * the reader is woken up, and the amount above which no more row lookups are sent. */
+/* The last compute call after which the engine has started to wait for the GPU. */
+__u64 last_waited_call = 0;
+
+/* Set before loading: the offsets of some ggml_tensor fields and of the number of backends in
+ * ggml_backend_sched, the amount of unread data at which the reader is woken up, and the amount
+ * above which no more row lookups are sent. */
 const volatile __u32 src_offset = 0, ne_offset = 0, nb_offset = 0, data_offset = 0;
+const volatile __u32 n_backends_offset = 0;
 const volatile __u64 wakeup_bytes = 0, max_lookup_bytes = 0;
 /* Whether to send token IDs. If not, the verifier removes the code that reads them. */
 const volatile bool with_text = false;
@@ -176,6 +181,38 @@ int on_reset(struct pt_regs *ctx)
 		return 0;
 	e->scheduler = PT_REGS_PARM1(ctx);
 	bpf_ringbuf_submit(e, BPF_RB_NO_WAKEUP);
+	return 0;
+}
+
+/*
+ * ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_sched_synchronize(sched)
+ *
+ * With a GPU, a compute call can return before the pass is over, and this function waits for the
+ * rest. The engine calls it several times per pass.
+ */
+SEC("uprobe")
+int on_synchronize(struct pt_regs *ctx)
+{
+	void *scheduler = (void *)PT_REGS_PARM1(ctx);
+	__u32 backends = 0;
+	struct tt_event *e;
+	bool is_first;
+
+	/* The CPU has a backend as well. If it is the only one, there is nothing to wait for. */
+	if (bpf_probe_read_user(&backends, sizeof(backends), scheduler + n_backends_offset) ||
+	    backends < 2)
+		return 0;
+	e = reserve_event(ctx, TT_WAIT);
+	if (!e)
+		return 0;
+	e->scheduler = (__u64)scheduler;
+	if (bpf_probe_read_user(&e->address, sizeof(e->address), (void *)entry_stack(ctx)))
+		e->address = 0;
+	/* Wake the reader in time to attach a probe at the return address if it is a new one. Only
+	 * the first wait after a compute call takes long and matters. */
+	is_first = last_waited_call != calls;
+	last_waited_call = calls;
+	bpf_ringbuf_submit(e, is_first ? BPF_RB_FORCE_WAKEUP : BPF_RB_NO_WAKEUP);
 	return 0;
 }
 

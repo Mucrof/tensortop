@@ -28,7 +28,8 @@ pub enum PassEnd {
     /// Still running, as far as we know.
     Running,
     Completed {
-        ns: u64,
+        /// `None` if unknown, see [`PassEnded::duration_ns`](crate::PassEnded::duration_ns).
+        ns: Option<u64>,
     },
     /// Over, but its end was never reported: either the pass failed or the event was lost. A pass
     /// is known to be over once the next one begins, its model is unloaded or loaded again, or the
@@ -159,8 +160,8 @@ pub struct DiskActivity {
     pub uncertain: bool,
     /// The numbers can still grow, because a pass is running or its last interval hasn't been
     /// reported yet. A long pass spans several intervals, and the last one is reported after the
-    /// pass has ended. Never set for a pass whose end was missed, or for the time between two
-    /// passes.
+    /// pass has ended. If it's unknown when the pass ended, this is set until an interval without
+    /// this pass is reported. Never set for the time between two passes.
     pub is_partial: bool,
 }
 

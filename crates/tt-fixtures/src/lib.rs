@@ -341,7 +341,8 @@ pub struct DiskTraffic {
     /// nothing was read or evicted.
     pub uncertain: bool,
     /// The numbers can still grow, because a pass is running or the interval in which it ended
-    /// hasn't been reported yet.
+    /// hasn't been reported yet. If its end was missed, the first interval without it shows that
+    /// it's over.
     pub is_partial: bool,
 }
 

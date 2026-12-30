@@ -19,7 +19,7 @@ use std::{
 };
 
 use tt_probe::{
-    EventKind, MappedFile, PageProbes, PageTables, Probe, Programs, TensorOffsets, TokenIds,
+    EventKind, FieldOffsets, MappedFile, PageProbes, PageTables, Probe, Programs, TokenIds,
 };
 use tt_session::{Reason, Source};
 
@@ -212,11 +212,13 @@ struct TestTensor {
     data: u64,
 }
 
-const FIELDS: TensorOffsets = TensorOffsets {
+const FIELDS: FieldOffsets = FieldOffsets {
     sources: 0,
     sizes: 16,
     strides: 48,
     data: 80,
+    // Not used by the programs that are tested here.
+    backends: 0,
 };
 const _: () = assert!(
     offset_of!(TestTensor, sources) == 0
@@ -320,6 +322,7 @@ fn traced_events(programs: &Programs<'_>, on: &[(Probe, *const ())]) -> Result<V
             }
             EventKind::Return { status, .. } => format!("return {status}"),
             EventKind::Reset { scheduler } => format!("reset {scheduler}"),
+            EventKind::Wait { scheduler, .. } => format!("wait {scheduler}"),
             EventKind::RowLookup(ids) => {
                 let ids: Vec<Vec<i32>> = ids.by_token().map(Iterator::collect).collect();
                 format!("rows {ids:?}")

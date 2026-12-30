@@ -386,7 +386,8 @@ fn accessed_text(accessed: &Accessed, total_bytes: u64) -> [String; 3] {
 
 fn pass_time(pass: &Pass) -> String {
     match pass.end {
-        PassEnd::Completed { ns } => duration(ns),
+        PassEnd::Completed { ns: Some(ns) } => duration(ns),
+        PassEnd::Completed { ns: None } => "time unknown".to_owned(),
         PassEnd::Running => "running".to_owned(),
         PassEnd::Missing => "end missing".to_owned(),
     }
@@ -398,7 +399,7 @@ fn pass_time(pass: &Pass) -> String {
 fn workload(pass: &Pass) -> Vec<String> {
     let tokens = plural(pass.tokens.into(), "token", "tokens");
     let rate_text = |unit: &str| match pass.end {
-        PassEnd::Completed { ns } => rate(1, ns).map(|rate| format!("{rate} {unit}")),
+        PassEnd::Completed { ns } => rate(1, ns?).map(|rate| format!("{rate} {unit}")),
         PassEnd::Running | PassEnd::Missing => None,
     };
     if pass.kind == PassKind::Prompt {
@@ -674,7 +675,7 @@ mod tests {
             disk_shared_with: Vec::new(),
             text: None,
         };
-        let ended = pass(PassEnd::Completed { ns: 1 });
+        let ended = pass(PassEnd::Completed { ns: Some(1) });
         const MIB: u64 = 1 << 20;
         let disk_reads = |read, used| DiskReads {
             model: DiskActivity {

@@ -25,6 +25,8 @@ use crate::{
 pub const COMPUTE_FUNCTION: &str = "ggml_backend_sched_graph_compute_async";
 /// Resets a scheduler. Called before a new graph is built.
 const RESET_FUNCTION: &str = "ggml_backend_sched_reset";
+/// Waits until all backends of a scheduler have finished their work.
+const SYNCHRONIZE_FUNCTION: &str = "ggml_backend_sched_synchronize";
 /// Start of the names of all functions that we look up. The ones with `iqk_` only exist in
 /// ik_llama.cpp.
 const FUNCTION_PREFIXES: [&str; 2] = ["ggml_", "iqk_"];
@@ -33,6 +35,8 @@ const FUNCTION_PREFIXES: [&str; 2] = ["ggml_", "iqk_"];
 pub struct ProbeLocations {
     pub compute: ProbeLocation,
     pub reset: ProbeLocation,
+    /// `None` if it can't be probed. The passes on a GPU have no known duration then.
+    pub synchronize: Option<ProbeLocation>,
 }
 
 /// Whether we lack permission to read this process's memory. On many systems, users can list the
@@ -141,12 +145,16 @@ impl Ggml {
         }
         let location =
             |at| probe_location::function_entry(process, maps, at).map_err(Error::NoProbeLocation);
+        let synchronize = find_function(process, library, SYNCHRONIZE_FUNCTION);
+        // The eBPF program reads the number of backends.
+        let synchronize = synchronize.filter(|_| layout.scheduler_backends.is_some());
         Ok(Ggml {
-            layout,
             probe_locations: ProbeLocations {
                 compute: location(compute)?,
                 reset: location(reset)?,
+                synchronize: synchronize.and_then(|at| location(at).ok()),
             },
+            layout,
             library: library.path.clone(),
         })
     }

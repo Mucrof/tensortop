@@ -96,6 +96,11 @@ pub struct Graph {
     pub tokens: Option<u32>,
     /// Number of tokens that request logits. `None` if the graph doesn't have this input.
     pub outputs: Option<u32>,
+    /// Whether a GPU computes the last operation, or another device that isn't the CPU. The compute
+    /// call can then return before that device has finished. If the last operation is computed by
+    /// the CPU, the call has waited for the GPU, because it needs the results in main memory.
+    /// ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_sched_compute_splits
+    pub ends_on_gpu: bool,
 }
 
 /// What was learned while reading a graph.
@@ -280,12 +285,20 @@ impl GraphReader {
             }
         };
         let nodes: Vec<RawTensor<'_>> = nodes.iter().map(record).collect::<Result<_, _>>()?;
-        // The result of an operation is in the memory of the device that computes it.
+        // The result of an operation is in the memory of the device that computes it. We only need
+        // to know this for the operations with experts and for the last one. Reading the buffers of
+        // all nodes would take too long, because the engine may be about to overwrite the graph.
         let operations = &self.layout.operations;
         let uses_experts = |node: &&RawTensor<'_>| operations.uses_experts(node.operation());
-        let results = nodes.iter().filter(uses_experts).map(RawTensor::buffer);
-        let results = self.read_buffers(results)?;
+        // The scheduler assigns every operation to a device except for views, even if the result is
+        // empty.
+        // ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_sched_split_graph
+        let is_computed = |node: &&RawTensor<'_>| !operations.views.contains(&node.operation());
+        let last = nodes.iter().rfind(is_computed);
+        let results = nodes.iter().filter(uses_experts).chain(last);
+        let results = self.read_buffers(results.map(RawTensor::buffer))?;
         check_whole(whole)?;
+        let ends_on_gpu = last.is_some_and(|node| is_on_gpu(node, &results));
         changes.removed = self.remove_unloaded();
         let (mut graph, unknown) = self.reads(block, &nodes, &results, &Copies::default());
         if !unknown.is_empty() {
@@ -293,6 +306,7 @@ impl GraphReader {
             let copies = self.find_originals(block, leaves, copies, whole, changes)?;
             graph = self.reads(block, &nodes, &results, &copies).0;
         }
+        graph.ends_on_gpu = ends_on_gpu;
         // ENGINE(llama.cpp b13710): src/llama-graph.cpp build_inp_embd, build_inp_out_ids
         let input = |name: &[u8]| {
             let mut own = leaves
@@ -426,9 +440,7 @@ impl GraphReader {
                         let bytes = stack.size_bytes.checked_div(u64::from(stack.experts));
                         let is_in_place = operation == operations.mul_mat_id && copy.is_none();
                         let matrices = stack.address().filter(|_| is_in_place).zip(bytes);
-                        let is_on_gpu = results
-                            .get(&node.buffer())
-                            .is_some_and(|(_, at)| at.memory_of(node.data()) != Some(Memory::Cpu));
+                        let is_on_gpu = is_on_gpu(node, results);
                         let mut selections = graph.selections.iter_mut().rev();
                         if let Some(known) = selections.find(|known| known.ids == ids) {
                             known.matrices = known.matrices.or(matrices);
@@ -730,6 +742,13 @@ impl GraphReader {
     }
 }
 
+/// Returns whether a GPU computes this operation, or another device that isn't the CPU. The result
+/// is always in the memory of the device that computes it. `buffers` contains the node's buffer.
+fn is_on_gpu(node: &RawTensor<'_>, buffers: &Buffers) -> bool {
+    let buffer = buffers.get(&node.buffer());
+    buffer.is_some_and(|(_, data)| data.memory_of(node.data()) != Some(Memory::Cpu))
+}
+
 fn check_whole(whole: &impl Fn() -> bool) -> Result<(), String> {
     match whole() {
         true => Ok(()),
@@ -844,6 +863,15 @@ mod tests {
             bytes[SIZE..][..8].copy_from_slice(&size.to_le_bytes());
             bytes[USAGE..][..4].copy_from_slice(&usage.to_le_bytes());
             self.append(&bytes)
+        }
+
+        /// Adds a buffer in the memory of a GPU.
+        fn add_gpu_buffer(&mut self, size: u64, usage: u32) -> Address {
+            let get_base = self.append(&VULKAN);
+            let buffer = self.add_buffer(size, usage);
+            let function = self.index(buffer) + LLAMA_CPP.buffer_functions[1];
+            self.write(function, &get_base.0.to_le_bytes());
+            buffer
         }
 
         fn add_tensor(&mut self, new: &NewTensor<'_>) -> Address {
@@ -1034,6 +1062,7 @@ mod tests {
             token_ids: Some(tokens),
             tokens: Some(5),
             outputs: Some(2),
+            ends_on_gpu: false,
         };
         assert_eq!(read.as_ref(), Ok(&expected));
         assert_eq!(
@@ -1051,10 +1080,7 @@ mod tests {
     #[test]
     fn experts_in_gpu_memory_have_no_address() {
         let mut memory = TestMemory::new();
-        let get_base = memory.append(&VULKAN);
-        let buffer = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
-        let function = memory.index(buffer) + LLAMA_CPP.buffer_functions[1];
-        memory.write(function, &get_base.0.to_le_bytes());
+        let buffer = memory.add_gpu_buffer(1 << 20, USAGE_WEIGHTS);
         let tensors = [
             ("gate_exps", [8, 4, 16, 1], buffer),
             ("inp_tokens", [5, 1, 1, 1], Address::NONE),
@@ -1089,10 +1115,7 @@ mod tests {
         const USAGE_COMPUTE: u32 = 2;
         let mut memory = TestMemory::new();
         let model = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
-        let gpu = memory.add_buffer(4096, USAGE_COMPUTE);
-        let get_base = memory.append(&VULKAN);
-        let function = memory.index(gpu) + LLAMA_CPP.buffer_functions[1];
-        memory.write(function, &get_base.0.to_le_bytes());
+        let gpu = memory.add_gpu_buffer(4096, USAGE_COMPUTE);
         let new = |name, sizes, buffer| NewTensor {
             name,
             sizes,
@@ -1148,6 +1171,37 @@ mod tests {
         let (second, changes) = graphs.read(graph, || true);
         assert_eq!(second.unwrap().reads, [(WeightId(1), Access::Experts)]);
         assert!(changes.added.is_empty() && changes.removed.is_empty());
+    }
+
+    #[test]
+    fn pass_ends_on_the_device_of_its_last_operation() {
+        let mut memory = TestMemory::new();
+        let (cpu, gpu) = (memory.add_buffer(4096, 0), memory.add_gpu_buffer(4096, 0));
+        let input = memory.add_tensor(&NewTensor::default());
+        let mut ends_on_gpu = |operations: &[(u32, u64, Address)]| {
+            let nodes: Vec<Address> = operations
+                .iter()
+                .map(|(operation, rows, buffer)| {
+                    memory.add_tensor(&NewTensor {
+                        operation: *operation,
+                        sizes: [8, *rows, 1, 1],
+                        buffer: *buffer,
+                        ..NewTensor::default()
+                    })
+                })
+                .collect();
+            let graph = memory.add_graph(&nodes, &[input]);
+            let (graph, _) = graph_reader().read(graph, || true);
+            graph.unwrap().ends_on_gpu
+        };
+        let (on_cpu, on_gpu) = ((MULTIPLY, 1, cpu), (MULTIPLY, 1, gpu));
+        assert!(!ends_on_gpu(&[on_cpu]));
+        assert!(ends_on_gpu(&[on_cpu, on_gpu]));
+        assert!(!ends_on_gpu(&[on_gpu, on_cpu]));
+        // The scheduler ignores views, but not the operations after the last layer of a pass
+        // without outputs.
+        assert!(ends_on_gpu(&[on_gpu, (VIEW, 1, cpu)]));
+        assert!(!ends_on_gpu(&[on_gpu, (MULTIPLY, 0, cpu)]));
     }
 
     /// ik_llama.cpp has larger structs, multiplies two matrices of an expert in one operation, and

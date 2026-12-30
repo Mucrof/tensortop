@@ -115,7 +115,7 @@ impl Header {
             .map(|(source, state)| format!(r#""{source}":{}"#, crate::event::state_text(state)))
             .collect();
         format!(
-            r#"{{"tensortop":2,"version":"0.1.0",{}"made_up":true,"page":4096,"sources":{{{}}}}}"#,
+            r#"{{"tensortop":3,"version":"0.1.0",{}"made_up":true,"page":4096,"sources":{{{}}}}}"#,
             self.json_fields,
             sources.join(",")
         )

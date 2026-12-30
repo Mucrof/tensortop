@@ -29,15 +29,16 @@ use std::{
 
 use common::attach;
 use tt_probe::{
-    EventKind, EventReader, FileEvents, MappedFile, PageInterval, PageProbes, PageWord, Probe,
-    Programs, TensorOffsets, TokenIds, with_programs,
+    EventKind, EventReader, FieldOffsets, FileEvents, MappedFile, PageInterval, PageProbes,
+    PageWord, Probe, Programs, TokenIds, with_programs,
 };
 
-const FIELDS: TensorOffsets = TensorOffsets {
+const FIELDS: FieldOffsets = FieldOffsets {
     sources: 0,
     sizes: 0,
     strides: 0,
     data: 0,
+    backends: 0,
 };
 const PAGE: u64 = 4096;
 

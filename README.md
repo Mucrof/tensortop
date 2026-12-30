@@ -318,6 +318,10 @@ kernel uses the same bits to decide which pages to evict.
   the GPU. They should then be visible while the model generates text. Prompts
   of 32 tokens or more still run on the GPU unless you also use
   `--no-op-offload`.
+- **No times for the parts of a long prompt on a GPU.** llama.cpp splits a long
+  prompt into several passes and hands them to the GPU without waiting in
+  between, so tensortop can't see when the GPU finishes each of them. The passes
+  that generate text have a time.
 - **No disk reads for repacked weights.** With default options on x86 and
   without a GPU, llama.cpp repacks most 4-bit weights into anonymous memory at
   load time and only uses these copies. tensortop shows which parts of the

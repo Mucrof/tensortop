@@ -311,11 +311,15 @@ pub struct PassBegan {
     pub outputs: u32,
 }
 
-/// The compute call returned. Never reported for a pass that failed, and the event can get lost.
+/// The pass is over. Never reported for a pass that failed, and the event can get lost.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PassEnded {
     pub call: CallId,
-    pub duration_ns: u64,
+    /// Time from the start of the compute call until the result was complete. `None` if unknown: a
+    /// GPU can still be computing when the call returns, and the engine doesn't always wait for it
+    /// before it starts the next pass. A known time can be up to 5 % too long, because the GPU may
+    /// have finished shortly before the engine began to wait.
+    pub duration_ns: Option<u64>,
     /// One entry for each set in [`ComputeGraph::selections`], in the same order.
     pub experts: Vec<UsedExperts>,
     /// One entry per embedding table that the graph reads by row.

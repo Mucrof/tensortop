@@ -184,7 +184,8 @@ impl PassList<'_> {
         let mut number = |end, text: &str| canvas.text_right(end, row, text, style);
         number(PASS, &pass.number.0.to_string());
         let time = match pass.end {
-            PassEnd::Completed { ns } => duration(ns),
+            PassEnd::Completed { ns: Some(ns) } => duration(ns),
+            PassEnd::Completed { ns: None } => "unknown".to_owned(),
             PassEnd::Running => "running".to_owned(),
             PassEnd::Missing => "missing".to_owned(),
         };

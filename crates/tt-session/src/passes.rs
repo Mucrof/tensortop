@@ -253,7 +253,7 @@ impl Passes {
         &mut self,
         number: u64,
         end: PassResult,
-        duration_ns: u64,
+        duration_ns: Option<u64>,
         text: Option<String>,
     ) {
         let Some(graph) = self.get(number).map(|record| record.graph) else {
@@ -452,7 +452,7 @@ mod tests {
                 incomplete: Box::default(),
                 rows: Box::default(),
             };
-            passes.set_end(number, end, 1, None);
+            passes.set_end(number, end, Some(1), None);
         }
         for first in [0, 1, 15, 16, 773, 1_023, 1_024, 5_000] {
             while passes.kept().start < first {

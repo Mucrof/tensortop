@@ -489,7 +489,7 @@ fn per_pass(reads: &[PredictedReads], file_bytes: u64) -> Vec<Option<u64>> {
 fn generation_text(passes: &[&Pass]) -> String {
     let (mut tokens, mut total_ns) = (0, 0_u64);
     for pass in passes {
-        if let PassEnd::Completed { ns } = pass.end {
+        if let PassEnd::Completed { ns: Some(ns) } = pass.end {
             tokens += u64::from(pass.tokens);
             total_ns = total_ns.saturating_add(ns);
         }

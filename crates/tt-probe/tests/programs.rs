@@ -13,16 +13,16 @@ use std::{cell::RefCell, hint::black_box};
 
 use common::{attach, attach_inside};
 use tt_probe::{
-    EntryStack, Event, EventCounts, EventKind, Probe, RowIds, TensorOffsets, TokenIds,
-    with_programs,
+    EntryStack, Event, EventCounts, EventKind, FieldOffsets, Probe, RowIds, TokenIds, with_programs,
 };
 
 /// Different from the real offsets, to catch hard-coded ones.
-const FIELDS: TensorOffsets = TensorOffsets {
+const FIELDS: FieldOffsets = FieldOffsets {
     sources: 40,
     sizes: 8,
     strides: 72,
     data: 104,
+    backends: 12,
 };
 const BUFFER_BYTES: u32 = 1 << 20;
 
@@ -71,6 +71,20 @@ extern "C" fn reset(scheduler: u64) -> u64 {
     black_box(scheduler + 1)
 }
 
+/// The last value stands in for `n_backends` of the scheduler.
+type Scheduler = [u32; 4];
+
+#[inline(never)]
+extern "C" fn synchronize(scheduler: &Scheduler) -> i32 {
+    black_box(-i32::try_from(scheduler[3]).unwrap())
+}
+
+/// Calls the function from the same place every time.
+#[inline(never)]
+fn wait_for_gpu(scheduler: &Scheduler) {
+    black_box(synchronize(scheduler));
+}
+
 /// The `GET_ROWS` operations of a pass, with the thread that runs them.
 struct Lookups<'a>(&'a [(Parameters, &'a Tensor)]);
 
@@ -110,6 +124,7 @@ fn describe(event: &Event<'_>) -> String {
             )
         }
         EventKind::Reset { scheduler } => format!("reset {scheduler}"),
+        EventKind::Wait { scheduler, .. } => format!("wait {scheduler}"),
         EventKind::Expert { matrix, inputs } => format!("expert {matrix} with {inputs} inputs"),
     }
 }
@@ -316,6 +331,46 @@ mod realigned {
             parts: i32,
         ) -> bool;
     }
+}
+
+/// The stack pointer shows that a return belongs to a wait, because the instruction at the return
+/// address can also be reached in other ways.
+#[test]
+#[ignore = "needs root"]
+fn root_waits_are_only_reported_with_a_gpu() {
+    let [cpu, gpu]: [Scheduler; 2] = [1, 2].map(|backends| [7, 7, 7, backends]);
+    let (log, last) = (RefCell::new(Vec::new()), RefCell::new((0, 0)));
+    let result = with_programs(FIELDS, TokenIds::Ignore, BUFFER_BYTES, |programs| {
+        let events = programs.events().unwrap();
+        let reader = events.reader(|event| {
+            log.borrow_mut().push(describe(&event));
+            let mut last = last.borrow_mut();
+            match event.kind {
+                EventKind::Wait { returns_to, .. } => *last = (returns_to, event.stack),
+                EventKind::Return { address, .. } => {
+                    assert_eq!((address, event.stack), (last.0, last.1 + 8));
+                }
+                _ => {}
+            }
+        });
+        let reader = reader.unwrap();
+        let entry = attach(
+            programs,
+            Probe::Synchronize,
+            synchronize as *const () as u64,
+        );
+        wait_for_gpu(&cpu);
+        wait_for_gpu(&gpu);
+        reader.read().unwrap();
+        let end = attach(programs, Probe::Return, last.borrow().0);
+        wait_for_gpu(&gpu);
+        reader.read().unwrap();
+        drop((entry, end));
+    });
+    result.unwrap();
+    let wait = format!("wait {}", std::ptr::from_ref(&gpu).addr());
+    let expected = [wait.clone(), wait, "call 0 return -2".to_owned()];
+    assert_eq!(log.into_inner(), expected);
 }
 
 /// The threads of ik_llama.cpp divide each expert into parts. Only the first part is reported.

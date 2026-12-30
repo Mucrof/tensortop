@@ -9,8 +9,8 @@
 //! - The search thread scans the engine's memory for tensors while the engine is idle.
 //! - If the user has enabled it, a thread checks and clears accessed bits.
 //! - The caller of [`Engine::trace`] does the rest: it attaches a probe to every new return
-//!   address of the compute function, looks up tensors in the model file, polls the counters once a
-//!   second, and passes the observations on.
+//!   address of the compute function and of the function that waits for the GPU, looks up tensors in
+//!   the model file, polls the counters once a second, and passes the observations on.
 
 use std::{
     cell::{Cell, RefCell},
@@ -27,8 +27,8 @@ use std::{
 
 use tt_model::PageSize;
 use tt_probe::{
-    AttachedProbe, EventBuffer, MappedFile, PageProbes, PageTables, Probe, Programs, ResetCounter,
-    TensorOffsets, TokenIds, detach_all,
+    AttachedProbe, EventBuffer, FieldOffsets, MappedFile, PageProbes, PageTables, Probe, Programs,
+    ResetCounter, TokenIds, detach_all,
 };
 use tt_session::{Observation, Reason, Source, SourceState};
 
@@ -156,15 +156,16 @@ impl Engine {
                 .map_err(|_| Error::UnknownLayout("field offset out of range".to_owned()))
         };
         // Without ggml, the programs that use these offsets are loaded but never attached.
-        let variant = self
-            .ggml
-            .as_ref()
-            .map_or(&LLAMA_CPP, |ggml| ggml.layout.variant);
-        let fields = TensorOffsets {
+        let layout = self.ggml.as_ref().ok().map(|ggml| &ggml.layout);
+        let variant = layout.map_or(&LLAMA_CPP, |layout| layout.variant);
+        let backends = layout.and_then(|layout| layout.scheduler_backends);
+        let fields = FieldOffsets {
             sources: offset(variant.sources)?,
             sizes: offset(tensor::SIZES)?,
             strides: offset(tensor::STRIDES)?,
             data: offset(variant.data)?,
+            // If it's unknown, the program that uses it isn't attached.
+            backends: offset(backends.unwrap_or(0))?,
         };
         let text = match self.files.needs_vocabulary {
             true => TokenIds::Read,
@@ -348,11 +349,14 @@ impl Engine {
                 })
             };
             // Attach the reset probe first, because no reset may be missed after the first compute
-            // call. The row lookup probe comes next, so that we see the experts of every call that
-            // we trace.
+            // call. The same is true for the probe on the wait for the GPU. It is optional, because
+            // it only provides the time of the passes. The row lookup probe comes next, so that we
+            // see the experts of every call that we trace.
             let probe_locations = ggml.as_ref().ok().map(|ggml| &ggml.probe_locations);
             let on_reset = probe_locations.map(|all| attach(Probe::Reset, &all.reset));
             let on_reset = on_reset.transpose()?;
+            let synchronize = probe_locations.and_then(|all| all.synchronize.as_ref());
+            let on_wait = synchronize.and_then(|at| attach(Probe::Synchronize, at).ok());
             // This probe is optional. Passes can be traced without it.
             let attach_rows = |program, location: &ProbeLocation| {
                 let probe = location.attach(programs, program, process);
@@ -402,13 +406,15 @@ impl Engine {
                 if was_woken {
                     wakeup.clear();
                     for message in messages.try_iter() {
-                        let Message::ReturnAddress(address) = message else {
+                        let Message::ReturnAddress { address, is_wait } = message else {
                             reporter.handle(message, now_ns());
                             continue;
                         };
                         let found = return_probe(process, address);
                         match found.and_then(|location| attach(Probe::Return, &location)) {
                             Ok(probe) => returns.push(probe),
+                            // Only the time of the passes is unknown then.
+                            Err(_) if is_wait => continue,
                             Err(_) if has_exited(process, &end) => break 'following true,
                             Err(error) => return Err(error),
                         }
@@ -466,7 +472,7 @@ impl Engine {
 
             let on_rows = rows.and_then(ExpertProbe::into_probe);
             let starts = on_compute.into_iter().chain(on_rows);
-            let others = on_reset.into_iter().chain(returns);
+            let others = on_reset.into_iter().chain(on_wait).chain(returns);
             if ended {
                 // The engine is gone, so all probes can be detached at the same time.
                 let pages = pages.as_ref().map(PageProbes::take_probes);

@@ -92,16 +92,18 @@ impl ModelState {
     /// Whether more intervals of a pass may follow, because it's still running or because the last
     /// interval ended before the pass did.
     fn is_partial(&self, pass: &PassRecord) -> bool {
+        let last = pass.intervals.map(|(_, last)| last);
         let ended_at = match pass.pass.end {
             PassEnd::Running => return true,
-            // It's unknown when such a pass ended. The start of the next pass can't be used
-            // instead, because the last interval may end slightly before that.
-            PassEnd::Missing => return false,
-            PassEnd::Completed { ns } => pass.pass.began.0.saturating_add(ns),
+            // It's unknown when such a pass ended, but it has no intervals after the first one
+            // without it. The start of the next pass can't be used instead, because the last
+            // interval may end slightly before that.
+            PassEnd::Missing | PassEnd::Completed { ns: None } => {
+                return last.is_none_or(|last| self.intervals.get(last + 1).is_none());
+            }
+            PassEnd::Completed { ns: Some(ns) } => pass.pass.began.0.saturating_add(ns),
         };
-        let last = pass
-            .intervals
-            .and_then(|(_, last)| self.intervals.get(last));
+        let last = last.and_then(|last| self.intervals.get(last));
         last.is_none_or(|last| last.end.0 < ended_at)
     }
 

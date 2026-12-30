@@ -390,10 +390,9 @@ impl DiskReadCache {
             model: after.disk(&all_tensors(after.model()))?,
             other: after.unattributed_reads()?,
         };
-        let has_ended = matches!(pass.end, PassEnd::Completed { .. });
         // A lower bound can still change when another pass in the same interval ends.
         let is_known = matches!(read.model.used, Amount::Exactly(_));
-        if has_ended && !read.model.is_partial && is_known {
+        if !read.model.is_partial && is_known {
             self.0.borrow_mut().insert(pass.call, read);
         }
         Some(read)
@@ -472,19 +471,20 @@ mod tests {
         }
     }
 
-    /// Pass 1 has no end event, and its last disk reads are reported after pass 2 has begun. Its
-    /// result must not be cached, because it could be incomplete. Pass 2 shares an interval with a
-    /// pass of another scheduler, which used the other expert.
+    /// The time of pass 1 is unknown, and its last disk reads are reported after pass 2 has begun, so
+    /// its result must not be cached before that. Pass 2 shares an interval with a pass of another
+    /// scheduler, which used the other expert.
     #[test]
     fn disk_reads_are_cached_only_once_final() {
         let (mut session, cache) = (Session::new(usize::MAX), DiskReadCache::default());
         for line in [
-            r#"{"tensortop":1,"version":"0.1.0","page":4096,"sources":{"tensors":"working","ram":"working","disk":"working"}}"#,
+            r#"{"tensortop":3,"version":"0.1.0","page":4096,"sources":{"tensors":"working","ram":"working","disk":"working"}}"#,
             r#"{"model":1,"at":0,"name":"Tiny","architecture":"llama","experts_used":[1],"value_experts_used":[],"files":[["tiny.gguf",8192]],"tensors":[["blk.0.ffn_up_exps.weight",0,[1024,1,2],0,0,8192]]}"#,
             r#"{"list":1,"model":1,"scheduler":1,"reads":[[0,"experts","file"]],"experts":[[0,1]],"matched":1}"#,
             r#"{"list":2,"model":1,"scheduler":2,"reads":[[0,"experts","file"]],"experts":[[0,1]],"matched":1}"#,
             r#"{"begin":1,"at":1000,"list":1,"tokens":1,"outputs":1}"#,
             r#"{"disk":[1],"at":2000,"model":1,"read":[],"gone":[],"tables":[]}"#,
+            r#"{"pass":1,"experts":[[0]],"rows":[]}"#,
             r#"{"begin":2,"at":3000,"list":1,"tokens":1,"outputs":1}"#,
             r#"{"disk":[1],"at":2900,"model":1,"read":[[0,0,1,0]],"gone":[],"tables":[]}"#,
             r#"{"disk":[2],"at":3900,"model":1,"read":[],"gone":[],"tables":[]}"#,
@@ -509,6 +509,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(cache.0.borrow().len(), 1);
+        assert_eq!(cache.0.borrow().len(), 2);
     }
 }

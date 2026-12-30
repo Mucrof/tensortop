@@ -299,7 +299,7 @@ impl Engine {
         self.now = ended_at + 50_000;
         let end = PassEnded {
             call: CallId(self.call),
-            duration_ns: ended_at - start,
+            duration_ns: Some(ended_at - start),
             experts,
             rows: vec![TableRows {
                 tensor: TensorId(0),

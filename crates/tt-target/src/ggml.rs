@@ -153,6 +153,9 @@ pub struct Layout {
     pub buffer_usage: usize,
     pub buffer_size: usize,
     pub buffer_context: usize,
+    /// Offset of the number of backends in `ggml_backend_sched`. `None` if unknown, which only
+    /// matters for engines with a GPU.
+    pub scheduler_backends: Option<usize>,
     pub operations: Operations,
     /// Version reported by the library.
     pub version: Option<String>,
@@ -421,6 +424,7 @@ fn compare(process: Process, library: &Image, variant: &'static Variant) -> Resu
         buffer_usage: buffer("ggml_backend_buffer_get_usage")?,
         buffer_size,
         buffer_context,
+        scheduler_backends: field("ggml_backend_sched_get_n_backends"),
         operations: operations(process, table)?,
         version: version("ggml_version")
             .map(|v| format!("ggml {v}{commit}"))
