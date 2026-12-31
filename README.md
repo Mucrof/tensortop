@@ -165,18 +165,18 @@ data that a token used had to be read from disk.
 
 How fast the engine still is has to be measured. `bench/ram_limit.py` lets
 llama.cpp generate the same text under different memory limits. These are the
-medians of four or five runs per limit on the development machine, a VM with 4
+medians of five or six runs per limit on the development machine, a VM with 4
 threads for the engine, `--no-repack` and the default read-ahead:
 
 | RAM limit, relative to the size of the model | OLMoE 1B-7B, 3.92 GiB | Read from disk per token | Granite 3.1 1B, 0.77 GiB | Read from disk per token |
 |---|---|---|---|---|
-| no limit | 23.6 tokens/s | 0 | 50.0 tokens/s | 0 |
-| 100 % | 18.7 tokens/s | 1.9 MiB | 22.8 tokens/s | 8.0 MiB |
-| 90 % | 11.8 tokens/s | 15.5 MiB | 16.2 tokens/s | 24.4 MiB |
-| 80 % | 7.0 tokens/s | 43.3 MiB | 10.3 tokens/s | 57.5 MiB |
-| 70 % | 4.5 tokens/s | 83.9 MiB | 6.9 tokens/s | 113 MiB |
-| 60 % | 2.9 tokens/s | 136 MiB | 2.9 tokens/s | 332 MiB |
-| 50 % | 2.3 tokens/s | 202 MiB | 2.7 tokens/s | 335 MiB |
+| no limit | 23.6 tokens/s | 0 | 46.8 tokens/s | 0 |
+| 100 % | 18.6 tokens/s | 1.9 MiB | 23.5 tokens/s | 7.9 MiB |
+| 90 % | 11.7 tokens/s | 15.7 MiB | 15.4 tokens/s | 25.0 MiB |
+| 80 % | 6.5 tokens/s | 43.5 MiB | 9.8 tokens/s | 57.3 MiB |
+| 70 % | 4.9 tokens/s | 83.1 MiB | 6.8 tokens/s | 113 MiB |
+| 60 % | 3.2 tokens/s | 135 MiB | 2.8 tokens/s | 332 MiB |
+| 50 % | 2.6 tokens/s | 203 MiB | 2.7 tokens/s | 337 MiB |
 
 The limit includes the engine's other memory, 162 MiB with OLMoE and 81 MiB with
 Granite. Down to 70 %, almost only experts are read again. With Granite and less
