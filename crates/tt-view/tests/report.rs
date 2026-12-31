@@ -326,6 +326,23 @@ fn larger_folios_need_more_ram() {
     assert_eq!(cells[5..], ["0.35", "0.35", "2.10", "2.10"], "{report}");
 }
 
+/// If a single pass needs 32 KiB and all others 16 KiB, a cache of 24 KiB still helps the others.
+#[test]
+fn predicted_reads_begin_at_the_median_working_set() {
+    let text = recording("long").text;
+    let line = text.lines().find(|line| line.starts_with("{\"pass\":2,"));
+    let line = line.unwrap();
+    let larger = line.replace("[0,4]", "[0,1,2,3,4,5]");
+    assert_ne!(line, larger);
+    let report = &reports_of(&text.replace(line, &larger))[0];
+    let single_passes = "       1     16.1    34 %     32.1 ";
+    assert!(report.contains(single_passes), "{report}");
+    let is_heading = |line: &&str| line.starts_with("  page cache");
+    let mut table = report.lines().skip_while(|line| !is_heading(line));
+    let first = table.nth(1).unwrap();
+    assert!(first.starts_with("      24 KiB "), "{report}");
+}
+
 #[test]
 fn missing_results_are_explained() {
     let cases = [
@@ -354,7 +371,7 @@ fn missing_results_are_explained() {
         (
             "example",
             1,
-            "The model has no experts, so every pass uses the same 8.0 KiB.",
+            "The model has no experts, and every pass used the same 8.0 KiB.",
         ),
         (
             "sleep",
@@ -376,6 +393,23 @@ fn missing_results_are_explained() {
         let report = &reports_of(&recording(label).text)[report];
         assert!(unwrapped(report).contains(expected), "{label}:\n{report}");
     }
+}
+
+/// Every pass of the main model uses the same tensors. But only two of the three passes of the draft
+/// model use its encoder.
+#[test]
+fn passes_can_differ_without_experts() {
+    // Without outputs, the report is about all passes.
+    let text = recording("encoder").text;
+    let text = text.replace("\"outputs\":1", "\"outputs\":0");
+    let [main, draft] = &reports_of(&text)[..] else {
+        panic!("there is one report per model");
+    };
+    let expected =
+        "Disk reads with less RAM The model has no experts, and every pass used the same";
+    assert!(unwrapped(main).contains(expected), "{main}");
+    let expected = "Disk reads with less RAM Unknown. This needs a recording with more than 16";
+    assert!(unwrapped(draft).contains(expected), "{draft}");
 }
 
 /// If the kernel evicts a page and reads it again during the same pass, both reads count, but only

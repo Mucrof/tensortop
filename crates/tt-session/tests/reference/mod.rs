@@ -2156,6 +2156,13 @@ impl ReferenceSession {
         (units, rows_bytes)
     }
 
+    /// Returns whether these passes all used the same, not counting rows of embedding tables.
+    pub fn all_use_the_same(&self, point: StatePoint, run: &[usize]) -> bool {
+        let used = |index: &usize| self.used_units(point, &[*index], None).0;
+        let different: BTreeSet<_> = run.iter().map(used).collect();
+        different.len() < 2
+    }
+
     /// Returns the size of everything that these passes used.
     pub fn used_bytes(&self, point: StatePoint, run: &[usize], folio_bytes: Option<u64>) -> u64 {
         let (units, rows_bytes) = self.used_units(point, run, folio_bytes);

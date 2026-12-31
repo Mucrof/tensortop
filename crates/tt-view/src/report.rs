@@ -77,7 +77,7 @@ fn report(session: &Session, start: &Start, id: ModelId) -> Option<String> {
     let sizes = in_parallel([None, small, large], |folio| {
         usage.working_sets(&lengths, folio)
     });
-    let one_pass = sizes[0].first().map_or(0, |window| window.max_bytes);
+    let one_pass = sizes[0].first();
     let text = [
         report.context(),
         report.reads_by_group(),
@@ -389,19 +389,21 @@ impl<'a> Report<'a> {
         text
     }
 
-    /// `one_pass` is the size of the largest working set of a single pass.
-    fn predicted_reads(&self, usage: &RunUsage, one_pass: u64) -> String {
-        if usage.passes() == 0 {
+    /// `one_pass` is the working set of a single pass. `None` if there are no passes.
+    fn predicted_reads(&self, usage: &RunUsage, one_pass: Option<&WindowSize>) -> String {
+        let Some(one_pass) = one_pass else {
             return String::new();
-        }
+        };
         let mut text = heading("Disk reads with less RAM");
-        if self.model.model().expert_sets().is_empty() {
+        // Even without experts, passes can differ: the encoder of a draft model and the prediction
+        // head of a model aren't a part of every pass.
+        if self.model.model().expert_sets().is_empty() && usage.all_passes_use_the_same() {
             return text
                 + &paragraph(&format!(
-                    "The model has no experts, so every pass uses the same {}. If the page cache \
+                    "The model has no experts, and every pass used the same {}. If the page cache \
                      can't hold all of it and evicts the least recently used data first, every \
                      pass has to read all of it again.",
-                    bytes(one_pass)
+                    bytes(one_pass.max_bytes)
                 ));
         }
         if usage.passes() <= MIN_PASSES {
@@ -420,7 +422,7 @@ impl<'a> Report<'a> {
              used folios first, which is not exactly what it does. Its read-ahead comes on top.",
         );
         let file_bytes = self.model.model().size_bytes();
-        let caches = cache_sizes(one_pass, file_bytes);
+        let caches = cache_sizes(one_pass.median_bytes, file_bytes);
         let [small, large] = FOLIO_SIZES;
         let folio_sizes = [self.start.page.bytes(), small, large];
         let columns = in_parallel(folio_sizes.map(Some), |folio| {
@@ -493,7 +495,7 @@ fn per_pass(reads: &[PredictedReads], file_bytes: u64) -> Vec<Option<u64>> {
         let average = read.read_bytes.checked_div(read.passes.into());
         results.push(match results.last() {
             // The whole model fits. A smaller cache could also hold everything that these passes
-            // used, but later passes would use other experts.
+            // used, but later passes could use other parts of the model.
             _ if read.cache_bytes >= file_bytes => Some(0),
             // A larger cache never reads more than a smaller one.
             Some(Some(0)) => Some(0),
@@ -555,8 +557,9 @@ fn window_lengths(passes: u32) -> Vec<u32> {
     shorter.chain([passes]).collect()
 }
 
-/// Returns evenly spaced cache sizes, from the working set of one pass up to the size of the model.
-/// A smaller cache doesn't help at all, because every pass evicts what the next one needs first.
+/// Returns evenly spaced cache sizes, from the median working set of a pass up to the size of the
+/// model. A smaller cache doesn't help most passes at all, because each one evicts what the next one
+/// needs first.
 fn cache_sizes(one_pass: u64, file_bytes: u64) -> Vec<u64> {
     const MAX_ROWS: u64 = 10;
     let mut step = 1;

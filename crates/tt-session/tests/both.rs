@@ -191,6 +191,12 @@ impl Pair {
             assert_eq!(usize::try_from(fast_run.passes()), Ok(run.len()), "{label}");
             let left_out = fast_run.left_out();
             assert_eq!(left_out.len(), all.len() - run.len(), "{label}");
+            let all_use_the_same = self.model.all_use_the_same(slow, &run);
+            assert_eq!(
+                fast_run.all_passes_use_the_same(),
+                all_use_the_same,
+                "{label}"
+            );
 
             let page = self.fast.start().unwrap().page.bytes();
             for folio_bytes in [None, Some(page), Some(4 * page), Some(64 * page)] {

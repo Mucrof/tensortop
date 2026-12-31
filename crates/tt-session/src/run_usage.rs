@@ -95,6 +95,19 @@ impl RunUsage<'_> {
         &self.left_out
     }
 
+    /// Whether all passes used the same tensors and experts. The rows of embedding tables aren't
+    /// compared, because it's unknown which ones were used.
+    pub fn all_passes_use_the_same(&self) -> bool {
+        let used = |pass| {
+            let mut used = vec![false; self.slices()];
+            self.for_each_used_slice(pass, |slices| used[slices].fill(true));
+            used
+        };
+        let mut passes = self.passes.iter().map(used);
+        let first = passes.next();
+        passes.all(|used| first.as_ref() == Some(&used))
+    }
+
     /// Returns the size of the working set for windows of these lengths, which have to be in
     /// ascending order. Lengths that exceed the number of passes are omitted.
     ///
