@@ -272,13 +272,14 @@ it can't determine are shown as unknown. It never guesses.
 | llama.cpp with `--cpu-moe` (all experts in RAM, everything else on the GPU), or with `--override-tensor` for some of the expert tensors | yes | yes | for the expert tensors in RAM | for these tensors, with `--load-mode mmap` |
 | Any other program that maps a GGUF file, and llama.cpp without symbols | with [`--accessed-bits`](#engines-whose-passes-cant-be-traced) | with `--accessed-bits` | only the file, not copies of its tensors | yes, per second instead of per pass |
 
-The rows without a GPU are tested: llama.cpp with four builds (built from source,
-statically linked, the official release, and the Ubuntu package), ik_llama.cpp
-with commit 34eb4f67, and Ollama with version 0.40.26. For the last row, it was a
-statically linked llama.cpp without symbols and a small test program. The rows
-with a GPU have not been tested on a real one, only with a software driver for
-Vulkan, llama.cpp b13710 and small models. For Ollama and AMD's driver, they are
-based on the source code. Other GPU drivers have not been examined.
+The rows without a GPU are tested with five builds of llama.cpp (built from
+source, statically linked, the official releases b13710 and b13876, and the
+Ubuntu package), with ik_llama.cpp at commit 34eb4f67, and with Ollama 0.40.26.
+The last row is tested with a statically linked llama.cpp without symbols and a
+small test program. The rows with a GPU have not been tested on a real one, only
+with a software driver for Vulkan, the same two releases of llama.cpp and small
+models. For Ollama and AMD's driver, they are based on the source code. Other GPU
+drivers have not been examined.
 
 An engine that runs from an AppImage works too. If it is statically linked, it
 counts as an engine without symbols.
@@ -342,7 +343,8 @@ kernel uses the same bits to decide which pages to evict.
   expert is in RAM, for example with `--override-tensor
   "ffn_(up|down)_exps=CPU"`.
 - **The contents of llama.cpp's expert cache are unknown.** With
-  `--moe-cache-mib`, the engine keeps copies of some experts in GPU memory.
+  `--moe-cache-mib`, the engine keeps copies of some experts in GPU memory, and
+  recent versions can keep more of them in RAM (`--moe-cache-host-mib`).
   tensortop shows which experts a pass uses, but not which of them are in this
   cache. "In RAM" refers to the tensors from which the engine fills it. With
   CUDA or ROCm, the GPU can look up the experts of a short pass itself. They are
