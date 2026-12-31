@@ -916,6 +916,47 @@ fn root_read_ahead_window_is_reported() {
     result.unwrap();
 }
 
+/// Returns the number of the file system that contains the file, as `statfs` reports it.
+fn statfs_number(file: &SparseFile) -> u64 {
+    let path = format!("/proc/{}/fd/{}", process::id(), file.file.as_raw_fd());
+    let mut stat = process::Command::new("stat");
+    let output = stat.args(["-fLc", "%t", &path]).output().unwrap();
+    u64::from_str_radix(String::from_utf8_lossy(&output.stdout).trim(), 16).unwrap()
+}
+
+/// The files of a container are often on overlayfs. `statfs` then only returns the number of
+/// overlayfs.
+#[test]
+#[ignore = "needs root"]
+fn root_file_system_below_overlayfs_is_reported() {
+    const OVERLAYFS: u64 = 0x794c_7630;
+    let dir = env!("CARGO_TARGET_TMPDIR");
+    assert!(shell(&format!(
+        "modprobe -q overlay || true; cd {dir}; mkdir -p overlay; mount -t tmpfs none overlay
+         cd overlay; mkdir lower upper work merged
+         mount -t overlay -o lowerdir=lower,upperdir=upper,workdir=work none merged"
+    )));
+    let [below, overlay, plain] = ["overlay/upper/below", "overlay/merged/file", "plain"]
+        .map(|name| SparseFile::new(name, 8));
+    // The lazy unmount completes when the last file is closed.
+    assert!(shell(&format!(
+        "cd {dir}; umount -l overlay/merged; umount -l overlay; rmdir overlay"
+    )));
+    assert_eq!(statfs_number(&overlay), OVERLAYFS);
+    let result = with_programs(|programs| {
+        let pages = trace(
+            programs,
+            1,
+            &[overlay.mapping, below.mapping, plain.mapping],
+        );
+        let expected = [&below, &below, &plain].map(|file| Some(statfs_number(file)));
+        assert_eq!([0, 1, 2].map(|file| pages.file_system(file)), expected);
+        assert_ne!(expected[0], Some(OVERLAYFS));
+        assert_eq!(pages.file_system(3), None);
+    });
+    result.unwrap();
+}
+
 /// Evicted folios leave shadow entries in the page cache tree. They must not be mistaken for pages.
 #[test]
 #[ignore = "needs root"]

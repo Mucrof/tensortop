@@ -43,6 +43,10 @@ pub struct ModelOnDisk {
     /// How many bytes the kernel reads at once if a page is missing (the disk's read-ahead
     /// setting). `None` until the kernel was asked.
     pub read_ahead_bytes: Option<u64>,
+    /// Whether some of the files are on ZFS. If ZFS has a page in its own cache, it copies it into
+    /// the page cache without reading from disk, and the events don't show the difference. False
+    /// until the kernel was asked.
+    pub is_on_zfs: bool,
     /// When we started to record page events for this model, on the clock of the events. `None` if
     /// we don't.
     pub traced_since_ns: Option<u64>,
@@ -82,7 +86,6 @@ struct FilePart {
     size_bytes: u64,
     /// The file is on a RAM-based file system, so it's never read from disk.
     is_in_memory: bool,
-    is_on_zfs: bool,
 }
 
 impl FilePart {
@@ -96,7 +99,6 @@ impl FilePart {
             mapping: Some(mapped),
             size_bytes,
             is_in_memory: system::is_in_memory(&file),
-            is_on_zfs: system::is_on_zfs(&file),
             file: Some(file),
         })
     }
@@ -207,6 +209,7 @@ impl ModelOnDisk {
             is_outdated: false,
             traced_files: 0..0,
             read_ahead_bytes: None,
+            is_on_zfs: false,
             traced_since_ns: None,
             vocabulary: None,
         })
@@ -321,17 +324,6 @@ impl ModelOnDisk {
     /// Whether all files are on a RAM-based file system.
     pub fn is_in_memory(&self) -> bool {
         self.parts.iter().all(|part| part.is_in_memory)
-    }
-
-    /// Whether some of the files are on ZFS. If ZFS has a page in its own cache, it copies it into
-    /// the page cache without reading from disk, and the events don't show the difference.
-    pub fn is_on_zfs(&self) -> bool {
-        self.parts.iter().any(|part| part.is_on_zfs)
-    }
-
-    #[cfg(test)]
-    pub fn assume_zfs(&mut self) {
-        self.parts[0].is_on_zfs = true;
     }
 }
 

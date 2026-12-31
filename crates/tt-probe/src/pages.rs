@@ -119,6 +119,7 @@ struct TracedFile {
     /// Kernel address of the file's `struct address_space`.
     address_space: u64,
     read_ahead_pages: u64,
+    file_system: u64,
 }
 
 /// Files that were added together. They have their own programs and maps.
@@ -193,21 +194,24 @@ impl FileGroup {
             number,
             0,
             0,
+            0,
         ];
-        let [.., address_space, read_ahead_pages] = self.run_with_file("find_file", words)?;
+        let [.., address_space, read_ahead_pages, file_system] =
+            self.run_with_file("find_file", words)?;
         self.files.push(TracedFile {
             mapping: Mutex::new(Some(file)),
             first_block,
             blocks,
             address_space,
             read_ahead_pages,
+            file_system,
         });
         Ok(())
     }
 
     /// Runs a program that looks up a file by the address of our mapping, which is the first
     /// argument. Returns the arguments with the changes by the program.
-    fn run_with_file(&self, name: &str, words: [u64; 6]) -> Result<[u64; 6], Error> {
+    fn run_with_file(&self, name: &str, words: [u64; 7]) -> Result<[u64; 7], Error> {
         // The lookup fails if another of our threads holds the lock of our address space, so retry.
         for _ in 0..100 {
             let mut arguments = words.map(u64::to_ne_bytes);
@@ -364,7 +368,7 @@ impl PageProbes {
             let mapping = file.mapping.lock();
             let mapping = mapping.unwrap_or_else(PoisonError::into_inner).take();
             if let Some(mapping) = mapping {
-                let words = [mapping.address, 0, 0, 0, 0, 0];
+                let words = [mapping.address, 0, 0, 0, 0, 0, 0];
                 result = result.and(group.run_with_file("forget_file", words).map(|_| ()));
             }
         }
@@ -412,6 +416,13 @@ impl PageProbes {
     /// `POSIX_FADV_SEQUENTIAL`, which doubles the window.
     pub fn read_ahead_pages(&self, file: usize) -> Option<u64> {
         self.file(file).map(|(_, file)| file.read_ahead_pages)
+    }
+
+    /// Returns the number that identifies the file system of this file in `statfs`, or `None` if
+    /// there is no such file. For a file on overlayfs, as in a container, it's the file system that
+    /// contains the data, which `statfs` doesn't show.
+    pub fn file_system(&self, file: usize) -> Option<u64> {
+        self.file(file).map(|(_, file)| file.file_system)
     }
 
     /// Reads the state of a block's pages from the page cache.

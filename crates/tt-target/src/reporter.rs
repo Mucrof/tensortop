@@ -905,7 +905,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         // model isn't necessarily other data.
         // OpenZFS 2.4: module/os/linux/zfs/zfs_racct.c zfs_racct_read
         // KERNEL(7.0, 7.4): block/blk-core.c submit_bio
-        let other_bytes = match self.files.models.iter().any(ModelOnDisk::is_on_zfs) {
+        let other_bytes = match self.files.models.iter().any(|model| model.is_on_zfs) {
             true => 0,
             false => other_bytes,
         };
@@ -920,7 +920,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             let Some(model) = self.models.get(&on_disk).map(|model| model.id) else {
                 continue;
             };
-            let may_be_less = unknown || activity.by_others || files.is_on_zfs();
+            let may_be_less = unknown || activity.by_others || files.is_on_zfs;
             let uncertain = activity.has_reads() && may_be_less;
             (self.report)(Observation::Disk(DiskInterval {
                 model,
@@ -4299,7 +4299,7 @@ mod tests {
         let ram = RamTracker::new(PageSize::new(4096).unwrap(), channel().0);
         let mut observations = Vec::new();
         let mut files = Files::new(Process::current(), &model.generated.files).unwrap();
-        files.models[0].assume_zfs();
+        files.models[0].is_on_zfs = true;
         let reporter = Reporter::new(Process::current(), files, 1000, |observation| {
             observations.push(observation)
         });

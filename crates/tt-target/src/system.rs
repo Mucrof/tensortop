@@ -353,23 +353,11 @@ pub fn fd_path(file: &File) -> PathBuf {
 pub fn is_in_memory(file: &File) -> bool {
     // KERNEL(7.0, 7.4): include/uapi/linux/magic.h TMPFS_MAGIC, RAMFS_MAGIC, HUGETLBFS_MAGIC
     let types = [0x0102_1994, 0x8584_58f6, 0x9584_58f6];
-    file_system_type(file).is_some_and(|ty| types.contains(&ty))
-}
-
-/// Whether the file is on ZFS, which has its own cache in addition to the page cache. Returns false
-/// if that can't be determined.
-pub fn is_on_zfs(file: &File) -> bool {
-    // OpenZFS 2.4: include/sys/fs/zfs.h ZFS_SUPER_MAGIC
-    file_system_type(file) == Some(0x2fc1_2fc1)
-}
-
-/// Returns the number with which `statfs` identifies the file system.
-fn file_system_type(file: &File) -> Option<i64> {
     // SAFETY: all fields are integers, so zero is a valid value.
     let mut info: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: the descriptor is open, and `info` is valid for writes.
-    checked(unsafe { libc::fstatfs(file.as_raw_fd(), &raw mut info) }).ok()?;
-    Some(info.f_type)
+    let result = checked(unsafe { libc::fstatfs(file.as_raw_fd(), &raw mut info) });
+    result.is_ok() && types.contains(&info.f_type)
 }
 
 /// A mapping of the first bytes of a file. We never access it, and only need it to query the kernel

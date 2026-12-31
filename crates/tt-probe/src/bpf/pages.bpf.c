@@ -391,6 +391,7 @@ int on_direct_read_end(struct trace_event_raw_iomap_dio_complete *ctx)
 static struct tt_file_id found_id;
 static __u64 found_mapping;
 static __u64 found_read_ahead;
+static __u64 found_file_system;
 
 static long read_vma_file(struct task_struct *task, struct vm_area_struct *vma, void *ctx)
 {
@@ -407,6 +408,9 @@ static long read_vma_file(struct task_struct *task, struct vm_area_struct *vma, 
 	 * has changed it since.
 	 * KERNEL(7.0, 7.4): mm/readahead.c file_ra_state_init, mm/fadvise.c generic_fadvise */
 	found_read_ahead = file->f_ra.ra_pages;
+	/* For a file on overlayfs, vm_file is the file on the file system below it.
+	 * KERNEL(7.0, 7.4): fs/overlayfs/file.c ovl_mmap, fs/backing-file.c backing_file_mmap */
+	found_file_system = file->f_inode->i_sb->s_magic;
 	return 0;
 }
 
@@ -430,6 +434,7 @@ int find_file(struct tt_find_file_args *args)
 		return error;
 	args->file.mapping = file.mapping = found_mapping;
 	args->read_ahead = found_read_ahead;
+	args->file_system = found_file_system;
 	if (!file.mapping)
 		return 0;
 	/* KERNEL(7.0, 7.4): arch/x86/kernel/head64.c vmemmap_base.

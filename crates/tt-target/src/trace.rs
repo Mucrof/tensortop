@@ -60,6 +60,10 @@ const SECOND: Duration = Duration::from_secs(1);
 /// one second, unless a pass runs.
 const LOADING_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Number of ZFS in `statfs`.
+/// OpenZFS 2.4: include/sys/fs/zfs.h ZFS_SUPER_MAGIC
+const ZFS: u64 = 0x2fc1_2fc1;
+
 /// Stops [`Engine::trace`] from another thread or from a signal handler.
 pub struct StopSignal(EventFd);
 
@@ -572,6 +576,8 @@ fn trace_page_cache(
         let own = first..first + model.mappings(page_bytes).count();
         first = own.end;
         model.traced_files = own.clone();
+        let mut file_systems = own.clone().map(|file| pages.file_system(file));
+        model.is_on_zfs = file_systems.any(|found| found == Some(ZFS));
         let most_pages = own.filter_map(|file| pages.read_ahead_pages(file)).max();
         model.read_ahead_bytes = most_pages.map(|pages| pages * page_bytes);
     }

@@ -76,6 +76,7 @@ struct tt_find_file_args {
 	__u64 address; /* where user space has mapped the file */
 	struct tt_file file;
 	__u64 read_ahead; /* read-ahead window in pages, set by find_file */
+	__u64 file_system; /* number of the file system as in statfs, set by find_file */
 };
 
 /* Argument of query_pages. */

@@ -98,6 +98,7 @@ struct xa_node {
  * The path from a mapping to the cached pages of its file. */
 struct super_block {
 	__u32 s_dev;
+	unsigned long s_magic;
 };
 
 struct inode {
