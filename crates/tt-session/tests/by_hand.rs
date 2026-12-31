@@ -688,18 +688,34 @@ fn draft_passes_are_a_part_of_the_next_pass() {
     assert_eq!(generating.use_count(&[norm]).used, 2);
 }
 
-/// If the input isn't text, no rows of the embedding table are looked up, and the graph reads it as
-/// a whole. Still, only the total is used for its copy. For the norm, the ranges are used.
+/// Checks the kinds of these passes: the graph, which is 7 for the main model and 8 for the draft
+/// model, the number of tokens and outputs, and the expected kind.
+fn check_kinds(passes: &[(u32, u32, u32, PassKind)]) {
+    let draft = MODEL.replace(r#""model":1"#, r#""model":2"#);
+    let graph = r#"{"list":8,"model":2,"scheduler":2,"reads":[[3,"whole","file"]],"experts":[],"matched":1}"#;
+    let mut session = session_after(&[START, MODEL, &draft, GRAPH, graph]);
+    let mut expected = Vec::new();
+    for (call, (list, tokens, outputs, kind)) in (1..).zip(passes.iter().copied()) {
+        let at = 1000 * call;
+        let begin = format!(
+            r#"{{"begin":{call},"at":{at},"list":{list},"tokens":{tokens},"outputs":{outputs}}}"#
+        );
+        play(&mut session, &begin);
+        expected.push((ModelId(list - 6), kind));
+    }
+    for model in [THIS_PASS, ModelId(2)] {
+        let kinds = session.passes(model).map(|pass| (model, pass.kind));
+        let expected = expected.iter().filter(|(of, _)| *of == model).copied();
+        assert_eq!(kinds.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
+    }
+}
+
 /// After every pass of the main model, a draft model processes the same tokens with a single output,
 /// or without the last token. Then it drafts one token per pass.
 #[test]
 fn draft_model_processes_generated_tokens_again() {
     use PassKind::{Generating, Prompt};
-    let draft = MODEL.replace(r#""model":1"#, r#""model":2"#);
-    let graph = r#"{"list":8,"model":2,"scheduler":2,"reads":[[3,"whole","file"]],"experts":[],"matched":1}"#;
-    let mut session = session_after(&[START, MODEL, &draft, GRAPH, graph]);
-    let mut expected = Vec::new();
-    for (call, (list, tokens, outputs, kind)) in (1..).zip([
+    check_kinds(&[
         (7, 5, 1, Prompt),
         (8, 4, 1, Prompt),
         (8, 1, 1, Generating),
@@ -713,19 +729,51 @@ fn draft_model_processes_generated_tokens_again() {
         // The next request
         (7, 2, 1, Prompt),
         (8, 2, 1, Prompt),
-    ]) {
-        let at = 1000 * call;
-        let begin = format!(
-            r#"{{"begin":{call},"at":{at},"list":{list},"tokens":{tokens},"outputs":{outputs}}}"#
-        );
-        play(&mut session, &begin);
-        expected.push((ModelId(list - 6), kind));
-    }
-    for model in [THIS_PASS, ModelId(2)] {
-        let kinds = session.passes(model).map(|pass| (model, pass.kind));
-        let expected = expected.iter().filter(|(of, _)| *of == model).copied();
-        assert_eq!(kinds.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
-    }
+    ]);
+}
+
+/// With several requests at a time, the engine can split their tokens into several passes. The draft
+/// model repeats all of them in the same order.
+#[test]
+fn draft_passes_have_the_kind_of_the_pass_that_they_repeat() {
+    use PassKind::{Generating, Prompt};
+    check_kinds(&[
+        // Three tokens of two requests each, and two more tokens of one of them
+        (7, 6, 6, Generating),
+        (7, 2, 2, Generating),
+        (8, 6, 0, Generating),
+        (8, 2, 1, Generating),
+        (8, 2, 2, Generating),
+        // The first pass also contains the end of a prompt.
+        (7, 6, 5, Prompt),
+        (7, 6, 6, Generating),
+        (8, 6, 0, Prompt),
+        (8, 6, 1, Generating),
+        // EAGLE3 omits the last token of each request, so nothing is left of the first pass.
+        (7, 3, 2, Prompt),
+        (7, 4, 4, Generating),
+        (8, 4, 1, Generating),
+    ]);
+}
+
+/// The number of outputs is unknown for an EAGLE3 model, so a single one is reported.
+#[test]
+fn drafts_for_several_requests_are_generated_text() {
+    use PassKind::{Generating, Prompt};
+    check_kinds(&[
+        (7, 40, 2, Prompt),
+        (8, 38, 1, Prompt),
+        (8, 2, 1, Generating),
+        (8, 2, 1, Generating),
+        (7, 6, 6, Generating),
+        (8, 4, 1, Generating),
+        (8, 2, 1, Generating),
+        // The main model has processed parts of two prompts. The draft model needs more passes for
+        // them, because its maximum batch size is smaller.
+        (7, 40, 1, Prompt),
+        (8, 20, 0, Prompt),
+        (8, 20, 1, Prompt),
+    ]);
 }
 
 /// Some models have no token for the end of a text, so the pass that warms them up has a single
@@ -741,6 +789,8 @@ fn embedding_of_a_single_token_is_a_prompt() {
     }
 }
 
+/// If the input isn't text, no rows of the embedding table are looked up, and the graph reads it as
+/// a whole. Still, only the total is used for its copy. For the norm, the ranges are used.
 #[test]
 fn copy_of_embedding_table_is_only_counted() {
     let mut session = session_after(&[

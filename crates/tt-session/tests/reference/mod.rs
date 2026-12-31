@@ -17,6 +17,7 @@ use tt_session::{
 
 const IDLE_TIMEOUT_NS: u64 = 3_000_000_000;
 const MAX_INTERVAL_BYTES: u64 = 1 << 50;
+const MAX_COMPARED_PASSES: usize = 64;
 
 /// Byte ranges per tensor, relative to its start. They are sorted and don't overlap.
 type ByteRanges = BTreeMap<TensorId, Vec<(u64, u64)>>;
@@ -807,24 +808,60 @@ impl ReferenceSession {
 
     fn kind(&self, index: usize) -> PassKind {
         let begin = &self.begins[index].1;
-        let (model, computes_logits) = {
-            let graph = self.graph_of(begin);
-            (graph.model, graph.computes_logits)
+        let graph = self.graph_of(begin);
+        let continues_text = || {
+            graph.computes_logits && self.is_draft(graph.model) && self.draft_continues_text(index)
         };
-        let generates = |begin: &PassBegan| {
-            begin.outputs >= begin.tokens && self.graph_of(begin).computes_logits
-        };
-        // Whether a draft model may process the tokens of the main model's last pass again.
-        let repeats = || {
-            let before = self.begins[..index].iter().rev().map(|(_, begin)| begin);
-            let mut before = before.filter(|other| other.tokens > 0);
-            let last = before.find(|other| self.graph_of(other).model != model);
-            last.is_some_and(|last| generates(last) && last.tokens >= begin.tokens)
-        };
-        if generates(begin) || (computes_logits && self.is_draft(model) && repeats()) {
+        if self.has_all_outputs(begin) || continues_text() {
             PassKind::Generating
         } else {
             PassKind::Prompt
+        }
+    }
+
+    fn has_all_outputs(&self, begin: &PassBegan) -> bool {
+        begin.outputs >= begin.tokens && self.graph_of(begin).computes_logits
+    }
+
+    /// Whether a draft model processes text in this pass that the main model has just generated, or
+    /// drafts for several texts.
+    fn draft_continues_text(&self, index: usize) -> bool {
+        let this = &self.begins[index].1;
+        if this.tokens == 0 {
+            return false;
+        }
+        // The last passes of the main model, and those of the draft model after them, up to this one.
+        let mut runs: [Vec<&PassBegan>; 2] = Default::default();
+        let mut model = self.graph_of(this).model;
+        let mut run = 1;
+        for (_, begin) in self.begins[..=index].iter().rev() {
+            if begin.tokens == 0 {
+                continue;
+            }
+            if self.graph_of(begin).model != model {
+                if run == 0 {
+                    break;
+                }
+                model = self.graph_of(begin).model;
+                run = 0;
+            }
+            runs[run].insert(0, begin);
+        }
+        let [main, draft] = runs;
+        // Each pass of the draft model repeats the next one of the main model that is large enough.
+        let mut left = main[main.len().saturating_sub(MAX_COMPARED_PASSES)..].iter();
+        let mut repeated = None;
+        for begin in draft {
+            let mut next = left.clone();
+            repeated = next.find(|main| main.tokens >= begin.tokens);
+            if repeated.is_some() {
+                left = next;
+            }
+        }
+        let outputs = main.iter().map(|main| u64::from(main.outputs)).sum();
+        match repeated {
+            Some(main) => self.has_all_outputs(main),
+            None => u64::from(this.tokens) <= outputs,
         }
     }
 

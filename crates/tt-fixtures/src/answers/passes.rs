@@ -48,24 +48,45 @@ pub(super) fn all(lines: &[Event]) -> Vec<RecordedPass<'_>> {
             end,
             generates: false,
         };
-        pass.generates = pass.has_all_outputs() || repeats_generated_tokens(lines, &passes, &pass);
+        pass.generates = pass.has_all_outputs() || continues_text(lines, &passes, &pass);
         passes.push(pass);
     }
     passes
 }
 
-/// Whether a pass of a draft model processes tokens that the main model has just generated. `before`
-/// contains all earlier passes.
-fn repeats_generated_tokens(lines: &[Event], before: &[RecordedPass], pass: &RecordedPass) -> bool {
+/// Whether a pass of a draft model processes tokens that the main model has just generated, or drafts
+/// for several requests. `before` contains all earlier passes.
+fn continues_text(lines: &[Event], before: &[RecordedPass], pass: &RecordedPass) -> bool {
     let number = pass.graph.model;
     let is_draft = lines.iter().any(
         |event| matches!(event, Event::Model(model) if model.number == number && model.is_draft),
     );
-    let mut others = before.iter().rev();
-    let last = others.find(|other| other.graph.model != number && other.begin.tokens > 0);
-    let is_repeated =
-        |last: &RecordedPass| last.has_all_outputs() && pass.begin.tokens <= last.begin.tokens;
-    is_draft && last.is_some_and(is_repeated)
+    let before = before.iter().filter(|other| other.begin.tokens > 0);
+    let mut before: Vec<_> = before.collect();
+    let after_last = |found: Option<usize>| found.map_or(0, |last| last + 1);
+    let of_draft = |other: &&RecordedPass| other.graph.model == number;
+    // The last passes of the main model, and those of the draft model since then.
+    let mut draft = before.split_off(after_last(
+        before.iter().rposition(|other| !of_draft(other)),
+    ));
+    let main = before.split_off(after_last(before.iter().rposition(of_draft)));
+    draft.push(pass);
+    // The draft model repeats the passes of the main model in the same order, but can omit tokens.
+    let mut left = main.iter();
+    let mut repeated = None;
+    for repeat in draft {
+        let mut next = left.clone();
+        repeated = next.find(|main| main.begin.tokens >= repeat.begin.tokens);
+        if repeated.is_some() {
+            left = next;
+        }
+    }
+    let outputs: u32 = main.iter().map(|main| main.begin.outputs).sum();
+    let continues = match repeated {
+        Some(main) => main.has_all_outputs(),
+        None => pass.begin.tokens <= outputs,
+    };
+    is_draft && continues
 }
 
 /// Returns the main scheduler of a model after these lines. Only its passes count.

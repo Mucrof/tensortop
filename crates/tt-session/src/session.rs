@@ -6,6 +6,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::mem;
 use std::sync::Arc;
 
 use tt_model::{Model, PageSize, Piece};
@@ -61,6 +62,9 @@ const MIN_KEPT_PASSES: usize = 16;
 /// Maximum number of passes to drop per observation, so that none of them takes long. The next
 /// observation continues where this one stopped.
 const MAX_DROPPED_AT_ONCE: usize = 64;
+/// Maximum number of passes of the main model to compare with those of a draft model. The engine only
+/// needs more of them for a batch if its physical batch size is unusually small.
+const MAX_COMPARED_PASSES: usize = 64;
 /// Maximum number of entries in all graphs together. Each graph has one entry per tensor of its
 /// model. A graph is only dropped together with its model, because any later pass can use it again.
 const MAX_GRAPH_ENTRIES: usize = 1 << 25;
@@ -93,8 +97,8 @@ pub struct Session {
     passes_begun: u64,
     /// The lines at which the latest passes began, oldest first.
     latest_passes: VecDeque<Line>,
-    /// The last pass with input tokens, and the last one of another model than that.
-    last_passes: [Option<LastPass>; 2],
+    /// The latest passes of the model that has run last, and those of another model before them.
+    last_runs: [PassRun; 2],
     activity: ProcessActivity,
     exited_at: Option<Time>,
     sources: BTreeMap<Source, SourceState>,
@@ -109,13 +113,45 @@ struct GraphRef {
     graph: usize,
 }
 
-/// What determines the kind of the next pass of a draft model.
-#[derive(Clone, Copy, Debug)]
-struct LastPass {
-    model: ModelId,
-    tokens: u32,
-    /// Every token requested logits.
-    generates: bool,
+/// The passes with input tokens that a model has run without a pass of another model in between.
+/// They determine the kind of the next passes of a draft model.
+#[derive(Default, Debug)]
+struct PassRun {
+    /// `None` before the first pass.
+    model: Option<ModelId>,
+    /// Number of tokens of each pass, and whether all of them requested logits. Without the passes
+    /// that a draft model has already repeated.
+    passes: VecDeque<(u32, bool)>,
+    /// Number of tokens that requested logits, in all passes.
+    outputs: u64,
+}
+
+impl PassRun {
+    fn add(&mut self, tokens: u32, outputs: u32, generates: bool) {
+        if self.passes.len() == MAX_COMPARED_PASSES {
+            self.passes.pop_front();
+        }
+        self.passes.push_back((tokens, generates));
+        self.outputs = self.outputs.saturating_add(u64::from(outputs));
+    }
+
+    /// Returns whether the next pass of a draft model belongs to the generation of text, although
+    /// not all of its tokens request logits.
+    ///
+    /// llama.cpp splits a batch into several passes if it contains different numbers of tokens for
+    /// each request. The draft model repeats them in the same order, some of them with fewer tokens.
+    /// If the main model has just generated or checked these tokens, they aren't a prompt.
+    fn is_continued_by(&mut self, tokens: u32) -> bool {
+        let is_repeated = |(repeated, _): &(u32, bool)| *repeated >= tokens;
+        let Some(repeated) = self.passes.iter().position(is_repeated) else {
+            // The graph of an EAGLE3 model doesn't contain the number of outputs. A draft for several
+            // requests has one token for each of them, and the main model has requested logits for
+            // all of these requests.
+            return u64::from(tokens) <= self.outputs;
+        };
+        let repeated = self.passes.drain(..=repeated).next_back();
+        repeated.is_some_and(|(_, generates)| generates)
+    }
 }
 
 impl Session {
@@ -135,7 +171,7 @@ impl Session {
             graph_entries: 0,
             passes_begun: 0,
             latest_passes: VecDeque::with_capacity(MIN_KEPT_PASSES + 1),
-            last_passes: [None; 2],
+            last_runs: Default::default(),
             activity: ProcessActivity::default(),
             exited_at: None,
             sources: BTreeMap::new(),
@@ -441,26 +477,23 @@ impl Session {
         // the next pass. So it's a part of that pass, but doesn't count as a draft pass, and its
         // scheduler doesn't become the main one.
         let has_tokens = event.tokens > 0;
-        // After every pass of the main model, a draft model processes the same tokens in a pass with
-        // a single output. If the main model has just generated or checked them, they aren't a prompt.
-        let [last, earlier] = self.last_passes;
-        let other = last.filter(|last| last.model != at.model).or(earlier);
         let generates = computes_logits && event.outputs >= event.tokens;
-        let repeats = other.is_some_and(|other| other.generates && event.tokens <= other.tokens);
+        let mut continues_text = false;
+        if has_tokens {
+            let [run, before] = &mut self.last_runs;
+            if run.model != Some(at.model) {
+                *before = mem::take(run);
+                run.model = Some(at.model);
+            }
+            run.add(event.tokens, event.outputs, generates);
+            continues_text = before.is_continued_by(event.tokens);
+        }
         let kind_if = |generates| match generates {
             true => PassKind::Generating,
             false => PassKind::Prompt,
         };
         let kind = kind_if(generates);
-        let draft_kind = kind_if(generates || computes_logits && repeats);
-        if has_tokens {
-            let this = LastPass {
-                model: at.model,
-                tokens: event.tokens,
-                generates,
-            };
-            self.last_passes = [Some(this), other];
-        }
+        let draft_kind = kind_if(generates || computes_logits && continues_text);
         self.passes_begun += u64::from(has_tokens);
         scheduler.pass_counter = Some(self.passes_begun);
         self.latest_passes.push_back(line);
