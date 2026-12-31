@@ -513,15 +513,17 @@ impl Engine {
                 reporter.report_lost_pages(lost_events, now_ns());
             }
             // Events can also be lost after the last one that we received, so check the total.
-            let reported = read??;
-            let count = programs.counts().lost.saturating_sub(u64::from(reported));
-            if count > 0 {
-                let at = reporter.time(now_ns());
-                reporter.report(Observation::Lost {
-                    source: Source::Tensors,
-                    count,
-                    at,
-                });
+            let (lost_events, lost_lookups) = read??;
+            let counts = programs.counts();
+            for (source, total, reported) in [
+                (Source::Tensors, counts.lost, lost_events),
+                (Source::Experts, counts.lost_lookups, lost_lookups),
+            ] {
+                let count = total.saturating_sub(u64::from(reported));
+                if count > 0 {
+                    let at = reporter.time(now_ns());
+                    reporter.report(Observation::Lost { source, count, at });
+                }
             }
             if ended {
                 let at = reporter.time(now_ns());
@@ -629,8 +631,8 @@ fn return_probe(process: Process, address: Address) -> Result<ProbeLocation, Err
 }
 
 /// Reads events until `stop_event` rings, and once more after that. `answered` rings when a page
-/// query has finished, and then all intervals that have begun must be collected. Returns the number
-/// of lost events that have been reported.
+/// query has finished, and then all intervals that have begun must be collected. Returns the numbers
+/// of lost events and of lost expert lookups that have been reported.
 fn read_events<L: calls::GraphSource>(
     events: &EventBuffer,
     pages: Option<&PageProbes>,
@@ -638,7 +640,7 @@ fn read_events<L: calls::GraphSource>(
     is_loading: &AtomicBool,
     calls: Calls<'_, L, impl FnMut(Message)>,
     mut other_reads: OtherReads,
-) -> Result<u32, Error> {
+) -> Result<(u32, u32), Error> {
     // Without real-time priority, some graphs are overwritten before we can copy them. They are
     // counted as lost.
     let _ = system::set_realtime(true);
@@ -691,7 +693,8 @@ fn read_events<L: calls::GraphSource>(
         }
     }
     drop(reader);
-    Ok(calls.into_inner().lost_events)
+    let calls = calls.into_inner();
+    Ok((calls.lost_events, calls.lost_lookups))
 }
 
 #[cfg(test)]

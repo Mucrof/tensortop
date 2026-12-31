@@ -17,6 +17,8 @@
 //!
 //! Every event contains the number of events that were lost before it. A lost event can be the end
 //! of any call or the reset of any scheduler, so everything known from before a gap is discarded.
+//! Lost expert events are counted separately. They only make the experts of the running calls
+//! incomplete.
 //!
 //! Page cache activity arrives in intervals. An interval belongs to all calls that started in it or
 //! were still running when it began, and it is reported after the start of all these calls. If
@@ -29,7 +31,7 @@ use std::{
 };
 
 use tt_probe::{Event, EventKind, PageInterval, RowIds};
-use tt_session::{Reason, UsedExperts};
+use tt_session::{Reason, Source, UsedExperts};
 
 use crate::{
     accessed::CheckResult,
@@ -90,8 +92,9 @@ pub enum Message {
         experts: Vec<UsedExperts>,
         tokens: Option<Vec<u32>>,
     },
-    /// Number of calls or events that were lost.
+    /// Something was lost: calls or their events, or the chosen experts of a layer.
     Lost {
+        source: Source,
         count: u32,
         at_ns: u64,
     },
@@ -136,6 +139,11 @@ struct RunningCall {
     graph: Arc<Graph>,
     experts: Vec<ExpertBits>,
     token_ids: InputTokens,
+    /// Total number of lost expert lookups when this call began.
+    lost_lookups: u32,
+    /// Whether this number has grown until the call returned, or an expert could belong to two calls.
+    /// The lost experts can also belong to another call that runs at the same time.
+    has_lost_experts: bool,
     /// Whether the GPU may still have been computing the previous graph when this call began.
     /// `None` if we don't know the previous graph.
     is_queued: Option<bool>,
@@ -167,6 +175,8 @@ pub struct Calls<'a, L, T> {
     return_addresses: HashMap<u64, bool>,
     /// Total number of lost events, according to the last event.
     pub lost_events: u32,
+    /// The same for lookups of expert IDs.
+    pub lost_lookups: u32,
     /// The calls that later intervals can still belong to.
     spans: Vec<CallSpan>,
     /// The latest interval that is known to have begun.
@@ -186,6 +196,7 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
             expert_status,
             return_addresses: HashMap::new(),
             lost_events: 0,
+            lost_lookups: 0,
             spans: Vec::new(),
             interval: 0,
             unknown_calls: None,
@@ -193,7 +204,7 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
     }
 
     pub fn handle_event(&mut self, event: &Event<'_>) {
-        self.handle_loss(event.lost_events, event.at_ns);
+        self.handle_loss(event);
         match event.kind {
             EventKind::Begin {
                 scheduler,
@@ -261,17 +272,29 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
         }
     }
 
-    /// Discards everything that a lost event may have changed. `lost` is the total number of lost
-    /// events so far.
-    fn handle_loss(&mut self, lost: u32, at_ns: u64) {
-        if lost == self.lost_events {
-            return;
+    /// Reports the losses before this event, and discards everything that a lost event may have
+    /// changed.
+    fn handle_loss(&mut self, event: &Event<'_>) {
+        let at_ns = event.at_ns;
+        if let Some(count) = growth(self.lost_lookups, event.lost_lookups) {
+            let source = Source::Experts;
+            (self.send)(Message::Lost {
+                source,
+                count,
+                at_ns,
+            });
+            self.lost_lookups = event.lost_lookups;
         }
+        let Some(count) = growth(self.lost_events, event.lost_events) else {
+            return;
+        };
+        let source = Source::Tensors;
         (self.send)(Message::Lost {
-            count: lost.wrapping_sub(self.lost_events),
+            source,
+            count,
             at_ns,
         });
-        self.lost_events = lost;
+        self.lost_events = event.lost_events;
         self.running.clear();
         self.gpu.clear();
         self.current.clear();
@@ -326,6 +349,7 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
         }
         if count > 0 {
             (self.send)(Message::Lost {
+                source: Source::Tensors,
                 count,
                 at_ns: event.at_ns,
             });
@@ -410,6 +434,7 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
         let known = known.map(|(_, graph)| graph.clone());
         let Some(graph) = known.or_else(|| self.read(event.at_ns, scheduler, at, resets)) else {
             (self.send)(Message::Lost {
+                source: Source::Tensors,
                 count: 1,
                 at_ns: event.at_ns,
             });
@@ -435,6 +460,8 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
             graph,
             experts,
             token_ids: InputTokens::default(),
+            lost_lookups: event.lost_lookups,
+            has_lost_experts: false,
             is_queued,
             gap_ns: None,
         };
@@ -475,7 +502,7 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
             return;
         };
         span.last_interval = Some(interval);
-        let Some(run) = self.running.remove(&event.thread) else {
+        let Some(mut run) = self.running.remove(&event.thread) else {
             return;
         };
         let has_waited = run.gap_ns.is_some();
@@ -484,6 +511,9 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
         if status != 0 && !has_waited {
             return;
         }
+        // The engine only looks up experts during the compute call, not while it waits for the GPU.
+        run.has_lost_experts |=
+            !has_waited && growth(run.lost_lookups, event.lost_lookups).is_some();
         let scheduler = run.scheduler;
         let state = if run.graph.ends_on_gpu && !has_waited {
             let returned_ns = event.at_ns;
@@ -530,7 +560,7 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
                 experts: Vec::new(),
                 incomplete: Some(reason.clone()),
             },
-            None => bits.used_experts(product),
+            None => bits.used_experts(product, run.has_lost_experts),
         };
         let experts = selections.map(used_experts).collect();
         let is_queued = run.is_queued.unwrap_or(run.graph.ends_on_gpu);
@@ -571,15 +601,32 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
     fn handle_expert(&mut self, matrix: Address, inputs: u32) {
         let mut found = self.running.values_mut().filter_map(|run| {
             let mut selections = run.graph.selections.iter().zip(&mut run.experts);
-            selections.find_map(|(selection, experts)| {
+            let (expert, experts) = selections.find_map(|(selection, experts)| {
                 let expert = selection.expert_at(matrix)?;
                 Some((expert, experts))
-            })
+            })?;
+            Some((expert, experts, &mut run.has_lost_experts))
         });
-        if let (Some((expert, experts)), None) = (found.next(), found.next()) {
+        let Some((expert, experts, has_lost)) = found.next() else {
+            return;
+        };
+        let mut is_unique = true;
+        for (.., has_lost) in found {
+            (*has_lost, is_unique) = (true, false);
+        }
+        if is_unique {
             experts.add_matrix(expert, inputs);
+        } else {
+            *has_lost = true;
         }
     }
+}
+
+/// Returns by how much a counter has grown between two events, or `None` if it hasn't. The programs
+/// run on several CPUs at the same time, so an event can contain a lower value than the one before it.
+fn growth(before: u32, now: u32) -> Option<u32> {
+    let growth = now.wrapping_sub(before);
+    (growth != 0 && growth <= u32::MAX / 2).then_some(growth)
 }
 
 /// The input token IDs of a pass, as far as they have arrived.
@@ -662,28 +709,31 @@ impl ExpertBits {
         self.bits[index] |= 1 << (expert % 64);
     }
 
-    fn used_experts(&self, product: &Selection) -> UsedExperts {
+    /// Returns the experts that are known. `has_lost` is set if some experts of the call were lost.
+    fn used_experts(&self, product: &Selection, has_lost: bool) -> UsedExperts {
         let expected_inputs = product.used_per_token.saturating_mul(product.tokens);
-        let loss_reason = if self.is_invalid {
+        let missing_reason = if self.is_invalid {
             Some(Reason::UnknownLayout("invalid expert IDs".to_owned()))
         } else if product.tokens == 0 {
             // The engine skips operations without any tokens, so the shape is unknown.
             Some(Reason::UnknownLayout("shape of the expert IDs".to_owned()))
         } else if self.tokens >= product.tokens || self.inputs >= expected_inputs {
             None
-        } else if (product.is_on_gpu || product.ids.is_empty())
-            && self.tokens == 0
-            && self.inputs == 0
-        {
+        } else if product.uses_gpu && self.tokens == 0 && !(has_lost && product.is_traceable) {
+            // With ik_llama.cpp, the CPU may have reported the experts that it has computed itself.
             Some(Reason::ComputedOnGpu)
+        } else if self.tokens == MAX_TOKENS {
+            Some(Reason::LongPass { traced: MAX_TOKENS })
+        } else if !has_lost && self.lookup.is_some() {
+            Some(Reason::UnknownLayout("unreadable expert IDs".to_owned()))
+        } else if !has_lost {
+            Some(Reason::EngineLacks("lookup of the expert IDs".to_owned()))
         } else if self.inputs > 0 {
             // An event contains at most one input per token.
             let missing_inputs = expected_inputs - self.inputs;
             Some(Reason::Lost {
                 events: u64::from(missing_inputs.div_ceil(product.tokens)),
             })
-        } else if self.tokens == MAX_TOKENS {
-            Some(Reason::LongPass { traced: MAX_TOKENS })
         } else {
             let records = (product.tokens - self.tokens).div_ceil(TOKENS_PER_EVENT);
             Some(Reason::Lost {
@@ -698,7 +748,7 @@ impl ExpertBits {
         });
         UsedExperts {
             experts: experts.collect(),
-            incomplete: loss_reason,
+            incomplete: missing_reason,
         }
     }
 }
@@ -738,7 +788,8 @@ mod tests {
             experts: 100,
             tokens,
             matrices: Some((Address(MATRICES), MATRIX_BYTES)),
-            is_on_gpu: false,
+            uses_gpu: false,
+            is_traceable: true,
         };
         Some(Graph {
             selections: (tokens > 0).then_some(selection).into_iter().collect(),
@@ -754,6 +805,7 @@ mod tests {
             call,
             stack,
             lost_events: 0,
+            lost_lookups: 0,
             kind,
         }
     }
@@ -810,6 +862,14 @@ mod tests {
         Event { at_ns, ..event }
     }
 
+    /// The event after this number of expert lookups was lost.
+    fn after_loss(lost_lookups: u32, event: Event<'static>) -> Event<'static> {
+        Event {
+            lost_lookups,
+            ..event
+        }
+    }
+
     fn reset(call: u64) -> Event<'static> {
         event(
             call,
@@ -857,6 +917,11 @@ mod tests {
                 let time = duration_ns.map_or("unknown time".to_owned(), |ns| ns.to_string());
                 log.push(format!("{call} took {time}: {experts:?}{text}"));
             }
+            Message::Lost {
+                source: Source::Experts,
+                count,
+                ..
+            } => log.push(format!("lost {count} expert lookups")),
             Message::Lost { count, .. } => log.push(format!("lost {count}")),
             other => panic!("{other:?}"),
         });
@@ -912,9 +977,13 @@ mod tests {
             STACK,
             EventKind::RowLookup(RowIds::new((6, NUMBERS), (2, 3, 0), &second)),
         );
-        let events = [begin(1), ids(0, &first), again, back(1)];
+        let events = [begin(1), ids(0, &first), again, after_loss(1, back(1))];
         let lost = "1 took 0: [([3, 70], Some(Lost { events: 1 }))]";
-        assert_eq!(messages(vec![list(3)], &events)[1], lost);
+        assert_eq!(messages(vec![list(3)], &events)[2], lost);
+        // The program couldn't read the experts of the other tokens.
+        let events = [begin(1), ids(0, &first), back(1)];
+        let unreadable = r#"1 took 0: [([3, 70], Some(UnknownLayout("unreadable expert IDs")))]"#;
+        assert_eq!(messages(vec![list(3)], &events)[1], unreadable);
     }
 
     /// The scheduler can copy the expert IDs for operations on another device.
@@ -936,21 +1005,67 @@ mod tests {
     /// Without events, there is no reason to assume that the pass has used no experts.
     #[test]
     fn unknown_experts_have_a_reason() {
-        let used = |change: fn(&mut Selection)| {
+        let used = |lost_lookups, change: &dyn Fn(&mut Selection)| {
             let mut graph = list(200).unwrap();
             change(&mut graph.selections[0]);
-            messages(vec![Some(graph)], &[begin(1), back(1)]).remove(1)
+            let events = [begin(1), after_loss(lost_lookups, back(1))];
+            messages(vec![Some(graph)], &events).pop().unwrap()
         };
         let expected = |reason| format!("1 took 0: [([], Some({reason}))]");
-        assert_eq!(used(|_| ()), expected("Lost { events: 2 }"));
-        let on_gpu = used(|selection| selection.is_on_gpu = true);
-        assert_eq!(on_gpu, expected("ComputedOnGpu"));
-        // A GPU looks up the experts in the expert cache.
-        let without_ids = used(|selection| selection.ids.clear());
-        assert_eq!(without_ids, expected("ComputedOnGpu"));
-        let without_shape = used(|selection| selection.tokens = 0);
+        let lost = "Lost { events: 2 }";
+        let not_looked_up = r#"EngineLacks("lookup of the expert IDs")"#;
+        for (uses_gpu, is_traceable, without_loss, with_loss) in [
+            // The CPU multiplies the experts.
+            (false, true, not_looked_up, lost),
+            // The engine uploads them, or a part of them if it doesn't look up the IDs before.
+            (true, true, "ComputedOnGpu", lost),
+            // They are in GPU memory. The loss belongs to another layer.
+            (true, false, "ComputedOnGpu", "ComputedOnGpu"),
+        ] {
+            for (lost_lookups, reason) in [(0, without_loss), (1, with_loss)] {
+                let used = used(lost_lookups, &|selection| {
+                    (selection.uses_gpu, selection.is_traceable) = (uses_gpu, is_traceable);
+                });
+                assert_eq!(used, expected(reason), "{uses_gpu} {is_traceable}");
+            }
+        }
+        let without_shape = used(0, &|selection| selection.tokens = 0);
         let reason = r#"UnknownLayout("shape of the expert IDs")"#;
         assert_eq!(without_shape, expected(reason));
+    }
+
+    /// Lost expert events only affect the calls that were running, unlike lost events of the calls.
+    #[test]
+    fn lost_expert_lookups_are_reported_once() {
+        let events = [
+            begin(1),
+            after_loss(2, back(1)),
+            after_loss(2, begin(2)),
+            after_loss(2, back(2)),
+        ];
+        let expected = [
+            "1: Some(3) tokens",
+            "lost 2 expert lookups",
+            "1 took 0: [([], Some(Lost { events: 1 }))]",
+            "2: Some(3) tokens",
+            r#"2 took 0: [([], Some(EngineLacks("lookup of the expert IDs")))]"#,
+        ];
+        assert_eq!(messages(vec![list(3)], &events), expected);
+    }
+
+    /// Programs that run on several CPUs at the same time can send their events in a different order
+    /// than they have read the counters.
+    #[test]
+    fn lower_count_in_a_later_event_is_not_a_loss() {
+        let losses = |count| Event {
+            lost_events: count,
+            lost_lookups: count,
+            ..reset(1)
+        };
+        let events = [losses(2), losses(1), losses(2), losses(3)];
+        let once = ["lost 2 expert lookups", "lost 2"];
+        let again = ["lost 1 expert lookups", "lost 1"];
+        assert_eq!(messages(Vec::new(), &events), [once, again].concat());
     }
 
     /// ik_llama.cpp reports one expert at a time, from any compute thread.
@@ -970,9 +1085,16 @@ mod tests {
         let expected = "1 took 0: [([3, 70, 99], None)]";
         assert_eq!(messages(vec![list(3)], &events)[1], expected);
 
-        let events = [&[begin(1)], &all[..2], &[back(1)]].concat();
+        let events = [&[begin(1)], &all[..2], &[after_loss(1, back(1))]].concat();
         let lost = "1 took 0: [([3, 70], Some(Lost { events: 1 }))]";
-        assert_eq!(messages(vec![list(3)], &events)[1], lost);
+        assert_eq!(messages(vec![list(3)], &events)[2], lost);
+
+        // A GPU has multiplied the experts that are in its cache.
+        let mut graph = list(3).unwrap();
+        graph.selections[0].uses_gpu = true;
+        let events = [&[begin(1)], &all[..2], &[back(1)]].concat();
+        let on_gpu = "1 took 0: [([3, 70], Some(ComputedOnGpu))]";
+        assert_eq!(messages(vec![Some(graph)], &events)[1], on_gpu);
 
         // Another thread runs the same model at the same time.
         let mut other = begin(2);

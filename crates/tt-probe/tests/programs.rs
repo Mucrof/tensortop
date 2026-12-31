@@ -647,7 +647,7 @@ fn root_events_dropped_from_a_full_buffer_are_counted() {
     let gates = Tensor::new([1, 4], 4, 0);
     let one = Tensor::new([2, 1], 16, ids.as_ptr() as u64);
     let one = Tensor::new([1, 1], 4, 0).with_sources([&gates, &one]);
-    let received = RefCell::new((0, 0, 0));
+    let received = RefCell::new((0, 0, (0, 0)));
     // The smallest possible ring buffer: one page.
     let counts = with_programs(LAYOUT, TokenIds::Ignore, 4096, |programs| {
         let events = programs.events().unwrap();
@@ -657,7 +657,7 @@ fn root_events_dropped_from_a_full_buffer_are_counted() {
                 EventKind::RowLookup(_) => received.0 += 1,
                 _ => received.1 += 1,
             }
-            received.2 = event.lost_events;
+            received.2 = (event.lost_events, event.lost_lookups);
         });
         let reader = reader.unwrap();
         let rows = attach(programs, Probe::RowLookup, look_up_rows as *const () as u64);
@@ -666,7 +666,7 @@ fn root_events_dropped_from_a_full_buffer_are_counted() {
             pass(&[(FIRST, &one)]);
         }
         reader.read().unwrap();
-        // Now there is room again, and the next event contains the number of lost ones.
+        // Now there is room again, and the next event contains the numbers of lost ones.
         pass(&[]);
         reader.read().unwrap();
         drop((rows, calls));
@@ -675,11 +675,9 @@ fn root_events_dropped_from_a_full_buffer_are_counted() {
     let (counts, (experts, started, lost)) = (counts.unwrap(), received.into_inner());
     assert!(counts.lost > 0 && counts.lost_lookups > 0, "{counts:?}");
     assert_eq!((counts.compute_calls, counts.lookups), (101, 100));
-    assert_eq!(counts.lost_lookups, 100 - experts);
-    assert_eq!(
-        (counts.lost, u64::from(lost)),
-        (101 - started, 101 - started)
-    );
+    let expected = (101 - started, 100 - experts);
+    assert_eq!((counts.lost, counts.lost_lookups), expected);
+    assert_eq!((u64::from(lost.0), u64::from(lost.1)), expected);
 }
 
 #[test]

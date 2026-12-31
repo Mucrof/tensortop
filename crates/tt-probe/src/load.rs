@@ -196,8 +196,8 @@ pub struct EventCounts {
     pub compute_calls: u64,
     /// Events dropped because the buffer was full, not counting the ones below.
     pub lost: u64,
-    /// `GET_ROWS` operations, how many of them have nothing to do with experts, and how many had a
-    /// dropped event. The experts that [`Probe::CpuGraph`], [`Probe::Upload`] and
+    /// `GET_ROWS` operations, how many of them have nothing to do with experts, and how many of the
+    /// others had a dropped event. The experts that [`Probe::CpuGraph`], [`Probe::Upload`] and
     /// [`Probe::ExpertMatrix`] report are counted here too.
     pub lookups: u64,
     pub other_lookups: u64,

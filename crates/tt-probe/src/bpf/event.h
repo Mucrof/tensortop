@@ -31,8 +31,10 @@ struct tt_event {
 	__u32 thread;
 	__s32 status;         /* return: return value of the call. Expert: number of its inputs */
 	__u32 lost_events;    /* events dropped so far, not counting row lookups and experts */
+	__u32 lost_lookups;   /* expert lookups so far with a dropped event */
 	__u32 resets;         /* scheduler resets so far */
 	__u32 ended_interval; /* begin: whether this call ended the previous interval */
+	__u32 padding;
 };
 
 /*

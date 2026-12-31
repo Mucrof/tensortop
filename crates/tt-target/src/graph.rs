@@ -72,9 +72,11 @@ pub struct Selection {
     /// The first tensor that `MUL_MAT_ID` reads with this choice: the address of the first expert,
     /// and the size of each in bytes.
     pub matrices: Option<(Address, u64)>,
-    /// Whether all multiplications with these experts are computed by a GPU, or by another device
-    /// that isn't the CPU.
-    pub is_on_gpu: bool,
+    /// Whether a GPU multiplies at least some of these experts, or another device that isn't the CPU.
+    pub uses_gpu: bool,
+    /// Whether a probe can see which experts were chosen. That is the case if the CPU multiplies some
+    /// of them, or if the engine has to upload them from main memory.
+    pub is_traceable: bool,
 }
 
 impl Selection {
@@ -557,9 +559,13 @@ impl GraphReader {
                         let bytes = stack.size_bytes.checked_div(u64::from(stack.experts));
                         let is_in_place = operation == operations.mul_mat_id && copy.is_none();
                         let matrices = stack.address().filter(|_| is_in_place).zip(bytes);
-                        // The biases of the experts can be on another device than the matrices.
-                        let is_on_gpu =
-                            Some(operation) == operations.add_id || is_on_gpu(node, results);
+                        // The biases of the experts can be on another device than the matrices, and
+                        // no probe reports their use.
+                        let is_product = Some(operation) != operations.add_id;
+                        let is_on_gpu = is_on_gpu(node, results);
+                        let is_uploaded = copy.is_some() || is_cached && ids.read_from.is_some();
+                        let uses_gpu = is_product && is_on_gpu;
+                        let is_traceable = is_product && (!is_on_gpu || is_uploaded);
                         // With LLAMA_MOE_RANDOM_ROUTING, all layers have the same random experts.
                         // ENGINE(llama.cpp b13710): src/llama-graph.cpp build_inp_moe_ids
                         let layer_of =
@@ -572,7 +578,8 @@ impl GraphReader {
                         {
                             let known = &mut graph.selections[known];
                             known.matrices = known.matrices.or(matrices);
-                            known.is_on_gpu &= is_on_gpu;
+                            known.uses_gpu |= uses_gpu;
+                            known.is_traceable |= is_traceable;
                             let new = ids.read_from.filter(|new| !known.ids.contains(new));
                             known.ids.extend(new);
                             continue;
@@ -586,7 +593,8 @@ impl GraphReader {
                             experts: stack.experts,
                             tokens,
                             matrices,
-                            is_on_gpu,
+                            uses_gpu,
+                            is_traceable,
                         });
                     }
                 }
@@ -1331,7 +1339,8 @@ mod tests {
                 experts: 16,
                 tokens: 5,
                 matrices: Some((DATA, 4 * 8 * 4)),
-                is_on_gpu: false,
+                uses_gpu: false,
+                is_traceable: true,
             }],
             rows: vec![(id_of("table"), 5)],
             token_ids: Some(tokens),
@@ -1508,7 +1517,8 @@ mod tests {
             experts: 16,
             tokens: 5,
             matrices: None,
-            is_on_gpu: true,
+            uses_gpu: true,
+            is_traceable: true,
         };
         assert_eq!(first.selections, [selection]);
 
@@ -1618,6 +1628,7 @@ mod tests {
         /// Buffers in GPU memory, for the cache and for the results of the operations.
         cache: Address,
         gpu: Address,
+        cpu: Address,
         /// The matrix with the original experts in main memory.
         original: Address,
         /// The part of the cache that belongs to the layer.
@@ -1670,6 +1681,7 @@ mod tests {
                 memory,
                 cache,
                 gpu,
+                cpu,
                 original,
                 cached,
                 tokens,
@@ -1725,16 +1737,18 @@ mod tests {
         }
     }
 
-    /// What is expected for the experts of layer 3 if a GPU computes them.
+    /// What is expected for the experts of layer 3 if a GPU computes them. The engine downloads `ids`
+    /// to upload the experts that aren't in the cache.
     fn cached_selection(ids: Vec<Address>) -> Selection {
         Selection {
+            is_traceable: !ids.is_empty(),
             ids,
             weight: WeightId(0),
             used_per_token: 3,
             experts: 16,
             tokens: 5,
             matrices: None,
-            is_on_gpu: true,
+            uses_gpu: true,
         }
     }
 
@@ -1835,7 +1849,14 @@ mod tests {
         let on_cpu = new.add("", LOOK_UP, LOOKED_UP, &sources);
         let on_cpu = new.add("", RESHAPE, IDS, &[on_cpu]);
         new.add("", EXPERTS, [1; 4], &[new.cached, new.tokens, slots]);
-        new.add("", EXPERTS, [1; 4], &[new.original, new.tokens, on_cpu]);
+        let on_cpu = new.memory.add_tensor(&NewTensor {
+            operation: EXPERTS,
+            sizes: [1; 4],
+            buffer: new.cpu,
+            sources: &[new.original, new.tokens, on_cpu],
+            ..NewTensor::default()
+        });
+        new.nodes.push(on_cpu);
         let (graph, added) = new.read();
         let memory: Vec<_> = added.iter().map(|w| (&*w.name, w.memory)).collect();
         let name = "blk.3.up_exps.weight";
@@ -1893,7 +1914,7 @@ mod tests {
         assert_eq!(graph.reads.len(), 2);
         let expected = Selection {
             matrices: Some((DATA, 8 * 4 * 4)),
-            is_on_gpu: false,
+            uses_gpu: false,
             ..cached_selection(vec![copied_ids, ids])
         };
         assert_eq!(graph.selections, [expected]);

@@ -16,6 +16,9 @@ pub struct Event<'a> {
     /// Number of events dropped so far because the buffer was full, not counting
     /// [`EventKind::RowLookup`] and [`EventKind::Expert`].
     pub lost_events: u32,
+    /// Number of lookups of expert IDs so far with a dropped event, plus the dropped
+    /// [`EventKind::Expert`] events.
+    pub lost_lookups: u32,
     pub kind: EventKind<'a>,
 }
 
@@ -109,12 +112,12 @@ impl<'a> RowIds<'a> {
 }
 
 const _: () = assert!(
-    size_of::<tt_event>() == 80,
-    "the eBPF programs send events of 80 bytes"
+    size_of::<tt_event>() == 88,
+    "the eBPF programs send events of 88 bytes"
 );
 const _: () = assert!(
-    size_of::<tt_row_lookup>() == 104,
-    "the row indices start at byte 104 of an event"
+    size_of::<tt_row_lookup>() == 112,
+    "the row indices start at byte 112 of an event"
 );
 
 /// Reads a value from the start of `bytes`. Also returns the remaining bytes.
@@ -181,6 +184,7 @@ pub(crate) fn read(bytes: &[u8]) -> Option<Event<'_>> {
         call: e.call,
         stack: e.stack,
         lost_events: e.lost_events,
+        lost_lookups: e.lost_lookups,
         kind,
     })
 }
@@ -196,10 +200,10 @@ mod tests {
         }
     }
 
-    /// Builds an event as the probe sends it: 80 bytes of `tt_event`, 24 more bytes of
+    /// Builds an event as the probe sends it: 88 bytes of `tt_event`, 24 more bytes of
     /// `tt_row_lookup`, and the row indices.
     fn record(used: u32, tokens: u32, ids: &[i32]) -> Vec<u8> {
-        let mut bytes = vec![0; 80];
+        let mut bytes = vec![0; 88];
         bytes[56..60].copy_from_slice(&3_u32.to_le_bytes());
         for n in [2, used, 7, 1, tokens, 0] {
             bytes.extend(n.to_le_bytes());

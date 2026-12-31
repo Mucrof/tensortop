@@ -161,7 +161,7 @@ pub enum Reason {
     KernelLacks(String),
     /// The kernel has this feature but didn't let us use it.
     KernelRejected(String),
-    /// The engine doesn't have this function.
+    /// The engine doesn't have this function, or doesn't use it.
     EngineLacks(String),
     /// The engine's structs don't have the expected layout. Names the check that failed.
     UnknownLayout(String),
@@ -178,7 +178,7 @@ pub enum Reason {
     LongPass {
         traced: u32,
     },
-    /// Events were dropped because the buffer was full.
+    /// Events were dropped because the buffer was full, or it's unknown to which pass they belong.
     Lost {
         events: u64,
     },

@@ -804,13 +804,13 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
                 experts,
                 tokens,
             } => self.end_pass(call, duration_ns, &experts, tokens.as_deref()),
-            Message::Lost { count, at_ns } => {
+            Message::Lost {
+                source,
+                count,
+                at_ns,
+            } => {
                 let (count, at) = (u64::from(count), self.time(at_ns));
-                self.report(Observation::Lost {
-                    source: Source::Tensors,
-                    count,
-                    at,
-                });
+                self.report(Observation::Lost { source, count, at });
             }
             Message::Interval {
                 pages,
@@ -2238,7 +2238,8 @@ mod tests {
             experts: 8,
             tokens: 2,
             matrices: None,
-            is_on_gpu: false,
+            uses_gpu: false,
+            is_traceable: true,
         };
         let accesses = [
             Access::Rows,
@@ -2378,7 +2379,8 @@ mod tests {
                 experts: 130,
                 tokens: 1,
                 matrices: None,
-                is_on_gpu: false,
+                uses_gpu: false,
+                is_traceable: true,
             }],
             ..graph_reading(&[])
         };
@@ -2421,7 +2423,8 @@ mod tests {
             experts: 8,
             tokens: 1,
             matrices: None,
-            is_on_gpu: weight == 1,
+            uses_gpu: weight == 1,
+            is_traceable: weight == 0,
         };
         // The copy can be in a buffer for weights or in the compute buffer. Only the first one counts
         // as a weight.
@@ -3334,7 +3337,8 @@ mod tests {
                 experts: 8,
                 tokens: 1,
                 matrices: None,
-                is_on_gpu: false,
+                uses_gpu: false,
+                is_traceable: true,
             }],
             reads: weights
                 .iter()

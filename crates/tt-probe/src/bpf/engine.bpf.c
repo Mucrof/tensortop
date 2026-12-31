@@ -16,9 +16,9 @@
 #include "event.h"
 #include "intervals.h"
 
-/* A pass over one token sends two or three events of 88 bytes, including the ring buffer's header,
- * and one of 368 bytes per layer with experts. With a GPU, it sends about 14 more small events. A
- * pass over 2,048 tokens sends 16 events of 8,304 bytes per layer. User space sets the size. */
+/* A pass over one token sends two or three events of 96 bytes, including the ring buffer's header,
+ * and one of 376 bytes per layer with experts. With a GPU, it sends about 14 more small events. A
+ * pass over 2,048 tokens sends 16 events of 8,312 bytes per layer. User space sets the size. */
 struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
 	__uint(max_entries, 4 * 1024 * 1024);
@@ -43,7 +43,7 @@ __u64 resets = 0;
 __u64 lookups = 0;
 __u64 lookups_in_call = 0; /* since the last compute call began */
 __u64 other_lookups = 0;   /* those that have nothing to do with experts */
-__u64 lost_lookups = 0;    /* those with a dropped event */
+__u64 lost_lookups = 0;    /* the others with a dropped event */
 
 /* A tensor that the engine copies from GPU memory to main memory. */
 struct download {
@@ -104,8 +104,10 @@ static __always_inline void fill_event(struct pt_regs *ctx, struct tt_event *e,
 	e->thread = (__u32)bpf_get_current_pid_tgid();
 	e->status = 0;
 	e->lost_events = (__u32)lost_events;
+	e->lost_lookups = (__u32)lost_lookups;
 	e->resets = (__u32)resets;
 	e->ended_interval = 0;
+	e->padding = 0;
 }
 
 static __always_inline struct tt_event *reserve_event(struct pt_regs *ctx, enum tt_event_kind kind)
@@ -341,8 +343,10 @@ static __always_inline void send_ids(struct tt_row_lookup *event, __s32 (*ids)[T
 	header->thread = (__u32)bpf_get_current_pid_tgid();
 	header->status = 0;
 	header->lost_events = (__u32)lost_events;
+	header->lost_lookups = (__u32)lost_lookups;
 	header->resets = (__u32)resets;
 	header->ended_interval = 0;
+	header->padding = 0;
 	event->lookup = lookup->index;
 	event->ids_per_token = lookup->ids_per_token;
 	event->n_tokens = lookup->n_tokens;
@@ -420,7 +424,8 @@ static __always_inline void send_lookup(struct lookup *lookup, bool experts)
 		send_small(lookup);
 	else
 		bpf_loop(MAX_LARGE_EVENTS, send_large, lookup, 0);
-	if (lookup->lost_events)
+	/* Without its token IDs, a pass has no text. That needs no counter. */
+	if (experts && lookup->lost_events)
 		__sync_fetch_and_add(&lost_lookups, 1);
 }
 
