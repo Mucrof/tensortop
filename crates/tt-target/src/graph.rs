@@ -372,7 +372,7 @@ impl GraphReader {
         if let Some((ids, tokens)) = input(b"inp_tokens") {
             (graph.token_ids, graph.tokens) = (Some(ids), Some(tokens));
         }
-        if self.computes_logits(&nodes) {
+        if self.computes_logits(&nodes, &graph) {
             let outputs = input(self.layout.variant.output_ids).map(|(_, outputs)| outputs);
             graph.outputs = outputs.or_else(|| self.output_rows(block, &nodes, graph.tokens?));
         }
@@ -403,12 +403,19 @@ impl GraphReader {
     /// generated them. Some versions then still compute the logits.
     /// ENGINE(llama.cpp b8681, b13710): src/llama-graph.cpp build_pooling, src/models/t5.cpp,
     /// src/llama-context.cpp llama_context::encode, llama_context::decode
-    fn computes_logits(&self, nodes: &[Node<'_>]) -> bool {
+    fn computes_logits(&self, nodes: &[Node<'_>], graph: &Graph) -> bool {
         let position = |name: &[u8]| nodes.iter().rposition(|(_, node)| node.name() == name);
-        let Some(logits) = position(b"result_output") else {
-            return false;
-        };
         let embeddings = position(b"result_embd_pooled");
+        let Some(logits) = position(b"result_output") else {
+            // The graph of PLaMo 3 doesn't name its logits. With tied embeddings, the output matrix
+            // is the embedding table.
+            // ENGINE(llama.cpp b8681, b13710): src/models/plamo3.cpp
+            let is_output = |(weight, access): &(WeightId, Access)| {
+                let name = &*self.known_structs.by_id[weight.0].name;
+                *access == Access::Whole && matches!(name, "output.weight" | "token_embd.weight")
+            };
+            return embeddings.is_none() && graph.reads.iter().any(is_output);
+        };
         let has_both = self.layout.variant.embeds_generated_text;
         embeddings.is_none_or(|at| has_both && at < logits)
     }
@@ -2160,6 +2167,49 @@ mod tests {
         // The embeddings of all tokens, or text of a model with a prediction head in ik_llama.cpp
         assert_eq!(outputs_of(&LLAMA_CPP, &[embeddings, logits]), None);
         assert_eq!(outputs_of(&IK_LLAMA_CPP, &[embeddings, logits]), Some(5));
+    }
+
+    /// Without a name, logits are recognized by the matrix that they are computed with.
+    #[test]
+    fn outputs_are_counted_if_the_logits_have_no_name() {
+        let outputs_of = |matrix, last| {
+            let mut memory = TestMemory::new();
+            let model = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
+            let matrix = memory.add_tensor(&NewTensor {
+                name: matrix,
+                sizes: [8, 40, 1, 1],
+                buffer: model,
+                ..NewTensor::default()
+            });
+            memory.used += 100 << 10;
+            let inputs = [("inp_tokens", 5), ("out_ids", 2)].map(|(name, count)| {
+                memory.add_tensor(&NewTensor {
+                    name,
+                    sizes: [count, 1, 1, 1],
+                    ..NewTensor::default()
+                })
+            });
+            let nodes = [
+                (LOOK_UP, [8, 5, 1, 1], [matrix, inputs[0]]),
+                (last, [40, 2, 1, 1], [matrix, inputs[1]]),
+            ];
+            let nodes = nodes.map(|(operation, sizes, sources)| {
+                memory.add_tensor(&NewTensor {
+                    operation,
+                    sizes,
+                    sources: &sources,
+                    ..NewTensor::default()
+                })
+            });
+            let graph = memory.add_graph(&nodes, &inputs);
+            graph_reader().read(graph, || true).0.unwrap().outputs
+        };
+        assert_eq!(outputs_of("output.weight", MULTIPLY), Some(2));
+        assert_eq!(outputs_of("token_embd.weight", MULTIPLY), Some(2));
+        // The embedding table is only used for the input.
+        assert_eq!(outputs_of("token_embd.weight", LOOK_UP), None);
+        // The matrix of a ranking model
+        assert_eq!(outputs_of("cls.output.weight", MULTIPLY), None);
     }
 
     /// ik_llama.cpp has larger structs, multiplies two matrices of an expert in one operation, and
