@@ -961,6 +961,37 @@ fn passes_take_precedence_over_loading_another_model() {
     assert_eq!(session.models(), [THIS_PASS, ModelId(2)]);
 }
 
+/// The engine doesn't need the CPU while it waits for a GPU or for another machine. The locations of
+/// the tensors don't always show that: with unified memory, a GPU reads them from anonymous memory.
+#[test]
+fn pass_without_cpu_use_is_over_unless_another_device_computes() {
+    let state = |location: &str, more: &str| {
+        let graph = format!(
+            r#"{{"list":7,"model":1,"scheduler":1,"reads":[[1,"whole","{location}"]],"experts":[],"matched":1{more}}}"#
+        );
+        let session = session_after(&[
+            START,
+            MODEL,
+            &graph,
+            r#"{"alive":1000000,"cpu":0,"read":0,"swap":0}"#,
+            r#"{"begin":1,"at":2000000,"list":7,"tokens":512,"outputs":0}"#,
+            r#"{"alive":4100000000,"cpu":1000000,"read":0,"swap":0}"#,
+        ]);
+        let end = session.passes(THIS_PASS).next().unwrap().end;
+        (session.engine().state, end)
+    };
+    let (is_over, runs) = (
+        (EngineState::Idle, PassEnd::Missing),
+        (EngineState::Working, PassEnd::Running),
+    );
+    assert_eq!(state("file", ""), is_over);
+    assert_eq!(state("copied", ""), is_over);
+    assert_eq!(state("copied", r#","ends_on_gpu":true"#), runs);
+    assert_eq!(state("gpu", ""), runs);
+    // For example on an RPC server
+    assert_eq!(state("unknown", ""), runs);
+}
+
 /// A pass can be reported after its model was unloaded. That doesn't mean that the model is loaded
 /// again, but a pass that begins later does.
 #[test]

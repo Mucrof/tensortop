@@ -2254,10 +2254,9 @@ impl ReferenceSession {
         {
             return true;
         }
-        let on_gpu = graph
-            .reads
-            .iter()
-            .any(|read| read.location == Location::Gpu);
+        let is_elsewhere =
+            |read: &Read| [Location::Gpu, Location::Unknown].contains(&read.location);
+        let on_gpu = graph.ends_on_gpu || graph.reads.iter().any(is_elsewhere);
         let since = begin.at.0.max(self.last_active());
         !on_gpu && self.last_sample().saturating_sub(since) >= IDLE_TIMEOUT_NS
     }

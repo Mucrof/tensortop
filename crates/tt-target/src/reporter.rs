@@ -1288,6 +1288,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             matched: u32::try_from(matched.len()).unwrap_or(u32::MAX),
             cache_bytes: graph.cache_bytes,
             uses_expert_cache: graph.uses_expert_cache,
+            ends_on_gpu: graph.ends_on_gpu,
         };
         // If the same graph was reported before, reuse its number.
         let is_known = self.graphs.iter().any(|old| {
@@ -2256,6 +2257,7 @@ mod tests {
             rows: vec![(WeightId(0), 2)],
             tokens: Some(2),
             outputs: Some(1),
+            ends_on_gpu: true,
             ..Graph::default()
         };
         let used_experts = |experts: &[u32]| UsedExperts {
@@ -2311,6 +2313,7 @@ mod tests {
                 matched: 4,
                 cache_bytes: None,
                 uses_expert_cache: false,
+                ends_on_gpu: true,
             }),
             Observation::PassBegan(PassBegan {
                 call: CallId(7),

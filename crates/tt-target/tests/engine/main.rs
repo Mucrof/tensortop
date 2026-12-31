@@ -24,7 +24,8 @@ use std::{
 use tt_fixtures::{Routed, Server, is_ik_llama_cpp, routed, routed_with_biases};
 use tt_model::{Model, TensorKind};
 use tt_session::{
-    Access, ComputeGraph, Observation, PassBegan, PassEnded, Reason, Session, Source, UsedExperts,
+    Access, ComputeGraph, Location, Observation, PassBegan, PassEnded, Reason, Session, Source,
+    UsedExperts,
     recording::{Reader, Writer},
 };
 use tt_target::{Engine, Error, StopSignal};
@@ -301,6 +302,10 @@ fn compare_with_known_routing(
             graph.matched, routed.tensors,
             "the graph contains every tensor of the file"
         );
+        // If a GPU is used at all, it also computes the output layer.
+        let mut locations = graph.reads.iter().map(|read| read.location);
+        let uses_gpu = locations.any(|location| location == Location::Gpu);
+        assert_eq!(graph.ends_on_gpu, uses_gpu, "pass {i}");
         token = routed.next(token);
     }
 

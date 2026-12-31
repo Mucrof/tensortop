@@ -43,7 +43,9 @@ pub(crate) struct Graph {
     pub uses_expert_cache: bool,
     /// Total size of the tensors in the graph.
     pub bytes: u64,
-    pub uses_gpu: bool,
+    /// Whether the engine can wait for another device without using the CPU. That is also possible
+    /// if the location of a tensor is unknown, for example because it's on another machine.
+    pub may_wait_for_gpu: bool,
 }
 
 impl Graph {
@@ -107,9 +109,11 @@ impl Graph {
             cache_bytes: graph.cache_bytes,
             uses_expert_cache: graph.uses_expert_cache,
             bytes: layouts.map(|tensor| tensor.size_bytes).sum(),
-            uses_gpu: access
-                .iter()
-                .any(|access| access & location_bits(Location::Gpu) != 0),
+            may_wait_for_gpu: graph.ends_on_gpu
+                || graph
+                    .reads
+                    .iter()
+                    .any(|read| matches!(read.location, Location::Gpu | Location::Unknown)),
             access,
         })
     }

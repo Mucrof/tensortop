@@ -181,6 +181,7 @@ impl Engine {
             matched: u32::try_from(tensors().count()).unwrap_or(0),
             cache_bytes: None,
             uses_expert_cache: false,
+            ends_on_gpu: false,
         };
         let mut pages = Vec::new();
         for (_, tensor) in tensors().filter(|(_, tensor)| tensor.expert_set.is_none()) {

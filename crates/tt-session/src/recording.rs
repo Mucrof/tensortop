@@ -110,7 +110,9 @@
 //! that the file contains with the same name, type and size. A tensor that is read in two ways
 //! counts once. `cache` is the size of the KV cache and is optional. `"expert_cache":true` means
 //! that the engine computes with copies of the experts in its expert cache, for example on a GPU.
-//! `home` is then the location from which it fills this cache.
+//! `home` is then the location from which it fills this cache. `"ends_on_gpu":true` means that a GPU
+//! computes the last operation, or another device that isn't the CPU. A pass can then take long
+//! without using the CPU.
 //!
 //! A number never refers to two different models or graphs. A graph that is used again keeps its
 //! number and doesn't need another line, even if the model was reloaded in between. After each

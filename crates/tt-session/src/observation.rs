@@ -223,6 +223,10 @@ pub struct ComputeGraph {
     /// Whether the engine computes with copies of the experts in its expert cache, for example on a
     /// GPU. `reads` contains the tensors from which it fills this cache.
     pub uses_expert_cache: bool,
+    /// Whether a GPU computes the last operation, or another device that isn't the CPU. The engine
+    /// can then wait for that device without using the CPU. The locations of the tensors don't always
+    /// show this: an integrated GPU can compute with tensors in anonymous memory.
+    pub ends_on_gpu: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

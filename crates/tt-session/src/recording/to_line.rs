@@ -158,6 +158,9 @@ fn write_graph(line: &mut Object, graph: &ComputeGraph) {
     if graph.uses_expert_cache {
         line.word_value("expert_cache", "true");
     }
+    if graph.ends_on_gpu {
+        line.word_value("ends_on_gpu", "true");
+    }
 }
 
 fn write_found_locations(line: &mut Object, found: &FoundLocations) {

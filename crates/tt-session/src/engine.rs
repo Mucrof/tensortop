@@ -59,9 +59,9 @@ impl ProcessActivity {
         }
         // CPU time doesn't show whether a GPU is still working.
         let graph = model.graphs.get(pass.graph);
-        let uses_gpu = graph.is_some_and(|graph| graph.uses_gpu);
+        let may_wait_for_gpu = graph.is_some_and(|graph| graph.may_wait_for_gpu);
         let since = start.0.max(self.last_active);
-        !uses_gpu && self.sampled_at.saturating_sub(since) >= IDLE_TIMEOUT_NS
+        !may_wait_for_gpu && self.sampled_at.saturating_sub(since) >= IDLE_TIMEOUT_NS
     }
 
     /// Returns the start of the current stretch of CPU use if it has lasted for the timeout. Any
