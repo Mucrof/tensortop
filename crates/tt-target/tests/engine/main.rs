@@ -377,8 +377,15 @@ fn root_experts_are_reported_with_other_load_options() {
 #[ignore = "needs root and the engine"]
 fn root_experts_with_biases_are_reported() {
     let routed = model_with_biases("biases");
-    let server = Server::start(&routed.file, &NO_CHECKPOINTS, &[]).unwrap();
-    compare_with_known_routing(&routed, &server, &[3, 50, 101, 7], 20);
+    let trace_with = |options: &[&str]| {
+        let options = [&NO_CHECKPOINTS, options].concat();
+        let server = Server::start(&routed.file, &options, &[]).unwrap();
+        compare_with_known_routing(&routed, &server, &[3, 50, 101, 7], 20);
+    };
+    trace_with(&[]);
+    if is_ik_llama_cpp().unwrap() {
+        trace_with(&["-muge"]);
+    }
 }
 
 /// Lets the engine process a prompt that is longer than the micro-batch size and generate 40

@@ -416,6 +416,10 @@ fn tensors(layers: u32, architecture: Architecture) -> Vec<Tensor> {
         layer_tensors.extend(match architecture {
             Architecture::Qwen3Moe => vec![],
             Architecture::GptOss => vec![
+                // ik_llama.cpp doesn't load the model without these three.
+                vector("attn_q.bias", WIDTH),
+                vector("attn_k.bias", WIDTH),
+                vector("attn_v.bias", WIDTH),
                 vector("attn_output.bias", WIDTH),
                 vector("attn_sinks.weight", u64::from(HEADS)),
                 vector("ffn_gate_inp.bias", experts),
