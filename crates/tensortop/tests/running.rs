@@ -1104,17 +1104,27 @@ fn root_doctor_reports_missing_sources() {
     }
     assert_eq!(lines, works);
 
-    // Hides both directories that list the page cache tracepoints, in a mount namespace of its own.
-    let hide = "for place in /sys/kernel/tracing /sys/kernel/debug; do \
-                [ ! -d $place ] || mount -t tmpfs none $place || exit; done; exec \"$0\" doctor";
-    let hidden = ["--mount", "sh", "-c", hide, PROGRAM];
-    let lines = source_lines(Command::new("unshare").args(hidden));
-    assert_eq!(lines[..2], works[..2], "the other sources must still work");
-    let ram = "  in RAM        unavailable: the kernel rejected a page cache probe:";
-    assert!(lines[2].starts_with(ram), "{lines:?}");
-    let disk = "  from disk     unavailable for the same reason.";
-    assert_eq!(lines[3], disk);
-    assert_eq!(lines[4..], works[4..]);
+    // Hides directories of the kernel in a separate mount namespace.
+    let without = |directories: &str| {
+        let hide = format!(
+            "for place in {directories}; do \
+             [ ! -d $place ] || mount -t tmpfs none $place || exit; done; exec \"$0\" doctor"
+        );
+        source_lines(Command::new("unshare").args(["--mount", "sh", "-c", &hide, PROGRAM]))
+    };
+    // Both directories list the page cache tracepoints. The other sources must still work.
+    let mut expected = works;
+    expected[2] = "  in RAM        unavailable: the kernel rejected a page cache probe: tracefs is \
+                   not mounted at /sys/kernel/tracing.";
+    expected[3] = "  from disk     unavailable for the same reason.";
+    let lines = without("/sys/kernel/tracing /sys/kernel/debug");
+    assert_eq!(lines, expected);
+    let first = "  used tensors  unavailable: the kernel rejected the engine probes: it has no type \
+                 information (CONFIG_DEBUG_INFO_BTF).";
+    let lines = without("/sys/kernel/btf");
+    assert_eq!(lines[0], first);
+    let same_reason = |line: &String| line.ends_with("  unavailable for the same reason.");
+    assert!(lines[1..].iter().all(same_reason), "{lines:?}");
 
     // Without capabilities, as in a container.
     let without_rights = ["--inh-caps=-all", "--bounding-set=-all", PROGRAM, "doctor"];

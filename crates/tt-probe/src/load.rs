@@ -81,12 +81,25 @@ pub(crate) fn rejected(subject: &'static str) -> impl Fn(libbpf_rs::Error) -> Er
         if error.kind() == libbpf_rs::ErrorKind::PermissionDenied && !was_read {
             return Error::PermissionDenied;
         }
+        let missing_part = missing_part(&log).map(str::to_owned);
         Error::Rejected {
             subject,
-            reason: error.to_string(),
+            reason: missing_part.unwrap_or_else(|| error.to_string()),
             log,
         }
     }
+}
+
+/// Returns which part of the system is missing, if the messages of libbpf show that. The error that
+/// it returns is only ESRCH or ENOENT.
+fn missing_part(log: &str) -> Option<&'static str> {
+    if log.contains("failed to find valid kernel BTF") {
+        return Some("it has no type information (CONFIG_DEBUG_INFO_BTF)");
+    }
+    // If tracefs is mounted, the kernel lacks this tracepoint.
+    let is_mounted = Path::new("/sys/kernel/tracing/events").exists();
+    (log.contains("failed to determine tracepoint") && !is_mounted)
+        .then_some("tracefs is not mounted at /sys/kernel/tracing")
 }
 
 pub(crate) fn map_error(error: io::Error) -> Error {
