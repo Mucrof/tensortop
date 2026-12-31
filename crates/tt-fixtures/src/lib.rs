@@ -30,10 +30,12 @@ pub use routed::{
 pub use server::{Client, Server, engine_directory, is_ik_llama_cpp, server_command};
 
 /// Waits until no other test uses the kernel's idle page tracking, because tensortop needs exclusive
-/// access to it. The lock is released when the file is dropped.
+/// access to it. The lock is released when the file is dropped. Some kernels, such as Debian's,
+/// don't have it.
 pub fn lock_idle_page_tracking() -> io::Result<File> {
     // tensortop itself locks a file in this directory.
-    let directory = File::open("/sys/kernel/mm/page_idle")?;
+    let directory = File::open("/sys/kernel/mm/page_idle")
+        .map_err(|error| io::Error::new(error.kind(), "this kernel has no idle page tracking"))?;
     directory.lock()?;
     Ok(directory)
 }

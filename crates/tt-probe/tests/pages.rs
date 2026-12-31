@@ -775,13 +775,11 @@ fn shell(lines: &str) -> bool {
     shell.args(["-ec", lines]).status().unwrap().success()
 }
 
-/// Creates files on a new btrfs file system with two subvolumes, `one` and `two`. Returns `None` if
-/// btrfs isn't available.
-fn on_btrfs<T>(name: &str, create: impl FnOnce() -> T) -> Option<T> {
-    if !shell("modprobe btrfs loop") {
-        println!("btrfs is not available, test skipped");
-        return None;
-    }
+/// Creates files on a new btrfs file system with two subvolumes, `one` and `two`. The kernel can
+/// log warnings about extent buffers when the file system is unmounted. Linux 7.0 also does that if
+/// no eBPF program is loaded.
+fn on_btrfs<T>(name: &str, create: impl FnOnce() -> T) -> T {
+    assert!(shell("modprobe -a btrfs loop"), "this kernel has no btrfs");
     let dir = env!("CARGO_TARGET_TMPDIR");
     assert!(shell(&format!(
         "cd {dir}; truncate -s 120M {name}.image; mkfs.btrfs -q {name}.image; mkdir -p {name}
@@ -793,7 +791,7 @@ fn on_btrfs<T>(name: &str, create: impl FnOnce() -> T) -> Option<T> {
     assert!(shell(&format!(
         "cd {dir}; umount -l {name}; rm {name}.image; rmdir {name}"
     )));
-    Some(files)
+    files
 }
 
 /// Btrfs doesn't allocate memory during a direct read. If only a part of the destination is present,
@@ -807,9 +805,6 @@ fn root_interrupted_direct_reads_of_btrfs_are_recorded_once() {
         file.fill(4200 * PAGE + 100);
         file
     });
-    let Some(file) = file else {
-        return;
-    };
     for present_halves in 1..=2 {
         assert_direct_reads_are_recorded(&file, present_halves, own_pid());
     }
@@ -838,9 +833,7 @@ fn root_btrfs_files_with_the_same_inode_are_distinguished() {
     let files = on_btrfs("btrfs", || {
         ["btrfs/one/file", "btrfs/two/file"].map(|name| SparseFile::new(name, 5000))
     });
-    let Some([one, two]) = &files else {
-        return;
-    };
+    let [one, two] = &files;
     let number = |file: &SparseFile| file.file.metadata().unwrap().ino();
     assert_eq!(number(one), number(two));
 

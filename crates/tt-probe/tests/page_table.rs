@@ -128,7 +128,7 @@ fn clear_accessed_bits(pages: &[MappedPage]) {
     let bitmap = File::options()
         .write(true)
         .open("/sys/kernel/mm/page_idle/bitmap")
-        .unwrap();
+        .unwrap_or_else(|error| panic!("idle page tracking is not available: {error}"));
     let mut folios: Vec<u64> = pages.iter().map(|page| page.folio).collect();
     folios.dedup();
     for folio in folios {
