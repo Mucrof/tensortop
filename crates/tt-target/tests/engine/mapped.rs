@@ -3,13 +3,13 @@
 use std::{
     collections::BTreeSet,
     ffi::OsStr,
-    fs::File,
+    fs::{self, File},
     sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
 
-use tt_fixtures::{Mapper, engine_directory, server_command};
+use tt_fixtures::{Mapper, Routed, engine_directory, server_command};
 use tt_model::{Model, Piece, SetId};
 use tt_session::{ModelId, Observation, PieceList, Reason, Source, SourceState, UncheckedReason};
 use tt_target::{Engine, EngineSearch, Error, IdleReason};
@@ -98,11 +98,38 @@ fn add_pieces(pieces: &mut Pieces, list: &PieceList, model: &Model) {
     }
 }
 
+/// Returns how many pages the kernel has evicted, or moved to other page frames, since the machine
+/// was started. Some are counted twice.
+/// KERNEL(7.0, 7.4): mm/vmstat.c vmstat_text
+fn evicted_or_moved_pages() -> u64 {
+    let counters = fs::read_to_string("/proc/vmstat").unwrap();
+    let counters = counters.lines().filter_map(|line| line.split_once(' '));
+    let counters = counters
+        .filter(|(name, _)| name.starts_with("pgsteal_") || *name == "pgmigrate_success")
+        .map(|(_, count)| count.parse::<u64>().unwrap());
+    counters.sum()
+}
+
+/// If the kernel evicts or moves pages of a process, it removes page table entries, and tensortop
+/// reports that it doesn't know whether some of the pages were accessed. The test is then repeated.
 #[test]
 #[ignore = "needs root"]
 fn root_accessed_tensors_and_experts_are_reported() {
     let _lock = tt_fixtures::lock_idle_page_tracking().unwrap();
     let routed = model("accessed");
+    for _ in 0..5 {
+        let before = evicted_or_moved_pages();
+        let Err(unknown) = compare_accessed_pieces(&routed) else {
+            return;
+        };
+        assert_ne!(evicted_or_moved_pages(), before, "{unknown}");
+    }
+    panic!("the kernel has evicted or moved pages during every attempt");
+}
+
+/// Checks that exactly the tensors and experts that a process reads are reported. Returns an error
+/// if some of them are unknown because a page table entry was removed.
+fn compare_accessed_pieces(routed: &Routed) -> Result<(), String> {
     let model = tt_model::open(&routed.file).unwrap();
     let file = File::open(&routed.file).unwrap();
     // The kernel skips pages that are being written to disk when it clears accessed bits.
@@ -149,12 +176,6 @@ fn root_accessed_tensors_and_experts_are_reported() {
         wait_for_windows(2);
         process.exit().unwrap();
     });
-    let session = session(&trace);
-    let all: Vec<Piece> = model.tensors().map(|(id, _)| Piece::Tensor(id)).collect();
-    let after_load = session.accessed(ModelId(1), &all).unwrap();
-    assert_eq!(after_load.accessed_bytes, 0);
-    assert_eq!(after_load.never_seen_bytes, after_load.not_seen_bytes);
-
     let (mut accessed, mut shared) = (Pieces::default(), Pieces::default());
     for observation in &trace.all {
         let Observation::Accessed(window) = observation else {
@@ -170,9 +191,10 @@ fn root_accessed_tensors_and_experts_are_reported() {
                     assert_eq!(pieces, (BTreeSet::from([table]), BTreeSet::new()));
                 }
                 UncheckedReason::SharedEntry => add_pieces(&mut shared, list, &model),
-                UncheckedReason::RemovedEntry
-                | UncheckedReason::Changed
-                | UncheckedReason::NotMapped => panic!("{reason:?}: {pieces:?}"),
+                UncheckedReason::RemovedEntry | UncheckedReason::Changed => {
+                    return Err(format!("{reason:?}: {pieces:?}"));
+                }
+                UncheckedReason::NotMapped => panic!("{pieces:?}"),
             }
         }
     }
@@ -182,7 +204,14 @@ fn root_accessed_tensors_and_experts_are_reported() {
     };
     assert_eq!(accessed, pieces(matrix, [0, 8]));
     assert_eq!(shared, pieces(norm, [1, 9]));
+
+    let session = session(&trace);
+    let all: Vec<Piece> = model.tensors().map(|(id, _)| Piece::Tensor(id)).collect();
+    let after_load = session.accessed(ModelId(1), &all).unwrap();
+    assert_eq!(after_load.accessed_bytes, 0);
+    assert_eq!(after_load.never_seen_bytes, after_load.not_seen_bytes);
     assert_eq!(session.sources()[&Source::Accessed], SourceState::Working);
+    Ok(())
 }
 
 /// For example, a Python program can read the metadata of a model before it loads llama.cpp.
