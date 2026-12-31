@@ -11,10 +11,12 @@ enum tt_event_kind {
 };
 
 enum tt_limits {
-	TT_MAX_USED = 16, /* maximum number of experts per token */
-	/* Tokens per event. A pass over one token sends one small event per layer. */
-	TT_SMALL_EVENT_TOKENS = 4,
-	TT_LARGE_EVENT_TOKENS = 128,
+	TT_MAX_USED = 32, /* maximum number of experts per token */
+	/* Row indices per event. A pass over one token sends one small event per layer. */
+	TT_SMALL_EVENT_IDS = 32,
+	TT_LARGE_EVENT_IDS = 2048,
+	TT_MAX_EVENT_TOKENS = 256, /* maximum number of tokens per event, each read separately */
+	TT_MAX_TOKENS = 16384,     /* the rest of a longer pass isn't traced */
 };
 
 struct tt_event {
@@ -40,8 +42,8 @@ struct tt_event {
 /*
  * Row indices of a GET_ROWS for some of its tokens: either the IDs of the experts selected for each
  * token, or the token IDs themselves, with one number per token. If a GPU has selected the experts,
- * their IDs are sent without a GET_ROWS. The struct is followed by TT_MAX_USED numbers per token, of
- * which the first ids_per_token are valid.
+ * their IDs are sent without a GET_ROWS. The struct is followed by ids_per_token numbers for each
+ * token that was read.
  */
 struct tt_row_lookup {
 	struct tt_event event;

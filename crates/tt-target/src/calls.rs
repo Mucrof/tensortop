@@ -42,10 +42,6 @@ use crate::{
     raw_struct::Weight,
 };
 
-/// Maximum number of tokens per pass for which the eBPF program reports the experts.
-const MAX_TOKENS: u32 = 16_384;
-/// Maximum number of tokens in one event.
-const TOKENS_PER_EVENT: u32 = 128;
 /// Maximum number of calls to remember for later intervals. A single interval has far fewer, so the
 /// limit only matters if no intervals are collected.
 const MAX_SPANS: usize = 4096;
@@ -681,15 +677,12 @@ impl ExpertBits {
         self.is_invalid |=
             (ids.ids_per_token, ids.tokens) != (product.used_per_token, product.tokens);
         for token in ids.by_token() {
-            let mut own = [u32::MAX; RowIds::MAX_EXPERTS_PER_TOKEN];
-            for (i, number) in token.enumerate() {
-                let number = u32::try_from(number).unwrap_or(u32::MAX);
-                if number >= product.experts || own.contains(&number) {
-                    self.is_invalid = true;
-                    continue;
+            for (i, number) in token.clone().enumerate() {
+                let is_new = !token.clone().take(i).any(|other| other == number);
+                match u32::try_from(number) {
+                    Ok(expert) if expert < product.experts && is_new => self.set(expert),
+                    _ => self.is_invalid = true,
                 }
-                own[i] = number;
-                self.set(number);
             }
             self.tokens += 1;
         }
@@ -711,19 +704,31 @@ impl ExpertBits {
 
     /// Returns the experts that are known. `has_lost` is set if some experts of the call were lost.
     fn used_experts(&self, product: &Selection, has_lost: bool) -> UsedExperts {
-        let expected_inputs = product.used_per_token.saturating_mul(product.tokens);
+        let (used, max_used) = (product.used_per_token, RowIds::MAX_EXPERTS_PER_TOKEN);
+        let expected_inputs = used.saturating_mul(product.tokens);
         let missing_reason = if self.is_invalid {
             Some(Reason::UnknownLayout("invalid expert IDs".to_owned()))
         } else if product.tokens == 0 {
             // The engine skips operations without any tokens, so the shape is unknown.
             Some(Reason::UnknownLayout("shape of the expert IDs".to_owned()))
+        } else if used == product.experts {
+            // Older versions of the engine use all experts in the warm-up pass after loading.
+            // ENGINE(llama.cpp b8681): src/llama-graph.cpp llm_graph_context, n_expert_used
+            return UsedExperts {
+                experts: (0..used).collect(),
+                incomplete: None,
+            };
         } else if self.tokens >= product.tokens || self.inputs >= expected_inputs {
             None
         } else if product.uses_gpu && self.tokens == 0 && !(has_lost && product.is_traceable) {
             // With ik_llama.cpp, the CPU may have reported the experts that it has computed itself.
             Some(Reason::ComputedOnGpu)
-        } else if self.tokens == MAX_TOKENS {
-            Some(Reason::LongPass { traced: MAX_TOKENS })
+        } else if used > max_used && self.inputs == 0 {
+            let limit = format!("more than {max_used} experts per token");
+            Some(Reason::UnknownLayout(limit))
+        } else if self.tokens >= RowIds::MAX_TOKENS {
+            let traced = self.tokens;
+            Some(Reason::LongPass { traced })
         } else if !has_lost && self.lookup.is_some() {
             Some(Reason::UnknownLayout("unreadable expert IDs".to_owned()))
         } else if !has_lost {
@@ -735,9 +740,9 @@ impl ExpertBits {
                 events: u64::from(missing_inputs.div_ceil(product.tokens)),
             })
         } else {
-            let records = (product.tokens - self.tokens).div_ceil(TOKENS_PER_EVENT);
+            let missing = product.tokens.min(RowIds::MAX_TOKENS) - self.tokens;
             Some(Reason::Lost {
-                events: u64::from(records),
+                events: u64::from(missing.div_ceil(RowIds::tokens_per_event(used))),
             })
         };
         let groups = (0..).step_by(64).zip(&self.bits);
@@ -880,14 +885,9 @@ mod tests {
         )
     }
 
-    /// The numbers of these tokens, padded to the fixed size per token that events have.
-    fn padded(tokens: &[[i32; 2]]) -> Vec<[u8; 4]> {
-        let token = |two: &[i32; 2]| {
-            let mut all = [[7; 4]; RowIds::MAX_EXPERTS_PER_TOKEN];
-            (all[0], all[1]) = (two[0].to_le_bytes(), two[1].to_le_bytes());
-            all
-        };
-        tokens.iter().flat_map(token).collect()
+    /// Row indices as an event contains them.
+    fn raw(ids: &[i32]) -> Vec<[u8; 4]> {
+        ids.iter().map(|id| id.to_le_bytes()).collect()
     }
 
     /// Returns the messages for these events as text, except for `ReturnAddress`.
@@ -958,7 +958,7 @@ mod tests {
 
     #[test]
     fn experts_of_all_tokens_are_merged() {
-        let (first, second) = (padded(&[[3, 70]]), padded(&[[99, 3], [0, 70]]));
+        let (first, second) = (raw(&[3, 70]), raw(&[99, 3, 0, 70]));
         let ids = |first, ids| {
             event(
                 1,
@@ -992,7 +992,7 @@ mod tests {
         const COPY: u64 = NUMBERS + 0x100;
         let mut graph = list(3).unwrap();
         graph.selections[0].ids.push(Address(COPY));
-        let (first, second) = (padded(&[[3, 70]]), padded(&[[99, 3], [0, 70]]));
+        let (first, second) = (raw(&[3, 70]), raw(&[99, 3, 0, 70]));
         let ids = |first, ids| {
             let ids = RowIds::new((5, COPY), (2, 3, first), ids);
             event(1, STACK - 64, EventKind::RowLookup(ids))
@@ -1006,7 +1006,7 @@ mod tests {
     #[test]
     fn unknown_experts_have_a_reason() {
         let used = |lost_lookups, change: &dyn Fn(&mut Selection)| {
-            let mut graph = list(200).unwrap();
+            let mut graph = list(300).unwrap();
             change(&mut graph.selections[0]);
             let events = [begin(1), after_loss(lost_lookups, back(1))];
             messages(vec![Some(graph)], &events).pop().unwrap()
@@ -1032,6 +1032,46 @@ mod tests {
         let without_shape = used(0, &|selection| selection.tokens = 0);
         let reason = r#"UnknownLayout("shape of the expert IDs")"#;
         assert_eq!(without_shape, expected(reason));
+        let too_many = used(0, &|selection| selection.used_per_token = 33);
+        let reason = r#"UnknownLayout("more than 32 experts per token")"#;
+        assert_eq!(too_many, expected(reason));
+    }
+
+    /// The warm-up pass of older engines does this. The result is known without any event, also if a
+    /// GPU computes the pass.
+    #[test]
+    fn all_experts_are_used_if_each_token_uses_all() {
+        let mut graph = list(2).unwrap();
+        let selection = &mut graph.selections[0];
+        (selection.experts, selection.used_per_token) = (40, 40);
+        (selection.uses_gpu, selection.is_traceable) = (true, false);
+        let all: Vec<u32> = (0..40).collect();
+        let expected = format!("1 took 0: [({all:?}, None)]");
+        let log = messages(vec![Some(graph)], &[begin(1), back(1)]);
+        assert_eq!(log[1], expected);
+    }
+
+    /// The program stops after a fixed number of tokens. That isn't a loss.
+    #[test]
+    fn long_pass_reports_how_many_tokens_were_traced() {
+        let per_event = RowIds::tokens_per_event(2);
+        let events = RowIds::MAX_TOKENS / per_event;
+        let ids = raw(&[3, 70].repeat(per_event.try_into().unwrap()));
+        let look_ups = (0..events).map(|i| {
+            let shape = (2, 40_000, i * per_event);
+            let ids = RowIds::new((5, NUMBERS), shape, &ids);
+            event(1, STACK - 64, EventKind::RowLookup(ids))
+        });
+        let look_ups: Vec<_> = look_ups.collect();
+        let used = |look_ups: &[Event<'_>], end| {
+            let events = [&[begin(1)], look_ups, &[end]].concat();
+            messages(vec![list(40_000)], &events).pop().unwrap()
+        };
+        let expected = |reason| format!("1 took 0: [([3, 70], Some({reason}))]");
+        let long = "LongPass { traced: 16384 }";
+        assert_eq!(used(&look_ups, back(1)), expected(long));
+        let lost = "Lost { events: 1 }";
+        assert_eq!(used(&look_ups[1..], after_loss(1, back(1))), expected(lost));
     }
 
     /// Lost expert events only affect the calls that were running, unlike lost events of the calls.
@@ -1118,7 +1158,7 @@ mod tests {
                 ..Graph::default()
             })
         };
-        let (one, two) = (padded(&[[5, 0]]), padded(&[[6, 0], [-1, 0]]));
+        let (one, two) = (raw(&[5]), raw(&[6, -1]));
         let ids = |look_up, first, id_list| {
             let record = if look_up == 9 { NUMBERS } else { WORDS };
             let ids = RowIds::new((look_up, record), (1, 3, first), id_list);
@@ -1147,7 +1187,7 @@ mod tests {
     #[test]
     fn invalid_expert_numbers_are_rejected() {
         for ids in [[100, 1], [-1, 1], [1, 1]] {
-            let ids = padded(&[ids]);
+            let ids = raw(&ids);
             let experts = RowIds::new((5, NUMBERS), (2, 1, 0), &ids);
             let events = [
                 begin(1),

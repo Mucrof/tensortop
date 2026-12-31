@@ -265,23 +265,23 @@ fn root_passes_and_their_experts_are_reported() {
         "call 2 5 6 after 1 resets",
     ];
     assert_eq!(log[..4], begin);
-    // 300 tokens are split into three events. Together they contain all of the engine's indices.
-    let pieces: Vec<&str> = log[4..7]
+    // 300 tokens are split into two events. Together they contain all of the engine's indices.
+    let pieces: Vec<&str> = log[4..6]
         .iter()
         .map(|s| s.split(") ").next().unwrap())
         .collect();
     assert_eq!(
         pieces,
-        [0, 128, 256].map(|first| format!("call 2 look-up 1 (2, 300, {first}"))
+        [0, 256].map(|first| format!("call 2 look-up 1 (2, 300, {first}"))
     );
-    let received: Vec<&str> = log[4..7]
+    let received: Vec<&str> = log[4..6]
         .iter()
         .map(|s| s.split(") ").nth(1).unwrap())
         .collect();
     let received = received.join("").replace("]][[", "], [");
     let known: Vec<[i32; 2]> = many.chunks(4).map(|t| [t[0], t[1]]).collect();
     assert_eq!(received, format!("{known:?}"));
-    assert_eq!(log[7..], ["call 2 return -3"]);
+    assert_eq!(log[6..], ["call 2 return -3"]);
     let known = EventCounts {
         compute_calls: 2,
         lookups: 3,
@@ -352,7 +352,7 @@ fn root_experts_chosen_by_a_gpu_are_reported() {
     assert_eq!(log[..2], expected);
     let pieces = log[2..].iter().map(|s| s.split(") ").next().unwrap());
     let pieces: Vec<&str> = pieces.collect();
-    let expected = [0, 128, 256].map(|first| format!("call 0 look-up 3 (2, 300, {first}"));
+    let expected = [0, 256].map(|first| format!("call 0 look-up 3 (2, 300, {first}"));
     assert_eq!(pieces, expected);
     let expected = EventCounts {
         lookups: 3,
@@ -368,7 +368,7 @@ fn root_experts_chosen_by_a_gpu_are_reported() {
 fn root_experts_uploaded_to_a_gpu_are_reported() {
     let numbers = row_ids(300);
     let on_gpu = |used, tokens| Tensor::new([used, tokens], 16, 0x1000);
-    let (two, many, logits) = (on_gpu(2, 2), on_gpu(2, 300), on_gpu(17, 2));
+    let (two, many, logits) = (on_gpu(2, 2), on_gpu(2, 300), on_gpu(33, 2));
     // With an expert cache, the IDs are a vector. The tensor that it was made from has no gaps
     // between the tokens.
     let dense_numbers = numbers.chunks(4).flat_map(|token| &token[..2]);
@@ -381,7 +381,7 @@ fn root_experts_uploaded_to_a_gpu_are_reported() {
     };
     let two_as_vector = vector_of(&dense_two, 4);
     let many_as_vector = vector_of(&dense_many, 600);
-    let logits_as_vector = vector_of(&logits, 34);
+    let logits_as_vector = vector_of(&logits, 66);
     let no_nodes = Graph {
         leafs: 0,
         nodes: 0,
@@ -428,7 +428,7 @@ fn root_experts_uploaded_to_a_gpu_are_reported() {
         copy_experts(&two, &numbers, 0, &|| pass(&[]));
         // The first numbers are missing.
         copy_experts(&two, &numbers, 8, &|| ());
-        // No model uses 17 experts per token.
+        // No known model uses 33 experts per token.
         copy_experts(&logits, &numbers, 0, &|| ());
         copy_experts(&logits_as_vector, &numbers, 0, &|| ());
         reader.read().unwrap();
@@ -446,10 +446,10 @@ fn root_experts_uploaded_to_a_gpu_are_reported() {
         (&two, 2),
     ];
     for (lookup, (ids, tokens)) in (1..).zip(copies) {
-        // An event contains up to 128 tokens.
-        for (event, numbers) in (0..).zip(dense_numbers[..2 * tokens].chunks(2 * 128)) {
+        // An event contains up to 256 tokens.
+        for (event, numbers) in (0..).zip(dense_numbers[..2 * tokens].chunks(2 * 256)) {
             let numbers: Vec<Vec<i32>> = numbers.chunks(2).map(<[i32]>::to_vec).collect();
-            expected.push((lookup, ids.address(), 128 * event, numbers));
+            expected.push((lookup, ids.address(), 256 * event, numbers));
         }
     }
     assert_eq!(received.into_inner(), expected);
@@ -459,6 +459,67 @@ fn root_experts_uploaded_to_a_gpu_are_reported() {
         ..EventCounts::default()
     };
     assert_eq!(counts.unwrap(), expected);
+}
+
+/// An event has room for 2,048 IDs of at most 256 tokens. Events that would begin after 16,384 tokens
+/// aren't sent.
+#[test]
+#[ignore = "needs root"]
+fn root_number_of_experts_per_token_determines_the_events() {
+    const TOTAL: usize = 40;
+    let cases: [(usize, usize, Vec<u32>); 8] = [
+        // Few tokens fit into a small event, which has room for 32 IDs.
+        (32, 1, vec![0]),
+        (22, 1, vec![0]),
+        (22, 2, vec![0]),
+        (22, 200, vec![0, 93, 186]),
+        (32, 65, vec![0, 64]),
+        (4, 257, vec![0, 256]),
+        (22, 20_000, (0..177).map(|event| 93 * event).collect()),
+        (33, 1, vec![]),
+    ];
+    // Each token has the IDs of all experts, sorted by their probability.
+    let ids: Vec<i32> = (0..).take(20_000 * TOTAL).collect();
+    let gates = Tensor::new([1, TOTAL as u64], 4, 0);
+    let received = RefCell::new(Vec::new());
+    let counts = with_programs(LAYOUT, TokenIds::Ignore, 1 << 22, |programs| {
+        let events = programs.events().unwrap();
+        let reader = events.reader(|event| {
+            if let EventKind::RowLookup(e) = event.kind {
+                let ids: Vec<Vec<i32>> = e.by_token().map(Iterator::collect).collect();
+                received.borrow_mut().push((e.lookup, e.first_token, ids));
+            }
+        });
+        let reader = reader.unwrap();
+        let rows = attach(programs, Probe::RowLookup, look_up_rows as *const () as u64);
+        for (used, tokens, _) in &cases {
+            let sizes = [*used, *tokens].map(|size| size as u64);
+            let ids = Tensor::new(sizes, 4 * TOTAL as u64, ids.as_ptr() as u64);
+            let look_up = Tensor::new([1, sizes[0]], 4, 0).with_sources([&gates, &ids]);
+            pass(&[(FIRST, &look_up)]);
+        }
+        reader.read().unwrap();
+        drop(rows);
+        programs.counts()
+    });
+    let received = received.into_inner();
+    for (lookup, (used, tokens, first_tokens)) in (1..).zip(&cases) {
+        let events: Vec<_> = received.iter().filter(|event| event.0 == lookup).collect();
+        let first: Vec<u32> = events.iter().map(|event| event.1).collect();
+        assert_eq!(first, *first_tokens, "{used} experts, {tokens} tokens");
+        let traced = match first.is_empty() {
+            true => 0,
+            false => (*tokens).min(16_384_usize.next_multiple_of(93)),
+        };
+        let expected = (0..traced).map(|token| &ids[token * TOTAL..][..*used]);
+        let read = events.iter().flat_map(|event| &event.2);
+        assert!(read.eq(expected), "{used} experts, {tokens} tokens");
+    }
+    let known = EventCounts {
+        lookups: 8,
+        ..EventCounts::default()
+    };
+    assert_eq!(counts.unwrap(), known);
 }
 
 /// Token IDs are one row index per token. They are only sent with text enabled.
@@ -724,5 +785,5 @@ fn loading_without_root_returns_not_allowed() {
     if let Err(error) = with_programs(LAYOUT, TokenIds::Ignore, BUFFER_BYTES, |_| ()) {
         assert_eq!(error, tt_probe::Error::PermissionDenied);
     }
-    assert_eq!(RowIds::MAX_EXPERTS_PER_TOKEN, 16);
+    assert_eq!(RowIds::MAX_EXPERTS_PER_TOKEN, 32);
 }

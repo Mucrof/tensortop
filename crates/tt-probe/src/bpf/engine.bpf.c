@@ -18,13 +18,13 @@
 
 /* A pass over one token sends two or three events of 96 bytes, including the ring buffer's header,
  * and one of 376 bytes per layer with experts. With a GPU, it sends about 14 more small events. A
- * pass over 2,048 tokens sends 16 events of 8,312 bytes per layer. User space sets the size. */
+ * pass over 2,048 tokens with 8 experts each sends 8 events of 8,440 bytes per layer. User space sets
+ * the size. */
 struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
 	__uint(max_entries, 4 * 1024 * 1024);
 } events SEC(".maps");
 
-#define MAX_LARGE_EVENTS 128 /* 16,384 tokens per pass */
 /* Number of nodes at the start of a graph that are checked for a MUL_MAT_ID. In a part of a graph that
  * begins with experts, at most two views come before it. */
 #define MAX_CHECKED_NODES 16
@@ -288,18 +288,21 @@ struct lookup {
 	__u64 stride; /* distance between the indices of two tokens in bytes */
 	__u32 ids_per_token;
 	__u32 n_tokens;
-	__u32 index;       /* number within the compute call, starting at 1 */
-	__u32 lost_events; /* how many of its events were dropped */
+	__u32 index;            /* number within the compute call, starting at 1 */
+	__u16 lost_events;      /* how many of its events were dropped */
+	__u16 tokens_per_event; /* in a full event */
 };
 
+/* The additional elements are never used, but the verifier requires them. It only knows the limits of
+ * the position and of the length of a token's indices, not that both never reach them together. */
 struct small_event {
 	struct tt_row_lookup head;
-	__s32 ids[TT_SMALL_EVENT_TOKENS][TT_MAX_USED];
+	__s32 ids[TT_SMALL_EVENT_IDS + TT_MAX_USED];
 };
 
 struct large_event {
 	struct tt_row_lookup head;
-	__s32 ids[TT_LARGE_EVENT_TOKENS][TT_MAX_USED];
+	__s32 ids[TT_LARGE_EVENT_IDS + TT_MAX_USED];
 };
 
 /*
@@ -325,12 +328,11 @@ static __always_inline void submit_lookup(void *event)
 
 /* Fills an event with the row indices of the tokens from `first_token` on, and sends it. The space
  * after the last token isn't cleared. */
-static __always_inline void send_ids(struct tt_row_lookup *event, __s32 (*ids)[TT_MAX_USED],
-				     __u32 max_tokens, const struct lookup *lookup,
-				     __u32 first_token)
+static __always_inline void send_ids(struct tt_row_lookup *event, __s32 *ids, __u32 max_ids,
+				     const struct lookup *lookup, __u32 first_token)
 {
+	__u32 used = lookup->ids_per_token, i, at = 0;
 	struct tt_event *header = &event->event;
-	__u32 bytes = lookup->ids_per_token * sizeof(__s32), i = 0;
 
 	header->time_ns = bpf_ktime_get_ns();
 	header->call = calls;
@@ -352,12 +354,17 @@ static __always_inline void send_ids(struct tt_row_lookup *event, __s32 (*ids)[T
 	event->n_tokens = lookup->n_tokens;
 	event->first_token = first_token;
 	event->padding = 0;
-	if (bytes <= sizeof(ids[0]))
-		for (; i < max_tokens && first_token + i < lookup->n_tokens; i++)
-			if (bpf_probe_read_user(ids[i], bytes,
-						(void *)lookup->data +
-							(__u64)(first_token + i) * lookup->stride))
-				break;
+	for (i = 0; i < max_ids && i < TT_MAX_EVENT_TOKENS; i++) {
+		if (i >= lookup->tokens_per_event || first_token + i >= lookup->n_tokens)
+			break;
+		barrier_var(at);
+		if (at >= max_ids || used > TT_MAX_USED ||
+		    bpf_probe_read_user(ids + at, used * sizeof(*ids),
+					(void *)lookup->data +
+						(__u64)(first_token + i) * lookup->stride))
+			break;
+		at += used;
+	}
 	event->tokens_read = i;
 	submit_lookup(event);
 }
@@ -367,7 +374,7 @@ static __noinline int send_small(struct lookup *lookup)
 	struct small_event *event = reserve_lookup(sizeof(*event));
 
 	if (event)
-		send_ids(&event->head, event->ids, TT_SMALL_EVENT_TOKENS, lookup, 0);
+		send_ids(&event->head, event->ids, TT_SMALL_EVENT_IDS, lookup, 0);
 	else
 		lookup->lost_events++;
 	return 0;
@@ -375,14 +382,14 @@ static __noinline int send_small(struct lookup *lookup)
 
 static long send_large(__u64 index, struct lookup *lookup)
 {
-	__u32 first_token = (__u32)index * TT_LARGE_EVENT_TOKENS;
+	__u32 first_token = (__u32)index * lookup->tokens_per_event;
 	struct large_event *event;
 
-	if (first_token >= lookup->n_tokens)
+	if (first_token >= lookup->n_tokens || first_token >= TT_MAX_TOKENS)
 		return 1;
 	event = reserve_lookup(sizeof(*event));
 	if (event)
-		send_ids(&event->head, event->ids, TT_LARGE_EVENT_TOKENS, lookup, first_token);
+		send_ids(&event->head, event->ids, TT_LARGE_EVENT_IDS, lookup, first_token);
 	else
 		lookup->lost_events++;
 	return 0;
@@ -418,12 +425,22 @@ static __always_inline void count_lookup(struct lookup *lookup)
 
 static __always_inline void send_lookup(struct lookup *lookup, bool experts)
 {
+	__u32 used, tokens;
+
 	if (!read_shape(lookup, experts))
 		lookup->n_tokens = lookup->stride = 0; /* user space notices that the event has no tokens */
-	if (lookup->n_tokens <= TT_SMALL_EVENT_TOKENS)
+	used = lookup->ids_per_token;
+	lookup->tokens_per_event = TT_SMALL_EVENT_IDS;
+	/* If a token has too many experts, nothing is sent. User space knows this from the graph. */
+	if ((__u64)lookup->n_tokens * used <= TT_SMALL_EVENT_IDS) {
 		send_small(lookup);
-	else
-		bpf_loop(MAX_LARGE_EVENTS, send_large, lookup, 0);
+	} else if (used <= TT_MAX_USED) {
+		/* This isn't calculated for each event, because the verifier would check the loop in
+		 * send_ids separately for every possible case. */
+		tokens = TT_LARGE_EVENT_IDS / used;
+		lookup->tokens_per_event = tokens < TT_MAX_EVENT_TOKENS ? tokens : TT_MAX_EVENT_TOKENS;
+		bpf_loop(TT_MAX_TOKENS / (TT_LARGE_EVENT_IDS / TT_MAX_USED), send_large, lookup, 0);
+	}
 	/* Without its token IDs, a pass has no text. That needs no counter. */
 	if (experts && lookup->lost_events)
 		__sync_fetch_and_add(&lost_lookups, 1);

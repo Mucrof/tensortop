@@ -75,11 +75,19 @@ pub struct RowIds<'a> {
 }
 
 impl<'a> RowIds<'a> {
-    /// Maximum number of experts per token that the probe can report.
-    pub const MAX_EXPERTS_PER_TOKEN: usize = tt_limits::TT_MAX_USED.0 as usize;
+    /// If a token uses more experts than this, none are reported.
+    pub const MAX_EXPERTS_PER_TOKEN: u32 = tt_limits::TT_MAX_USED.0;
+    /// Maximum number of tokens per pass. The last event can contain a few more.
+    pub const MAX_TOKENS: u32 = tt_limits::TT_MAX_TOKENS.0;
 
-    /// For tests. `ids` has [`RowIds::MAX_EXPERTS_PER_TOKEN`] entries per token, of which the first
-    /// `ids_per_token` are valid.
+    /// Returns the maximum number of tokens in one event. If they fit into a smaller event, all
+    /// tokens are in a single one.
+    pub fn tokens_per_event(ids_per_token: u32) -> u32 {
+        let tokens = tt_limits::TT_LARGE_EVENT_IDS.0 / ids_per_token.max(1);
+        tokens.min(tt_limits::TT_MAX_EVENT_TOKENS.0)
+    }
+
+    /// For tests. `ids` has `ids_per_token` entries per token.
     pub fn new(
         (lookup, tensor): (u32, u64),
         (ids_per_token, tokens, first_token): (u32, u32, u32),
@@ -95,19 +103,13 @@ impl<'a> RowIds<'a> {
         }
     }
 
-    /// Returns the indices of each token in this event, in the engine's order. Empty if a token
-    /// uses more than [`RowIds::MAX_EXPERTS_PER_TOKEN`] experts.
-    pub fn by_token(&self) -> impl Iterator<Item = impl Iterator<Item = i32> + use<'a>> + use<'a> {
+    /// Returns the indices of each token in this event, in the engine's order.
+    pub fn by_token(
+        &self,
+    ) -> impl Iterator<Item = impl Iterator<Item = i32> + Clone + use<'a>> + use<'a> {
         let used = usize::try_from(self.ids_per_token).unwrap_or(usize::MAX);
-        let tokens = if used <= Self::MAX_EXPERTS_PER_TOKEN {
-            self.ids
-        } else {
-            &[]
-        };
-        const EACH: usize = RowIds::MAX_EXPERTS_PER_TOKEN;
-        let ids =
-            move |token: &'a [[u8; 4]; EACH]| token[..used].iter().map(|n| i32::from_le_bytes(*n));
-        tokens.as_chunks::<EACH>().0.iter().map(ids)
+        let tokens = self.ids.chunks_exact(used.max(1));
+        tokens.map(|token| token.iter().map(|n| i32::from_le_bytes(*n)))
     }
 }
 
@@ -160,9 +162,8 @@ pub(crate) fn read(bytes: &[u8]) -> Option<Event<'_>> {
         },
         tt_event_kind::TT_ROW_LOOKUP => {
             let (lookup, rest) = split_value::<tt_row_lookup>(bytes)?;
-            let ids = usize::try_from(lookup.tokens_read)
-                .ok()?
-                .checked_mul(RowIds::MAX_EXPERTS_PER_TOKEN)?;
+            let ids = lookup.tokens_read.checked_mul(lookup.ids_per_token)?;
+            let ids = usize::try_from(ids).ok()?;
             EventKind::RowLookup(RowIds {
                 lookup: lookup.lookup,
                 tensor: e.object,
@@ -212,23 +213,21 @@ mod tests {
         bytes
     }
 
+    /// The space after the last token contains leftovers of an older event.
     #[test]
-    fn unused_slots_and_leftovers_are_ignored() {
-        let mut room = [99; 2 * RowIds::MAX_EXPERTS_PER_TOKEN];
-        (room[0], room[1]) = (5, 3);
-        (
-            room[RowIds::MAX_EXPERTS_PER_TOKEN],
-            room[RowIds::MAX_EXPERTS_PER_TOKEN + 1],
-        ) = (6, 0);
-        assert_eq!(numbers(&record(2, 2, &room)), [[5, 3], [6, 0]]);
-        // The space after the last token contains leftovers of an older event.
-        assert_eq!(numbers(&record(2, 1, &room)), [[5, 3]]);
-        assert_eq!(numbers(&record(17, 2, &room)), Vec::<Vec<i32>>::new());
+    fn leftovers_after_the_last_token_are_ignored() {
+        let ids = [5, 3, 6, 0, 99, 99];
+        assert_eq!(numbers(&record(2, 2, &ids)), [[5, 3], [6, 0]]);
+        assert_eq!(numbers(&record(2, 1, &ids)), [[5, 3]]);
+        assert_eq!(numbers(&record(3, 1, &ids)), [[5, 3, 6]]);
+        let nothing = Vec::<Vec<i32>>::new();
+        assert_eq!(numbers(&record(2, 0, &ids)), nothing);
+        assert_eq!(numbers(&record(0, 2, &ids)), nothing);
     }
 
     #[test]
     fn truncated_event_returns_none() {
-        let whole = record(2, 1, &[0; RowIds::MAX_EXPERTS_PER_TOKEN]);
+        let whole = record(2, 1, &[5, 3]);
         assert!(read(&whole).is_some());
         for length in 0..whole.len() {
             assert_eq!(read(&whole[..length]), None, "{length} bytes");
