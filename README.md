@@ -6,7 +6,7 @@ attaches to a running, unmodified engine.
 
 **Status: early development.** It works with llama.cpp, Ollama and ik_llama.cpp
 running on the CPU of an x86-64 Linux machine. There is no release yet, and GPU
-offloading is untested.
+offloading has only been tested with a software driver, not with a real GPU.
 
 ## What it shows
 
@@ -89,7 +89,7 @@ With speculative decoding, the engine first proposes several tokens and then
 checks them in a single pass. If a prediction head of the model itself proposes
 them (MTP), the passes of that head count as a part of the pass that checks its
 tokens. A separate draft model has its own map, and `m` switches between the
-two.
+two. This also works with EAGLE3 and DFlash models.
 
 The engine needs no patch, no special build and no restart. Some views only work
 if the engine was started with certain options. See [Supported
