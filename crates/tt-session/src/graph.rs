@@ -46,6 +46,7 @@ pub(crate) struct Graph {
     /// Whether the engine can wait for another device without using the CPU. That is also possible
     /// if the location of a tensor is unknown, for example because it's on another machine.
     pub may_wait_for_gpu: bool,
+    pub computes_logits: bool,
 }
 
 impl Graph {
@@ -114,6 +115,7 @@ impl Graph {
                     .reads
                     .iter()
                     .any(|read| matches!(read.location, Location::Gpu | Location::Unknown)),
+            computes_logits: graph.computes_logits,
             access,
         })
     }

@@ -222,6 +222,7 @@ impl Engine<'_> {
             cache_bytes: None,
             uses_expert_cache: false,
             ends_on_gpu: false,
+            computes_logits: true,
         };
         let whole = tensors().filter(|(_, tensor)| tensor.read_pattern == ReadPattern::Whole);
         let whole = whole.flat_map(|(id, _)| self.pages_of(Piece::Tensor(id)));

@@ -359,8 +359,9 @@ impl Generator {
             true => model.scheduler,
             false => SchedulerId(model.scheduler.0 + random.below_u32(3)),
         };
+        let graph = u32::try_from(self.graphs.len()).unwrap() + 1;
         Observation::Graph(ComputeGraph {
-            graph: GraphId(u32::try_from(self.graphs.len()).unwrap() + 1),
+            graph: GraphId(graph),
             model: model.id,
             scheduler,
             matched: random.below_u32(3).min(u32::from(!reads.is_empty())),
@@ -369,6 +370,7 @@ impl Generator {
             cache_bytes: Some(random.below(999)).filter(|bytes| *bytes > 99),
             uses_expert_cache: random.one_in(3),
             ends_on_gpu: random.one_in(4),
+            computes_logits: graph % 5 > 0,
         })
     }
 

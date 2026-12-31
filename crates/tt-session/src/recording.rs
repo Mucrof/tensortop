@@ -75,6 +75,8 @@
 //! {"list":7,"model":1,"scheduler":1,
 //!  "reads":[[0,"rows","file"],[1,"whole","file"],[2,"experts","file"],[3,"whole","file"],[0,"whole","converted"]],
 //!  "experts":[[2,2]],"matched":4,"cache":1048576}
+//! {"list":8,"model":1,"scheduler":2,"reads":[[0,"rows","file"],[2,"experts","copied"]],"experts":[[2,2]],
+//!  "matched":2,"expert_cache":true,"ends_on_gpu":true,"logits":false}
 //! {"model_gone":1,"at":20000000000}
 //! {"model_loading":1,"at":48000000000}
 //! {"model_loaded":1,"at":49500000000}
@@ -112,7 +114,8 @@
 //! that the engine computes with copies of the experts in its expert cache, for example on a GPU.
 //! `home` is then the location from which it fills this cache. `"ends_on_gpu":true` means that a GPU
 //! computes the last operation, or another device that isn't the CPU. A pass can then take long
-//! without using the CPU.
+//! without using the CPU. `"logits":false` means that the graph computes something else than logits,
+//! such as an embedding. Its passes then don't generate text, even if they have a single token.
 //!
 //! A number never refers to two different models or graphs. A graph that is used again keeps its
 //! number and doesn't need another line, even if the model was reloaded in between. After each

@@ -268,7 +268,7 @@ fn read_load_state(json: &mut Json, kind: &str) -> Result<Observation> {
 fn read_graph(json: &mut Json) -> Result<ComputeGraph> {
     let (mut graph, mut model, mut scheduler) = (None, None, None);
     let (mut reads, mut experts, mut matched, mut cache_bytes) = (None, None, None, None);
-    let (mut uses_expert_cache, mut ends_on_gpu) = (false, false);
+    let (mut uses_expert_cache, mut ends_on_gpu, mut computes_logits) = (false, false, true);
     json.object(|json, key| {
         match key {
             "list" => graph = Some(GraphId(json.small()?)),
@@ -280,6 +280,7 @@ fn read_graph(json: &mut Json) -> Result<ComputeGraph> {
             "cache" => cache_bytes = Some(json.number()?),
             "expert_cache" => uses_expert_cache = json.boolean()?,
             "ends_on_gpu" => ends_on_gpu = json.boolean()?,
+            "logits" => computes_logits = json.boolean()?,
             _ => json.skip()?,
         }
         Ok(())
@@ -294,6 +295,7 @@ fn read_graph(json: &mut Json) -> Result<ComputeGraph> {
         cache_bytes,
         uses_expert_cache,
         ends_on_gpu,
+        computes_logits,
     })
 }
 

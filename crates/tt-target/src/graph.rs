@@ -102,8 +102,9 @@ pub struct Graph {
     pub token_ids: Option<Address>,
     /// Number of input tokens. `None` if the graph doesn't have this input.
     pub tokens: Option<u32>,
-    /// Number of tokens that request logits. `None` if it's unknown, or if the engine computes
-    /// something else, such as an embedding.
+    /// Whether the engine needs logits. If not, it computes something else, such as an embedding.
+    pub computes_logits: bool,
+    /// Number of tokens that request logits. `None` if it's unknown, or if there are no logits.
     pub outputs: Option<u32>,
     /// Whether a GPU computes the last operation, or another device that isn't the CPU. The compute
     /// call can then return before that device has finished. If the last operation is computed by
@@ -372,7 +373,8 @@ impl GraphReader {
         if let Some((ids, tokens)) = input(b"inp_tokens") {
             (graph.token_ids, graph.tokens) = (Some(ids), Some(tokens));
         }
-        if self.computes_logits(&nodes, &graph) {
+        graph.computes_logits = self.computes_logits(&nodes, &graph);
+        if graph.computes_logits {
             let outputs = input(self.layout.variant.output_ids).map(|(_, outputs)| outputs);
             graph.outputs = outputs.or_else(|| self.output_rows(block, &nodes, graph.tokens?));
         }
@@ -1407,6 +1409,7 @@ mod tests {
             rows: vec![(id_of("table"), 5)],
             token_ids: Some(tokens),
             tokens: Some(5),
+            computes_logits: true,
             outputs: Some(2),
             ends_on_gpu: false,
             cache_bytes: Some(4096),
@@ -2152,7 +2155,9 @@ mod tests {
             let nodes: Vec<Address> = nodes.collect();
             let graph = memory.add_graph(&nodes, &inputs);
             let mut graphs = graph_reader_for(variant);
-            graphs.read(graph, || true).0.unwrap().outputs
+            let graph = graphs.read(graph, || true).0.unwrap();
+            assert_eq!(graph.computes_logits, graph.outputs.is_some());
+            graph.outputs
         };
         let (logits, embeddings) = ("result_output", "result_embd_pooled");
         for variant in [&LLAMA_CPP, &IK_LLAMA_CPP] {
@@ -2202,7 +2207,9 @@ mod tests {
                 })
             });
             let graph = memory.add_graph(&nodes, &inputs);
-            graph_reader().read(graph, || true).0.unwrap().outputs
+            let graph = graph_reader().read(graph, || true).0.unwrap();
+            assert_eq!(graph.computes_logits, graph.outputs.is_some());
+            graph.outputs
         };
         assert_eq!(outputs_of("output.weight", MULTIPLY), Some(2));
         assert_eq!(outputs_of("token_embd.weight", MULTIPLY), Some(2));

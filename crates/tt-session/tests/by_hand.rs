@@ -690,6 +690,19 @@ fn draft_passes_are_a_part_of_the_next_pass() {
 
 /// If the input isn't text, no rows of the embedding table are looked up, and the graph reads it as
 /// a whole. Still, only the total is used for its copy. For the norm, the ranges are used.
+/// Some models have no token for the end of a text, so the pass that warms them up has a single
+/// token, like a pass that generates text.
+#[test]
+fn embedding_of_a_single_token_is_a_prompt() {
+    let graph = GRAPH.replace(r#""matched":4"#, r#""matched":4,"logits":false"#);
+    let begin = r#"{"begin":1,"at":1000,"list":7,"tokens":1,"outputs":1}"#;
+    for (graph, kind) in [(GRAPH, PassKind::Generating), (&graph, PassKind::Prompt)] {
+        let session = session_after(&[START, MODEL, graph, begin]);
+        let kinds = session.passes(THIS_PASS).map(|pass| pass.kind);
+        assert_eq!(kinds.collect::<Vec<_>>(), [kind]);
+    }
+}
+
 #[test]
 fn copy_of_embedding_table_is_only_counted() {
     let mut session = session_after(&[

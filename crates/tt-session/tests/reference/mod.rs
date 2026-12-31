@@ -778,7 +778,7 @@ impl ReferenceSession {
             number: pass_number(nth),
             call: begin.call,
             model: graph.model,
-            kind: kind(begin),
+            kind: self.kind(begin),
             began: begin.at,
             end: match end {
                 Some((_, end)) => PassEnd::Completed {
@@ -798,6 +798,14 @@ impl ReferenceSession {
             },
             disk_shared_with: shared.into_iter().collect(),
             text: end.and_then(|(_, end)| end.text.clone()),
+        }
+    }
+
+    fn kind(&self, begin: &PassBegan) -> PassKind {
+        if begin.outputs >= begin.tokens && self.graph_of(begin).computes_logits {
+            PassKind::Generating
+        } else {
+            PassKind::Prompt
         }
     }
 
@@ -1895,7 +1903,7 @@ impl ReferenceSession {
     pub fn window(&self, point: StatePoint, of_kind: PassKind, passes: u32) -> Vec<usize> {
         let kept = self.kept_passes_of(point.model).into_iter();
         let up_to_this = kept.filter(|index| point.pass.is_some_and(|this| *index <= this));
-        let same_kind = up_to_this.filter(|index| kind(&self.begins[*index].1) == of_kind);
+        let same_kind = up_to_this.filter(|index| self.kind(&self.begins[*index].1) == of_kind);
         let mut last: Vec<usize> = same_kind
             .rev()
             .take(usize::try_from(passes).unwrap_or(usize::MAX))
@@ -1914,7 +1922,7 @@ impl ReferenceSession {
                 continue;
             }
             let ends_before = !prompt.is_empty() && begin.outputs > 0;
-            if kind(begin) == PassKind::Generating || ends_before {
+            if self.kind(begin) == PassKind::Generating || ends_before {
                 break;
             }
             prompt.push(index);
@@ -2499,14 +2507,6 @@ fn sum_unattributed(intervals: &[&DiskInterval]) -> Option<UnattributedReads> {
 
 fn pass_number(nth: usize) -> PassNumber {
     PassNumber(u64::try_from(nth).expect("fits in u64") + 1)
-}
-
-fn kind(begin: &PassBegan) -> PassKind {
-    if begin.outputs >= begin.tokens {
-        PassKind::Generating
-    } else {
-        PassKind::Prompt
-    }
 }
 
 fn is_copy(location: Location) -> bool {

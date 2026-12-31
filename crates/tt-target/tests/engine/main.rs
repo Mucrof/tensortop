@@ -442,13 +442,18 @@ fn root_embeddings_do_not_count_as_generated_text() {
     let tokens = [5, 7, 9];
     let traces = trace(&server, vec![engine(&server)], || {
         assert!(server.embed(&tokens).unwrap());
+        assert!(server.embed(&[5]).unwrap());
         assert!(server.complete(&[5], 2).unwrap());
     });
     let passes = traces[0].passes();
     let outputs = passes
         .iter()
-        .map(|(_, pass, _)| (pass.tokens, pass.outputs));
-    assert_eq!(outputs.collect::<Vec<_>>(), [(3, 1), (1, 1), (1, 1)]);
+        .map(|(graph, pass, _)| (pass.tokens, pass.outputs, graph.computes_logits));
+    let (embedding, generated) = ([(3, 1, false), (1, 1, false)], [(1, 1, true); 2]);
+    assert_eq!(
+        outputs.collect::<Vec<_>>(),
+        [&embedding[..], &generated[..]].concat()
+    );
     // The last layer also computes all tokens.
     let experts = (0..routed.layers).map(|layer| experts_in_layer(&routed, &tokens, layer));
     let end = passes[0].2.unwrap();

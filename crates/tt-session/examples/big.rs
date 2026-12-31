@@ -182,6 +182,7 @@ impl Engine {
             cache_bytes: None,
             uses_expert_cache: false,
             ends_on_gpu: false,
+            computes_logits: true,
         };
         let mut pages = Vec::new();
         for (_, tensor) in tensors().filter(|(_, tensor)| tensor.expert_set.is_none()) {

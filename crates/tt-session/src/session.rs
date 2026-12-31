@@ -409,6 +409,8 @@ impl Session {
             .last()
             .is_some_and(|last| last.end.is_none());
         model.use_graph(at.graph);
+        let graph = model.graphs.get(at.graph);
+        let generates = graph.is_none_or(|graph| graph.computes_logits);
         let access = Arc::clone(&model.access);
         // If only the model and the clone above refer to it, no earlier pass shares it.
         let is_new = Arc::strong_count(&access) == 2;
@@ -438,7 +440,7 @@ impl Session {
                 number: PassNumber(scheduler.passes.kept().end + 1),
                 call: event.call,
                 model: at.model,
-                kind: match event.outputs >= event.tokens {
+                kind: match generates && event.outputs >= event.tokens {
                     true => PassKind::Generating,
                     false => PassKind::Prompt,
                 },

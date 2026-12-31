@@ -1332,6 +1332,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             cache_bytes: graph.cache_bytes,
             uses_expert_cache: graph.uses_expert_cache,
             ends_on_gpu: graph.ends_on_gpu,
+            computes_logits: graph.computes_logits,
         };
         // If the same graph was reported before, reuse its number.
         let is_known = self.graphs.iter().any(|old| {
@@ -2346,6 +2347,7 @@ mod tests {
             selections: vec![all(1, 0x10), all(3, 0x20)],
             rows: vec![(WeightId(0), 2)],
             tokens: Some(2),
+            computes_logits: true,
             outputs: Some(1),
             ends_on_gpu: true,
             ..Graph::default()
@@ -2404,6 +2406,7 @@ mod tests {
                 cache_bytes: None,
                 uses_expert_cache: false,
                 ends_on_gpu: true,
+                computes_logits: true,
             }),
             Observation::PassBegan(PassBegan {
                 call: CallId(7),

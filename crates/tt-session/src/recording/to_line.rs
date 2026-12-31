@@ -161,6 +161,9 @@ fn write_graph(line: &mut Object, graph: &ComputeGraph) {
     if graph.ends_on_gpu {
         line.word_value("ends_on_gpu", "true");
     }
+    if !graph.computes_logits {
+        line.word_value("logits", "false");
+    }
 }
 
 fn write_found_locations(line: &mut Object, found: &FoundLocations) {

@@ -227,6 +227,9 @@ pub struct ComputeGraph {
     /// can then wait for that device without using the CPU. The locations of the tensors don't always
     /// show this: an integrated GPU can compute with tensors in anonymous memory.
     pub ends_on_gpu: bool,
+    /// Whether the graph computes logits. If not, for example because the engine needs an embedding,
+    /// its passes don't generate text. Always set if the recording doesn't contain this information.
+    pub computes_logits: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
