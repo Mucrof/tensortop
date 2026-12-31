@@ -829,7 +829,33 @@ fn show_output(server: &Server) -> (Vec<String>, String) {
     (printed.lines().map(normalize).collect(), output_text)
 }
 
-const TITLES: &str = "name type bytes in RAM read from";
+/// Returns the table that `tensortop show` prints if all tensors are in RAM or in GPU memory.
+/// `location_of` returns the location of the tensor with this name.
+fn expected_table(model: &Routed, location_of: impl Fn(&str) -> &'static str) -> Vec<String> {
+    let file = tt_model::open(&model.file).unwrap();
+    let tensors: Vec<&Tensor> = file.tensors().map(|(_, tensor)| tensor).collect();
+    // Each tensor starts at a multiple of 4096, and together they fill the file up to its end.
+    let bytes = |tensor: &&Tensor| tensor.range.len_bytes();
+    let filled = tensors.iter().map(bytes).map(|b| b.next_multiple_of(4096));
+    let end = tensors[0].range.start + filled.sum::<u64>();
+    assert_eq!(end, fs::metadata(&model.file).unwrap().len());
+
+    let line = |tensor: &&Tensor| {
+        let (name, bytes) = (&tensor.name, bytes(tensor));
+        format!("{name} {} {bytes} {bytes} {}", tensor.ty, location_of(name))
+    };
+    let mut table = vec!["name type bytes in RAM read from".to_owned()];
+    table.extend(tensors.iter().map(line));
+    let parts = ["file", "copied", "repacked", "GPU"].map(|location| {
+        let is_there = |tensor: &&&Tensor| location_of(&tensor.name) == location;
+        let bytes: u64 = tensors.iter().filter(is_there).map(bytes).sum();
+        (bytes > 0).then(|| format!("{location} {bytes}"))
+    });
+    let parts: Vec<String> = parts.into_iter().flatten().collect();
+    let (count, all) = (model.tensors, tensors.iter().map(bytes).sum::<u64>());
+    table.push(format!("{count} tensors {all} {all} {}", parts.join(", ")));
+    table
+}
 
 #[test]
 #[ignore = "needs root and the engine"]
@@ -858,46 +884,35 @@ fn root_show_prints_the_same_table_for_idle_and_busy_engines() {
         assert_eq!(output_text, "");
         assert_eq!(idle, (printed.clone(), output_text));
 
-        let file = tt_model::open(&model.file).unwrap();
-        let tensors: Vec<&Tensor> = file.tensors().map(|(_, tensor)| tensor).collect();
-        // Each tensor starts at a multiple of 4096, and together they fill the file up to its end.
-        let bytes = |tensor: &&Tensor| tensor.range.len_bytes();
-        let filled = tensors.iter().map(bytes).map(|b| b.next_multiple_of(4096));
-        let end = tensors[0].range.start + filled.sum::<u64>();
-        assert_eq!(end, fs::metadata(&model.file).unwrap().len());
-
-        let location_of = |tensor: &&Tensor| match tensor.name.contains("_exps.") {
+        // Everything is in RAM, because the engine has just loaded the model and it is small.
+        let location_of = |name: &str| match name.contains("_exps.") {
             true => expert_location,
             false => other_location,
         };
-        let read_from = |wanted: &str| -> u64 {
-            let matching = tensors
-                .iter()
-                .filter(|tensor| location_of(tensor) == wanted);
-            matching.map(bytes).sum()
-        };
-        let mut parts = vec![other_location, expert_location];
-        parts.dedup();
-        let parts = parts
-            .iter()
-            .map(|name| format!("{name} {}", read_from(name)));
-        // Everything is in RAM, because the engine has just loaded the model and it is small.
-        let line = |tensor: &&Tensor| {
-            let bytes = bytes(tensor);
-            format!(
-                "{} {} {bytes} {bytes} {}",
-                tensor.name,
-                tensor.ty,
-                location_of(tensor)
-            )
-        };
-        let all: u64 = tensors.iter().map(bytes).sum();
-        let parts = parts.collect::<Vec<_>>().join(", ");
-        let mut expected = vec![TITLES.to_owned()];
-        expected.extend(tensors.iter().map(line));
-        expected.push(format!("75 tensors {all} {all} {parts}"));
-        assert_eq!(printed, expected, "{options:?}");
+        assert_eq!(printed, expected_table(&model, location_of), "{options:?}");
     }
+}
+
+/// The locations of an idle engine come from a memory search, those of a busy one from its compute
+/// graph.
+#[test]
+#[ignore = "needs root and an engine with Vulkan"]
+fn root_gpu_show_prints_the_location_of_each_tensor() {
+    let dir = test_dir("show-gpu");
+    let model = routed(&dir, 6).unwrap();
+    let server = Server::start_on_gpu(&model.file, &["--n-cpu-moe", "3"], &[]).unwrap();
+    let on_cpu = ["blk.0.", "blk.1.", "blk.2."];
+    let location_of = |name: &str| {
+        let is_in_layer = |layer: &&str| name.starts_with(*layer);
+        let is_expert = name.contains("_exps.") && on_cpu.iter().any(is_in_layer);
+        match is_expert || name == "token_embd.weight" {
+            true => "file",
+            false => "GPU",
+        }
+    };
+    let expected = (expected_table(&model, location_of), String::new());
+    assert_eq!(show_output(&server), expected);
+    assert_eq!(server.busy_during(|| show_output(&server)), expected);
 }
 
 /// Evicts a file that is not mapped from the page cache. Pages that were just written may need a
