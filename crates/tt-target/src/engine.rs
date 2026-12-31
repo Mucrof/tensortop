@@ -105,6 +105,12 @@ pub fn has_engine_name(path: &str) -> bool {
     ["ggml", "llama"].iter().any(|part| name.contains(part))
 }
 
+/// Whether the program of this process has such a name.
+pub fn has_engine_program(process: Process) -> bool {
+    let program = process.file("exe").read_link().unwrap_or_default();
+    has_engine_name(&program.to_string_lossy())
+}
+
 /// Returns the program and its libraries. The functions of a statically linked engine are included.
 /// The second value is the reason why an engine may have been missed, as a sentence about the
 /// process.
@@ -113,9 +119,8 @@ pub fn find_images(process: Process, maps: &Mappings) -> (Vec<Image>, Option<Str
     if engine_images(process, &images).is_empty() {
         // Only the file contains the functions that a program doesn't export. In an AppImage, root
         // can't read it. Other programs in one don't have such a name, and may start an engine.
-        let program = process.file("exe").read_link().unwrap_or_default();
         if let Err(error) = add_symtab_functions(process, &mut images, &FUNCTION_PREFIXES)
-            && has_engine_name(&program.to_string_lossy())
+            && has_engine_program(process)
         {
             limit_error = Some(format!("the symbols of its program can't be read: {error}"));
         }
@@ -210,13 +215,9 @@ impl Engine {
         is_selected: bool,
         error: &Error,
     ) -> Result<Files, Error> {
-        let has_engine_name = || {
-            let program = process.file("exe").read_link().unwrap_or_default();
-            has_engine_name(&program.to_string_lossy())
-        };
         let is_candidate = match error {
             Error::NeedsRoot | Error::NoProcess => false,
-            Error::NoEngine => is_selected || has_engine_name(),
+            Error::NoEngine => is_selected || has_engine_program(process),
             _ => true,
         };
         let files = is_candidate.then(|| Engine::find_files(process, maps, models, true).ok());
@@ -321,14 +322,18 @@ mod tests {
         env,
         os::unix::{fs::PermissionsExt, process::parent_id},
         process::Command,
-        thread,
+        slice, thread,
         time::Duration,
     };
 
     use tt_fixtures::{Server, routed};
 
     use super::*;
-    use crate::ggml::{IK_LLAMA_CPP, LLAMA_CPP};
+    use crate::{
+        doctor::engines,
+        find::FoundProcess,
+        ggml::{IK_LLAMA_CPP, LLAMA_CPP},
+    };
 
     fn open_error(pid: u32) -> Option<Error> {
         Engine::open(pid, &[], true).err()
@@ -348,7 +353,7 @@ mod tests {
     /// As with a statically linked engine in an AppImage.
     #[test]
     #[ignore = "needs root"]
-    fn root_unreadable_program_is_only_reported_if_it_has_the_name_of_an_engine() {
+    fn root_unreadable_program_is_only_listed_if_it_has_the_name_of_an_engine() {
         let dir = env::temp_dir().join(format!("tensortop-symbols-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let errors = ["llama-server", "other"].map(|name| {
@@ -357,18 +362,27 @@ mod tests {
             // It can be executed, but not read.
             fs::set_permissions(&program, fs::Permissions::from_mode(0o111)).unwrap();
             let mut process = Command::new(&program).arg("60").spawn().unwrap();
-            let open = || {
+            let found = || {
                 system::respect_file_permissions().unwrap();
-                open_error(process.id())
+                let found = FoundProcess {
+                    pid: process.id(),
+                    program: name.to_owned(),
+                    engine: Engine::open(process.id(), &[], false),
+                };
+                let listed = engines(slice::from_ref(&found));
+                let listed: Vec<Option<Error>> = listed.into_iter().map(|one| one.error).collect();
+                (found.engine.err().unwrap(), listed)
             };
-            let error = thread::scope(|scope| scope.spawn(open).join().unwrap());
+            let errors = thread::scope(|scope| scope.spawn(found).join().unwrap());
             process.kill().unwrap();
             process.wait().unwrap();
-            error.unwrap()
+            errors
         });
         fs::remove_dir_all(&dir).unwrap();
         let reason = "the symbols of its program can't be read: Permission denied (os error 13)";
-        assert_eq!(errors, [Error::System(reason.to_owned()), Error::NoEngine]);
+        let unreadable = Error::System(reason.to_owned());
+        let listed = vec![Some(unreadable.clone())];
+        assert_eq!(errors, [(unreadable, listed), (Error::NoEngine, vec![])]);
     }
 
     #[test]

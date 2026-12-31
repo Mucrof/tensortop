@@ -26,7 +26,7 @@ use tt_session::{Reason, Source};
 use crate::{
     Engine, Error,
     accessed::AccessChecker,
-    engine::{COMPUTE_FUNCTION, has_engine_name, is_unreadable},
+    engine::{COMPUTE_FUNCTION, has_engine_name, has_engine_program, is_unreadable},
     files::{Files, ModelOnDisk},
     find::FoundProcess,
     memory::{Address, Mappings, Process},
@@ -62,13 +62,13 @@ pub fn engines(found: &[FoundProcess]) -> Vec<RunningEngine> {
 /// Returns `None` if there is no engine in this process, or if we can't tell.
 fn running_engine(found: &FoundProcess) -> Option<RunningEngine> {
     let limitation = found.engine.as_ref().ok().and_then(Engine::passes_error);
+    let process = Process(i32::try_from(found.pid).ok()?);
     let (models, error) = match &found.engine {
         Ok(engine) => (model_names(&engine.files), None),
-        Err(Error::NoEngine | Error::NoProcess | Error::MainThreadExited | Error::System(_)) => {
-            return None;
-        }
+        Err(Error::NoEngine | Error::NoProcess | Error::MainThreadExited) => return None,
+        // Such an error can occur with any program, for example if it has very many libraries.
+        Err(Error::System(_)) if !has_engine_program(process) => return None,
         Err(error) => {
-            let process = Process(i32::try_from(found.pid).ok()?);
             let maps = process.mappings().ok()?;
             let mut files = Files::new(process, &[]).ok()?;
             files.scan(&maps);
