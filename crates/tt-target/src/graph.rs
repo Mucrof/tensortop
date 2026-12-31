@@ -151,11 +151,17 @@ impl Hasher for AddressHasher {
     }
 }
 
-/// Copy of a weight's struct, to notice when the engine changes it.
+/// Copies of the structs of a weight and its buffer, to notice when the engine frees them. The
+/// allocator can leave the freed struct of a weight unchanged for a long time. But when the next
+/// model gets a buffer at the same address, that buffer has a different size or start.
+/// ENGINE(llama.cpp b13710): ggml/src/ggml-backend-impl.h struct ggml_backend_buffer
 struct Sample {
     weight: WeightId,
     address: Address,
     bytes: Vec<u8>,
+    buffer_address: Address,
+    /// `None` if the buffer can't be read.
+    buffer: Option<Buffer>,
 }
 
 /// A tensor that the scheduler has copied for an operation.
@@ -910,12 +916,14 @@ impl GraphReader {
         let number = WeightId(self.known_structs.by_id.len());
         let weight = record.weight(known.and_then(|(_, data)| data.memory_of(record.data())));
         self.known_structs.by_id.push(weight.clone());
-        let is_new = |known: &Sample| RawTensor::new(&known.bytes, variant).buffer() != buffer;
+        let is_new = |known: &Sample| known.buffer_address != buffer;
         if self.known_structs.samples.iter().all(is_new) {
             self.known_structs.samples.push(Sample {
                 weight: number,
                 address: at,
                 bytes: bytes.to_vec(),
+                buffer_address: buffer,
+                buffer: known.map(|(buffer, _)| buffer.clone()),
             });
         }
         changes.added.push(weight);
@@ -924,7 +932,7 @@ impl GraphReader {
 
     /// Checks whether a model was unloaded since the last graph. The engine may have loaded another
     /// one at the same addresses, so everything that is known about addresses is discarded then.
-    /// Returns the sampled weights whose structs have changed.
+    /// Returns the sampled weights whose structs or buffers have changed.
     fn remove_unloaded(&mut self) -> Vec<WeightId> {
         let samples = &self.known_structs.samples;
         if samples.is_empty() {
@@ -945,9 +953,12 @@ impl GraphReader {
             }
         }
         let samples = samples.iter().zip(now.chunks_exact(bytes));
-        let is_changed =
-            |(sample, now): (&Sample, &[u8])| (sample.bytes != now).then_some(sample.weight);
-        let removed: Vec<WeightId> = samples.filter_map(is_changed).collect();
+        let is_changed = |(sample, now): &(&Sample, &[u8])| {
+            let buffer = || Buffer::read(self.process, &self.layout, sample.buffer_address).ok();
+            sample.bytes != *now || sample.buffer != buffer()
+        };
+        let removed = samples.filter(is_changed).map(|(sample, _)| sample.weight);
+        let removed: Vec<WeightId> = removed.collect();
         if !removed.is_empty() {
             self.known_structs = KnownStructs::default();
         }
@@ -1241,6 +1252,8 @@ mod tests {
     /// tokens.
     struct SmallGraph {
         memory: TestMemory,
+        /// The buffer of the weight.
+        buffer: Address,
         weight: Address,
         node: Address,
         graph: Address,
@@ -1249,17 +1262,21 @@ mod tests {
     fn small_graph() -> SmallGraph {
         let mut memory = TestMemory::new();
         let buffer = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
+        small_graph_in(memory, buffer, "a.weight")
+    }
+
+    fn small_graph_in(mut memory: TestMemory, buffer: Address, name: &str) -> SmallGraph {
         let weight = memory.add_tensor(&NewTensor {
-            name: "a.weight",
+            name,
             sizes: [8, 4, 1, 1],
             buffer,
             ..NewTensor::default()
         });
-        let (sizes, buffer) = ([3, 1, 1, 1], memory.add_buffer(4096, 0));
+        let (sizes, inputs) = ([3, 1, 1, 1], memory.add_buffer(4096, 0));
         let tokens = memory.add_tensor(&NewTensor {
             name: "inp_tokens",
             sizes,
-            buffer,
+            buffer: inputs,
             ..NewTensor::default()
         });
         let sources = &[weight, tokens];
@@ -1272,6 +1289,7 @@ mod tests {
         let graph = memory.add_graph(&[node], &[weight, tokens]);
         SmallGraph {
             memory,
+            buffer,
             weight,
             node,
             graph,
@@ -2387,6 +2405,25 @@ mod tests {
         let second = graphs.read(small.graph, || true).1;
         assert_eq!(second.removed, [WeightId(0)]);
         assert_eq!(second.added[0].name, "b.weight");
+    }
+
+    /// The allocator can leave the tensors of an unloaded model unchanged, but reuse the memory of
+    /// its buffer's struct for the next model.
+    #[test]
+    fn replaced_model_is_detected_by_its_buffer() {
+        let small = small_graph();
+        let mut graphs = graph_reader();
+        assert_eq!(graphs.read(small.graph, || true).1.added.len(), 1);
+        let (mut memory, buffer) = (small.memory, small.buffer);
+        memory.write(memory.index(buffer) + SIZE, &4096_u64.to_le_bytes());
+        let next = small_graph_in(memory, buffer, "b.weight");
+        for removed in [vec![WeightId(0)], vec![]] {
+            let (graph, changes) = graphs.read(next.graph, || true);
+            assert_eq!(graph.unwrap().reads, [(WeightId(0), Access::Whole)]);
+            assert_eq!(changes.added.len(), removed.len());
+            assert!(changes.added.iter().all(|weight| weight.name == "b.weight"));
+            assert_eq!(changes.removed, removed);
+        }
     }
 
     /// The engine unloads one of two models, and the structs of that model may no longer be mapped.

@@ -1,18 +1,25 @@
-//! An engine that unloads its idle model and loads it again later.
+//! An engine that unloads its model and loads the same or another one later.
 
-use std::{fs::File, thread, time::Duration};
+use std::{
+    collections::HashSet,
+    fs::File,
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
 
-use tt_fixtures::Server;
-use tt_model::Piece;
+use tt_fixtures::{Server, engine_directory, routed, routed_with_biases};
+use tt_model::{Piece, TensorId};
 use tt_session::{ModelId, Observation, Pass, PassBegan, SchedulerId, Session};
+use tt_target::Engine;
 
 use crate::{
-    engine, expected_experts, model,
+    engine, expected_experts, model, model_dir,
     pages::{
         PAGE, assert_same_as_kernel, drop_cached_pages, in_ram, other_reads, read_bytes,
         reported_direct_bytes, reported_read_bytes, session,
     },
-    trace,
+    trace, trace_until_exit,
 };
 
 /// The engine answers, goes to sleep, and answers again. The pages of its file are evicted in
@@ -125,6 +132,58 @@ fn root_engine_without_a_model_is_traced_until_it_loads_one() {
 #[ignore = "needs root and the engine"]
 fn root_reloaded_copy_keeps_its_number() {
     assert_is_copied(&sleep_and_wake("asleep-copy", &["--load-mode", "none"]));
+}
+
+/// The allocator can give the next model the memory of the last one, including the structs of its
+/// buffers.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_models_loaded_in_turn_have_separate_passes() {
+    // The small model isn't a subset of the large one, because its experts have biases.
+    let large = routed(&model_dir("in-turn-large"), 12).unwrap();
+    let small = routed_with_biases(&model_dir("in-turn-small"), 4).unwrap();
+    let in_turn = [&large, &small, &large, &small];
+    let mut bench = Command::new(engine_directory().unwrap().join("llama-bench"));
+    // Each model processes the prompt nine times, starting one second after it was loaded.
+    bench.args(["--load-mode", "none", "--delay", "1", "-r", "8"]);
+    bench.args(["-t", "2", "-p", "8", "-n", "0"]);
+    for model in in_turn {
+        bench.arg("-m").arg(&model.file);
+    }
+    let bench = bench.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut bench = bench.spawn().unwrap();
+    let begin = Instant::now();
+    let engine = loop {
+        // The program loads the engine's libraries when it starts.
+        let engine = Engine::open(bench.id(), &[], true).ok();
+        if let Some(engine) = engine.filter(|engine| engine.passes_error().is_none()) {
+            break engine;
+        }
+        assert!(begin.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(5));
+    };
+    let trace = trace_until_exit(engine, |_| assert!(bench.wait().unwrap().success()));
+
+    let layers_of = |of: ModelId| {
+        let table = trace.all.iter().find_map(|observation| match observation {
+            Observation::ModelFound { model, table, .. } if *model == of => Some(table),
+            _ => None,
+        });
+        let names = table.unwrap().entries.iter().map(|entry| &entry.name);
+        names
+            .filter(|name| name.ends_with(".attn_q.weight"))
+            .count()
+    };
+    let passes = trace.passes();
+    let in_turn_with_tensors = passes.iter().map(|(graph, ..)| {
+        let tensors: HashSet<TensorId> = graph.reads.iter().map(|read| read.tensor).collect();
+        assert_eq!(tensors.len(), usize::try_from(graph.matched).unwrap());
+        layers_of(graph.model)
+    });
+    let mut traced: Vec<usize> = in_turn_with_tensors.collect();
+    traced.dedup();
+    let expected = in_turn.map(|model| usize::try_from(model.layers).unwrap());
+    assert_eq!(traced, expected, "{} passes", passes.len());
 }
 
 /// With direct I/O, only the metadata gets into the page cache, but the disk reads are the same.
