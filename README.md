@@ -355,6 +355,11 @@ kernel uses the same bits to decide which pages to evict.
   the first 20 % of the disk reads were missing. With very small models, the
   first passes can be missing too.
 - **No text with ik_llama.cpp.** `--text` isn't available there.
+- **Image encoders are not traced.** If a request contains an image, llama.cpp
+  first encodes it with a separate model (`--mmproj`). tensortop shows where the
+  tensors of this model are, but not when it runs or which of them it uses. The
+  passes in which the text model reads the encoded image count as a part of the
+  prompt.
 - **Parallel requests are not separated.** A server can process several requests
   in one pass. The map is correct for the pass, but not for a single request.
 - **A file system that doesn't respond can block the search for engines.** To
