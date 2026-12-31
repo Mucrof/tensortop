@@ -7,12 +7,14 @@
 #include <stdexcept>
 #include <unistd.h>
 
-// Reads the whole file from disk and evicts it from RAM again.
+// Reads the file from disk, except for its first page, and evicts it from RAM again. tensortop reads the
+// first page to check whether a file that the engine has opened is a model.
 static void read_file(const char *path) {
     static char into[1 << 16];
     int file = open(path, O_RDONLY);
     if (file < 0)
         return;
+    lseek(file, sysconf(_SC_PAGESIZE), SEEK_SET);
     while (read(file, into, sizeof(into)) > 0)
         ;
     posix_fadvise(file, 0, 0, POSIX_FADV_DONTNEED);

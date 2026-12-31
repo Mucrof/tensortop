@@ -329,17 +329,23 @@ fn open_path_in_root(root: &File, path: &Path) -> io::Result<File> {
         .unwrap_or_else(|| Err(io::ErrorKind::WouldBlock.into()))
 }
 
-/// Opens a file returned by [`open_path`] if it's a regular file.
+/// Opens a file returned by [`open_path`] if it's a regular file. Reading it only loads the
+/// requested pages into the page cache.
 pub fn reopen(found: &File) -> io::Result<File> {
     if !found.metadata()?.is_file() {
         return Err(io::Error::other("not a regular file"));
     }
     // If another process holds a lease on the file, open() without O_NONBLOCK blocks for up to
     // 45 seconds. KERNEL(7.0, 7.4): fs/locks.c __break_lease
-    File::options()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(fd_path(found))
+    let mut options = File::options();
+    let options = options.read(true).custom_flags(libc::O_NONBLOCK);
+    let file = options.open(fd_path(found))?;
+    // This turns off read-ahead. With it, reading the header of a model would also load up to
+    // several MiB of the tensors that follow, and we would report them as in RAM.
+    // KERNEL(7.0, 7.4): mm/readahead.c page_cache_sync_ra
+    // SAFETY: the file is open, and all other arguments are numbers.
+    unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+    Ok(file)
 }
 
 /// Path in `/proc/self/fd` that always leads to this open file, even if there is another file at

@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use tt_fixtures::Server;
+use tt_fixtures::{Server, delay_engine_searches};
 use tt_model::{Piece, SetId};
 use tt_session::{
     Amount, DiskActivity, ModelId, Observation, PageRun, Residency, Session, Source, SourceState,
@@ -284,6 +284,35 @@ fn root_disk_reads_of_a_pass_match_the_kernel() {
     assert!(used_bytes > 0);
 }
 
+/// tensortop has to read the header of the model file when it attaches. If that also loaded the
+/// tensors after it, they would be reported as in RAM.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_attaching_only_loads_the_header_of_an_evicted_model() {
+    // The header is read in pieces of this size.
+    const PIECE_BYTES: u64 = 64 << 10;
+    let routed = model("header");
+    let file = File::open(&routed.file).unwrap();
+    let on_disk = tt_model::open(&routed.file).unwrap();
+    let starts = on_disk
+        .table()
+        .entries
+        .iter()
+        .map(|entry| entry.offset_bytes);
+    let header_bytes = starts.min().unwrap();
+    let server = Server::start(&routed.file, &["--no-repack"], &[]).unwrap();
+    let _no_searches = delay_engine_searches().unwrap();
+    evict(server.pid(), &file);
+    engine(&server);
+    let loaded = in_ram(&file).iter().filter(|in_ram| **in_ram).count();
+    let expected = header_bytes.next_multiple_of(PIECE_BYTES) / PAGE;
+    assert_eq!(
+        loaded,
+        size(expected),
+        "the header has {header_bytes} bytes"
+    );
+}
+
 /// The files of a traced engine are checked once a second. That must not load any page into RAM.
 #[test]
 #[ignore = "needs root and the engine"]
@@ -302,7 +331,8 @@ fn root_evicted_pages_stay_evicted_while_the_engine_is_idle() {
     });
 }
 
-/// The engine reads another file in the middle of every pass, and nothing from the model.
+/// The engine reads another file from its second page on in the middle of every pass, and nothing
+/// from the model.
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_reads_from_other_files_are_reported_separately() {
@@ -315,7 +345,7 @@ fn root_reads_from_other_files_are_reported_separately() {
     let mut read = 0;
     let traces = trace(&server, vec![engine(&server)], || {
         // The file was empty during the passes before `work`.
-        (&file).write_all(&vec![7; size(BYTES)]).unwrap();
+        (&file).write_all(&vec![7; size(PAGE + BYTES)]).unwrap();
         file.sync_all().unwrap();
         // SAFETY: the file is open, and all other arguments are numbers.
         unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
