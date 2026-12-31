@@ -4,14 +4,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::iter;
 use std::path::PathBuf;
+use std::thread;
+use std::time::Duration;
 
 use tt_fixtures::{
     MASK_TOKEN, Routed, Server, dflash_draft, eagle3_draft, routed, routed_with_head,
 };
 use tt_model::{ExpertSet, Model, Piece, SetId};
-use tt_session::{ModelId, Observation, Pass, Session, Usage, UsedExperts};
+use tt_session::{EngineState, ModelId, Observation, Pass, Session, Usage, UsedExperts};
 
-use crate::{build_library, engine, experts_in_layer, model, model_dir, start_with_library, trace};
+use crate::{
+    build_library, engine, experts_in_layer, model, model_dir, pages::session, start_with_library,
+    trace,
+};
 
 /// Number of tokens that the engine drafts before each pass of the main model.
 const DRAFTED: usize = 4;
@@ -390,4 +395,21 @@ fn root_gpu_passes_of_a_prediction_head_are_reported() {
     options.push("--cpu-moe");
     let server = Server::start_on_gpu(&models.main.file, &options, &[]).unwrap();
     compare_with_expected_passes(&models, &server, true);
+}
+
+/// No token depends on the last draft pass of a request, so the engine never waits for it.
+#[test]
+#[ignore = "needs root and an engine with Vulkan"]
+fn root_gpu_engine_is_idle_after_its_last_draft_pass() {
+    let models = Models::with_head("gpu-draft-idle");
+    let server = Server::start_on_gpu(&models.main.file, &models.options(), &[]).unwrap();
+    let traces = trace(&server, vec![engine(&server)], || {
+        assert!(server.complete(&[3, 50, 101, 7], GENERATED).unwrap());
+        // An engine counts as idle after three seconds.
+        thread::sleep(Duration::from_secs(5));
+    });
+    let passes = traces[0].passes();
+    let (.., end) = passes.last().unwrap();
+    assert_eq!(end.unwrap().duration_ns, None);
+    assert_eq!(session(&traces[0]).engine().state, EngineState::Idle);
 }

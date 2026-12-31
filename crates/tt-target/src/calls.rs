@@ -11,7 +11,9 @@
 //! If a pass ends on a GPU, the compute call can return before the GPU has finished. Usually the
 //! engine then immediately waits for the GPU, and the pass is over when it has waited. It doesn't
 //! wait between the passes of a long prompt. The next compute call does that itself, at a point that
-//! no probe can see, so the time of both passes is unknown.
+//! no probe can see, so the time of both passes is unknown. If the engine doesn't need the result,
+//! it never waits. That's the case for the last draft pass of a request, and if a request is
+//! cancelled in the middle of its prompt.
 //! ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_sched_compute_splits,
 //! tools/server/server-context.cpp
 //!
@@ -53,6 +55,10 @@ const MAX_SPANS: usize = 4096;
 /// the measured time of the pass can be too long by this gap. If it is more than this fraction of
 /// the time (5 %), the time counts as unknown.
 const MAX_GAP: u64 = 20;
+
+/// If the engine hasn't started to wait for the GPU this long after a compute call has returned, it
+/// doesn't need the result.
+const UNNEEDED_AFTER_NS: u64 = 1_000_000_000;
 
 /// Reads compute graphs out of the engine. This is a trait so that tests can run without an engine.
 pub trait GraphSource {
@@ -155,8 +161,12 @@ struct RunningCall {
 enum GpuState {
     /// It has finished all graphs of this scheduler.
     Idle,
-    /// It may still be computing the graph of this call, which returned at `returned_ns`.
-    Computing { run: RunningCall, returned_ns: u64 },
+    /// It may still be computing the graph of a call that returned at `returned_ns`. `run` is `None`
+    /// if the end of this call was reported because the engine didn't wait for it.
+    Computing {
+        run: Option<RunningCall>,
+        returned_ns: u64,
+    },
 }
 
 pub struct Calls<'a, L, T> {
@@ -218,7 +228,9 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
                 self.finish_calls(event, scheduler);
                 let is_queued = match self.gpu.remove(&scheduler) {
                     Some(GpuState::Computing { run, .. }) => {
-                        self.report_end(run, None);
+                        if let Some(run) = run {
+                            self.report_end(run, None);
+                        }
                         Some(true)
                     }
                     Some(GpuState::Idle) => Some(false),
@@ -519,6 +531,7 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
         let state = if run.graph.ends_on_gpu {
             // If the return was missed, the call may have returned right after it began.
             let returned_ns = returned_ns.unwrap_or(run.began_ns);
+            let run = Some(run);
             GpuState::Computing { run, returned_ns }
         } else {
             self.report_end(run, returned_ns);
@@ -531,7 +544,11 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
     fn wait(&mut self, event: &Event<'_>, scheduler: Address, returns_to: u64) {
         // The next compute call can't begin before the wait is over, so the GPU will be idle then.
         let before = self.gpu.insert(scheduler, GpuState::Idle);
-        let Some(GpuState::Computing { run, returned_ns }) = before else {
+        let Some(GpuState::Computing {
+            run: Some(run),
+            returned_ns,
+        }) = before
+        else {
             return;
         };
         let is_it = |span: &&mut CallSpan| span.call == run.call;
@@ -550,6 +567,25 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
             ..run
         };
         self.running.insert(event.thread, run);
+    }
+
+    /// Reports the end of the calls whose results the engine doesn't need. Otherwise the last pass
+    /// would seem to run until the next request. All events from before `now_ns` must have been
+    /// handled.
+    pub fn end_unneeded_calls(&mut self, now_ns: u64) {
+        let unneeded = self.gpu.values_mut().filter_map(|state| match state {
+            GpuState::Computing { run, returned_ns }
+                if now_ns.saturating_sub(*returned_ns) >= UNNEEDED_AFTER_NS =>
+            {
+                run.take()
+            }
+            _ => None,
+        });
+        let mut unneeded: Vec<RunningCall> = unneeded.collect();
+        unneeded.sort_unstable_by_key(|run| run.call);
+        for run in unneeded {
+            self.report_end(run, None);
+        }
     }
 
     /// Reports the end of a successful call. `ended_ns` is `None` if it's unknown when it ended.
@@ -1384,6 +1420,42 @@ mod tests {
             let expected = ["1 took unknown time: []", "2 took 0: []"];
             assert_eq!(ends(list_on_gpu(0), &events), expected);
         }
+    }
+
+    /// For example, no token depends on the last draft pass of a request.
+    #[test]
+    fn pass_ends_after_a_second_if_the_engine_does_not_wait_for_it() {
+        let ended = std::cell::RefCell::new(Vec::new());
+        let expert_status = ExpertStatus::default();
+        let graphs = Answers(vec![list_on_gpu(0), list(0), list_on_gpu(0)]);
+        let mut calls = Calls::new(graphs, &expert_status, |message| {
+            if let Message::Ended {
+                call, duration_ns, ..
+            } = message
+            {
+                ended.borrow_mut().push((call, duration_ns));
+            }
+        });
+        let first = [wait(0), waited(0), begin(1), at(2000, back(1))];
+        first.iter().for_each(|event| calls.handle_event(event));
+        calls.end_unneeded_calls(2000 + UNNEEDED_AFTER_NS - 1);
+        assert_eq!(*ended.borrow(), []);
+        for _ in 0..2 {
+            calls.end_unneeded_calls(2000 + UNNEEDED_AFTER_NS);
+            assert_eq!(*ended.borrow(), [(1, None)]);
+        }
+        // The GPU could still have been busy when the next pass began, so its time is unknown,
+        // although it ends on the CPU.
+        let second = [reset(1), begin(2), back(2), reset(2)];
+        second.iter().for_each(|event| calls.handle_event(event));
+        assert_eq!(*ended.borrow(), [(1, None), (2, None)]);
+        // A pass isn't over as long as the engine waits for it.
+        let third = [begin(3), at(3010, back(3)), at(3020, wait(3))];
+        third.iter().for_each(|event| calls.handle_event(event));
+        calls.end_unneeded_calls(u64::MAX);
+        assert_eq!(ended.borrow().len(), 2);
+        calls.handle_event(&at(4000, waited(3)));
+        assert_eq!(ended.borrow()[2..], [(3, Some(1000))]);
     }
 
     /// The GPU may have finished long before the engine waits for it.

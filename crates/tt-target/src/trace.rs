@@ -671,12 +671,15 @@ fn read_events<L: calls::GraphSource>(
         };
         let rest = limit.saturating_sub(last.elapsed());
         // Changes of `is_loading` don't wake this thread, so check it more often.
-        let longest = pages.map(|_| rest.min(LOADING_INTERVAL));
+        let longest = pages.map_or(SECOND, |_| rest.min(LOADING_INTERVAL));
         let files = [events.as_fd(), stop_event.as_fd(), answered.as_fd()];
-        let [_, stopped, wanted] = wait(files, longest).unwrap_or([false, true, false]);
+        let [_, stopped, wanted] = wait(files, Some(longest)).unwrap_or([false, true, false]);
+        // Events that arrive after this may not be read below.
+        let read_ns = now_ns();
         if take_interval()? {
             last = Instant::now();
         }
+        calls.borrow_mut().end_unneeded_calls(read_ns);
         if let Some(pages) = pages
             && (stopped || wanted || last.elapsed() >= limit)
         {
