@@ -690,6 +690,44 @@ fn draft_passes_are_a_part_of_the_next_pass() {
 
 /// If the input isn't text, no rows of the embedding table are looked up, and the graph reads it as
 /// a whole. Still, only the total is used for its copy. For the norm, the ranges are used.
+/// After every pass of the main model, a draft model processes the same tokens with a single output,
+/// or without the last token. Then it drafts one token per pass.
+#[test]
+fn draft_model_processes_generated_tokens_again() {
+    use PassKind::{Generating, Prompt};
+    let draft = MODEL.replace(r#""model":1"#, r#""model":2"#);
+    let graph = r#"{"list":8,"model":2,"scheduler":2,"reads":[[3,"whole","file"]],"experts":[],"matched":1}"#;
+    let mut session = session_after(&[START, MODEL, &draft, GRAPH, graph]);
+    let mut expected = Vec::new();
+    for (call, (list, tokens, outputs, kind)) in (1..).zip([
+        (7, 5, 1, Prompt),
+        (8, 4, 1, Prompt),
+        (8, 1, 1, Generating),
+        (7, 4, 4, Generating),
+        (8, 4, 1, Generating),
+        (8, 1, 1, Generating),
+        (7, 3, 3, Generating),
+        (8, 2, 1, Generating),
+        // More tokens than the main model has just generated
+        (8, 4, 1, Prompt),
+        // The next request
+        (7, 2, 1, Prompt),
+        (8, 2, 1, Prompt),
+    ]) {
+        let at = 1000 * call;
+        let begin = format!(
+            r#"{{"begin":{call},"at":{at},"list":{list},"tokens":{tokens},"outputs":{outputs}}}"#
+        );
+        play(&mut session, &begin);
+        expected.push((ModelId(list - 6), kind));
+    }
+    for model in [THIS_PASS, ModelId(2)] {
+        let kinds = session.passes(model).map(|pass| (model, pass.kind));
+        let expected = expected.iter().filter(|(of, _)| *of == model).copied();
+        assert_eq!(kinds.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
+    }
+}
+
 /// Some models have no token for the end of a text, so the pass that warms them up has a single
 /// token, like a pass that generates text.
 #[test]

@@ -395,16 +395,17 @@ fn missing_results_are_explained() {
     }
 }
 
-/// Every pass of the main model uses the same tensors. But only two of the three passes of the draft
-/// model use its encoder.
+/// Every pass of the main model uses the same tensors. The draft model uses its encoder when it
+/// processes the tokens of the main model, but not when it generates the next one.
 #[test]
 fn passes_can_differ_without_experts() {
-    // Without outputs, the report is about all passes.
-    let text = recording("encoder").text;
-    let text = text.replace("\"outputs\":1", "\"outputs\":0");
-    let [main, draft] = &reports_of(&text)[..] else {
+    let [main, draft] = &reports_of(&recording("encoder").text)[..] else {
         panic!("there is one report per model");
     };
+    assert!(
+        draft.contains(" generated   2 tokens in 2 passes"),
+        "{draft}"
+    );
     let expected =
         "Disk reads with less RAM The model has no experts, and every pass used the same";
     assert!(unwrapped(main).contains(expected), "{main}");

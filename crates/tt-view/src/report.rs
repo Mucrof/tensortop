@@ -532,7 +532,10 @@ fn generation_text(passes: &[&Pass]) -> String {
         false => "passes/s",
     };
     let speed = rate(timed_passes, total_ns).map(|rate| format!(", {rate} {unit}"));
-    let (tokens, passes) = (tokens_text(passes), passes_text(passes));
+    // A draft model also processes the tokens of the main model, but generates only one of its own
+    // after them.
+    let tokens = passes.iter().map(|pass| u64::from(pass.outputs)).sum();
+    let (tokens, passes) = (plural(tokens, "token", "tokens"), passes_text(passes));
     format!("{tokens}{drafts} in {passes}{}.", speed.unwrap_or_default())
 }
 

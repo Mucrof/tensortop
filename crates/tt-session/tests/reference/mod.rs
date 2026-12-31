@@ -760,11 +760,6 @@ impl ReferenceSession {
     fn pass(&self, indices: &[usize], nth: usize) -> Pass {
         let begin = &self.begins[indices[nth]].1;
         let graph = self.graph_of(begin);
-        let is_draft = self.models.keys().any(|other| {
-            let ranks = self.rank(*other).zip(self.rank(graph.model));
-            ranks.is_some_and(|(other, this)| other < this)
-                && self.were_loaded_together(*other, graph.model)
-        });
         let end = self.ends.get(&begin.call);
         let mut shared = BTreeSet::new();
         for (_, interval) in self.intervals_of(indices[nth]) {
@@ -778,7 +773,7 @@ impl ReferenceSession {
             number: pass_number(nth),
             call: begin.call,
             model: graph.model,
-            kind: self.kind(begin),
+            kind: self.kind(indices[nth]),
             began: begin.at,
             end: match end {
                 Some((_, end)) => PassEnd::Completed {
@@ -789,7 +784,7 @@ impl ReferenceSession {
             },
             tokens: begin.tokens,
             outputs: begin.outputs,
-            draft_passes: if is_draft {
+            draft_passes: if self.is_draft(graph.model) {
                 0
             } else {
                 let mut others = self.passes_since_previous(indices[nth]);
@@ -801,8 +796,32 @@ impl ReferenceSession {
         }
     }
 
-    fn kind(&self, begin: &PassBegan) -> PassKind {
-        if begin.outputs >= begin.tokens && self.graph_of(begin).computes_logits {
+    /// Returns whether the engine reads more of another model that was loaded at the same time.
+    fn is_draft(&self, model: ModelId) -> bool {
+        self.models.keys().any(|other| {
+            let ranks = self.rank(*other).zip(self.rank(model));
+            ranks.is_some_and(|(other, this)| other < this)
+                && self.were_loaded_together(*other, model)
+        })
+    }
+
+    fn kind(&self, index: usize) -> PassKind {
+        let begin = &self.begins[index].1;
+        let (model, computes_logits) = {
+            let graph = self.graph_of(begin);
+            (graph.model, graph.computes_logits)
+        };
+        let generates = |begin: &PassBegan| {
+            begin.outputs >= begin.tokens && self.graph_of(begin).computes_logits
+        };
+        // Whether a draft model may process the tokens of the main model's last pass again.
+        let repeats = || {
+            let before = self.begins[..index].iter().rev().map(|(_, begin)| begin);
+            let mut before = before.filter(|other| other.tokens > 0);
+            let last = before.find(|other| self.graph_of(other).model != model);
+            last.is_some_and(|last| generates(last) && last.tokens >= begin.tokens)
+        };
+        if generates(begin) || (computes_logits && self.is_draft(model) && repeats()) {
             PassKind::Generating
         } else {
             PassKind::Prompt
@@ -1903,7 +1922,7 @@ impl ReferenceSession {
     pub fn window(&self, point: StatePoint, of_kind: PassKind, passes: u32) -> Vec<usize> {
         let kept = self.kept_passes_of(point.model).into_iter();
         let up_to_this = kept.filter(|index| point.pass.is_some_and(|this| *index <= this));
-        let same_kind = up_to_this.filter(|index| self.kind(&self.begins[*index].1) == of_kind);
+        let same_kind = up_to_this.filter(|index| self.kind(*index) == of_kind);
         let mut last: Vec<usize> = same_kind
             .rev()
             .take(usize::try_from(passes).unwrap_or(usize::MAX))
@@ -1922,7 +1941,7 @@ impl ReferenceSession {
                 continue;
             }
             let ends_before = !prompt.is_empty() && begin.outputs > 0;
-            if self.kind(begin) == PassKind::Generating || ends_before {
+            if self.kind(index) == PassKind::Generating || ends_before {
                 break;
             }
             prompt.push(index);

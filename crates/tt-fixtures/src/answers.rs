@@ -235,7 +235,7 @@ impl<'a> ModelHistory<'a> {
         let generating: Vec<RecordedPass> = self
             .passes
             .iter()
-            .filter(|pass| pass.generates())
+            .filter(|pass| pass.generates)
             .copied()
             .collect();
         generating[generating.len().saturating_sub(WINDOW)..].to_vec()
@@ -243,7 +243,7 @@ impl<'a> ModelHistory<'a> {
 
     /// The passes since the last generating one.
     fn prompt(&self) -> Vec<RecordedPass<'a>> {
-        let generated = self.passes.iter().rposition(RecordedPass::generates);
+        let generated = self.passes.iter().rposition(|pass| pass.generates);
         self.passes[generated.map_or(0, |last| last + 1)..].to_vec()
     }
 
@@ -374,7 +374,7 @@ pub(crate) fn expected_passes(events: &[Event]) -> Vec<ExpectedPass> {
             },
             tokens: pass.begin.tokens,
             outputs: pass.begin.outputs,
-            generates: pass.generates(),
+            generates: pass.generates,
             draft_passes: match model.is_draft {
                 true => 0,
                 false => u32::try_from(drafts).unwrap_or(u32::MAX),

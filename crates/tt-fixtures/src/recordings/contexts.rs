@@ -189,7 +189,7 @@ pub(super) fn encoder() -> Scenario {
     };
     call(1, 3, 1, nothing(1));
     call(2, 0, 0, reads_page_1());
-    call(3, 3, 0, nothing(2));
+    call(3, 3, 1, nothing(2));
     // Other programs need memory.
     let evicts_page_1 = DiskInterval {
         evicted: vec![pages(1, 1)],
@@ -198,7 +198,7 @@ pub(super) fn encoder() -> Scenario {
     call(3, 1, 1, evicts_page_1);
     call(1, 2, 2, nothing(1));
     call(2, 0, 0, reads_page_1());
-    call(3, 2, 0, nothing(2));
+    call(3, 2, 1, nothing(2));
     Scenario {
         label: "encoder",
         header: Header::default_header(),

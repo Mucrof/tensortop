@@ -211,7 +211,8 @@ pub struct ExpectedPass {
     pub ended: ExpectedEnd,
     pub tokens: u32,
     pub outputs: u32,
-    /// Whether every token requests logits. Otherwise the pass processes a prompt.
+    /// Whether every token requests logits, or a draft model processes generated tokens again.
+    /// Otherwise the pass processes a prompt.
     pub generates: bool,
     /// Number of draft passes (of a draft model or an MTP head) since the previous pass.
     pub draft_passes: u32,

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use crate::history::Line;
 use crate::intervals::PassId;
 use crate::numbers::count;
-use crate::{CallId, Pass, PassEnd, PassNumber, Reason, Time};
+use crate::{CallId, Pass, PassEnd, PassKind, PassNumber, Reason, Time};
 
 /// Number of passes in a group.
 const GROUP_PASSES: u64 = 16;
@@ -43,6 +43,10 @@ pub(crate) struct PassRecord {
     pub access_bytes: usize,
     /// Number of passes of other schedulers that began since the previous pass.
     pub other_passes: u32,
+    /// Kind of the pass if its model isn't a draft model.
+    pub kind: PassKind,
+    /// Kind of the pass if its model is a draft model.
+    pub draft_kind: PassKind,
     pub end: Option<PassResult>,
     /// Numbers of the first and the last interval in which it ran.
     pub intervals: Option<(u64, u64)>,
@@ -317,11 +321,14 @@ impl Passes {
         });
     }
 
-    /// Updates the number of draft passes of every pass when it turns out that this is a draft
-    /// model, or that it isn't one after all. That can change when another model is loaded.
-    pub(crate) fn update_draft_counts(&mut self, is_draft: bool) {
+    /// Updates every pass when it turns out that this is a draft model, or that it isn't one after
+    /// all. That can change when another model is loaded.
+    pub(crate) fn set_draft(&mut self, is_draft: bool) {
         for record in self.groups.iter_mut().flat_map(|group| &mut group.records) {
-            record.pass.draft_passes = if is_draft { 0 } else { record.other_passes };
+            (record.pass.kind, record.pass.draft_passes) = match is_draft {
+                true => (record.draft_kind, 0),
+                false => (record.kind, record.other_passes),
+            };
         }
     }
 
@@ -444,7 +451,7 @@ fn at(number: u64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ModelId, PassKind};
+    use crate::ModelId;
 
     fn record(number: u64) -> PassRecord {
         PassRecord {
@@ -470,6 +477,8 @@ mod tests {
             access: Arc::default(),
             access_bytes: 0,
             other_passes: 0,
+            kind: PassKind::Generating,
+            draft_kind: PassKind::Generating,
             end: None,
             intervals: None,
             last_interval: None,

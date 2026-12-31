@@ -20,7 +20,8 @@ pub struct PassNumber(pub u64);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum PassKind {
-    /// Every token requests logits, as in text generation.
+    /// Every token requests logits, as in text generation. Or a draft model processes the tokens that
+    /// the main model has just generated or checked, for which it requests a single output.
     Generating,
     /// Processes a prompt.
     Prompt,

@@ -281,7 +281,7 @@ impl ModelState {
         if self.is_draft != is_draft {
             self.is_draft = is_draft;
             for scheduler in &mut self.schedulers {
-                scheduler.passes.update_draft_counts(is_draft);
+                scheduler.passes.set_draft(is_draft);
             }
         }
     }

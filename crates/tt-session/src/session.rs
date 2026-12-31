@@ -93,6 +93,8 @@ pub struct Session {
     passes_begun: u64,
     /// The lines at which the latest passes began, oldest first.
     latest_passes: VecDeque<Line>,
+    /// The last pass with input tokens, and the last one of another model than that.
+    last_passes: [Option<LastPass>; 2],
     activity: ProcessActivity,
     exited_at: Option<Time>,
     sources: BTreeMap<Source, SourceState>,
@@ -105,6 +107,15 @@ struct GraphRef {
     model: ModelId,
     scheduler: usize,
     graph: usize,
+}
+
+/// What determines the kind of the next pass of a draft model.
+#[derive(Clone, Copy, Debug)]
+struct LastPass {
+    model: ModelId,
+    tokens: u32,
+    /// Every token requested logits.
+    generates: bool,
 }
 
 impl Session {
@@ -124,6 +135,7 @@ impl Session {
             graph_entries: 0,
             passes_begun: 0,
             latest_passes: VecDeque::with_capacity(MIN_KEPT_PASSES + 1),
+            last_passes: [None; 2],
             activity: ProcessActivity::default(),
             exited_at: None,
             sources: BTreeMap::new(),
@@ -410,7 +422,7 @@ impl Session {
             .is_some_and(|last| last.end.is_none());
         model.use_graph(at.graph);
         let graph = model.graphs.get(at.graph);
-        let generates = graph.is_none_or(|graph| graph.computes_logits);
+        let computes_logits = graph.is_none_or(|graph| graph.computes_logits);
         let access = Arc::clone(&model.access);
         // If only the model and the clone above refer to it, no earlier pass shares it.
         let is_new = Arc::strong_count(&access) == 2;
@@ -429,6 +441,26 @@ impl Session {
         // the next pass. So it's a part of that pass, but doesn't count as a draft pass, and its
         // scheduler doesn't become the main one.
         let has_tokens = event.tokens > 0;
+        // After every pass of the main model, a draft model processes the same tokens in a pass with
+        // a single output. If the main model has just generated or checked them, they aren't a prompt.
+        let [last, earlier] = self.last_passes;
+        let other = last.filter(|last| last.model != at.model).or(earlier);
+        let generates = computes_logits && event.outputs >= event.tokens;
+        let repeats = other.is_some_and(|other| other.generates && event.tokens <= other.tokens);
+        let kind_if = |generates| match generates {
+            true => PassKind::Generating,
+            false => PassKind::Prompt,
+        };
+        let kind = kind_if(generates);
+        let draft_kind = kind_if(generates || computes_logits && repeats);
+        if has_tokens {
+            let this = LastPass {
+                model: at.model,
+                tokens: event.tokens,
+                generates,
+            };
+            self.last_passes = [Some(this), other];
+        }
         self.passes_begun += u64::from(has_tokens);
         scheduler.pass_counter = Some(self.passes_begun);
         self.latest_passes.push_back(line);
@@ -440,10 +472,7 @@ impl Session {
                 number: PassNumber(scheduler.passes.kept().end + 1),
                 call: event.call,
                 model: at.model,
-                kind: match generates && event.outputs >= event.tokens {
-                    true => PassKind::Generating,
-                    false => PassKind::Prompt,
-                },
+                kind: if model.is_draft { draft_kind } else { kind },
                 began: event.at,
                 end: PassEnd::Running,
                 tokens: event.tokens,
@@ -461,6 +490,8 @@ impl Session {
             access_bytes: if is_new { size_of_val(&*access) } else { 0 },
             access,
             other_passes: others,
+            kind,
+            draft_kind,
             end: None,
             intervals: None,
             last_interval: None,

@@ -9,10 +9,13 @@ pub(super) struct RecordedPass<'a> {
     pub graph: &'a Graph,
     /// None while the pass is running, or if its end was never reported.
     pub end: Option<&'a End>,
+    /// Whether it belongs to the generation of text. Otherwise it processes a prompt.
+    pub generates: bool,
 }
 
 impl RecordedPass<'_> {
-    pub(super) fn generates(&self) -> bool {
+    /// Whether every token requests logits.
+    fn has_all_outputs(&self) -> bool {
         self.begin.tokens == self.begin.outputs
     }
 
@@ -36,9 +39,33 @@ pub(super) fn all(lines: &[Event]) -> Vec<RecordedPass<'_>> {
             Event::End(end) if end.call == begin.call => Some(end),
             _ => None,
         });
-        passes.extend(graph.map(|graph| RecordedPass { begin, graph, end }));
+        let Some(graph) = graph else {
+            continue;
+        };
+        let mut pass = RecordedPass {
+            begin,
+            graph,
+            end,
+            generates: false,
+        };
+        pass.generates = pass.has_all_outputs() || repeats_generated_tokens(lines, &passes, &pass);
+        passes.push(pass);
     }
     passes
+}
+
+/// Whether a pass of a draft model processes tokens that the main model has just generated. `before`
+/// contains all earlier passes.
+fn repeats_generated_tokens(lines: &[Event], before: &[RecordedPass], pass: &RecordedPass) -> bool {
+    let number = pass.graph.model;
+    let is_draft = lines.iter().any(
+        |event| matches!(event, Event::Model(model) if model.number == number && model.is_draft),
+    );
+    let mut others = before.iter().rev();
+    let last = others.find(|other| other.graph.model != number && other.begin.tokens > 0);
+    let is_repeated =
+        |last: &RecordedPass| last.has_all_outputs() && pass.begin.tokens <= last.begin.tokens;
+    is_draft && last.is_some_and(is_repeated)
 }
 
 /// Returns the main scheduler of a model after these lines. Only its passes count.
