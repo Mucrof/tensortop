@@ -320,8 +320,9 @@ impl Engine {
 mod tests {
     use std::{
         env,
+        io::Read,
         os::unix::{fs::PermissionsExt, process::parent_id},
-        process::Command,
+        process::{Command, Stdio},
         slice, thread,
         time::Duration,
     };
@@ -358,10 +359,17 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let errors = ["llama-server", "other"].map(|name| {
             let program = dir.join(name);
-            fs::copy("/bin/sleep", &program).unwrap();
+            // Not one of the coreutils, which can be a single program that rejects other names.
+            fs::copy("/bin/sh", &program).unwrap();
             // It can be executed, but not read.
             fs::set_permissions(&program, fs::Permissions::from_mode(0o111)).unwrap();
-            let mut process = Command::new(&program).arg("60").spawn().unwrap();
+            let mut command = Command::new(&program);
+            // It prints a line when it runs, and then waits for input until it is killed.
+            let command = command.args(["-c", "echo; read line"]);
+            let command = command.stdin(Stdio::piped()).stdout(Stdio::piped());
+            let mut process = command.spawn().unwrap();
+            let mut output = process.stdout.take().unwrap();
+            output.read_exact(&mut [0]).unwrap();
             let found = || {
                 system::respect_file_permissions().unwrap();
                 let found = FoundProcess {
