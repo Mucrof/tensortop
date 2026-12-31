@@ -140,7 +140,9 @@ struct RunningCall {
     call: u64,
     scheduler: Address,
     began_ns: u64,
-    return_address: u64,
+    /// Whether the probe at the return address had already fired when the call began. If not, the
+    /// probe may not be attached yet when the call returns.
+    is_probed: bool,
     graph: Arc<Graph>,
     experts: Vec<ExpertBits>,
     token_ids: InputTokens,
@@ -343,9 +345,9 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
 
     /// Finishes the calls that must be over, because this event is on the same thread or belongs to
     /// the same scheduler, which only computes one graph at a time. If the probe at the return
-    /// address has fired before, the end is missing because an exception was thrown out of the call,
-    /// and nothing is reported. Otherwise the call returned before the probe was attached. Its
-    /// result is unknown then, and it counts as successful, because errors are rare.
+    /// address had fired before the call began, the end is missing because an exception was thrown
+    /// out of the call, and nothing is reported. Otherwise the call returned before the probe was
+    /// attached. Its result is unknown then, and it counts as successful, because errors are rare.
     /// ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_sched_alloc_splits doesn't
     /// call `ggml_backend_sched_synchronize`, so a wait never begins during a compute call.
     fn finish_calls(&mut self, event: &Event<'_>, scheduler: Address) {
@@ -357,7 +359,7 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
             if run.gap_ns.is_some() {
                 // The engine was waiting for the results, so only the time is unknown.
                 self.report_end(run, None);
-            } else if self.return_addresses.get(&run.return_address) != Some(&true) {
+            } else if !run.is_probed {
                 self.handle_return(run, None, event.lost_lookups);
             }
         }
@@ -463,7 +465,7 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
             call,
             scheduler,
             began_ns,
-            return_address: returns_to,
+            is_probed: self.return_addresses.get(&returns_to) == Some(&true),
             graph,
             experts,
             token_ids: InputTokens::default(),
@@ -562,7 +564,6 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
         (span.thread, span.stack, span.return_address) = (event.thread, event.stack, returns_to);
         span.last_interval = None;
         let run = RunningCall {
-            return_address: returns_to,
             gap_ns: Some(event.at_ns.saturating_sub(returned_ns)),
             ..run
         };
@@ -1297,6 +1298,35 @@ mod tests {
         let log = messages(vec![list(3)], &[begin(1), after_loss(1, begin(2))]);
         let first = "1 took unknown time: [([], Some(Lost { events: 1 }))]";
         assert_eq!(log[1..3], ["lost 1 expert lookups", first]);
+    }
+
+    /// Two contexts are computing when tensortop is attached. Call 1 returns before the probe is
+    /// attached, and call 2 after that.
+    #[test]
+    fn return_of_another_call_does_not_hide_a_missed_one() {
+        let on_thread_2 = |mut event: Event<'static>| {
+            event.thread = 2;
+            if let EventKind::Begin { scheduler, .. } = &mut event.kind {
+                *scheduler += 8;
+            }
+            event
+        };
+        let events = [
+            begin(1),
+            on_thread_2(begin(2)),
+            on_thread_2(back(2)),
+            begin(3),
+            back(3),
+        ];
+        let expected = [
+            "1: Some(0) tokens",
+            "2: Some(0) tokens",
+            "2 took 0: []",
+            "1 took unknown time: []",
+            "3: Some(0) tokens",
+            "3 took 0: []",
+        ];
+        assert_eq!(messages(vec![list(0); 2], &events), expected);
     }
 
     #[test]
