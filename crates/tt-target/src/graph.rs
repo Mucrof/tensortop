@@ -113,7 +113,7 @@ pub struct Graph {
     /// Size of the buffers with the KV cache and the recurrent state. `None` if the graph uses
     /// neither, or if it's unknown.
     pub cache_bytes: Option<u64>,
-    /// Whether it multiplies matrices from the engine's expert cache.
+    /// Whether some experts come from the engine's expert cache.
     pub uses_expert_cache: bool,
     /// Whether an operation reads experts from a tensor that is neither a weight nor a known copy of
     /// one. It could contain the experts of any layer.
@@ -575,6 +575,14 @@ impl GraphReader {
                         let ids = self.expert_ids(block, copies, ids, is_cached);
                         let stack = &self.known_structs.by_id[weight.0];
                         let bytes = stack.size_bytes.checked_div(u64::from(stack.experts));
+                        // For passes with more than 32 tokens, the engine uploads the experts. It
+                        // copies those that are in the cache from there.
+                        // ENGINE(llama.cpp b13710): src/llama-moe-cache.cpp copy_experts
+                        let is_in_cache = |bytes| {
+                            let key = (stack.name.clone(), bytes);
+                            self.known_structs.cached.contains_key(&key)
+                        };
+                        graph.uses_expert_cache |= copy.is_some() && bytes.is_some_and(is_in_cache);
                         let is_in_place = operation == operations.mul_mat_id && copy.is_none();
                         let matrices = stack.address().filter(|_| is_in_place).zip(bytes);
                         // The biases of the experts can be on another device than the matrices, and
@@ -1801,6 +1809,30 @@ mod tests {
         assert_eq!(graph.reads, [(WeightId(0), Access::Experts)]);
         assert_eq!(graph.selections, [cached_selection(vec![new.vector])]);
         assert!(graph.uses_expert_cache && !graph.has_unknown_experts);
+    }
+
+    #[test]
+    fn uploaded_experts_can_come_from_the_expert_cache() {
+        let mut new = CacheGraph::new();
+        let slots = new.add_lookup();
+        new.add("", EXPERTS, [1; 4], &[new.cached, new.tokens, slots]);
+        let short = new.memory.add_graph(&new.nodes, &[new.tokens]);
+        let copy = new.memory.add_tensor(&NewTensor {
+            name: "Vulkan0#blk.3.up_exps.weight#0",
+            sizes: MATRICES,
+            buffer: new.gpu,
+            ..NewTensor::default()
+        });
+        let product = new.add("", EXPERTS, [1; 4], &[copy, new.tokens, new.chosen]);
+        let leaves = [new.tokens, new.original];
+        let long = new.memory.add_graph(&[new.chosen, product], &leaves);
+        let mut graphs = graph_reader();
+        let mut uses_cache = |graph| graphs.read(graph, || true).0.unwrap().uses_expert_cache;
+        // An engine without a cache uploads experts in the same way.
+        assert_eq!(
+            [long, short, long].map(&mut uses_cache),
+            [false, true, true]
+        );
     }
 
     /// Another version of the engine could give the matrices of the cache other names.
