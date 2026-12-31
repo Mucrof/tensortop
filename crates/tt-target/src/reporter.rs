@@ -1498,9 +1498,11 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
     ///
     /// If a model file was replaced and loaded again, the old and the new version can match equally
     /// well. Models that haven't been unloaded are preferred for that reason.
+    ///
+    /// Tensors in the expert cache always belong to the model of the graph.
     fn find_model(&self, graph: &Graph) -> Option<(usize, Vec<(WeightId, Access)>)> {
         let mut owners: HashMap<Address, Vec<usize>> = HashMap::new();
-        let buffer_of = |id| self.weights.get(id).map(|weight| weight.buffer);
+        let buffer_of = |id| self.weights.get(id).and_then(buffer_of_model);
         for buffer in graph.reads.iter().filter_map(|(id, _)| buffer_of(*id)) {
             let new = || self.models_of_buffer(buffer);
             owners.entry(buffer).or_insert_with(new);
@@ -1520,7 +1522,8 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         let best_match = scores.iter().max().filter(|(own, ..)| *own > 0)?;
         // On a tie, take the model that was found first.
         let model = scores.iter().position(|score| score == best_match)?;
-        // A buffer without a model can contain tensors that the engine has converted while loading.
+        // A buffer without a model can contain tensors that the engine has converted while loading,
+        // or the expert cache.
         let is_own = |(id, _): &&(WeightId, Access)| {
             let owners = owners_of(*id);
             owners.is_empty() || owners.contains(&model)
@@ -1534,7 +1537,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
     /// weights match several models equally well.
     fn models_of_buffer(&self, buffer: Address) -> Vec<usize> {
         let weights = self.weights.all.iter().map(|(weight, _)| weight);
-        let weights = weights.filter(|weight| weight.buffer == buffer);
+        let weights = weights.filter(|weight| buffer_of_model(weight) == Some(buffer));
         let models = self.files.models.iter();
         let scores: Vec<_> = models
             .map(|on_disk| self.match_counts(weights.clone(), on_disk))
@@ -1695,6 +1698,13 @@ fn is_copy(location: Location) -> bool {
 fn mapping_of<'a>(weight: &Weight, maps: &'a Mappings) -> Option<(Address, &'a Mapping)> {
     let address = weight.address()?;
     Some((address, maps.at(address)?))
+}
+
+/// Returns the buffer that contains this weight and others of the same model. `None` for a tensor in
+/// the expert cache, whose buffer belongs to a context. After the engine has freed the context,
+/// another model can have a buffer at the same address.
+fn buffer_of_model(weight: &Weight) -> Option<Address> {
+    (weight.memory != Some(Memory::ExpertCache)).then_some(weight.buffer)
 }
 
 /// Determines a tensor's location from its buffer and the mapping at its address. The names of
@@ -2828,6 +2838,53 @@ mod tests {
         assert_eq!(owners, [ModelId(1), ModelId(2)]);
     }
 
+    /// If the engine frees a context with an expert cache and loads another model, a buffer of that
+    /// model can get the address of the cache's buffer. The next context of the first model has a new
+    /// cache, but the graph reader still knows its tensors by the old address.
+    #[test]
+    fn cached_experts_belong_to_the_model_of_their_graph() {
+        let models = ["experts", "dense"].map(|label| TestModel::new(label, "freed-cache"));
+        let paths = models
+            .each_ref()
+            .map(|model| model.generated.files[0].clone());
+        // In this process, the reporter would also find the models of other tests.
+        let shell = Shell::new(&[]);
+        let files = Files::new(shell.process(), &paths).unwrap();
+        let mut observations = Vec::new();
+        let mut reporter = Reporter::new(shell.process(), files, 1000, |observation| {
+            observations.push(observation)
+        });
+        let on_gpu = |model: usize, name: &str, buffer| Weight {
+            data: Address(4096),
+            memory: Some(Memory::GpuOffset),
+            buffer: Address(buffer),
+            ..models[model].weight(name)
+        };
+        let cached = Weight {
+            data: Address::NONE,
+            memory: Some(Memory::ExpertCache),
+            ..on_gpu(0, "blk.0.ffn_up_exps.weight", 2)
+        };
+        let weights = vec![
+            on_gpu(0, "blk.0.attn_q.weight", 1),
+            cached,
+            on_gpu(1, "blk.0.attn_q.weight", 2),
+            on_gpu(1, "output.weight", 2),
+        ];
+        let mut graph = graph_reading(&[0]);
+        graph.reads.push((WeightId(1), Access::Experts));
+        reporter.handle(weights_message(weights), 1000);
+        reporter.handle(begin_message(1, 1, &graph), 1000);
+        reporter.handle(begin_message(2, 2, &graph_reading(&[2, 3])), 1000);
+        drop(reporter);
+        let graphs = reported_graphs(&observations);
+        let reads = graphs.iter().map(|graph| (graph.model, graph.reads.len()));
+        assert_eq!(
+            reads.collect::<Vec<_>>(),
+            [(ModelId(1), 2), (ModelId(2), 2)]
+        );
+    }
+
     #[test]
     fn wrong_file_offset_disables_the_tensor_source() {
         let model = TestModel::new("dense", "place");
@@ -3437,8 +3494,9 @@ mod tests {
         Reload,
     }
 
-    /// Runs the steps with an expert tensor that the engine has copied from the file. Returns the
-    /// locations of the tensor in each reported graph, and the graphs of the passes.
+    /// Runs the steps with an expert tensor that the engine has copied from the file, and a norm that
+    /// every pass uses. Returns the locations of the expert tensor in each reported graph, and the
+    /// graphs of the passes.
     fn run_with_expert_cache(
         test: &str,
         steps: &[CacheStep],
@@ -3449,14 +3507,18 @@ mod tests {
         let mut engine = Mapper::start(&generated.files[0], &[]).unwrap();
         engine.close_file().unwrap();
         let process = Process(i32::try_from(engine.pid()).unwrap());
-        let is_it = |tensor: &&GeneratedTensor| tensor.name == "blk.0.ffn_up_exps.weight";
-        let tensor = generated.tensors.iter().find(is_it).unwrap();
-        let original = Weight {
-            name: tensor.name.clone(),
-            ty: tensor.type_number,
-            size_bytes: tensor.size_bytes,
-            ..in_the_heap(process)
+        let copied = |name: &str| {
+            let is_it = |tensor: &&GeneratedTensor| tensor.name == name;
+            let tensor = generated.tensors.iter().find(is_it).unwrap();
+            Weight {
+                name: tensor.name.clone(),
+                ty: tensor.type_number,
+                size_bytes: tensor.size_bytes,
+                ..in_the_heap(process)
+            }
         };
+        let original = copied("blk.0.ffn_up_exps.weight");
+        let norm = copied("output_norm.weight");
         let cached = Weight {
             data: Address::NONE,
             memory: Some(Memory::ExpertCache),
@@ -3474,9 +3536,9 @@ mod tests {
                 uses_gpu: false,
                 is_traceable: true,
             }],
-            reads: weights
-                .iter()
-                .map(|index| (WeightId(*index), Access::Experts))
+            reads: [(WeightId(2), Access::Whole)]
+                .into_iter()
+                .chain(weights.iter().map(|at| (WeightId(*at), Access::Experts)))
                 .collect(),
             uses_expert_cache: weights.contains(&1),
             ..graph_reading(&[])
@@ -3493,7 +3555,7 @@ mod tests {
         });
         let mut reporter = reporter.with_search(search).with_ram(ram, &tracer);
         reporter.start(start(&[Source::Tensors, Source::Ram]), 1000);
-        let weights = || vec![original.clone(), cached.clone()];
+        let weights = || vec![original.clone(), cached.clone(), norm.clone()];
         reporter.handle(weights_message(weights()), 1000);
         for (step, call) in steps.iter().zip(1..) {
             let weights_read: &[usize] = match step {
@@ -3507,7 +3569,7 @@ mod tests {
                     continue;
                 }
                 CacheStep::Reload => {
-                    reporter.handle(unload_message(&[0, 1], weights(), call), 1000 + call);
+                    reporter.handle(unload_message(&[0, 1, 2], weights(), call), 1000 + call);
                     continue;
                 }
             };
@@ -3518,18 +3580,16 @@ mod tests {
         assert_eq!(searches.try_iter().count(), usize::from(!is_known));
         drop(reporter);
         let queried = query_receiver.try_iter().any(|query| match query {
-            RamQuery::Copies { pieces, .. } => pieces == [piece],
+            RamQuery::Copies { pieces, .. } => pieces.contains(&piece),
             RamQuery::Pages { .. } => false,
         });
         assert!(queried, "the copy isn't checked");
 
         let graphs = reported_graphs(&observations).into_iter().map(|graph| {
-            assert_eq!(graph.matched, 1);
-            let locations = graph.reads.iter().map(|read| {
-                assert_eq!(read.access, Access::Experts);
-                read.location
-            });
-            locations.collect()
+            assert_eq!(graph.matched, 2);
+            let reads = graph.reads.iter();
+            let of_experts = reads.filter(|read| read.access == Access::Experts);
+            of_experts.map(|read| read.location).collect()
         });
         let graph_of_pass = |observation: &Observation| match observation {
             Observation::PassBegan(pass) => Some(pass.graph),
