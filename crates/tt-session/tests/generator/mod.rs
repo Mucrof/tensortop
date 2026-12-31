@@ -400,7 +400,8 @@ impl Generator {
             true => self.random.pick(&self.graphs).graph,
             false => self.random.pick(&self.graphs[first..]).graph,
         };
-        let tokens = *self.random.pick(&[1, 1, 1, 2, 4]);
+        // Encoders have no input tokens.
+        let tokens = *self.random.pick(&[1, 1, 1, 2, 4, 0]);
         // Sometimes report the pass late.
         let late = match self.random.one_in(8) {
             true => self.random.below(1_000_000_000),
@@ -411,7 +412,9 @@ impl Generator {
             at: Time(self.now.saturating_sub(late)),
             graph,
             tokens,
-            outputs: *self.random.pick(&[tokens, tokens, tokens, 1, 0]),
+            outputs: *self
+                .random
+                .pick(&[tokens, tokens, tokens, tokens.min(1), 0]),
         })
     }
 

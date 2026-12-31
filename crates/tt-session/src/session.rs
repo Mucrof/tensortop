@@ -423,7 +423,11 @@ impl Session {
                 .change(before, |pass| pass.pass.end = PassEnd::Missing);
         }
         let others = u32::try_from(self.passes_begun - begun_before).unwrap_or(u32::MAX);
-        self.passes_begun += 1;
+        // A compute call without input tokens, such as the encoder of a draft model, only prepares
+        // the next pass. So it's a part of that pass, but doesn't count as a draft pass, and its
+        // scheduler doesn't become the main one.
+        let has_tokens = event.tokens > 0;
+        self.passes_begun += u64::from(has_tokens);
         scheduler.pass_counter = Some(self.passes_begun);
         self.latest_passes.push_back(line);
         if self.latest_passes.len() > MIN_KEPT_PASSES {
@@ -465,7 +469,9 @@ impl Session {
             // The locations in the graph of this pass are from before the unload.
             model.forget_locations(line);
         }
-        model.update_main(at.scheduler);
+        if has_tokens {
+            model.update_main(at.scheduler);
+        }
         model.assign_drafts(at.scheduler);
         self.check_running_passes();
         Ok(event.at)
@@ -679,7 +685,7 @@ impl Session {
                 let streams = (0..).zip(&state.schedulers).filter(|(number, scheduler)| {
                     // Always keep the last pass of a model's main scheduler.
                     let kept = scheduler.passes.kept();
-                    kept.end - kept.start > u64::from(*number == state.main)
+                    kept.end - kept.start > u64::from(Some(*number) == state.main)
                         && !state.is_oldest_needed(*number)
                 });
                 streams.filter_map(|(number, scheduler)| {

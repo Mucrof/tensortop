@@ -352,6 +352,7 @@ pub(crate) fn expected_passes(events: &[Event]) -> Vec<ExpectedPass> {
             .iter()
             .rev()
             .take_while(|other| is_draft_pass_of(events, other, pass, counted))
+            .filter(|other| other.begin.tokens > 0)
             .count();
         let next = own.get(this + 1);
         // The pass can't be queried before its scheduler has become the main one.

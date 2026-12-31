@@ -56,6 +56,7 @@ fn scenarios() -> Vec<Scenario> {
         contexts::contexts(),
         contexts::smaller(),
         contexts::back(),
+        contexts::encoder(),
         accessed::accessed(),
         direct::direct(),
         example::example(),

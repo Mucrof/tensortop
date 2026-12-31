@@ -139,6 +139,80 @@ pub(super) fn back() -> Scenario {
     }
 }
 
+/// A draft model with an encoder, which prepares the drafts after each pass of the main model. Both
+/// run on the same context. But the encoder has no input tokens (calls 2 and 6), so its graph has a
+/// separate scheduler number. Page 1 contains the only tensor that it reads.
+pub(super) fn encoder() -> Scenario {
+    let draft = Model {
+        number: 2,
+        name: "Encoder",
+        files: vec![("encoder.gguf", 16384)],
+        tensors: vec![
+            tensor("fc.weight", &[32, 32], 4096),
+            tensor("blk.0.attn_output.weight", &[32, 64], 8192),
+        ],
+        scheduler: 3,
+        is_draft: true,
+        ..model(Vec::new())
+    };
+    let mut recording = RecordingBuilder::new();
+    start(&mut recording, Vec::new());
+    recording.model(draft.clone());
+    for (scheduler, tensor) in [(2, 0), (3, 1)] {
+        let reads = reads(&[(tensor, Access::Whole, Location::File)]);
+        recording.graph(Graph {
+            model: 2,
+            ..list(scheduler, reads)
+        });
+    }
+    recording.ram(RamSnapshot {
+        model: 2,
+        at: 0,
+        pages: vec![pages(2, 2)],
+        copies: Vec::new(),
+        tables: Vec::new(),
+    });
+    let mut call = |scheduler, tokens: u32, outputs, disk: DiskInterval| {
+        let call = recording.begin(scheduler, tokens, outputs);
+        // Only the main model has an embedding table.
+        let rows = (scheduler == 1).then_some((0, u64::from(tokens)));
+        recording.end(call, Vec::new(), rows.into_iter().collect());
+        recording.disk(DiskInterval {
+            calls: vec![call],
+            ..disk
+        });
+    };
+    let nothing = |model| idle_interval(model, &[]);
+    let reads_page_1 = || DiskInterval {
+        read: vec![pages(1, 1)],
+        ..nothing(2)
+    };
+    call(1, 3, 1, nothing(1));
+    call(2, 0, 0, reads_page_1());
+    call(3, 3, 0, nothing(2));
+    // Other programs need memory.
+    let evicts_page_1 = DiskInterval {
+        evicted: vec![pages(1, 1)],
+        ..nothing(2)
+    };
+    call(3, 1, 1, evicts_page_1);
+    call(1, 2, 2, nothing(1));
+    call(2, 0, 0, reads_page_1());
+    call(3, 2, 0, nothing(2));
+    Scenario {
+        label: "encoder",
+        header: Header::default_header(),
+        parts: vec![
+            (1, all_parts(&model(Vec::new()), &[])),
+            (2, all_parts(&draft, &[])),
+        ],
+        events: recording.events,
+        engine_states: recording.engine_states,
+        after: Vec::new(),
+        add_unknown_keys: false,
+    }
+}
+
 fn output() -> Part {
     Part::Tensor("output.weight".to_owned())
 }

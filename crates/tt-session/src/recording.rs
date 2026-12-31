@@ -141,6 +141,11 @@
 //! running or whose end was missed. The `pass` line contains what the pass used. Without it, it's
 //! unknown how much of its graph was computed.
 //!
+//! `tokens` is the number of input tokens, and `outputs` how many of them request logits. If
+//! `tokens` is 0, the engine only prepares the next pass over the same model, for example with the
+//! encoder of a draft model. Such a compute call is a part of that pass. Its graph has a different
+//! `scheduler` number than the passes, even if the engine computes both on the same scheduler.
+//!
 //! `ns` is the time that the pass took. The key is missing if that's unknown: a GPU can still be
 //! computing when the engine starts the next pass, for example during a long prompt, and the first
 //! pass can end before the recorder is able to detect that.

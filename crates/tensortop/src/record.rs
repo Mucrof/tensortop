@@ -1,5 +1,6 @@
 //! Records the observations of an engine to a file.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io;
 use std::mem;
@@ -220,6 +221,8 @@ struct PassLimit {
     /// The last pass that ended. Its final disk reads are reported after its end, and this is reset
     /// to `None` once they have been recorded.
     last_ended: Option<CallId>,
+    /// The compute calls without input tokens that haven't ended. They don't count as passes.
+    without_tokens: BTreeSet<CallId>,
 }
 
 impl PassLimit {
@@ -229,6 +232,7 @@ impl PassLimit {
             ended: 0,
             last_begun: None,
             last_ended: None,
+            without_tokens: BTreeSet::new(),
         }
     }
 
@@ -266,11 +270,21 @@ impl PassLimit {
     fn update(&mut self, observation: &Observation) {
         match observation {
             // Each engine numbers its calls from 1.
-            Observation::Start(_) => (self.last_begun, self.last_ended) = (None, None),
-            Observation::PassBegan(pass) => self.last_begun = self.last_begun.max(Some(pass.call)),
+            Observation::Start(_) => {
+                (self.last_begun, self.last_ended) = (None, None);
+                self.without_tokens.clear();
+            }
+            Observation::PassBegan(pass) => {
+                self.last_begun = self.last_begun.max(Some(pass.call));
+                if pass.tokens == 0 {
+                    self.without_tokens.insert(pass.call);
+                }
+            }
             Observation::PassEnded(pass) => {
-                self.ended += 1;
-                self.last_ended = Some(pass.call);
+                if !self.without_tokens.remove(&pass.call) {
+                    self.ended += 1;
+                    self.last_ended = Some(pass.call);
+                }
             }
             Observation::Disk(_) if self.is_reached() => self.last_ended = None,
             _ => {}
@@ -377,6 +391,26 @@ mod tests {
             }
         }
         assert_eq!(passes.ended, 3);
+    }
+
+    /// The encoder of a draft model has no input tokens. The end of a call can be reported after the
+    /// next one has begun.
+    #[test]
+    fn pass_limit_ignores_calls_without_tokens() {
+        let mut passes = PassLimit::new(Some(1));
+        let begin = |call, tokens| {
+            format!(r#"{{"begin":{call},"at":9,"list":7,"tokens":{tokens},"outputs":0}}"#)
+        };
+        let end = |call| format!(r#"{{"pass":{call},"ns":9,"experts":[],"rows":[]}}"#);
+        for (line, is_reached) in [
+            (begin(1, 0), false),
+            (begin(2, 3), false),
+            (end(1), false),
+            (end(2), true),
+        ] {
+            passes.update(&from_line(&line).unwrap().unwrap());
+            assert_eq!(passes.is_reached(), is_reached, "{line}");
+        }
     }
 
     #[test]

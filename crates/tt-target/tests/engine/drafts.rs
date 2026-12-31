@@ -2,26 +2,37 @@
 //! the main model.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
-use tt_fixtures::{Routed, Server, routed, routed_with_head};
+use tt_fixtures::{Routed, Server, draft_with_encoder, routed, routed_with_head};
 use tt_model::{ExpertSet, Model, Piece, SetId};
 use tt_session::{ModelId, Observation, Pass, Session, Usage, UsedExperts};
 
-use crate::{engine, experts_in_layer, model, model_dir, start_with_library, trace};
+use crate::{build_library, engine, experts_in_layer, model, model_dir, start_with_library, trace};
 
 /// Number of tokens that the engine drafts before each pass of the main model.
 const DRAFTED: usize = 4;
+/// The only tensor that the encoder of the draft model reads.
+const ENCODER: &str = "fc.weight";
 
 /// The models of an engine that drafts tokens.
 struct Models {
     main: Routed,
-    /// `None` if the main model has a prediction head.
-    draft: Option<Routed>,
+    draft: Draft,
+}
+
+enum Draft {
+    Model(Routed),
+    /// A draft model with an encoder and without experts.
+    WithEncoder(PathBuf),
+    /// The prediction head of the main model.
+    Head,
 }
 
 /// What a compute call of the engine has to do.
 struct ExpectedPass {
     drafts: bool,
+    /// Empty for the encoder of a draft model.
     tokens: Vec<u32>,
     outputs: usize,
 }
@@ -30,25 +41,34 @@ impl Models {
     fn with_draft_model(test: &str) -> Models {
         Models {
             main: model(test),
-            draft: Some(routed(&model_dir(test), 5).unwrap()),
+            draft: Draft::Model(routed(&model_dir(test), 5).unwrap()),
+        }
+    }
+
+    fn with_encoder(test: &str) -> Models {
+        Models {
+            main: model(test),
+            draft: Draft::WithEncoder(draft_with_encoder(&model_dir(test)).unwrap()),
         }
     }
 
     fn with_head(test: &str) -> Models {
         Models {
             main: routed_with_head(&model_dir(test), 6).unwrap(),
-            draft: None,
+            draft: Draft::Head,
         }
     }
 
     // ENGINE(llama.cpp b13710): common/speculative.cpp common_speculative_impl_draft_simple,
-    // common_speculative_impl_draft_mtp
+    // common_speculative_impl_draft_eagle3, common_speculative_impl_draft_mtp
     fn options(&self) -> Vec<&str> {
-        let mut options = vec!["--spec-draft-n-max", "4", "--spec-type"];
-        match &self.draft {
-            Some(draft) => options.extend(["draft-simple", "-md", draft.file.to_str().unwrap()]),
-            None => options.push("draft-mtp"),
-        }
+        let (kind, file) = match &self.draft {
+            Draft::Model(draft) => ("draft-simple", Some(&draft.file)),
+            Draft::WithEncoder(file) => ("draft-eagle3", Some(file)),
+            Draft::Head => ("draft-mtp", None),
+        };
+        let mut options = vec!["--spec-draft-n-max", "4", "--spec-type", kind];
+        options.extend(file.iter().flat_map(|file| ["-md", file.to_str().unwrap()]));
         options
     }
 
@@ -67,8 +87,16 @@ impl Models {
             tokens: tokens.to_vec(),
             outputs,
         };
-        let has_output = usize::from(self.draft.is_some());
-        let mut passes = vec![main(prompt, 1), second(prompt, has_output)];
+        let process = |tokens: &[u32]| match &self.draft {
+            Draft::Model(_) => vec![second(tokens, 1)],
+            // The decoder combines the encoder's result for each token with the token after it. It
+            // always computes the logits of all tokens, so the graph doesn't show how many of them
+            // the engine needs. Such a pass is reported with one output.
+            Draft::WithEncoder(_) => vec![second(&[], 0), second(&tokens[1..], 1)],
+            Draft::Head => vec![second(tokens, 0)],
+        };
+        let mut passes = vec![main(prompt, 1)];
+        passes.extend(process(prompt));
         let mut token = *prompt.last().unwrap();
         for _ in 0..rounds {
             let next = |_| {
@@ -78,7 +106,7 @@ impl Models {
             let tokens: Vec<u32> = (0..=DRAFTED).map(next).collect();
             passes.extend(tokens[..DRAFTED].iter().map(|token| second(&[*token], 1)));
             passes.push(main(&tokens, tokens.len()));
-            passes.push(second(&tokens, has_output));
+            passes.extend(process(&tokens));
         }
         passes
     }
@@ -90,13 +118,14 @@ impl Models {
         let tokens = &pass.tokens[..];
         let with_output = &tokens[tokens.len() - pass.outputs..];
         let (model, layers, in_last_layer) = match (&self.draft, pass.drafts) {
-            (Some(draft), true) => (draft, 0..draft.layers, with_output),
-            (Some(_), false) => (&self.main, 0..self.main.layers, with_output),
-            (None, true) => {
+            (Draft::WithEncoder(_), true) => return Vec::new(),
+            (Draft::Model(draft), true) => (draft, 0..draft.layers, with_output),
+            (Draft::Head, true) => {
                 let head = self.main.layers;
                 (&self.main, head..head + 1, tokens)
             }
-            (None, false) => (&self.main, 0..self.main.layers, tokens),
+            (Draft::Head, false) => (&self.main, 0..self.main.layers, tokens),
+            (_, false) => (&self.main, 0..self.main.layers, with_output),
         };
         let last = layers.end - 1;
         let tokens_in = |layer| if layer == last { in_last_layer } else { tokens };
@@ -108,11 +137,12 @@ impl Models {
     fn is_read(&self, pass: &ExpectedPass, tensor: &str) -> bool {
         let is_in_head = tensor.starts_with(&format!("blk.{}.", self.main.layers));
         match (&self.draft, pass.drafts) {
-            (Some(_), _) => true,
-            (None, false) => !is_in_head,
+            (Draft::WithEncoder(_), true) => (tensor == ENCODER) == pass.tokens.is_empty(),
+            (Draft::Head, false) => !is_in_head,
             // The head shares the output matrix of the model, but it only computes logits if a token
             // has an output.
-            (None, true) => is_in_head || tensor == "output.weight" && pass.outputs > 0,
+            (Draft::Head, true) => is_in_head || tensor == "output.weight" && pass.outputs > 0,
+            _ => true,
         }
     }
 }
@@ -183,36 +213,52 @@ fn compare_with_expected_passes(models: &Models, server: &Server, on_gpu: bool) 
     shapes[0] = (prompt.len(), 1);
     assert_eq!(listed.iter().map(numbers).collect::<Vec<_>>(), shapes);
 
-    // The draft passes of a head are a part of the next pass of the main model. So that pass uses
-    // the experts of the head.
-    if models.draft.is_some() {
-        return;
-    }
-    let head = models.main.layers;
-    let sets = tables[&main.model].expert_sets();
-    let is_in_head = |set: &ExpertSet| set.layer == Some(head);
-    let set = sets.iter().position(is_in_head).unwrap();
-    let used_experts = |pass: &Pass| -> Vec<u32> {
-        let view = session.at_pass(main.model, pass.number).unwrap();
-        let is_used = |expert: &u32| {
-            let expert = Piece::Expert {
-                set: SetId(u32::try_from(set).unwrap()),
-                expert: *expert,
-            };
-            match view.usage(&[expert]) {
-                Usage::Yes(_) => true,
-                Usage::No => false,
-                Usage::Unknown(reason) => panic!("{:?}, {expert:?}: {reason:?}", pass.number),
-            }
-        };
-        (0..sets[set].experts).filter(is_used).collect()
+    let is_used = |pass: &Pass, piece| {
+        let view = session.at_pass(pass.model, pass.number).unwrap();
+        match view.usage(&[piece]) {
+            Usage::Yes(_) => true,
+            Usage::No => false,
+            Usage::Unknown(reason) => panic!("{:?}, {piece:?}: {reason:?}", pass.number),
+        }
     };
-    let rounds = expected[1..].split_inclusive(|pass| !pass.drafts);
-    for (pass, parts) in listed[1..].iter().zip(rounds) {
-        let drafts = parts.iter().filter(|pass| pass.drafts);
-        let tokens: Vec<u32> = drafts.flat_map(|pass| &pass.tokens).copied().collect();
-        let wanted = experts_in_layer(&models.main, &tokens, head).experts;
-        assert_eq!(used_experts(pass), wanted, "{:?}", pass.number);
+    match &models.draft {
+        Draft::Model(_) => {}
+        // The encoder isn't listed as a pass. It's a part of the next pass of the draft model.
+        Draft::WithEncoder(_) => {
+            let (encoder, first, _) = passes[1];
+            let draft = &tables[&encoder.model];
+            let (tensor, _) = draft.tensors().find(|(_, t)| t.name == ENCODER).unwrap();
+            let listed = session.passes(encoder.model);
+            let listed = listed.filter(|pass| pass.call > first.call);
+            let found =
+                listed.map(|pass| (pass.tokens as usize, is_used(pass, Piece::Tensor(tensor))));
+            let drafts: Vec<&ExpectedPass> = expected.iter().filter(|pass| pass.drafts).collect();
+            let with_previous = drafts.windows(2).filter(|pair| !pair[1].tokens.is_empty());
+            let wanted =
+                with_previous.map(|pair| (pair[1].tokens.len(), pair[0].tokens.is_empty()));
+            assert_eq!(found.collect::<Vec<_>>(), wanted.collect::<Vec<_>>());
+        }
+        // The draft passes of a head are a part of the next pass of the main model. So that pass
+        // uses the experts of the head.
+        Draft::Head => {
+            let head = models.main.layers;
+            let sets = tables[&main.model].expert_sets();
+            let is_in_head = |set: &ExpertSet| set.layer == Some(head);
+            let set = sets.iter().position(is_in_head).unwrap();
+            let expert = |expert| Piece::Expert {
+                set: SetId(u32::try_from(set).unwrap()),
+                expert,
+            };
+            let rounds = expected[1..].split_inclusive(|pass| !pass.drafts);
+            for (pass, parts) in listed[1..].iter().zip(rounds) {
+                let drafts = parts.iter().filter(|pass| pass.drafts);
+                let tokens: Vec<u32> = drafts.flat_map(|pass| &pass.tokens).copied().collect();
+                let wanted = experts_in_layer(&models.main, &tokens, head).experts;
+                let experts = 0..sets[set].experts;
+                let used: Vec<u32> = experts.filter(|e| is_used(pass, expert(*e))).collect();
+                assert_eq!(used, wanted, "{:?}", pass.number);
+            }
+        }
     }
 }
 
@@ -224,6 +270,14 @@ const DELAY: (&str, &str) = ("DELAY_MS", "5");
 #[ignore = "needs root and the engine"]
 fn root_passes_of_a_draft_model_are_reported() {
     let models = Models::with_draft_model("draft-model");
+    let server = start_with_library(&models.main, &models.options(), DELAY);
+    compare_with_expected_passes(&models, &server, false);
+}
+
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_passes_of_a_draft_model_with_an_encoder_are_reported() {
+    let models = Models::with_encoder("draft-encoder");
     let server = start_with_library(&models.main, &models.options(), DELAY);
     compare_with_expected_passes(&models, &server, false);
 }
@@ -243,6 +297,19 @@ fn root_gpu_passes_of_a_draft_model_are_reported() {
     let mut options = models.options();
     options.extend(["--cpu-moe", "--spec-draft-cpu-moe"]);
     let server = Server::start_on_gpu(&models.main.file, &options, &[]).unwrap();
+    compare_with_expected_passes(&models, &server, true);
+}
+
+#[test]
+#[ignore = "needs root and an engine with Vulkan"]
+fn root_gpu_passes_of_a_draft_model_with_an_encoder_are_reported() {
+    let models = Models::with_encoder("gpu-draft-encoder");
+    let mut options = models.options();
+    options.push("--cpu-moe");
+    // The encoder only takes half a millisecond.
+    let library = build_library(&models.main);
+    let variables = [("LD_PRELOAD", library.to_str().unwrap()), DELAY];
+    let server = Server::start_on_gpu(&models.main.file, &options, &variables).unwrap();
     compare_with_expected_passes(&models, &server, true);
 }
 

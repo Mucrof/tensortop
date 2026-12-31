@@ -404,13 +404,14 @@ fn fast_and_slow_agree_on_main_scheduler() {
                 left = *random.pick(&[1, 1, 1, 2, 3, 20, 70]);
             }
             left -= 1;
+            let tokens = u32::from(!random.one_in(8));
             both.label = format!("seed {seed}, call {call}");
             let began = PassBegan {
                 call: CallId(call),
                 at: Time(call * 1000),
                 graph: GraphId(graph),
-                tokens: 1,
-                outputs: 1,
+                tokens,
+                outputs: tokens,
             };
             assert!(both.observe(&Observation::PassBegan(began)));
             let passes: Vec<Pass> = both.fast.passes(first.model).cloned().collect();

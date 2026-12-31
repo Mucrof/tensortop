@@ -307,12 +307,14 @@ pub struct TableBytes {
     pub bytes: u64,
 }
 
-/// The engine started a compute call that is a pass through the model.
+/// The engine started a compute call that reads weights of the model.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PassBegan {
     pub call: CallId,
     pub at: Time,
     pub graph: GraphId,
+    /// Number of input tokens. 0 if the call only prepares the next pass over the model, as the
+    /// encoder of a draft model does. The graph of such a call has a separate scheduler number.
     pub tokens: u32,
     /// Number of tokens that request logits. Equal to `tokens` in a pass that generates text. At most
     /// 1 if the number is unknown, or if the engine computes something else, such as an embedding.

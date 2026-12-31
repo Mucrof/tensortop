@@ -24,7 +24,7 @@ pub use malformed::{malformed_files, valid_file};
 pub use mapper::Mapper;
 pub use models::{model, models};
 pub use recordings::recordings;
-pub use routed::{Routed, routed, routed_with_biases, routed_with_head};
+pub use routed::{Routed, draft_with_encoder, routed, routed_with_biases, routed_with_head};
 pub use server::{Client, Server, engine_directory, is_ik_llama_cpp, server_command};
 
 /// Waits until no other test uses the kernel's idle page tracking, because tensortop needs exclusive

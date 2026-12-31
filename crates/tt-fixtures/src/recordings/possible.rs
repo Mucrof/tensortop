@@ -154,9 +154,16 @@ impl<'a> ReplayState<'a> {
                 self.loaded_model(graph.model)?;
                 // The first pass proves that loading has finished.
                 self.loading.remove(&graph.model);
+                ensure(begin.outputs <= begin.tokens, "more outputs than tokens")?;
+                // Calls without input tokens have a separate scheduler number.
+                let has_other_kind = self.begins.values().any(|other| {
+                    let other_graph = self.graphs.get(&other.graph);
+                    other_graph.is_some_and(|other| other.scheduler == graph.scheduler)
+                        && (other.tokens > 0) != (begin.tokens > 0)
+                });
                 ensure(
-                    0 < begin.tokens && begin.outputs <= begin.tokens,
-                    "no tokens, or more outputs than tokens",
+                    !has_other_kind,
+                    "calls of the same scheduler with and without tokens",
                 )?;
                 ensure(
                     self.begins.keys().all(|call| *call < begin.call),

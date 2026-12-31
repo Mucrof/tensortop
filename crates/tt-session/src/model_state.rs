@@ -103,8 +103,9 @@ pub(crate) struct ModelState {
     pub pass_counter: u64,
     pub graphs: Vec<Graph>,
     pub schedulers: Vec<SchedulerState>,
-    /// Index of the main scheduler, whose passes count.
-    pub main: usize,
+    /// Index of the main scheduler, whose passes count. `None` until a pass with input tokens has
+    /// begun.
+    pub main: Option<usize>,
     /// The draft passes since the last pass of the main scheduler, each with its line, oldest first.
     /// They will be a part of the next one. Contains no more than [`MAX_DRAFT_PASSES`], so that the
     /// passes of abandoned schedulers can be dropped.
@@ -212,7 +213,7 @@ impl ModelState {
             pass_counter: started,
             graphs: Vec::new(),
             schedulers: Vec::new(),
-            main: 0,
+            main: None,
             pending_drafts: VecDeque::new(),
             is_draft: false,
             rank: None,
@@ -234,7 +235,7 @@ impl ModelState {
     /// The passes of the main scheduler.
     pub(crate) fn passes(&self) -> Option<&Passes> {
         self.schedulers
-            .get(self.main)
+            .get(self.main?)
             .map(|scheduler| &scheduler.passes)
     }
 
@@ -290,7 +291,7 @@ impl ModelState {
     /// model was loaded if that's later.
     pub(crate) fn draft_count_start(&self, scheduler: usize) -> u64 {
         let started = |scheduler: usize| self.schedulers.get(scheduler)?.pass_counter;
-        let last = started(scheduler).max(started(self.main));
+        let last = started(scheduler).max(self.main.and_then(started));
         last.map_or(self.pass_counter, |last| last.max(self.pass_counter))
     }
 
@@ -308,7 +309,7 @@ impl ModelState {
             scheduler,
             index: passes.kept().end - 1,
         };
-        if scheduler != self.main {
+        if Some(scheduler) != self.main {
             self.pending_drafts.push_back((line, this));
             if self.pending_drafts.len() > index(MAX_DRAFT_PASSES) {
                 self.pending_drafts.pop_front();
@@ -372,24 +373,25 @@ impl ModelState {
             }
             None => {
                 let first = self.pending_drafts.front();
-                scheduler != self.main && first.is_some_and(|(line, _)| oldest.line >= *line)
+                Some(scheduler) != self.main && first.is_some_and(|(line, _)| oldest.line >= *line)
             }
         }
     }
 
-    /// Updates the main scheduler when a pass of the scheduler `scheduler` begins.
+    /// Updates the main scheduler when a pass of the scheduler `scheduler` begins. Isn't called for
+    /// compute calls without input tokens.
     ///
     /// An engine can create a new context for the same model and never use the old one again, as
     /// `llama-bench` does for every test. The new context has its own scheduler, and its passes
     /// would be mistaken for draft passes if it didn't become the main one.
     pub(crate) fn update_main(&mut self, scheduler: usize) {
-        let main = self.schedulers.get(self.main);
+        let main = self.main.and_then(|main| self.schedulers.get(main));
         let (last, most_bytes) =
             main.map_or((None, 0), |main| (main.pass_counter, main.max_graph_bytes));
         let Some(this) = self.schedulers.get_mut(scheduler) else {
             return;
         };
-        if scheduler != self.main && last.is_some() {
+        if Some(scheduler) != self.main && last.is_some() {
             if this.consecutive_passes.0 != last {
                 this.consecutive_passes = (last, 0);
             }
@@ -404,7 +406,7 @@ impl ModelState {
                 return;
             }
         }
-        self.main = scheduler;
+        self.main = Some(scheduler);
     }
 
     /// Updates the load state. `started` is the current value of the session's pass counter.

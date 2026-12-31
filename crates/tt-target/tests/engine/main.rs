@@ -219,6 +219,13 @@ fn model_dir(name: &str) -> PathBuf {
 /// Starts the engine with a preloaded library that does something in the middle of every pass,
 /// depending on this environment variable.
 fn start_with_library(routed: &Routed, options: &[&str], variable: (&str, &str)) -> Server {
+    let library = build_library(routed);
+    let variables = [("LD_PRELOAD", library.to_str().unwrap()), variable];
+    Server::start(&routed.file, options, &variables).unwrap()
+}
+
+/// Builds the library in the directory of this model.
+fn build_library(routed: &Routed) -> PathBuf {
     let library = routed.file.with_file_name("in_a_pass.so");
     let built = Command::new("c++")
         .args(["-shared", "-fPIC", "-o"])
@@ -226,8 +233,7 @@ fn start_with_library(routed: &Routed, options: &[&str], variable: (&str, &str))
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/in_a_pass.cpp"))
         .status();
     assert!(built.unwrap().success());
-    let variables = [("LD_PRELOAD", library.to_str().unwrap()), variable];
-    Server::start(&routed.file, options, &variables).unwrap()
+    library
 }
 
 /// Lets the server process a short prompt in a single pass. If the attention of the model has a

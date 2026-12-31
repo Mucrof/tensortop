@@ -657,9 +657,10 @@ impl ReferenceSession {
 
     /// Decides whether the scheduler of the latest pass becomes the main one. This happens if it
     /// has run too many passes since the last pass of the main scheduler, because then that one is
-    /// probably no longer used. The limit depends on how much of the model each of them reads.
+    /// probably no longer used. The limit depends on how much of the model each of them reads. A
+    /// compute call without input tokens doesn't count.
     fn update_main_context(&mut self) {
-        let Some((line, begin)) = self.begins.last() else {
+        let Some((line, begin)) = self.begins.last().filter(|(_, begin)| begin.tokens > 0) else {
             return;
         };
         let this = self.context_of(begin);
@@ -667,13 +668,10 @@ impl ReferenceSession {
             self.main_contexts.push((*line, this));
             return;
         };
-        let back = self
-            .begins
-            .iter()
-            .rev()
-            .map(|(_, begin)| self.context_of(begin));
-        let without_main = back.take_while(|context| *context != main);
-        let passes = without_main.filter(|context| *context == this).count();
+        let back = self.begins.iter().rev().map(|(_, begin)| begin);
+        let without_main = back.take_while(|begin| self.context_of(begin) != main);
+        let own = without_main.filter(|begin| self.context_of(begin) == this);
+        let passes = own.filter(|begin| begin.tokens > 0).count();
         let (own_bytes, main_bytes) = (self.max_graph_bytes(this), self.max_graph_bytes(main));
         let harmless = match () {
             () if own_bytes > main_bytes => 0,
@@ -788,8 +786,9 @@ impl ReferenceSession {
             draft_passes: if is_draft {
                 0
             } else {
-                let others = self.passes_since_previous(indices[nth]).len();
-                others.try_into().unwrap_or(u32::MAX)
+                let mut others = self.passes_since_previous(indices[nth]);
+                others.retain(|index| self.begins[*index].1.tokens > 0);
+                others.len().try_into().unwrap_or(u32::MAX)
             },
             disk_shared_with: shared.into_iter().collect(),
             text: end.and_then(|(_, end)| end.text.clone()),

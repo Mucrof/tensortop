@@ -80,7 +80,18 @@ struct MatchedGraph {
     no_experts: Vec<UsedExperts>,
 }
 
-/// A ggml scheduler. Every llama.cpp context has its own.
+/// Identifies a ggml scheduler. Every llama.cpp context has its own. Its compute calls without
+/// input tokens are treated like those of another scheduler, because they aren't passes: they
+/// prepare the input for one, as the encoder of a draft model does.
+/// ENGINE(llama.cpp b13710): common/speculative.cpp common_speculative_impl_draft_eagle3,
+/// common_speculative_impl_draft_dflash
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SchedulerKey {
+    address: Address,
+    has_tokens: bool,
+}
+
+/// What is known about the passes of a ggml scheduler, or about its calls without input tokens.
 struct Scheduler {
     id: SchedulerId,
     /// Index of the model in `Files::models`.
@@ -187,7 +198,7 @@ impl NamedWeights {
 struct RunningPass {
     graph: Arc<Graph>,
     matched: MatchedGraph,
-    scheduler: Address,
+    scheduler: SchedulerKey,
 }
 
 pub struct Reporter<'a, T> {
@@ -198,7 +209,7 @@ pub struct Reporter<'a, T> {
     start_ns: u64,
     weights: NamedWeights,
     maps: Mappings,
-    schedulers: HashMap<Address, Scheduler>,
+    schedulers: HashMap<SchedulerKey, Scheduler>,
     /// The models that the session knows, keyed by their index in `Files::models`. The session only
     /// remembers the last `MAX_UNLOADED_MODELS` unloaded models, so older ones are removed here as
     /// well.
@@ -214,7 +225,7 @@ pub struct Reporter<'a, T> {
     graphs: Vec<ComputeGraph>,
     /// The last compute graph of each scheduler. llama.cpp reuses graphs, so most passes don't have
     /// to be matched again.
-    last_graphs: HashMap<Address, (Arc<Graph>, Option<MatchedGraph>)>,
+    last_graphs: HashMap<SchedulerKey, (Arc<Graph>, Option<MatchedGraph>)>,
     running: HashMap<u64, RunningPass>,
     /// Set once a tensor was found at the wrong file offset. The engine's structs probably have a
     /// different layout than we expect, so all further passes are ignored.
@@ -540,7 +551,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
     fn match_graphs_again(&mut self, on_disk: usize, now_ns: u64) {
         let schedulers = self.schedulers.iter();
         let schedulers = schedulers.filter(|(_, scheduler)| scheduler.model_index == on_disk);
-        let schedulers: Vec<Address> = schedulers.map(|(at, _)| *at).collect();
+        let schedulers: Vec<SchedulerKey> = schedulers.map(|(key, _)| *key).collect();
         for scheduler in schedulers {
             let Some((graph, _)) = self.last_graphs.get(&scheduler) else {
                 continue;
@@ -691,7 +702,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         }
         let originals = &mut self.weights.originals;
         originals.retain(|(model, _), _| *model != on_disk);
-        let own = |_: &Address, scheduler: &mut Scheduler| scheduler.model_index == on_disk;
+        let own = |_: &SchedulerKey, scheduler: &mut Scheduler| scheduler.model_index == on_disk;
         for (scheduler, _) in self.schedulers.extract_if(own) {
             self.last_graphs.remove(&scheduler);
         }
@@ -988,18 +999,24 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         graph: Arc<Graph>,
         now_ns: u64,
     ) {
-        // Not every compute call is a pass. Shifting the KV cache reads no weights, and a graph
-        // without input tokens doesn't process any text.
-        let (false, Some(tokens)) = (graph.reads.is_empty(), graph.tokens) else {
+        // Shifting the KV cache also needs a compute call. It reads no weights, except for the RoPE
+        // scaling factors that some models have. Those are also read by the next pass.
+        // ENGINE(llama.cpp b13710): src/llama-kv-cache.cpp build_graph_shift
+        if graph.reads.is_empty() {
             return;
-        };
+        }
         let at = self.time(at_ns);
+        let scheduler = SchedulerKey {
+            address: scheduler,
+            has_tokens: graph.tokens.is_some(),
+        };
         let known = self
             .last_graphs
             .get(&scheduler)
             .filter(|(last, _)| Arc::ptr_eq(last, &graph));
         let matched = match known {
             Some((_, matched)) => matched.clone(),
+            None if !scheduler.has_tokens && !self.prepares_pass(&graph) => return,
             None => {
                 let matched = self.match_graph(scheduler, &graph, at_ns, now_ns);
                 self.last_graphs
@@ -1018,6 +1035,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         };
         let on_disk = matched.model_index;
         self.remember_pass(call, at_ns, Some(on_disk));
+        let tokens = graph.tokens.unwrap_or(0);
         // Without this number, a pass with several tokens most likely processes a prompt.
         let outputs = graph.outputs.unwrap_or(1).min(tokens);
         self.report(Observation::PassBegan(PassBegan {
@@ -1042,6 +1060,18 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         {
             self.drop_locations(on_disk);
         }
+    }
+
+    /// Returns whether a compute call without input tokens prepares a pass of its model. A separate
+    /// file with an encoder for images never has a pass. A graph that doesn't match any file isn't
+    /// an error here, because it isn't needed to trace the passes.
+    fn prepares_pass(&self, graph: &Graph) -> bool {
+        self.find_model(graph).is_some_and(|(on_disk, reads)| {
+            let found = &self.files.models[on_disk];
+            // ENGINE(llama.cpp b13710): gguf-py/gguf/constants.py MODEL_ARCH.MMPROJ
+            found.model.table().architecture != "clip"
+                && self.find_misplaced(&reads, found).is_none()
+        })
     }
 
     /// Remembers the model of a pass for the intervals that will refer to it. Without page cache
@@ -1149,7 +1179,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
     /// be.
     fn match_graph(
         &mut self,
-        scheduler: Address,
+        scheduler: SchedulerKey,
         graph: &Graph,
         at_ns: u64,
         now_ns: u64,
@@ -1398,17 +1428,16 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         model
     }
 
-    /// Returns the number of the scheduler at this address. `reads` are the tensors that its graph
-    /// reads.
+    /// Returns the number of a scheduler. `reads` are the tensors that its graph reads.
     fn scheduler_id(
         &mut self,
-        at: Address,
+        key: SchedulerKey,
         on_disk: usize,
         model: ModelId,
         reads: &[Read],
     ) -> SchedulerId {
         // A new scheduler for another model can reuse the address of a freed one.
-        let known = self.schedulers.get(&at);
+        let known = self.schedulers.get(&key);
         if let Some(known) = known.filter(|known| known.model_index == on_disk) {
             return known.id;
         }
@@ -1432,7 +1461,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             model_index: on_disk,
             partial_utf8: Vec::new(),
         };
-        self.schedulers.insert(at, new);
+        self.schedulers.insert(key, new);
         id
     }
 
@@ -1678,7 +1707,7 @@ mod tests {
     };
 
     use tt_fixtures::{GeneratedModel, GeneratedTensor, Mapper};
-    use tt_model::{PageSize, Piece};
+    use tt_model::{PageSize, Piece, TensorTable};
     use tt_probe::{FileEvents, PageWord};
     use tt_session::{PassNumber, Session, TableTraffic, Usage};
 
@@ -2123,6 +2152,15 @@ mod tests {
         }
     }
 
+    /// The same graph without input tokens, as in an encoder.
+    fn without_tokens(graph: &Graph) -> Graph {
+        Graph {
+            tokens: None,
+            outputs: None,
+            ..graph.clone()
+        }
+    }
+
     fn begin_message(call: u64, scheduler: u64, graph: &Graph) -> Message {
         let graph = Arc::new(graph.clone());
         Message::Began {
@@ -2131,6 +2169,15 @@ mod tests {
             scheduler: Address(scheduler),
             graph,
         }
+    }
+
+    /// The graph, the number of tokens and the number of outputs of each pass.
+    fn reported_passes(observations: &[Observation]) -> Vec<(u32, u32, u32)> {
+        let pass = |observation: &Observation| match observation {
+            Observation::PassBegan(pass) => Some((pass.graph.0, pass.tokens, pass.outputs)),
+            _ => None,
+        };
+        observations.iter().filter_map(pass).collect()
     }
 
     fn reported_graphs(observations: &[Observation]) -> Vec<ComputeGraph> {
@@ -2516,6 +2563,33 @@ mod tests {
             });
         }
         let expected = passes.map(|(_, _, text)| text.map(str::to_owned));
+        assert_eq!(texts(&observe_with(files, messages)), expected);
+    }
+
+    /// The encoder of a draft model runs on the same scheduler between two passes.
+    #[test]
+    fn utf8_character_can_span_a_call_without_tokens() {
+        let model = TestModel::new("dense", "encoder-text");
+        let mut files = Files::new(Process::current(), &model.generated.files).unwrap();
+        let words = [&b"\xc3"[..], b"\xa9"].map(<[u8]>::to_vec);
+        files.models[0].vocabulary = Some(words.into_iter().collect());
+        let decoder = graph_reading(&[0]);
+        let mut messages = vec![weights_message(vec![model.weight("blk.0.attn_q.weight")])];
+        let calls = [
+            (&decoder, Some(vec![0])),
+            (&without_tokens(&decoder), None),
+            (&decoder, Some(vec![1])),
+        ];
+        for (call, (graph, tokens)) in (1..).zip(calls) {
+            messages.push(begin_message(call, 1, graph));
+            messages.push(Message::Ended {
+                call,
+                duration_ns: Some(1),
+                experts: Vec::new(),
+                tokens,
+            });
+        }
+        let expected = [Some(""), None, Some("\u{e9}")].map(|text| text.map(str::to_owned));
         assert_eq!(texts(&observe_with(files, messages)), expected);
     }
 
@@ -4254,10 +4328,6 @@ mod tests {
         // The graph reads the embedding table by row and the other tensor completely.
         let mut graph = graph_reading(&[1]);
         graph.reads.insert(0, (WeightId(0), Access::Rows));
-        let no_pass = Graph {
-            tokens: None,
-            ..graph.clone()
-        };
         let elsewhere = Weight {
             name: "elsewhere".to_owned(),
             data: Address(16),
@@ -4273,7 +4343,7 @@ mod tests {
                 elsewhere,
             ]),
             begin_message(1, 1, &graph),
-            begin_message(2, 1, &no_pass),
+            begin_message(2, 1, &graph_reading(&[])),
             interval(5000, 0, &[of_query], &[1, 2]),
             // The timestamp is older than the end of the previous interval.
             interval(4000, 1, &[of_table], &[1]),
@@ -4282,6 +4352,8 @@ mod tests {
             begin_message(3, 2, &graph_reading(&[2])),
             interval(5500, 0, &[of_query], &[1, 3]),
             interval(6000, 1, &[], &[]),
+            begin_message(4, 1, &without_tokens(&graph)),
+            interval(6050, 0, &[of_query], &[4]),
             direct(6100, 0),
             direct(6200, 4096),
         ]);
@@ -4326,11 +4398,13 @@ mod tests {
             // Intervals without events are reported too. The next one begins at their end.
             (1000, vec![], vec![], vec![], false),
             (2000, vec![], vec![], vec![], false),
-            // Call 2 isn't a pass, so it isn't listed.
+            // Call 2 reads no weights, so it isn't reported.
             (4000, vec![CallId(1)], vec![of_query], vec![], false),
             (4000, vec![CallId(1)], vec![], vec![row], true),
             (4500, vec![CallId(1)], vec![of_query], vec![], true),
             (5000, vec![], vec![], vec![], false),
+            // Call 4 has no input tokens.
+            (5050, vec![CallId(4)], vec![of_query], vec![], false),
             (5100, vec![], vec![], vec![], false),
             (5200, vec![], vec![], vec![], true),
         ];
@@ -4395,15 +4469,8 @@ mod tests {
         let model = TestModel::new("dense", "again");
         let weights = ["blk.0.attn_q.weight", "blk.1.attn_q.weight"].map(|name| model.weight(name));
         let (one, both) = (graph_reading(&[0]), graph_reading(&[0, 1]));
-        // Calls without input tokens or without weights aren't passes.
-        let (no_text, no_weights) = (
-            Graph {
-                tokens: None,
-                ..one.clone()
-            },
-            graph_reading(&[]),
-        );
-        let calls = [&one, &both, &no_text, &no_weights, &one];
+        // A call that reads no weights isn't reported.
+        let calls = [&one, &both, &graph_reading(&[]), &one];
         let calls = (1..)
             .zip(calls)
             .map(|(call, graph)| begin_message(call, 1, graph));
@@ -4414,16 +4481,85 @@ mod tests {
                 .collect(),
         );
         assert_eq!(reported_graphs(&observations).len(), 2);
-        let used = |observation: &Observation| {
-            if let Observation::PassBegan(p) = observation {
-                Some(p.graph.0)
-            } else {
-                None
-            }
+        let passes = [(1, 1, 1), (2, 1, 1), (1, 1, 1)];
+        assert_eq!(reported_passes(&observations), passes);
+    }
+
+    /// The encoder of a draft model runs on the scheduler of the draft passes, before the first of
+    /// them. After a reload, both keep their numbers.
+    #[test]
+    fn calls_without_tokens_have_a_separate_scheduler_number() {
+        let model = TestModel::new("dense", "encoder");
+        let weights = || {
+            let names = ["blk.0.attn_q.weight", "blk.1.attn_q.weight"];
+            names.map(|name| model.weight(name)).to_vec()
         };
-        assert_eq!(
-            observations.iter().filter_map(used).collect::<Vec<u32>>(),
-            [1, 2, 1]
+        let encoder = without_tokens(&graph_reading(&[1]));
+        let decoder = graph_reading(&[0]);
+        let mut messages = vec![weights_message(weights())];
+        let calls = [&encoder, &decoder, &decoder, &encoder, &decoder];
+        messages.extend(
+            (1..)
+                .zip(calls)
+                .map(|(call, graph)| begin_message(call, 1, graph)),
         );
+        messages.push(unload_message(&[0, 1], weights(), 6));
+        let calls = [&encoder, &decoder];
+        messages.extend(
+            (7..)
+                .zip(calls)
+                .map(|(call, graph)| begin_message(call, 2, graph)),
+        );
+        let observations = observe(messages);
+
+        let (first, second) = ((1, 0, 0), (2, 1, 1));
+        let passes = [first, second, second, first, second, first, second];
+        assert_eq!(reported_passes(&observations), passes);
+        let graphs = reported_graphs(&observations);
+        let schedulers: Vec<SchedulerId> = graphs.iter().map(|graph| graph.scheduler).collect();
+        assert_eq!(schedulers, [SchedulerId(1), SchedulerId(2)]);
+        // The session only lists the passes with tokens.
+        let session = session(&observations);
+        let passes = session.passes(ModelId(1));
+        let calls: Vec<(CallId, u32)> = passes.map(|pass| (pass.call, pass.draft_passes)).collect();
+        assert_eq!(calls, [2, 3, 5, 8].map(|call| (CallId(call), 0)));
+    }
+
+    #[test]
+    fn call_without_tokens_is_ignored_if_it_prepares_no_pass() {
+        let model = TestModel::new("dense", "images");
+        let name = "blk.0.attn_q.weight";
+        let encoder = without_tokens(&graph_reading(&[0]));
+        let observe = |files, weight| {
+            observe_with(
+                files,
+                vec![weights_message(vec![weight]), begin_message(1, 1, &encoder)],
+            )
+        };
+        let files = || Files::new(Process::current(), &model.generated.files).unwrap();
+        assert_eq!(
+            reported_passes(&observe(files(), model.weight(name))),
+            [(1, 0, 0)]
+        );
+        // The encoder for images is in a separate file.
+        let mut images = files();
+        let table = images.models[0].model.table().clone();
+        let table = TensorTable {
+            architecture: "clip".to_owned(),
+            ..table
+        };
+        images.models[0].model = Model::new(table).unwrap();
+        assert_eq!(observe(images, model.weight(name)), []);
+        // The file of the tensor is unknown, or the tensor is at the wrong offset in it.
+        let unknown = Weight {
+            name: "v.blk.0.attn_q.weight".to_owned(),
+            ..model.weight(name)
+        };
+        assert_eq!(observe(files(), unknown), []);
+        let misplaced = Weight {
+            data: model.weight(name).data.plus(4096),
+            ..model.weight(name)
+        };
+        assert_eq!(observe(files(), misplaced), []);
     }
 }

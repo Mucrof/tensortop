@@ -4,7 +4,7 @@ use tt_fixtures::{ExpectedPass, Part};
 
 use crate::{at_pass, recording, tensor, traffic};
 
-/// Pass number, call number and number of helper passes for each pass that counts at the end.
+/// Pass number, call number and number of draft passes for each pass that counts at the end.
 fn passes(label: &str) -> Vec<(u64, u64, u32)> {
     let recording = recording(label);
     let numbers = |pass: &ExpectedPass| (pass.pass, pass.call, pass.draft_passes);
@@ -49,8 +49,8 @@ fn traffic_is_attributed_to_the_pass_that_caused_it() {
     assert_eq!(first.traffic_after_pass, traffic(4096, 4096, 0));
 }
 
-/// The second context has calls 3 to 69. Call 67 is its 65th pass in a row, more than a helper ever
-/// has.
+/// The second context has calls 3 to 69. Call 67 is its 65th pass in a row, and there are never that
+/// many draft passes.
 #[test]
 fn smaller_context_becomes_main_after_65_consecutive_passes() {
     let made = passes("smaller");
@@ -63,9 +63,26 @@ fn smaller_context_becomes_main_after_65_consecutive_passes() {
     assert_eq!((total.last_use, total.window.passes), (Some(67), 64));
 }
 
-/// The passes in between don't count as helper passes, because their context was the main one at
-/// that time.
+/// The passes in between don't count as draft passes, because their context was the main one at that
+/// time.
 #[test]
 fn larger_context_becomes_main_again_with_its_first_pass() {
     assert_eq!(passes("back"), [(1, 1, 0), (2, 2, 0), (3, 70, 0)]);
+}
+
+/// The encoder has calls 2 and 6, which are a part of calls 3 and 7. The main model has calls 1 and
+/// 5, and two draft passes in between.
+#[test]
+fn encoder_is_a_part_of_the_next_pass() {
+    assert_eq!(
+        passes("encoder"),
+        [(1, 1, 0), (1, 3, 0), (2, 4, 0), (2, 5, 2), (3, 7, 0)]
+    );
+    // Only the encoder uses this tensor. It's evicted during call 4.
+    let tensor = |pass| at_pass("encoder", 2, pass, &tensor("fc.weight"));
+    assert_eq!(tensor(1).traffic, traffic(4096, 4096, 0));
+    assert_eq!(tensor(2).traffic, traffic(0, 0, 4096));
+    assert_eq!(tensor(3).traffic, traffic(4096, 4096, 0));
+    let last_uses = [1, 2, 3].map(|pass| tensor(pass).last_use);
+    assert_eq!(last_uses, [Some(1), Some(1), Some(3)]);
 }
