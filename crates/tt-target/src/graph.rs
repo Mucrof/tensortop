@@ -14,7 +14,7 @@
 //! llama.cpp can also multiply matrices from its expert cache, see [`expert_cache`].
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     hash::{BuildHasherDefault, Hasher},
     io,
 };
@@ -194,7 +194,7 @@ type Buffers = HashMap<Address, (Buffer, BufferData)>;
 #[derive(Default)]
 struct KnownStructs {
     /// The weight that a struct describes or is a view of. `None` if it isn't a weight, for example
-    /// part of the KV cache.
+    /// part of the KV cache. Its buffer is then in `other_buffers`.
     weights: HashMap<Address, Option<WeightId>, BuildHasherDefault<AddressHasher>>,
     /// The expert tensors that were used through the expert cache, by their name and the size of an
     /// expert. The structs in the graph don't identify them, because several layers can share a
@@ -204,8 +204,18 @@ struct KnownStructs {
     by_id: Vec<Weight>,
     /// One weight per buffer. As long as these structs don't change, the same models are loaded.
     samples: Vec<Sample>,
-    /// The buffers that contain graph inputs.
-    input_buffers: HashSet<Address>,
+    /// The buffers of all structs that aren't weights: graph inputs and the KV cache. If one of them
+    /// changes, the engine has freed it, for example together with a context. Another model can then
+    /// have its structs at the same addresses.
+    other_buffers: HashMap<Address, Buffer>,
+}
+
+impl KnownStructs {
+    /// Forgets everything that isn't a weight. It is looked up again if a graph refers to it.
+    fn forget_others(&mut self) {
+        self.weights.retain(|_, weight| weight.is_some());
+        self.other_buffers.clear();
+    }
 }
 
 /// Reads the compute graphs of an engine and remembers the structs that they refer to.
@@ -382,9 +392,9 @@ impl GraphReader {
     }
 
     /// Returns the total size of the buffers that contain the KV cache and the recurrent state. The
-    /// graph accesses them through views, which have the same buffer. Every context of the engine has
-    /// its own cache, and a new one can be at the address of an old one, so this is determined for
-    /// each graph.
+    /// graph accesses them through views, which have the same buffer. These buffers were read when
+    /// `reads` came across the cache, and `remove_unloaded` has checked them before. Reading them
+    /// again would be too late if the engine frees the context right after the pass.
     /// ENGINE(llama.cpp b13710): src/llama-kv-cache.cpp "cache_%sk_l%d",
     /// src/llama-memory-recurrent.cpp "cache_r_l%d"
     fn cache_bytes(&self, block: &StructBlock<'_>, nodes: &[Node<'_>]) -> Option<u64> {
@@ -393,11 +403,12 @@ impl GraphReader {
             node.name().starts_with(b"cache_") && !owner.is_none() && !self.is_result(block, owner)
         };
         let views = nodes.iter().filter(is_view);
-        let buffers = self
-            .read_buffers(views.map(|(_, node)| node.buffer()))
-            .ok()?;
-        let sizes = buffers.values().map(|(buffer, _)| buffer.size_bytes);
-        (!buffers.is_empty()).then(|| sizes.fold(0, u64::saturating_add))
+        let mut buffers: Vec<Address> = views.map(|(_, node)| node.buffer()).collect();
+        buffers.sort_unstable();
+        buffers.dedup();
+        let size = |at| Some(self.known_structs.other_buffers.get(at)?.size_bytes);
+        let sizes: Vec<u64> = buffers.iter().map(size).collect::<Option<_>>()?;
+        (!sizes.is_empty()).then(|| sizes.into_iter().fold(0, u64::saturating_add))
     }
 
     /// Returns whether the engine needs the logits of this graph. For embeddings and rankings, and in
@@ -726,7 +737,8 @@ impl GraphReader {
     fn may_be_weight(&self, block: &StructBlock<'_>, at: Address) -> bool {
         block.struct_at(at).is_none_or(|tensor| {
             let buffer = tensor.buffer();
-            let is_input = buffer.is_none() || self.known_structs.input_buffers.contains(&buffer);
+            let is_other = self.known_structs.other_buffers.contains_key(&buffer);
+            let is_input = buffer.is_none() || is_other;
             tensor.operation() == self.layout.operations.none && !is_input
         })
     }
@@ -819,14 +831,9 @@ impl GraphReader {
         unknown.sort_unstable();
         unknown.dedup();
         let requested = unknown.clone();
-        let mut known = self.known_structs.weights.len() + self.known_structs.input_buffers.len();
+        let mut known = self.known_structs.weights.len() + self.known_structs.other_buffers.len();
         if known + unknown.len() > MAX_KNOWN_STRUCTS {
-            // Forget everything that isn't a weight, because it can be looked up again. An engine
-            // that keeps creating KV caches leaves many outdated entries behind.
-            self.known_structs
-                .weights
-                .retain(|_, weight| weight.is_some());
-            self.known_structs.input_buffers.clear();
+            self.known_structs.forget_others();
             known = self.known_structs.weights.len();
         }
         // Also read the tensors that these structs are views of.
@@ -884,13 +891,20 @@ impl GraphReader {
                 copies.extend(found.get(&base).map(|bytes| (at, bytes.clone())));
                 continue;
             }
-            if weight.is_none()
-                && let Some(input) = block.struct_at(at)
-            {
-                // The next graph can have another struct at this address, so remember the buffer
-                // instead.
-                self.known_structs.input_buffers.insert(input.buffer());
-                continue;
+            if weight.is_none() {
+                let buffer = tensor.map(|tensor| tensor.buffer());
+                let Some((address, (buffer, _))) = buffer.and_then(|at| buffers.get_key_value(&at))
+                else {
+                    // Without its buffer, we wouldn't notice when the struct is freed.
+                    continue;
+                };
+                let others = &mut self.known_structs.other_buffers;
+                others.insert(*address, buffer.clone());
+                if block.struct_at(at).is_some() {
+                    // The next graph can have another struct at this address, so only remember the
+                    // buffer.
+                    continue;
+                }
             }
             self.known_structs.weights.insert(base, weight);
             self.known_structs.weights.insert(at, weight);
@@ -939,14 +953,12 @@ impl GraphReader {
         Some(number)
     }
 
-    /// Checks whether a model was unloaded since the last graph. The engine may have loaded another
-    /// one at the same addresses, so everything that is known about addresses is discarded then.
+    /// Checks whether a model or a context was freed since the last graph. The engine may have loaded
+    /// another model at the same addresses, so what is known about these addresses is discarded then.
     /// Returns the sampled weights whose structs or buffers have changed.
     fn remove_unloaded(&mut self) -> Vec<WeightId> {
+        let read_buffer = |at| Buffer::read(self.process, &self.layout, at).ok();
         let samples = &self.known_structs.samples;
-        if samples.is_empty() {
-            return Vec::new();
-        }
         let piece = |sample: &Sample| (sample.address, sample.bytes.len());
         let pieces: Vec<MemoryRange> = samples.iter().map(piece).collect();
         let mut now = vec![0; pieces.iter().map(|p| p.1).sum()];
@@ -963,13 +975,15 @@ impl GraphReader {
         }
         let samples = samples.iter().zip(now.chunks_exact(bytes));
         let is_changed = |(sample, now): &(&Sample, &[u8])| {
-            let buffer = || Buffer::read(self.process, &self.layout, sample.buffer_address).ok();
-            sample.bytes != *now || sample.buffer != buffer()
+            sample.bytes != *now || sample.buffer != read_buffer(sample.buffer_address)
         };
         let removed = samples.filter(is_changed).map(|(sample, _)| sample.weight);
         let removed: Vec<WeightId> = removed.collect();
+        let mut others = self.known_structs.other_buffers.iter();
         if !removed.is_empty() {
             self.known_structs = KnownStructs::default();
+        } else if others.any(|(at, buffer)| read_buffer(*at).as_ref() != Some(buffer)) {
+            self.known_structs.forget_others();
         }
         removed
     }
@@ -1457,6 +1471,7 @@ mod tests {
             let mut nodes: Vec<Address> = views.collect();
             nodes.push(memory.add_tensor(&NewTensor {
                 operation: MULTIPLY,
+                sizes: [1; 4],
                 sources: &nodes,
                 ..NewTensor::default()
             }));
@@ -2481,6 +2496,61 @@ mod tests {
             assert!(changes.added.iter().all(|weight| weight.name == "b.weight"));
             assert_eq!(changes.removed, removed);
         }
+    }
+
+    /// The engine frees a context and loads a second model, which gets the memory of the KV cache's
+    /// structs. The first model stays loaded.
+    #[test]
+    fn weight_at_the_address_of_a_freed_kv_cache_is_found() {
+        let mut memory = TestMemory::new();
+        let new = |name, buffer| NewTensor {
+            name,
+            sizes: [8, 4, 1, 1],
+            buffer,
+            ..NewTensor::default()
+        };
+        let buffer = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
+        let weight = memory.add_tensor(&new("a.weight", buffer));
+        let cache_buffer = memory.add_buffer(4096, 0);
+        let start = memory.used;
+        let cache = memory.add_tensor(&new("cache_k_l0", cache_buffer));
+        // Structs that are close to the graph are copied together with it.
+        memory.used += usize::try_from(INPUTS_BYTES).unwrap();
+        let node = memory.add_tensor(&NewTensor {
+            operation: MULTIPLY,
+            sizes: [1; 4],
+            sources: &[weight, cache],
+            ..NewTensor::default()
+        });
+        let graph = memory.add_graph(&[node], &[weight]);
+        let mut graphs = graph_reader();
+        let first = graphs.read(graph, || true).0.unwrap();
+        assert_eq!(first.reads, [(WeightId(0), Access::Whole)]);
+
+        // glibc's `free` overwrites the first bytes of the memory.
+        memory.write(memory.index(cache_buffer), &[0xff; 16]);
+        let buffer = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
+        memory.used = start;
+        assert_eq!(memory.add_tensor(&new("b.weight", buffer)), cache);
+        let (second, changes) = graphs.read(graph, || true);
+        let both = [(WeightId(0), Access::Whole), (WeightId(1), Access::Whole)];
+        assert_eq!(second.unwrap().reads, both);
+        assert_eq!(changes.added[0].name, "b.weight");
+        assert_eq!((changes.added.len(), changes.removed), (1, Vec::new()));
+    }
+
+    /// The structs of a weight and its buffer are at the addresses of a graph input and its buffer.
+    #[test]
+    fn weight_at_the_address_of_a_freed_input_is_found() {
+        let mut memory = TestMemory::new();
+        let buffer = memory.add_buffer(4096, 0);
+        let small = small_graph_in(memory, buffer, "a.weight");
+        let (graph, mut memory) = (small.graph, small.memory);
+        let mut graphs = graph_reader();
+        assert_eq!(graphs.read(graph, || true).0.unwrap().reads, []);
+        memory.write(memory.index(buffer) + USAGE, &USAGE_WEIGHTS.to_le_bytes());
+        let reads = graphs.read(graph, || true).0.unwrap().reads;
+        assert_eq!(reads, [(WeightId(0), Access::Whole)]);
     }
 
     /// The engine unloads one of two models, and the structs of that model may no longer be mapped.
