@@ -18,10 +18,9 @@ use crate::message;
 use crate::options::EngineArgs;
 use crate::replay::MAX_HISTORY_BYTES;
 
-/// How long to wait for tensor locations, which come from a pass or a memory search.
-const LOCATIONS_TIMEOUT: Duration = Duration::from_secs(3);
-/// How long to wait for the page cache query. It can take a second for a large model.
-const RAM_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to wait for the tensor locations, which come from a pass or a memory search, and for the
+/// page cache query. Each of them usually takes less than a second, but more on a busy machine.
+const TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn show(which: &EngineArgs) -> anyhow::Result<ExitReason> {
     let (pid, engine) = select_engine(which)?;
@@ -37,14 +36,18 @@ pub fn show(which: &EngineArgs) -> anyhow::Result<ExitReason> {
             _ => {}
         }
         // Only these observations can complete the table. `Counters` arrives once a second, which
-        // guarantees that the timeouts are checked.
+        // guarantees that the timeout is checked.
         let may_stop_early = matches!(
             observation,
             Observation::LocationsFound(_) | Observation::Ram(_) | Observation::Counters(_)
         );
         let result = session.observe(observation);
         wrong = wrong.take().or(result.err());
-        match may_stop_early && is_enough(completeness(&session), since.elapsed()) {
+        if !may_stop_early {
+            return ControlFlow::Continue(());
+        }
+        let Completeness { locations, in_ram } = completeness(&session);
+        match (locations && in_ram) || since.elapsed() >= TIMEOUT {
             true => ControlFlow::Break(()),
             false => ControlFlow::Continue(()),
         }
@@ -69,32 +72,4 @@ pub fn show(which: &EngineArgs) -> anyhow::Result<ExitReason> {
         message::print_message(&format!("Internal error, the table may be wrong: {wrong}."));
     }
     Ok(printed)
-}
-
-/// Whether the table is complete or the timeouts have expired.
-fn is_enough(completeness: Completeness, elapsed: Duration) -> bool {
-    (completeness.locations || elapsed >= LOCATIONS_TIMEOUT)
-        && (completeness.in_ram || elapsed >= RAM_TIMEOUT)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn table_is_printed_when_complete_or_after_a_timeout() {
-        for (locations, in_ram, seconds, expected) in [
-            (true, true, 0, true),
-            (false, true, 2, false),
-            (false, true, 3, true),
-            (true, false, 9, false),
-            (true, false, 10, true),
-            (false, false, 3, false),
-            (false, false, 10, true),
-        ] {
-            let completeness = Completeness { locations, in_ram };
-            let is_printed = is_enough(completeness, Duration::from_secs(seconds));
-            assert_eq!(is_printed, expected, "{locations} {in_ram} {seconds}");
-        }
-    }
 }
