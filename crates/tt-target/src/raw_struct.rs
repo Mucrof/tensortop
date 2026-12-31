@@ -22,6 +22,9 @@ pub struct Weight {
     pub is_repacked: bool,
     /// Size of the third dimension, which is the number of experts in a stacked expert tensor.
     pub experts: u32,
+    /// Address of the buffer struct. Every model allocates its own buffers.
+    /// ENGINE(llama.cpp b13710): src/llama-model.cpp llama_model_base::load_tensors
+    pub buffer: Address,
 }
 
 impl Weight {
@@ -147,6 +150,7 @@ impl<'a> RawTensor<'a> {
             memory,
             is_repacked: self.is_repacked(),
             experts: to_u32(self.sizes()[2]),
+            buffer: self.buffer(),
         }
     }
 

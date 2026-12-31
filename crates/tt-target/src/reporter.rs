@@ -160,8 +160,8 @@ impl NamedWeights {
 
     /// Remembers the expert tensors in main memory that a graph reads. The next graph may only read
     /// them from the expert cache.
-    fn remember_originals(&mut self, graph: &Graph, on_disk: usize) {
-        for (id, access) in &graph.reads {
+    fn remember_originals(&mut self, reads: &[(WeightId, Access)], on_disk: usize) {
+        for (id, access) in reads {
             if let (Access::Experts, Some(named)) = (access, self.all.get(id.0))
                 && named.0.memory == Some(Memory::Cpu)
             {
@@ -949,6 +949,8 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             let location = locate(&weight, &self.maps, &self.files);
             self.weights.all.push((weight, location));
         }
+        // They can show that a buffer belongs to a different model than assumed so far.
+        self.last_graphs.clear();
     }
 
     /// Starts page cache tracing for models that were found since the last call.
@@ -1152,7 +1154,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         now_ns: u64,
     ) -> Option<MatchedGraph> {
         let at = self.time(at_ns);
-        let Some(on_disk) = self.best_model(graph) else {
+        let Some((on_disk, own_reads)) = self.find_model(graph) else {
             self.report_missing_file(at);
             return None;
         };
@@ -1161,7 +1163,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             self.report(Observation::SourceChanged { source, state, at });
         }
         let model_id = self.model_id(on_disk, at);
-        if let Some(name) = self.find_misplaced(graph, &self.files.models[on_disk]) {
+        if let Some(name) = self.find_misplaced(&own_reads, &self.files.models[on_disk]) {
             self.has_misplaced_tensor = true;
             let reason = Reason::UnknownLayout(format!("wrong file offset of {name}"));
             let (source, state) = (Source::Tensors, SourceState::Unavailable(reason));
@@ -1178,11 +1180,11 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             }
             reported.load.set(LoadState::Loaded);
         }
-        if let Some(name) = self.other_file(graph, &self.files.models[on_disk]) {
+        if let Some(name) = self.other_file(&own_reads, &self.files.models[on_disk]) {
             self.disable_page_sources(Reason::OtherFile(name), at);
         }
         // With `--moe-cache-cpu-share`, the same graph also contains the tensors in the cache.
-        self.weights.remember_originals(graph, on_disk);
+        self.weights.remember_originals(&own_reads, on_disk);
 
         let found = &self.files.models[on_disk];
         let model = &found.model;
@@ -1228,7 +1230,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             }
         }
         let (mut reads, mut tables, mut matched) = (Vec::new(), Vec::new(), Vec::new());
-        for (id, access) in &graph.reads {
+        for (id, access) in &own_reads {
             let (weight, location) = self.weights.original(*id, on_disk)?;
             // There are none for the few tensors that llama.cpp creates itself.
             for (tensor, weight) in tensors_in(weight, model) {
@@ -1296,7 +1298,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             self.graphs.push(new.clone());
             (self.report)(Observation::Graph(new.clone()));
         }
-        self.record_locations(on_disk, new.graph, graph, lacks_originals, now_ns);
+        self.record_locations(on_disk, new.graph, &own_reads, lacks_originals, now_ns);
         Some(MatchedGraph {
             id: new.graph,
             model_index: on_disk,
@@ -1325,7 +1327,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         &mut self,
         on_disk: usize,
         id: GraphId,
-        graph: &Graph,
+        reads: &[(WeightId, Access)],
         lacks_originals: bool,
         now_ns: u64,
     ) {
@@ -1343,7 +1345,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             let tensors = tensors_in(weight, &model.model).into_iter();
             Some(tensors.map(move |(tensor, weight)| (id, tensor, access, weight, location)))
         };
-        for (id, _, _, weight, location) in graph.reads.iter().filter_map(resolve).flatten() {
+        for (id, _, _, weight, location) in reads.iter().filter_map(resolve).flatten() {
             let graph_info = &mut reported.graph_info;
             graph_info.weights.insert(id);
             graph_info.lacks_originals |= weight.memory == Some(Memory::ExpertCache);
@@ -1357,7 +1359,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             }
         }
         if let Some(ram) = &mut self.ram {
-            let named = graph.reads.iter().filter_map(resolve).flatten();
+            let named = reads.iter().filter_map(resolve).flatten();
             let named = named.map(|(_, tensor, access, weight, location)| {
                 let copy = weight.address().filter(|_| is_copy(location));
                 let copy = copy.map(|address| (address, weight.size_bytes));
@@ -1432,34 +1434,59 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         id
     }
 
-    /// Returns the model that a compute graph belongs to: the one with the most tensors mapped from
-    /// its files, then the one with the most matches by name, type and size. A draft model can have
-    /// the same tensor names as the main model.
+    /// Returns the model that a compute graph belongs to, and the graph's reads without the tensors
+    /// of other models. A draft model can use the embedding table and the output matrix of the main
+    /// model, so the graph belongs to the model with the most tensors in it. What it reads from the
+    /// other model isn't reported.
+    /// ENGINE(llama.cpp b13710): `ctx_other` in src/models/gemma4-assistant.cpp, eagle3.cpp and
+    /// dflash.cpp
     ///
     /// If a model file was replaced and loaded again, the old and the new version can match equally
     /// well. Models that haven't been unloaded are preferred for that reason.
-    fn best_model(&self, graph: &Graph) -> Option<usize> {
-        let weights = || {
-            graph
-                .reads
-                .iter()
-                .filter_map(|(id, _)| self.weights.get(*id))
-        };
-        let match_quality = |(index, on_disk): (usize, &ModelOnDisk)| {
+    fn find_model(&self, graph: &Graph) -> Option<(usize, Vec<(WeightId, Access)>)> {
+        let mut owners: HashMap<Address, Vec<usize>> = HashMap::new();
+        let buffer_of = |id| self.weights.get(id).map(|weight| weight.buffer);
+        for buffer in graph.reads.iter().filter_map(|(id, _)| buffer_of(*id)) {
+            let new = || self.models_of_buffer(buffer);
+            owners.entry(buffer).or_insert_with(new);
+        }
+        let owners_of = |id: WeightId| buffer_of(id).map_or(&[][..], |buffer| &owners[&buffer]);
+        let match_quality = |index: usize| {
+            let is_own = |(id, _): &&(WeightId, Access)| owners_of(*id).contains(&index);
+            let own = graph.reads.iter().filter(is_own).count();
             let reported = self.models.get(&index);
             let is_present = reported.is_none_or(|model| model.load.state() != LoadState::Unloaded);
             // Two files can have the same tensors, for example after an update. The engine uses the
             // one that it loaded last.
             let load_change = reported.map_or(0, |model| model.load_change);
-            let counts = self.match_counts(weights(), on_disk);
-            (counts, is_present, load_change)
+            (own, is_present, load_change)
         };
-        let found = self.files.models.iter().enumerate();
-        let scores: Vec<((usize, usize), bool, u64)> = found.map(match_quality).collect();
-        let best_match = scores.iter().max();
-        let best_match = best_match.filter(|(counts, ..)| *counts != (0, 0))?;
+        let scores: Vec<_> = (0..self.files.models.len()).map(match_quality).collect();
+        let best_match = scores.iter().max().filter(|(own, ..)| *own > 0)?;
         // On a tie, take the model that was found first.
-        scores.iter().position(|score| score == best_match)
+        let model = scores.iter().position(|score| score == best_match)?;
+        // A buffer without a model can contain tensors that the engine has converted while loading.
+        let is_own = |(id, _): &&(WeightId, Access)| {
+            let owners = owners_of(*id);
+            owners.is_empty() || owners.contains(&model)
+        };
+        Some((model, graph.reads.iter().filter(is_own).copied().collect()))
+    }
+
+    /// Returns the models that the weights in this buffer can belong to: those with the most tensors
+    /// mapped from their files, then those with the most matches by name, type and size. A draft
+    /// model can have the same tensor names as the main model. There is more than one if the known
+    /// weights match several models equally well.
+    fn models_of_buffer(&self, buffer: Address) -> Vec<usize> {
+        let weights = self.weights.all.iter().map(|(weight, _)| weight);
+        let weights = weights.filter(|weight| weight.buffer == buffer);
+        let models = self.files.models.iter();
+        let scores: Vec<_> = models
+            .map(|on_disk| self.match_counts(weights.clone(), on_disk))
+            .collect();
+        let best_match = scores.iter().max().filter(|counts| **counts != (0, 0));
+        let is_best = |index: &usize| Some(&scores[*index]) == best_match;
+        (0..scores.len()).filter(is_best).collect()
     }
 
     /// Returns how many of the tensors are mapped from the model's files, and how many match a
@@ -1508,10 +1535,10 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
 
     /// Returns the name of a mapped file that contains tensors of this model but isn't one of the
     /// model's files.
-    fn other_file(&self, graph: &Graph, on_disk: &ModelOnDisk) -> Option<String> {
+    fn other_file(&self, reads: &[(WeightId, Access)], on_disk: &ModelOnDisk) -> Option<String> {
         self.ram.as_ref()?;
         let mut checked: Vec<Address> = Vec::new();
-        graph.reads.iter().find_map(|(id, _)| {
+        reads.iter().find_map(|(id, _)| {
             let weight = self.weights.get(*id)?;
             let (_, mapping) = mapping_of(weight, &self.maps)?;
             on_disk.model.find(&weight.name)?;
@@ -1545,11 +1572,12 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
     }
 
     /// Returns the name of the first tensor that is mapped from a model file at the wrong offset.
-    fn find_misplaced(&self, graph: &Graph, on_disk: &ModelOnDisk) -> Option<String> {
-        let mut weights = graph
-            .reads
-            .iter()
-            .filter_map(|(id, _)| self.weights.get(*id));
+    fn find_misplaced(
+        &self,
+        reads: &[(WeightId, Access)],
+        on_disk: &ModelOnDisk,
+    ) -> Option<String> {
+        let mut weights = reads.iter().filter_map(|(id, _)| self.weights.get(*id));
         let wrong = weights.find(|weight| self.is_misplaced(weight, on_disk));
         wrong.map(|weight| weight.name.clone())
     }
@@ -1703,7 +1731,7 @@ mod tests {
         let path = dir.0.join("model.gguf");
         sparse_model(&path, 4096);
         let mut shell = Shell::new(&[]);
-        let weight = |name: &str| Weight {
+        let weight = |name: &str, buffer| Weight {
             name: name.to_owned(),
             ty: 0,
             size_bytes: 4096,
@@ -1711,8 +1739,9 @@ mod tests {
             memory: None,
             is_repacked: false,
             experts: 1,
+            buffer: Address(buffer),
         };
-        let weights = || vec![weight("output.weight"), weight("b.weight")];
+        let weights = || vec![weight("output.weight", 1), weight("b.weight", 2)];
         let files = Files::new(shell.process(), &[]).unwrap();
         let mut observations = Vec::new();
         let mut reporter = Reporter::new(shell.process(), files, 1000, |observation| {
@@ -1764,6 +1793,7 @@ mod tests {
             memory: None,
             is_repacked: false,
             experts: 1,
+            buffer: Address::NONE,
         };
         let files = Files::new(shell.process(), &[]).unwrap();
         let mut observations = Vec::new();
@@ -1893,6 +1923,7 @@ mod tests {
             memory: None,
             is_repacked: false,
             experts: 1,
+            buffer: Address::NONE,
         };
         reporter.handle(weights_message(vec![weight]), 2000);
         for call in 1..=5000 {
@@ -2017,6 +2048,7 @@ mod tests {
         fn copy(&self, name: &str, index: &u8) -> Weight {
             Weight {
                 data: Address(u64::try_from((&raw const *index).addr()).unwrap()),
+                buffer: Address(1),
                 ..self.weight(name)
             }
         }
@@ -2037,6 +2069,7 @@ mod tests {
                 memory: Some(Memory::Cpu),
                 is_repacked: false,
                 experts: 0,
+                buffer: self.mapping.address(),
             }
         }
     }
@@ -2159,6 +2192,7 @@ mod tests {
                 memory,
                 is_repacked,
                 experts: 1,
+                buffer: Address::NONE,
             };
             let case = format!("{memory:?} at {data:#x}");
             assert_eq!(locate(&weight(false), &maps, &files), expected, "{case}");
@@ -2530,6 +2564,131 @@ mod tests {
             .map(|graph| graph.model)
             .collect();
         assert_eq!(models, [ModelId(1), ModelId(2)]);
+    }
+
+    /// The main model and a draft model that looks up its tokens in the embedding table of the main
+    /// model, like the assistant models of Gemma 4.
+    struct SharedEmbeddings {
+        main: TestModel,
+        draft: TestModel,
+    }
+
+    impl SharedEmbeddings {
+        fn new(purpose: &str) -> SharedEmbeddings {
+            SharedEmbeddings {
+                main: TestModel::new("many-layers", purpose),
+                draft: TestModel::new("dense", purpose),
+            }
+        }
+
+        fn files(&self) -> Files {
+            let models = [&self.main, &self.draft];
+            let paths = models.map(|model| model.generated.files[0].clone());
+            Files::new(Process::current(), &paths).unwrap()
+        }
+
+        /// A pass of the draft model, and the embedding table of the main model as the first of the
+        /// weights. The draft model has such a table too, but only uses it as its output matrix.
+        fn draft_pass(&self, draft_weight: impl Fn(&str) -> Weight) -> [Message; 2] {
+            let names = ["token_embd", "blk.0.attn_q", "blk.0.ffn_up", "output_norm"];
+            let own = names.map(|name| draft_weight(&format!("{name}.weight")));
+            let shared = self.main.weight("token_embd.weight");
+            let mut graph = graph_reading(&[1, 2, 3, 4]);
+            graph.reads.push((WeightId(0), Access::Rows));
+            let weights = [shared].into_iter().chain(own).collect();
+            [weights_message(weights), begin_message(1, 1, &graph)]
+        }
+
+        /// Checks that the only graph belongs to the draft model and contains no other tensors.
+        fn check(&self, observations: &[Observation], location: Location) {
+            let [graph] = &reported_graphs(observations)[..] else {
+                panic!("{observations:?}");
+            };
+            let tensors = self.draft.generated.tensors.len();
+            assert!(reported_models(observations).contains(&(graph.model, tensors)));
+            let reads = graph.reads.iter().map(|read| (read.access, read.location));
+            assert_eq!(reads.collect::<Vec<_>>(), [(Access::Whole, location); 4]);
+        }
+    }
+
+    /// Only the embedding table of the main model is mapped from a file then.
+    #[test]
+    fn draft_model_on_a_gpu_can_use_embeddings_of_the_main_model() {
+        let models = SharedEmbeddings::new("shared-gpu");
+        let on_gpu = |name: &str| Weight {
+            data: Address(4096),
+            memory: Some(Memory::GpuOffset),
+            buffer: Address(1),
+            ..models.draft.weight(name)
+        };
+        let messages = models.draft_pass(on_gpu).into();
+        models.check(&observe_with(models.files(), messages), Location::Gpu);
+    }
+
+    /// The table is in a file that doesn't belong to the draft model, but that isn't an unknown file.
+    #[test]
+    fn page_sources_keep_working_if_a_draft_model_uses_embeddings_of_the_main_model() {
+        let models = SharedEmbeddings::new("shared-file");
+        let (queries, _questions) = channel();
+        let ram = RamTracker::new(PageSize::new(4096).unwrap(), queries);
+        let mut observations = Vec::new();
+        let report = |observation| observations.push(observation);
+        let reporter = Reporter::new(Process::current(), models.files(), 1000, report);
+        let tracer = TestTracer::since(2000);
+        let mut reporter = reporter.with_ram(ram, &tracer);
+        reporter.start(start(&[Source::Tensors, Source::Ram, Source::Disk]), 1000);
+        for message in models.draft_pass(|name| models.draft.weight(name)) {
+            reporter.handle(message, 2000);
+        }
+        drop(reporter);
+        assert_eq!(source_changes(&observations), []);
+        models.check(&observations, Location::File);
+    }
+
+    /// The layers of a draft model can have the same names, types and sizes as those of the main
+    /// model. Another tensor in the same buffer then shows which model they belong to.
+    #[test]
+    fn layers_that_match_two_models_belong_to_the_model_of_their_buffer() {
+        let models = ["tied", "dense"].map(|label| TestModel::new(label, "same-layers"));
+        let paths = models
+            .each_ref()
+            .map(|model| model.generated.files[0].clone());
+        // In this process, the reporter would also find the models of other tests.
+        let shell = Shell::new(&[]);
+        let files = Files::new(shell.process(), &paths).unwrap();
+        let mut observations = Vec::new();
+        let mut reporter = Reporter::new(shell.process(), files, 1000, |observation| {
+            observations.push(observation)
+        });
+        let on_gpu = |name: &str| Weight {
+            data: Address(4096),
+            memory: Some(Memory::GpuOffset),
+            buffer: Address(1),
+            ..models[1].weight(name)
+        };
+        let layer = Arc::new(graph_reading(&[0]));
+        let begin = |call| Message::Began {
+            call,
+            at_ns: 1000 + call,
+            scheduler: Address(1),
+            graph: layer.clone(),
+        };
+        // Only the second model has an output matrix. The engine reuses the graph of the layer.
+        for message in [
+            weights_message(vec![on_gpu("blk.0.attn_q.weight")]),
+            begin(1),
+            weights_message(vec![on_gpu("output.weight")]),
+            begin(2),
+        ] {
+            reporter.handle(message, 1000);
+        }
+        drop(reporter);
+        let tensors = models.each_ref().map(|model| model.generated.tensors.len());
+        let expected = [(ModelId(1), tensors[0]), (ModelId(2), tensors[1])];
+        assert_eq!(reported_models(&observations), expected);
+        let graphs = reported_graphs(&observations);
+        let owners: Vec<ModelId> = graphs.iter().map(|graph| graph.model).collect();
+        assert_eq!(owners, [ModelId(1), ModelId(2)]);
     }
 
     #[test]
@@ -2990,6 +3149,7 @@ mod tests {
             memory: Some(Memory::Cpu),
             is_repacked: false,
             experts: 1,
+            buffer: Address::NONE,
         }
     }
 
@@ -3357,6 +3517,7 @@ mod tests {
             memory: Some(Memory::Cpu),
             is_repacked: false,
             experts: 1,
+            buffer: Address::NONE,
         };
         let in_file = |i: usize| Weight {
             data: mapped[i].0.address().plus(mapped[i].1),
@@ -3431,6 +3592,7 @@ mod tests {
             memory: Some(Memory::Cpu),
             is_repacked: index == 3,
             experts: 1,
+            buffer: Address::NONE,
         };
         let in_file = |number: u64| mapped.address().plus(first + 8224 * number);
 
@@ -3529,6 +3691,7 @@ mod tests {
             memory: None,
             is_repacked: false,
             experts: 1,
+            buffer: Address::NONE,
         };
         let graph = Arc::new(graph_reading(&[0]));
         let (mut observations, now_ns, mut pause) = (Vec::new(), Cell::new(0), Duration::ZERO);
@@ -4090,6 +4253,7 @@ mod tests {
         let elsewhere = Weight {
             name: "elsewhere".to_owned(),
             data: Address(16),
+            buffer: Address(1),
             ..test_model.weight(query)
         };
         let messages = known.into_iter().chain([

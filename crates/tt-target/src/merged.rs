@@ -150,6 +150,7 @@ mod tests {
             memory: Some(Memory::Cpu),
             is_repacked: false,
             experts: 1,
+            buffer: Address::NONE,
         };
         let part = |(tensor, part): (TensorId, Cow<'_, Weight>)| {
             assert_eq!(model.find(&part.name), Some(tensor));

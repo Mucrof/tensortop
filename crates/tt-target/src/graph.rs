@@ -1752,6 +1752,7 @@ mod tests {
             memory: Some(Memory::ExpertCache),
             is_repacked: false,
             experts: 16,
+            buffer: new.cache,
         };
         assert_eq!(added, [weight]);
         assert_eq!(graph.reads, [(WeightId(0), Access::Experts)]);
