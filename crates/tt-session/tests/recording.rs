@@ -139,6 +139,9 @@ fn run_queries(session: &Session) {
             for run in [after.window(PassKind::Generating, 64), after.prompt()] {
                 run.use_count(&pieces);
                 run.working_set(&pieces);
+                let usage = run.run_usage();
+                usage.working_sets(&[1, 2], None);
+                usage.predicted_reads(&[4096, 65536], None);
             }
         }
     }

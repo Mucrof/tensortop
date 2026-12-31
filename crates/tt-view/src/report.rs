@@ -156,7 +156,8 @@ impl<'a> Report<'a> {
             let message = format!("{}, not included in the numbers below.", bytes(cache_bytes));
             text += &labeled("KV cache", &message);
         }
-        let lost: u64 = self.session.losses().values().sum();
+        let losses = self.session.losses().values();
+        let lost = losses.fold(0, |sum: u64, count| sum.saturating_add(*count));
         if lost > 0 {
             text += &labeled("lost", &format!("{}.", plural(lost, "event", "events")));
         }

@@ -251,6 +251,22 @@ fn unknown_or_uncertain_disk_reads_of_prompts_are_mentioned() {
     assert!(report.contains(expected), "{report}");
 }
 
+/// tensortop doesn't record such numbers, but a damaged file can contain them.
+#[test]
+fn huge_numbers_cause_no_overflow() {
+    for recording in recordings() {
+        for key in ["\"rows\":[[0,", "\"count\":", "\"again\":"] {
+            let mut parts = recording.text.split(key);
+            let mut text = parts.next().unwrap().to_owned();
+            for part in parts {
+                let rest = part.trim_start_matches(|character: char| character.is_ascii_digit());
+                text += &format!("{key}{}{rest}", u64::MAX);
+            }
+            reports_of(&text);
+        }
+    }
+}
+
 /// Returns the group of a tensor in the table of disk reads. The report derives it from the kind of
 /// the tensor instead of its name.
 fn group_of(tensor: &str, has_output_matrix: bool) -> &'static str {

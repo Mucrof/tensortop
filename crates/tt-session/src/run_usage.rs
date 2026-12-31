@@ -258,10 +258,12 @@ impl RunUsage<'_> {
             let mut parts = self.passes.iter().flatten();
             if parts.any(|(graph, _)| graph.access(tensor) & ROWS != 0) {
                 let mut rows_before = vec![0];
-                let mut rows = 0;
+                let mut rows = 0_u64;
                 for parts in &self.passes {
-                    let looked_up = parts.iter().map(|(graph, end)| rows_of(graph, end, tensor));
-                    rows += looked_up.sum::<u64>();
+                    for (graph, end) in parts {
+                        // A damaged recording can contain any number.
+                        rows = rows.saturating_add(rows_of(graph, end, tensor));
+                    }
                     rows_before.push(rows);
                 }
                 tables.push(Table {
