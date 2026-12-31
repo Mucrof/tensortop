@@ -1,6 +1,9 @@
 //! The passes of one scheduler. They are stored in small groups, and each group has a summary of
 //! what its passes used. A search for the last use of something skips all groups whose summary
 //! doesn't contain it, so it's fast even if the last use was long ago.
+//!
+//! A pass can consist of several parts: the pass itself and the draft passes before it, which are
+//! stored with their own scheduler.
 
 use std::cmp::Ordering;
 use std::collections::VecDeque;
@@ -8,6 +11,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::history::Line;
+use crate::intervals::PassId;
 use crate::numbers::count;
 use crate::{CallId, Pass, PassEnd, PassNumber, Reason, Time};
 
@@ -24,6 +28,14 @@ pub(crate) struct PassRecord {
     pub line: Line,
     /// Index of its graph in the model's `graphs`.
     pub graph: usize,
+    /// The draft passes that are a part of this one, in the order in which they began.
+    pub drafts: Box<[PassId]>,
+    /// The indices of their graphs, without duplicates.
+    pub draft_graphs: Box<[usize]>,
+    /// Number of parts that haven't ended.
+    pub open_parts: usize,
+    /// Set if this is a draft pass that is a part of another one.
+    pub part_of: Option<PassId>,
     /// How the engine read each tensor, and from which location. Usually shared with the previous
     /// pass.
     pub access: Arc<[u16]>,
@@ -71,6 +83,11 @@ impl PassResult {
 }
 
 impl PassRecord {
+    /// The indices of the graphs of the pass and its draft passes.
+    pub(crate) fn graphs(&self) -> impl Iterator<Item = usize> + Clone {
+        std::iter::once(self.graph).chain(self.draft_graphs.iter().copied())
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         let pass = &self.pass;
         let end = self.end.as_ref().map_or(0, |end| {
@@ -78,14 +95,15 @@ impl PassRecord {
         });
         let text = pass.text.as_ref().map_or(0, String::capacity);
         let shared = pass.disk_shared_with.capacity() * size_of::<PassNumber>();
-        size_of::<PassRecord>() + self.access_bytes + end + text + shared
+        let drafts = size_of_val(&*self.drafts) + size_of_val(&*self.draft_graphs);
+        size_of::<PassRecord>() + self.access_bytes + end + text + shared + drafts
     }
 }
 
 /// Summary of what several passes used.
 #[derive(Default, Debug)]
 pub(crate) struct Summary {
-    /// Graphs of the passes that have ended.
+    /// Graphs of the parts that have ended.
     pub graphs: Vec<usize>,
     pub experts: Vec<u64>,
     /// Set if some of the experts are unknown.
@@ -124,7 +142,7 @@ struct Group {
     /// been dropped when the group was created.
     first: u64,
     records: Vec<PassRecord>,
-    /// Number of its passes that have ended.
+    /// Number of its passes of which all parts have ended.
     ended: usize,
     summary: Summary,
 }
@@ -249,6 +267,37 @@ impl Passes {
         self.bytes = (self.bytes + after).saturating_sub(before);
     }
 
+    /// Adds what a part of a pass used to the summaries. This can be the pass itself or one of its
+    /// draft passes.
+    pub(crate) fn add_to_summaries(&mut self, number: u64, graph: usize, end: &PassResult) {
+        let group = (number / GROUP_PASSES).checked_sub(self.stored / GROUP_PASSES);
+        let large = (number / LARGE_GROUP_PASSES).checked_sub(self.stored / LARGE_GROUP_PASSES);
+        let group = group.and_then(|group| self.groups.get_mut(at(group)));
+        let large = large.and_then(|large| self.large.get_mut(at(large)));
+        let summaries = group.map(|group| &mut group.summary).into_iter();
+        for summary in summaries.chain(large) {
+            let before = summary.bytes();
+            summary.add(graph, end);
+            self.bytes += summary.bytes() - before;
+        }
+    }
+
+    /// Records that a part of a pass has ended. The summary of its group is complete once all parts
+    /// of all its passes have ended.
+    pub(crate) fn end_part(&mut self, number: u64) {
+        let Some(record) = self.get_mut(number) else {
+            return;
+        };
+        record.open_parts = record.open_parts.saturating_sub(1);
+        if record.open_parts > 0 {
+            return;
+        }
+        let group = (number / GROUP_PASSES).checked_sub(self.stored / GROUP_PASSES);
+        if let Some(group) = group.and_then(|group| self.groups.get_mut(at(group))) {
+            group.ended += 1;
+        }
+    }
+
     pub(crate) fn set_end(
         &mut self,
         number: u64,
@@ -259,21 +308,8 @@ impl Passes {
         let Some(graph) = self.get(number).map(|record| record.graph) else {
             return;
         };
-        let group = (number / GROUP_PASSES).checked_sub(self.stored / GROUP_PASSES);
-        let large = (number / LARGE_GROUP_PASSES).checked_sub(self.stored / LARGE_GROUP_PASSES);
-        let bytes = &mut self.bytes;
-        let mut add = |sum: &mut Summary| {
-            let before = sum.bytes();
-            sum.add(graph, &end);
-            *bytes += sum.bytes() - before;
-        };
-        if let Some(group) = group.and_then(|group| self.groups.get_mut(at(group))) {
-            add(&mut group.summary);
-            group.ended += 1;
-        }
-        if let Some(large) = large.and_then(|large| self.large.get_mut(at(large))) {
-            add(large);
-        }
+        self.add_to_summaries(number, graph, &end);
+        self.end_part(number);
         self.change(number, |record| {
             record.pass.end = PassEnd::Completed { ns: duration_ns };
             record.pass.text = text;
@@ -281,8 +317,8 @@ impl Passes {
         });
     }
 
-    /// Updates the helper count of every pass when it turns out that this is a draft model, or that
-    /// it isn't one after all. That can change when another model is loaded.
+    /// Updates the number of draft passes of every pass when it turns out that this is a draft
+    /// model, or that it isn't one after all. That can change when another model is loaded.
     pub(crate) fn update_draft_counts(&mut self, is_draft: bool) {
         for record in self.groups.iter_mut().flat_map(|group| &mut group.records) {
             record.pass.draft_passes = if is_draft { 0 } else { record.other_passes };
@@ -318,7 +354,7 @@ impl Passes {
     }
 
     /// Calls `visit` for these passes, which must be in ascending order. `visit` gets the summary
-    /// of each group first and can return false to skip its passes. If some passes of a group
+    /// of each group first and can return false to skip its passes. If some parts of its passes
     /// haven't ended, the summary would be incomplete, so `visit` gets the passes directly.
     pub(crate) fn for_each(&self, run: &[u64], mut visit: impl FnMut(Entry) -> bool) {
         for run in run.chunk_by(|one, other| one / GROUP_PASSES == other / GROUP_PASSES) {
@@ -364,6 +400,7 @@ impl Passes {
             let (start, bytes) = ((record.pass.call, record.pass.began), record.bytes());
             record.end = None;
             record.access = Arc::default();
+            (record.drafts, record.draft_graphs) = Default::default();
             record.pass.text = None;
             record.pass.disk_shared_with = Vec::new();
             self.bytes = self.bytes.saturating_sub(bytes);
@@ -426,6 +463,10 @@ mod tests {
             },
             line: number,
             graph: 0,
+            drafts: Box::default(),
+            draft_graphs: Box::default(),
+            open_parts: 1,
+            part_of: None,
             access: Arc::default(),
             access_bytes: 0,
             other_passes: 0,

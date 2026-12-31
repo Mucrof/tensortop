@@ -62,8 +62,8 @@ pub(crate) struct Model {
     /// File names and sizes.
     pub files: Vec<(&'static str, u64)>,
     pub tensors: Vec<Tensor>,
-    /// The main scheduler of the model. Another one that reads the same file belongs to a helper,
-    /// such as an MTP head.
+    /// The main scheduler of the model. Another one that reads the same file computes draft passes,
+    /// as an MTP head does.
     pub scheduler: u32,
     /// Changes of the main scheduler: from this call on, the passes of this scheduler count.
     pub scheduler_changes: Vec<(u64, u32)>,

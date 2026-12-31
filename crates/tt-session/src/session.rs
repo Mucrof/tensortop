@@ -448,6 +448,10 @@ impl Session {
             },
             line,
             graph: at.graph,
+            drafts: Box::default(),
+            draft_graphs: Box::default(),
+            open_parts: 1,
+            part_of: None,
             access_bytes: if is_new { size_of_val(&*access) } else { 0 },
             access,
             other_passes: others,
@@ -462,6 +466,7 @@ impl Session {
             model.forget_locations(line);
         }
         model.update_main(at.scheduler);
+        model.assign_drafts(at.scheduler);
         self.check_running_passes();
         Ok(event.at)
     }
@@ -488,12 +493,19 @@ impl Session {
             return Err("the pass ended twice".into());
         }
         let end = convert_end(line, &event, pass, graph, &model.layout)?;
+        let (graph, part_of) = (pass.graph, pass.part_of);
         // If the duration is unknown, all we know is that the pass was running at its start.
         let ended_at = pass.pass.began.0;
         let ended_at = ended_at.saturating_add(event.duration_ns.unwrap_or(0));
         let is_current = model.is_current_load(pass.pass.began);
         if let Some(activity) = model.pass_activity.as_mut().filter(|_| is_current) {
             activity.last_event = activity.last_event.max(ended_at);
+        }
+        if let Some(whole) = part_of
+            && let Some(scheduler) = model.schedulers.get_mut(whole.scheduler)
+        {
+            scheduler.passes.add_to_summaries(whole.index, graph, &end);
+            scheduler.passes.end_part(whole.index);
         }
         if let Some(scheduler) = model.schedulers.get_mut(pass_id.scheduler) {
             scheduler
@@ -668,6 +680,7 @@ impl Session {
                     // Always keep the last pass of a model's main scheduler.
                     let kept = scheduler.passes.kept();
                     kept.end - kept.start > u64::from(*number == state.main)
+                        && !state.is_oldest_needed(*number)
                 });
                 streams.filter_map(|(number, scheduler)| {
                     Some((scheduler.passes.first()?.line, *model, number))
@@ -986,7 +999,8 @@ impl<'a> ModelView<'a> {
         Query::new(&self.state.model, &self.state.layout, pieces)
     }
 
-    /// Size of the KV cache, according to the compute graph of this pass.
+    /// Size of the KV cache, according to the compute graph of this pass. Doesn't include the caches
+    /// of its draft passes.
     pub fn cache_bytes(&self) -> Option<u64> {
         self.graph()?.cache_bytes
     }
@@ -1052,7 +1066,8 @@ impl<'a> ModelView<'a> {
     }
 
     /// What was read from disk between this pass and the next one, or before the first pass if
-    /// there hasn't been one yet. `None` if unknown.
+    /// there hasn't been one yet. Includes the reads of draft passes until the next pass begins.
+    /// From then on, they belong to that one. `None` if unknown.
     pub fn reads_after_pass(&self, pieces: &[Piece]) -> Option<DiskActivity> {
         self.state.reads_after_pass(self.pass, &self.query(pieces))
     }

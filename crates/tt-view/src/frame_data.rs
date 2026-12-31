@@ -476,14 +476,15 @@ mod tests {
     }
 
     /// The time of pass 1 is unknown, and its last disk reads are reported after pass 2 has begun, so
-    /// its result must not be cached before that. Pass 2 shares an interval with a pass of another
-    /// scheduler, which used the other expert.
+    /// its result must not be cached before that. Pass 2 shares an interval with a draft pass, which
+    /// used one of the two experts that were read. The other one is used by pass 3. The draft pass is
+    /// a part of that one, but this must not change the result of pass 2.
     #[test]
     fn disk_reads_are_cached_only_once_final() {
         let (mut session, cache) = (Session::new(usize::MAX), DiskReadCache::default());
         for line in [
             r#"{"tensortop":3,"version":"0.1.0","page":4096,"sources":{"tensors":"working","ram":"working","disk":"working"}}"#,
-            r#"{"model":1,"at":0,"name":"Tiny","architecture":"llama","experts_used":[1],"value_experts_used":[],"files":[["tiny.gguf",8192]],"tensors":[["blk.0.ffn_up_exps.weight",0,[1024,1,2],0,0,8192]]}"#,
+            r#"{"model":1,"at":0,"name":"Tiny","architecture":"llama","experts_used":[1],"value_experts_used":[],"files":[["tiny.gguf",12288]],"tensors":[["blk.0.ffn_up_exps.weight",0,[1024,1,3],0,0,12288]]}"#,
             r#"{"list":1,"model":1,"scheduler":1,"reads":[[0,"experts","file"]],"experts":[[0,1]],"matched":1}"#,
             r#"{"list":2,"model":1,"scheduler":2,"reads":[[0,"experts","file"]],"experts":[[0,1]],"matched":1}"#,
             r#"{"begin":1,"at":1000,"list":1,"tokens":1,"outputs":1}"#,
@@ -494,11 +495,14 @@ mod tests {
             r#"{"disk":[2],"at":3900,"model":1,"read":[],"gone":[],"tables":[]}"#,
             r#"{"begin":3,"at":4000,"list":2,"tokens":1,"outputs":1}"#,
             r#"{"pass":2,"ns":2000,"experts":[[0]],"rows":[]}"#,
-            r#"{"disk":[2,3],"at":5000,"model":1,"read":[[0,1,1,0]],"gone":[],"tables":[]}"#,
-            r#"{"pass":3,"ns":2000,"experts":[[1]],"rows":[]}"#,
+            r#"{"disk":[2,3],"at":5000,"model":1,"read":[[0,1,2,0]],"gone":[],"tables":[]}"#,
+            r#"{"pass":3,"ns":1000,"experts":[[1]],"rows":[]}"#,
+            r#"{"begin":4,"at":7000,"list":1,"tokens":1,"outputs":1}"#,
+            r#"{"pass":4,"ns":1000,"experts":[[2]],"rows":[]}"#,
+            r#"{"disk":[4],"at":9000,"model":1,"read":[],"gone":[],"tables":[]}"#,
         ] {
             session.observe(from_line(line).unwrap().unwrap()).unwrap();
-            for id in [PassNumber(1), PassNumber(2)] {
+            for id in [1, 2, 3].map(PassNumber) {
                 if let Some(after) = session.at_pass(ModelId(1), id) {
                     let model_reads = after.disk(&all_tensors(after.model()));
                     let read = cache.disk(after);
@@ -513,6 +517,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(cache.0.borrow().len(), 2);
+        assert_eq!(cache.0.borrow().len(), 3);
     }
 }

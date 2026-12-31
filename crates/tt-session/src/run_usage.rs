@@ -23,9 +23,12 @@ use crate::{PredictedReads, Reason, WindowSize};
 #[derive(Debug)]
 pub struct RunUsage<'a> {
     layout: &'a ModelLayout,
-    passes: Vec<(&'a Graph, &'a PassResult)>,
+    passes: Vec<Parts<'a>>,
     left_out: Vec<&'a Reason>,
 }
+
+/// A pass and its draft passes.
+type Parts<'a> = Vec<(&'a Graph, &'a PassResult)>;
 
 /// A part of the model files that is always read and evicted as a whole. It's needed by every pass
 /// that uses one of its slices. A slice is one expert of a tensor, or an entire tensor if it has no
@@ -60,17 +63,21 @@ impl ModelState {
             left_out: Vec::new(),
         };
         for pass in self.records(run) {
-            let Some(graph) = self.graphs.get(pass.graph) else {
-                continue;
-            };
-            let mut sets = graph.expert_sets.iter().map(|(set, _)| *set);
-            let unknown = match &pass.end {
-                Some(end) => sets.find_map(|set| end.reason(Some(set))),
-                None => Some(&NOT_ENDED),
-            };
-            match (&pass.end, unknown) {
-                (Some(end), None) => usage.passes.push((graph, end)),
-                (_, reason) => usage.left_out.extend(reason),
+            let (mut parts, mut unknown) = (Parts::new(), None);
+            for part in self.parts(pass) {
+                let Some(graph) = self.graphs.get(part.graph) else {
+                    continue;
+                };
+                let mut sets = graph.expert_sets.iter().map(|(set, _)| *set);
+                unknown = unknown.or_else(|| match &part.end {
+                    Some(end) => sets.find_map(|set| end.reason(Some(set))),
+                    None => Some(&NOT_ENDED),
+                });
+                parts.extend(part.end.as_ref().map(|end| (graph, end)));
+            }
+            match unknown {
+                None => usage.passes.push(parts),
+                Some(reason) => usage.left_out.push(reason),
             }
         }
         usage
@@ -206,27 +213,26 @@ impl RunUsage<'_> {
         self.layout.tensors.iter().map(slice_count).sum()
     }
 
-    /// Calls `visit` with ranges of slices that the pass used.
-    fn for_each_used_slice(
-        &self,
-        (graph, end): &(&Graph, &PassResult),
-        mut visit: impl FnMut(Range<usize>),
-    ) {
-        let mut first = 0;
-        for (tensor, layout) in self.layout.tensors.iter().enumerate() {
-            let (access, slices) = (graph.access(tensor), slice_count(layout));
-            if access & WHOLE != 0 {
-                visit(first..first + slices);
-            } else if access & EXPERTS != 0 {
-                let experts = self.layout.set_bits(layout, &end.experts);
-                for (slice, _) in (first..first + slices)
-                    .zip(0..)
-                    .filter(|(_, expert)| has_expert(experts, *expert))
-                {
-                    visit(slice..slice + 1);
+    /// Calls `visit` with ranges of slices that the pass used. A slice that several of its parts
+    /// used can be in more than one range.
+    fn for_each_used_slice(&self, parts: &Parts, mut visit: impl FnMut(Range<usize>)) {
+        for (graph, end) in parts {
+            let mut first = 0;
+            for (tensor, layout) in self.layout.tensors.iter().enumerate() {
+                let (access, slices) = (graph.access(tensor), slice_count(layout));
+                if access & WHOLE != 0 {
+                    visit(first..first + slices);
+                } else if access & EXPERTS != 0 {
+                    let experts = self.layout.set_bits(layout, &end.experts);
+                    for (slice, _) in (first..first + slices)
+                        .zip(0..)
+                        .filter(|(_, expert)| has_expert(experts, *expert))
+                    {
+                        visit(slice..slice + 1);
+                    }
                 }
+                first += slices;
             }
-            first += slices;
         }
     }
 
@@ -236,15 +242,13 @@ impl RunUsage<'_> {
         for (tensor, layout) in self.layout.tensors.iter().enumerate() {
             let slices = first..first + slice_count(layout);
             first = slices.end;
-            if self
-                .passes
-                .iter()
-                .any(|(graph, _)| graph.access(tensor) & ROWS != 0)
-            {
+            let mut parts = self.passes.iter().flatten();
+            if parts.any(|(graph, _)| graph.access(tensor) & ROWS != 0) {
                 let mut rows_before = vec![0];
                 let mut rows = 0;
-                for (graph, end) in &self.passes {
-                    rows += rows_of(graph, end, tensor);
+                for parts in &self.passes {
+                    let looked_up = parts.iter().map(|(graph, end)| rows_of(graph, end, tensor));
+                    rows += looked_up.sum::<u64>();
                     rows_before.push(rows);
                 }
                 tables.push(Table {

@@ -211,15 +211,15 @@ pub struct ExpectedPass {
     pub outputs: u32,
     /// Whether every token requests logits. Otherwise the pass processes a prompt.
     pub generates: bool,
-    /// Number of helper passes (draft model or MTP head) since the previous pass.
+    /// Number of draft passes (of a draft model or an MTP head) since the previous pass.
     pub draft_passes: u32,
     /// Other passes of this model that share an interval with it.
     pub disk_shared_with: Vec<u64>,
     /// Disk reads in its intervals that can't be assigned to a part of the model. None if it has no
     /// interval.
     pub unattributed_reads: Option<UnattributedTraffic>,
-    /// Disk traffic of the whole model between this pass and the next one, including the time in
-    /// which helper passes ran. None if no line covers this time.
+    /// Disk traffic of the whole model between this pass and the next one, without that of draft
+    /// passes that are a part of the next one. None if no line covers this time.
     pub traffic_after_pass: Option<DiskTraffic>,
     /// Disk reads in the same time that can't be assigned to a part of the model.
     pub unattributed_reads_after_pass: Option<UnattributedTraffic>,

@@ -14,7 +14,7 @@ use crate::history::{History, Line};
 use crate::intervals::{Interval, Intervals, PassId, UnlistedActivity};
 use crate::layout::ModelLayout;
 use crate::numbers::index;
-use crate::passes::Passes;
+use crate::passes::{PassRecord, Passes};
 use crate::ram::{FolioRun, RamHistory, merge_runs};
 use crate::{
     DiskInterval, LoadState, Location, ModelId, PageRun, PassNumber, RamSnapshot, SchedulerId, Time,
@@ -79,10 +79,10 @@ pub(crate) struct SchedulerState {
     pub passes: Passes,
 }
 
-/// A scheduler that reads less of the model than the main one is assumed to be a helper, such as a
-/// multi-token prediction head. No helper runs more passes than this between two passes of the main
-/// scheduler.
-const MAX_DRAFT_SHARE: u32 = 64;
+/// A scheduler that reads less of the model than the main one is assumed to compute draft passes, as
+/// a multi-token prediction head does. If it runs more passes than this between two passes of the
+/// main scheduler, it's assumed to be a new context that has replaced the main one.
+const MAX_DRAFT_PASSES: u32 = 64;
 
 #[derive(Debug)]
 pub(crate) struct ModelState {
@@ -105,6 +105,10 @@ pub(crate) struct ModelState {
     pub schedulers: Vec<SchedulerState>,
     /// Index of the main scheduler, whose passes count.
     pub main: usize,
+    /// The draft passes since the last pass of the main scheduler, each with its line, oldest first.
+    /// They will be a part of the next one. Contains no more than [`MAX_DRAFT_PASSES`], so that the
+    /// passes of abandoned schedulers can be dropped.
+    pending_drafts: VecDeque<(Line, PassId)>,
     /// Set if this is a draft model, that is, if the engine reads more of another model.
     pub is_draft: bool,
     /// Rank of the scheduler that reads the most of the model.
@@ -209,6 +213,7 @@ impl ModelState {
             graphs: Vec::new(),
             schedulers: Vec::new(),
             main: 0,
+            pending_drafts: VecDeque::new(),
             is_draft: false,
             rank: None,
             current_graph: None,
@@ -231,6 +236,19 @@ impl ModelState {
         self.schedulers
             .get(self.main)
             .map(|scheduler| &scheduler.passes)
+    }
+
+    pub(crate) fn record(&self, id: PassId) -> Option<&PassRecord> {
+        self.schedulers.get(id.scheduler)?.passes.get(id.index)
+    }
+
+    /// Returns a pass and the draft passes that are a part of it.
+    pub(crate) fn parts<'a>(
+        &'a self,
+        pass: &'a PassRecord,
+    ) -> impl Iterator<Item = &'a PassRecord> {
+        let drafts = pass.drafts.iter().filter_map(|id| self.record(*id));
+        std::iter::once(pass).chain(drafts)
     }
 
     pub(crate) fn rank(&self) -> Option<Rank> {
@@ -267,7 +285,7 @@ impl ModelState {
         }
     }
 
-    /// Returns the value of the pass counter from which helper passes of this scheduler are
+    /// Returns the value of the pass counter from which draft passes for this scheduler are
     /// counted. That's the last pass of this scheduler or the main one, or the time at which the
     /// model was loaded if that's later.
     pub(crate) fn draft_count_start(&self, scheduler: usize) -> u64 {
@@ -276,11 +294,94 @@ impl ModelState {
         last.map_or(self.pass_counter, |last| last.max(self.pass_counter))
     }
 
+    /// Handles the start of the latest pass of a scheduler. For the main one, the draft passes since
+    /// the previous pass become a part of it. For any other, the pass may be a draft pass for the
+    /// next pass of the main one.
+    pub(crate) fn assign_drafts(&mut self, scheduler: usize) {
+        let Some(passes) = self.schedulers.get(scheduler).map(|state| &state.passes) else {
+            return;
+        };
+        let Some(line) = passes.last().map(|pass| pass.line) else {
+            return;
+        };
+        let this = PassId {
+            scheduler,
+            index: passes.kept().end - 1,
+        };
+        if scheduler != self.main {
+            self.pending_drafts.push_back((line, this));
+            if self.pending_drafts.len() > index(MAX_DRAFT_PASSES) {
+                self.pending_drafts.pop_front();
+            }
+            return;
+        }
+        let mut drafts: Vec<PassId> = self.pending_drafts.drain(..).map(|(_, id)| id).collect();
+        // If this scheduler has just become the main one, its own last pass is the previous one.
+        let previous = drafts.iter().rposition(|id| id.scheduler == scheduler);
+        drafts.drain(..previous.map_or(0, |previous| previous + 1));
+        if !drafts.is_empty() {
+            self.add_drafts(this, drafts);
+        }
+    }
+
+    /// Makes draft passes a part of a pass that has just begun.
+    fn add_drafts(&mut self, this: PassId, drafts: Vec<PassId>) {
+        let mut passes = std::mem::take(&mut self.schedulers[this.scheduler].passes);
+        let (mut graphs, mut open_parts, mut intervals) = (Vec::new(), 0, BTreeSet::new());
+        for id in &drafts {
+            let Some(state) = self.schedulers.get_mut(id.scheduler) else {
+                continue;
+            };
+            if let Some(draft) = state.passes.get(id.index) {
+                if !graphs.contains(&draft.graph) {
+                    graphs.push(draft.graph);
+                }
+                match &draft.end {
+                    Some(end) => passes.add_to_summaries(this.index, draft.graph, end),
+                    None => open_parts += 1,
+                }
+                if let Some((first, last)) = draft.intervals {
+                    intervals.extend(first..=last);
+                }
+            }
+            state
+                .passes
+                .change(id.index, |draft| draft.part_of = Some(this));
+        }
+        passes.change(this.index, |pass| {
+            (pass.drafts, pass.draft_graphs) = (drafts.into(), graphs.into());
+            pass.open_parts += open_parts;
+        });
+        self.schedulers[this.scheduler].passes = passes;
+        for interval in intervals {
+            self.record_sharing(interval);
+        }
+    }
+
+    /// Whether the oldest pass of a scheduler can't be dropped yet, because it's a part of a pass
+    /// that is still kept, or will be a part of the next one.
+    pub(crate) fn is_oldest_needed(&self, scheduler: usize) -> bool {
+        let passes = self.schedulers.get(scheduler);
+        let Some(oldest) = passes.and_then(|scheduler| scheduler.passes.first()) else {
+            return false;
+        };
+        match oldest.part_of {
+            Some(whole) => {
+                let whole_passes = self.schedulers.get(whole.scheduler);
+                whole_passes.is_some_and(|state| state.passes.kept().contains(&whole.index))
+            }
+            None => {
+                let first = self.pending_drafts.front();
+                scheduler != self.main && first.is_some_and(|(line, _)| oldest.line >= *line)
+            }
+        }
+    }
+
     /// Updates the main scheduler when a pass of the scheduler `scheduler` begins.
     ///
     /// An engine can create a new context for the same model and never use the old one again, as
     /// `llama-bench` does for every test. The new context has its own scheduler, and its passes
-    /// would be mistaken for helper passes if it didn't become the main one.
+    /// would be mistaken for draft passes if it didn't become the main one.
     pub(crate) fn update_main(&mut self, scheduler: usize) {
         let main = self.schedulers.get(self.main);
         let (last, most_bytes) =
@@ -297,7 +398,7 @@ impl ModelState {
                 Ordering::Greater => 1,
                 // Two contexts that read the same amount may be taking turns.
                 Ordering::Equal => 2,
-                Ordering::Less => MAX_DRAFT_SHARE + 1,
+                Ordering::Less => MAX_DRAFT_PASSES + 1,
             };
             if this.consecutive_passes.1 < max_passes {
                 return;
@@ -315,6 +416,7 @@ impl ModelState {
         started: u64,
     ) {
         (self.load_state, self.state_since, self.pass_counter) = (load_state, at, started);
+        self.pending_drafts.clear();
         if load_state == LoadState::Loaded {
             return;
         }
@@ -664,10 +766,6 @@ impl ModelState {
         let passes = interval.passes.clone();
         let number = self.intervals.push(interval);
         for pass in &passes {
-            let others = passes
-                .iter()
-                .filter(|other| other.scheduler == pass.scheduler && other.index != pass.index);
-            let others: Vec<PassNumber> = others.map(|other| PassNumber(other.index + 1)).collect();
             let Some(scheduler) = self.schedulers.get_mut(pass.scheduler) else {
                 continue;
             };
@@ -675,13 +773,39 @@ impl ModelState {
                 let first = record.intervals.map_or(number, |(first, _)| first);
                 record.intervals = Some((first, number));
                 record.last_interval = Some(line);
-                let shared = &mut record.pass.disk_shared_with;
-                if !others.is_empty() {
+            });
+        }
+        self.record_sharing(number);
+    }
+
+    /// Records for each pass which other ones share an interval with it. A draft pass also stands
+    /// for the pass that it's a part of.
+    fn record_sharing(&mut self, interval: u64) {
+        let Some(interval) = self.intervals.get(interval) else {
+            return;
+        };
+        let mut passes = interval.passes.to_vec();
+        let part_of = |id: &PassId| self.record(*id)?.part_of;
+        passes.extend(interval.passes.iter().filter_map(part_of));
+        passes.sort_unstable();
+        passes.dedup();
+        for passes in passes.chunk_by(|one, other| one.scheduler == other.scheduler) {
+            if passes.len() < 2 {
+                continue;
+            }
+            for pass in passes {
+                let others = passes.iter().filter(|other| other.index != pass.index);
+                let others = others.map(|other| PassNumber(other.index + 1));
+                let Some(scheduler) = self.schedulers.get_mut(pass.scheduler) else {
+                    continue;
+                };
+                scheduler.passes.change(pass.index, |record| {
+                    let shared = &mut record.pass.disk_shared_with;
                     shared.extend(others);
                     shared.sort_unstable();
                     shared.dedup();
-                }
-            });
+                });
+            }
         }
     }
 

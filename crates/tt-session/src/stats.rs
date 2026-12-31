@@ -4,14 +4,17 @@ use crate::{CallId, Location, ModelId, Reason, Time};
 
 /// Number of a pass, counted from 1 for each scheduler of a model.
 ///
-/// Only the passes of a model's main scheduler count. All other schedulers are assumed to help it
-/// by proposing tokens, as a multi-token prediction head does. If the engine creates a new context
-/// for the same model and abandons the old one, the new scheduler becomes the main one. From then
-/// on, all of its passes count and those of the old one don't. This happens
+/// Only the passes of a model's main scheduler count. All other schedulers are assumed to propose
+/// tokens for it, as a multi-token prediction head does. Their draft passes are a part of the next
+/// pass that counts: queries about what a pass used or read from disk include them.
+///
+/// If the engine creates a new context for the same model and abandons the old one, the new
+/// scheduler becomes the main one. From then on, all of its passes count and those of the old one
+/// don't. This happens
 ///
 /// - with its first pass since the main scheduler's last one if it reads more of the model,
 /// - with its second one if it reads the same amount, because two contexts can also take turns,
-/// - with its 65th one if it reads less, because no helper has that many passes in a row.
+/// - with its 65th one if it reads less, because there are never that many draft passes in a row.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct PassNumber(pub u64);
 
@@ -37,7 +40,8 @@ pub enum PassEnd {
     Missing,
 }
 
-/// General information about a pass.
+/// General information about a pass. The times, the tokens and the text don't include its draft
+/// passes.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Pass {
     pub number: PassNumber,
@@ -48,11 +52,11 @@ pub struct Pass {
     pub end: PassEnd,
     pub tokens: u32,
     pub outputs: u32,
-    /// Number of helper passes that began since the previous pass, which is the last one on the
-    /// same scheduler or on the main scheduler at that time. 0 for a pass of a draft model.
+    /// Number of draft passes that began since the previous pass, which is the last one on the same
+    /// scheduler or on the main scheduler at that time. Also counts the passes of a draft model,
+    /// although they aren't a part of this pass. 0 for a pass of a draft model.
     pub draft_passes: u32,
-    /// Other passes that ran in the same interval, so their disk reads can't be told apart from
-    /// those of this pass. Doesn't include helper passes.
+    /// Other passes that share an interval with this one, so their disk reads can't be told apart.
     pub disk_shared_with: Vec<PassNumber>,
     pub text: Option<String>,
 }
@@ -129,8 +133,8 @@ impl BytesByLocation {
 }
 
 /// Whether a pass used something, that is, whether the engine ran an operation that reads it. This
-/// follows from the compute graph and the end event of the pass. Without an end event, the pass may
-/// have used anything in its graph.
+/// follows from the compute graph and the end event of the pass, and from those of its draft
+/// passes. Without an end event, a pass may have used anything in its graph.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Usage {
     No,
@@ -149,19 +153,20 @@ pub struct DiskActivity {
     /// interval count once. The total that a pass read of the model is therefore the sum over all
     /// pieces, plus the `reread_bytes` of [`UnattributedReads`].
     pub read_bytes: u64,
-    /// How many of these bytes were used from the file by the pass or by another one that shares
-    /// its intervals. For an embedding table, this is at most the size of the rows that were looked
-    /// up. It's a lower bound if one of the passes has no end event, or if the experts or rows that
-    /// it used aren't all known.
+    /// How many of these bytes were used from the file by the pass, by one of its draft passes, or by
+    /// another pass that ran in one of its intervals. For an embedding table, this is at most the
+    /// size of the rows that were looked up. It's a lower bound if one of the passes has no end
+    /// event, or if the experts or rows that it used aren't all known.
     pub used: Amount,
     pub evicted_bytes: u64,
     /// Some of the data may have been read for something else: by another process, or by a pass
     /// that is unknown because its events were lost or its graph doesn't match any model.
     pub uncertain: bool,
-    /// The numbers can still grow, because a pass is running or its last interval hasn't been
-    /// reported yet. A long pass spans several intervals, and the last one is reported after the
-    /// pass has ended. If it's unknown when the pass ended, this is set until an interval without
-    /// this pass is reported. Never set for the time between two passes.
+    /// The numbers can still grow, because a pass or one of its draft passes is running, or because
+    /// its last interval hasn't been reported yet. A long pass spans several intervals, and the last
+    /// one is reported after the pass has ended. If it's unknown when the pass ended, this is set
+    /// until an interval without this pass is reported. Also set if only a part of the pass has an
+    /// interval, and never for the time between two passes.
     pub is_partial: bool,
 }
 

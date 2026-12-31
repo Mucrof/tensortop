@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::graph::{EXPERTS, Graph, ROWS, WHOLE, location_bits};
+use crate::history::Line;
 use crate::intervals::{Interval, PassId};
 use crate::layout::{Query, TensorQuery, expert_bytes, for_each_expert_range, total_ones};
 use crate::model_state::ModelState;
@@ -16,6 +17,10 @@ use crate::{Amount, BytesRead, DiskActivity, Location, PassEnd, Time, Unattribut
 /// disk have been counted yet. A long pass can read in several intervals, but each of its rows must
 /// only count once.
 type Rows = BTreeMap<(usize, PassId), u64>;
+
+/// A pass or draft pass that may have used what was read in an interval, with its graph and the data
+/// from its end event. The latter is `None` if there was no such event.
+type User<'a> = (PassId, &'a Graph, Option<&'a PassResult>);
 
 /// The bytes of a tensor that were read from disk in one interval.
 struct TensorReads<'a, 'b> {
@@ -40,12 +45,10 @@ impl ModelState {
     /// `None` if any of them has no intervals or if some have been dropped.
     pub(crate) fn disk(&self, run: &[u64], query: &Query) -> Option<DiskActivity> {
         let activity = if let [pass] = run {
-            self.sum_activity(
-                self.intervals_of(*pass)?.map(|(_, interval)| interval),
-                query,
-            )
+            let intervals = self.intervals_of(*pass)?.map(|(_, interval)| interval);
+            self.sum_activity(intervals, run, query)
         } else {
-            self.sum_activity(self.intervals_of_run(run)?.into_values(), query)
+            self.sum_activity(self.intervals_of_run(run)?.into_values(), run, query)
         };
         Some(DiskActivity {
             is_partial: self.is_any_partial(run),
@@ -73,24 +76,29 @@ impl ModelState {
     }
 
     fn is_any_partial(&self, run: &[u64]) -> bool {
-        let mut passes = run.iter().filter_map(|number| self.passes()?.get(*number));
-        passes.any(|pass| self.is_partial(pass))
+        let passes = run.iter().filter_map(|number| self.passes()?.get(*number));
+        let mut parts = passes.flat_map(|pass| self.parts(pass));
+        parts.any(|part| self.is_partial(part))
     }
 
-    /// Returns the intervals of a pass with their numbers. `None` if there are none or if some have
-    /// been dropped.
+    /// Returns the intervals of a pass and its draft passes with their numbers. `None` if there are
+    /// none or if some have been dropped.
     fn intervals_of(&self, number: u64) -> Option<impl Iterator<Item = (u64, &Interval)>> {
-        let pass = PassId {
+        let this = PassId {
             scheduler: self.main,
             index: number,
         };
-        let (first, last) = self.passes()?.get(number)?.intervals?;
+        let pass = self.passes()?.get(number)?;
+        let numbers = || self.parts(pass).filter_map(|part| part.intervals);
+        let first = numbers().map(|(first, _)| first).min()?;
+        let last = numbers().map(|(_, last)| last).max()?;
         let all = self.intervals.between(first, last)?;
-        Some(all.filter(move |(_, interval)| interval.passes.contains(&pass)))
+        let is_part = move |id: &PassId| *id == this || pass.drafts.contains(id);
+        Some(all.filter(move |(_, interval)| interval.passes.iter().any(is_part)))
     }
 
-    /// Whether more intervals of a pass may follow, because it's still running or because the last
-    /// interval ended before the pass did.
+    /// Whether more intervals of a part of a pass may follow, because it's still running or because
+    /// its last interval ended before it did.
     fn is_partial(&self, pass: &PassRecord) -> bool {
         let last = pass.intervals.map(|(_, last)| last);
         let ended_at = match pass.pass.end {
@@ -113,7 +121,7 @@ impl ModelState {
         pass: Option<u64>,
         query: &Query,
     ) -> Option<DiskActivity> {
-        self.sum_activity(self.intervals_after(pass)?, query)
+        self.sum_activity(self.intervals_after(pass)?, &[], query)
     }
 
     /// Returns what was read in the same time that can't be assigned to a piece of the model.
@@ -124,8 +132,9 @@ impl ModelState {
         self.intervals_after(pass).map(sum_unattributed)
     }
 
-    /// Returns the intervals between a pass and the next one, or before the first pass. `None` if
-    /// there are none or if some have been dropped.
+    /// Returns the intervals between a pass and the next one, or before the first pass, without those
+    /// of draft passes that are a part of the next one. `None` if there are none or if some have been
+    /// dropped.
     fn intervals_after(&self, pass: Option<u64>) -> Option<impl Iterator<Item = &Interval>> {
         let passes = self.passes();
         let get = |number: u64| passes.and_then(|passes| passes.get(number));
@@ -141,8 +150,8 @@ impl ModelState {
         let began = |pass: &PassRecord| -> Time { pass.pass.began };
         let between = self.intervals.ended(pass.map(began), next.map(began));
         let is_between = move |interval: &&Interval| {
-            let is_main_pass = |pass: &PassId| pass.scheduler == self.main;
-            interval.line > line && !interval.passes.iter().any(is_main_pass)
+            let is_part = |id: &PassId| self.whole(*id).scheduler == self.main;
+            interval.line > line && !interval.passes.iter().any(is_part)
         };
         let mut intervals = between.filter(is_between).peekable();
         intervals.peek()?;
@@ -167,7 +176,7 @@ impl ModelState {
         Some(DiskActivity {
             // The passes that used the data are unknown.
             used: Amount::AtLeast(0),
-            ..self.sum_activity(intervals, query)?
+            ..self.sum_activity(intervals, &[], query)?
         })
     }
 
@@ -199,7 +208,7 @@ impl ModelState {
             if first >= count {
                 break;
             }
-            let model = self.sum_activity([interval].into_iter(), whole_model);
+            let model = self.sum_activity([interval].into_iter(), &[], whole_model);
             let model = model.map_or(0, |activity| activity.read_bytes);
             let bytes = BytesRead {
                 model: model.saturating_add(interval.reread_bytes),
@@ -226,11 +235,13 @@ impl ModelState {
         reads
     }
 
-    /// Adds up what was read and evicted in some intervals. `None` if the query is about a part of
-    /// a tensor for which only the total is known.
+    /// Adds up what was read and evicted in some intervals. `run` contains the passes that the query
+    /// is about, oldest first. `None` if it's about a part of a tensor for which only the total is
+    /// known.
     fn sum_activity<'a>(
         &'a self,
         intervals: impl Iterator<Item = &'a Interval>,
+        run: &[u64],
         query: &Query,
     ) -> Option<DiskActivity> {
         let mut sum = DiskActivity::default();
@@ -240,6 +251,7 @@ impl ModelState {
             let mut has_moved = false;
             let mut all_read = RangeLookup::new(&interval.read, self.layout.page_bytes);
             let mut all_gone = RangeLookup::new(&interval.evicted, self.layout.page_bytes);
+            let mut users: Option<Vec<User>> = None;
             for tensor in query.tensors(&self.layout) {
                 let from = tensor.layout.start;
                 let (mut read, mut evicted, mut unlisted) = (0, 0, 0);
@@ -265,7 +277,8 @@ impl ModelState {
                         unlisted,
                         lookup: &mut all_read,
                     };
-                    let used = self.used_of_read(interval, &tensor, read, &mut rows);
+                    let users = users.get_or_insert_with(|| self.users(interval, run));
+                    let used = self.used_of_read(users, &tensor, read, &mut rows);
                     used_bytes = used_bytes.saturating_add(used.bytes());
                     may_be_more |= matches!(used, Amount::AtLeast(_));
                 }
@@ -278,11 +291,11 @@ impl ModelState {
         Some(sum)
     }
 
-    /// Returns how many of the bytes that were read in an interval were used by any of its passes.
+    /// Returns how many of the bytes that were read in an interval were used by any of these passes.
     /// If there are several, it's unknown which of them caused a read.
     fn used_of_read(
         &self,
-        interval: &Interval,
+        users: &[User],
         tensor: &TensorQuery,
         read: TensorReads,
         rows: &mut Rows,
@@ -290,7 +303,7 @@ impl ModelState {
         // There is almost always just one pass, so don't copy its bits unless necessary.
         let mut experts: Cow<[u64]> = Cow::Borrowed(&[]);
         let mut may_be_more = false;
-        for (_, graph, end) in self.passes_in(interval) {
+        for (_, graph, end) in users {
             let access = graph.access(tensor.index) & location_bits(Location::File);
             let Some(end) = end else {
                 may_be_more |= access != 0;
@@ -324,13 +337,13 @@ impl ModelState {
         for_each_expert_range(tensor, &experts, |start, end| {
             used += read.lookup.bytes(from + start, from + end);
         });
-        for (pass, graph, end) in self.passes_in(interval) {
+        for (pass, graph, end) in users {
             let by_row = graph.access(tensor.index) & location_bits(Location::File) & ROWS != 0;
             let Some(end) = end.filter(|_| by_row && tensor.is_whole()) else {
                 continue;
             };
             let remaining = rows
-                .entry((tensor.index, pass))
+                .entry((tensor.index, *pass))
                 .or_insert_with(|| row_bytes(tensor.layout, rows_of(graph, end, tensor.index)));
             let bytes = (*remaining).min(read.all - used);
             *remaining -= bytes;
@@ -339,15 +352,34 @@ impl ModelState {
         Amount::new(used, may_be_more && used < read.all)
     }
 
-    /// Returns the passes of an interval, each with its graph and the data from its end event. The
-    /// latter is `None` if there was no such event.
-    fn passes_in(
-        &self,
-        interval: &Interval,
-    ) -> impl Iterator<Item = (PassId, &Graph, Option<&PassResult>)> {
-        interval.passes.iter().filter_map(|id| {
-            let pass = self.schedulers.get(id.scheduler)?.passes.get(id.index)?;
-            Some((*id, self.graphs.get(pass.graph)?, pass.end.as_ref()))
-        })
+    /// Returns the pass of the main scheduler that a pass is a part of, or the pass itself.
+    fn whole(&self, id: PassId) -> PassId {
+        let whole = self.record(id).and_then(|pass| pass.part_of);
+        whole
+            .filter(|whole| whole.scheduler == self.main)
+            .unwrap_or(id)
+    }
+
+    /// Returns the passes that may have used what was read in an interval, in the order in which they
+    /// began. These are the ones that ran in it, and all parts of a pass in `run` if one of its
+    /// parts did, because a part can use what was read for another one.
+    fn users(&self, interval: &Interval, run: &[u64]) -> Vec<User<'_>> {
+        let mut users = interval.passes.to_vec();
+        for id in &interval.passes {
+            let whole = self.whole(*id);
+            if whole.scheduler == self.main && run.binary_search(&whole.index).is_ok() {
+                users.push(whole);
+                users.extend(self.record(whole).iter().flat_map(|pass| &*pass.drafts));
+            }
+        }
+        let line = |id: PassId| Some((self.record(id)?.line, id));
+        let mut users: Vec<(Line, PassId)> = users.into_iter().filter_map(line).collect();
+        users.sort_unstable();
+        users.dedup();
+        let user = |(_, id): (Line, PassId)| {
+            let pass = self.record(id)?;
+            Some((id, self.graphs.get(pass.graph)?, pass.end.as_ref()))
+        };
+        users.into_iter().filter_map(user).collect()
     }
 }

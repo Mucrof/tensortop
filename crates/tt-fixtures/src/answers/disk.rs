@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::memory::pages_of;
-use super::passes::{self, RecordedPass};
+use super::passes::{Parts, RecordedPass};
 use super::query::{Page, Piece, TensorQuery};
 use super::usage::combined_usage;
 use crate::DiskTraffic;
@@ -20,11 +20,13 @@ pub(super) fn intervals(lines: &[Event], model: u32) -> Vec<&DiskInterval> {
         .collect()
 }
 
-/// Sums up the traffic of these intervals. Returns None if the query is about a part of a tensor
-/// whose pages aren't listed, because it's unknown which of its rows were read or evicted.
+/// Sums up the traffic of these intervals. `asked` are the passes that the query is about. Returns
+/// None if it's about a part of a tensor whose pages aren't listed, because it's unknown which of
+/// its rows were read or evicted.
 pub(super) fn traffic(
-    lines: &[Event],
+    parts: &Parts,
     queries: &[TensorQuery],
+    asked: &[RecordedPass],
     intervals: &[&DiskInterval],
 ) -> Option<DiskTraffic> {
     let mut sum = DiskTraffic::default();
@@ -34,13 +36,8 @@ pub(super) fn traffic(
         let read = interval.read.iter().chain(&interval.direct);
         let read: BTreeSet<Page> = read.flat_map(pages_of).collect();
         let evicted: BTreeSet<Page> = interval.evicted.iter().flat_map(pages_of).collect();
-        // All passes that ran in this interval, because it's unknown for which of them a page was
-        // read.
-        let passes: Vec<RecordedPass> = passes::all(lines)
-            .into_iter()
-            .filter(|pass| pass.graph.model == interval.model)
-            .filter(|pass| interval.calls.contains(&pass.begin.call))
-            .collect();
+        // If there are several, it's unknown for which of them a page was read.
+        let passes = parts.users(interval, asked);
         for query in queries {
             let in_pages = |pages: &BTreeSet<Page>, piece: &Piece| -> u64 {
                 let piece_pages = query.pages(piece).into_iter();

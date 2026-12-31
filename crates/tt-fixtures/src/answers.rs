@@ -16,7 +16,7 @@ mod query;
 mod usage;
 
 use memory::{FolioOrders, LocationSource, Memory, locations_of};
-use passes::RecordedPass;
+use passes::{Parts, RecordedPass};
 use query::{TensorQuery, queries};
 
 pub(crate) const PAGE: u64 = 4096;
@@ -31,6 +31,7 @@ struct ModelHistory<'a> {
     all_known: &'a [Event],
     /// The passes up to and including this one.
     passes: Vec<RecordedPass<'a>>,
+    parts: Parts<'a>,
     /// None if there hasn't been a RAM snapshot yet.
     memory: Option<Memory>,
     folios: FolioOrders,
@@ -61,6 +62,7 @@ pub(crate) fn stats_at_end(events: &[Event], model: &Model, parts: &[Part]) -> V
         before_pass: events,
         all_known: events,
         passes: passes::passes_of(events, model),
+        parts: Parts::new(events, model),
         memory: Memory::after(events, model),
         folios: FolioOrders::after(events, model.number),
     };
@@ -86,13 +88,14 @@ fn until_last_of<'a>(events: &'a [Event], model: &Model, passes: &[RecordedPass]
 fn until_last_about<'a>(
     events: &'a [Event],
     model: &Model,
-    passes: &[RecordedPass],
+    passes: &[RecordedPass<'a>],
 ) -> &'a [Event] {
-    let own = until_last_of(events, model, passes);
-    let is_one = |call: &u64| passes.iter().any(|pass| pass.begin.call == *call);
+    let parts = Parts::new(events, model);
+    let passes = parts.of_all(passes);
+    let own = until_last_of(events, model, &passes);
     let intervals = disk::intervals(own, model.number).into_iter();
     let shared: Vec<u64> = intervals
-        .filter(|interval| interval.calls.iter().any(is_one))
+        .filter(|interval| passes.iter().any(|pass| pass.is_in(interval)))
         .flat_map(|interval| interval.calls.iter().copied())
         .collect();
     let last_end = events
@@ -125,11 +128,13 @@ impl<'a> ModelHistory<'a> {
         let call = passes[index].begin.call;
         let start = passes::start(events, call);
         let lines = until_last_of(events, model, &passes);
+        let all_known = until_last_about(events, model, &passes);
         ModelHistory {
             model,
             before_pass: &events[..start.map_or(events.len(), |start| start + 1)],
-            all_known: until_last_about(events, model, &passes),
+            all_known,
             passes,
+            parts: Parts::new(all_known, model),
             memory: Memory::after(lines, model),
             folios: FolioOrders::after(lines, model.number),
         }
@@ -158,7 +163,7 @@ impl<'a> ModelHistory<'a> {
             scan_only_bytes: known(LocationSource::Search),
             unused_cache_bytes,
             unused_cache_at_least,
-            usage: usage::usage(&arguments, this),
+            usage: usage::usage(&arguments, &self.parts.of_all(this)),
             traffic: this.last().and_then(|_| self.traffic(&arguments, this)),
             last_use: self.last_use(&arguments),
             window: self.run(&arguments, &self.window()),
@@ -219,8 +224,9 @@ impl<'a> ModelHistory<'a> {
     }
 
     fn last_use(&self, queries: &[TensorQuery]) -> Option<u64> {
-        let was_used = |pass: &RecordedPass| {
-            matches!(usage::usage(queries, &[*pass]), ExpectedUsage::Yes { .. })
+        let was_used = |pass: &RecordedPass<'a>| {
+            let usage = usage::usage(queries, self.parts.of(pass));
+            matches!(usage, ExpectedUsage::Yes { .. })
         };
         self.passes.iter().rposition(was_used).map(one_based)
     }
@@ -241,10 +247,11 @@ impl<'a> ModelHistory<'a> {
         self.passes[generated.map_or(0, |last| last + 1)..].to_vec()
     }
 
-    fn run(&self, queries: &[TensorQuery], passes: &[RecordedPass]) -> ExpectedRange {
+    fn run(&self, queries: &[TensorQuery], passes: &[RecordedPass<'a>]) -> ExpectedRange {
+        let all_parts = self.parts.of_all(passes);
         let mut run = ExpectedRange {
             traffic: self.traffic(queries, passes),
-            need_bytes: usage::needed_ram(queries, passes, &self.folios, |tensor| {
+            need_bytes: usage::needed_ram(queries, &all_parts, &self.folios, |tensor| {
                 let memory = self.memory.as_ref();
                 memory.is_some_and(|memory| memory.is_total_only(tensor))
             }),
@@ -252,13 +259,13 @@ impl<'a> ModelHistory<'a> {
         };
         for pass in passes {
             run.passes += 1;
-            match usage::usage(queries, &[*pass]) {
+            match usage::usage(queries, self.parts.of(pass)) {
                 ExpectedUsage::No => {}
                 ExpectedUsage::Yes { .. } => run.used_in += 1,
                 ExpectedUsage::Unknown(_) => run.unknown_in += 1,
             }
         }
-        match usage::usage(queries, passes) {
+        match usage::usage(queries, &all_parts) {
             ExpectedUsage::No => {}
             ExpectedUsage::Yes { bytes, at_least } => {
                 run.used_bytes = bytes;
@@ -273,26 +280,24 @@ impl<'a> ModelHistory<'a> {
     fn traffic(
         &self,
         queries: &[TensorQuery],
-        passes: &[RecordedPass],
+        passes: &[RecordedPass<'a>],
     ) -> Option<crate::DiskTraffic> {
-        let calls: Vec<u64> = passes.iter().map(|pass| pass.begin.call).collect();
-        let intervals = disk::intervals(self.all_known, self.model.number);
-        let has_period = |call: &u64| {
+        let mut intervals = disk::intervals(self.all_known, self.model.number);
+        let has_interval = |pass: &RecordedPass<'a>| {
+            let parts = self.parts.of(pass);
             intervals
                 .iter()
-                .any(|interval| interval.calls.contains(call))
+                .any(|interval| parts.iter().any(|part| part.is_in(interval)))
         };
-        if !calls.iter().all(has_period) {
+        if !passes.iter().all(has_interval) {
             return None;
         }
-        let is_partial = passes
+        let parts = self.parts.of_all(passes);
+        let is_partial = parts
             .iter()
-            .any(|pass| is_partial(self.all_known, self.model, pass, &intervals));
-        let theirs: Vec<&DiskInterval> = intervals
-            .into_iter()
-            .filter(|interval| calls.iter().any(|call| interval.calls.contains(call)))
-            .collect();
-        let traffic = disk::traffic(self.all_known, queries, &theirs)?;
+            .any(|part| is_partial(self.all_known, self.model, part, &intervals));
+        intervals.retain(|interval| parts.iter().any(|part| part.is_in(interval)));
+        let traffic = disk::traffic(&self.parts, queries, passes, &intervals)?;
         Some(crate::DiskTraffic {
             is_partial,
             ..traffic
@@ -300,8 +305,8 @@ impl<'a> ModelHistory<'a> {
     }
 }
 
-/// Whether the pass may have read more than its intervals show up to this point. `intervals` are
-/// all intervals of the model.
+/// Whether the pass itself may have read more than its intervals show up to this point. `intervals`
+/// are all intervals of the model.
 fn is_partial(
     events: &[Event],
     model: &Model,
@@ -310,6 +315,9 @@ fn is_partial(
 ) -> bool {
     let call = pass.begin.call;
     let is_own = |interval: &&&DiskInterval| interval.calls.contains(&call);
+    if !intervals.iter().any(|interval| is_own(&interval)) {
+        return true;
+    }
     let Some(end) = pass.end else {
         // A pass is no longer running once the next one has begun. If its end was missed, its reads
         // are complete when an interval doesn't contain it.
@@ -340,7 +348,7 @@ pub(crate) fn expected_passes(events: &[Event]) -> Vec<ExpectedPass> {
         };
         let start = passes::start(events, pass.begin.call).unwrap_or(0);
         let counted = passes::main_scheduler(&events[..start], model);
-        let helpers = all[..index]
+        let drafts = all[..index]
             .iter()
             .rev()
             .take_while(|other| is_draft_pass_of(events, other, pass, counted))
@@ -350,6 +358,7 @@ pub(crate) fn expected_passes(events: &[Event]) -> Vec<ExpectedPass> {
         let since = model.scheduler_changes.last();
         let since = since.and_then(|(call, _)| passes::start(events, *call));
         let own_lines = until_last_about(events, model, &own[..=this]).len();
+        let parts = Parts::new(events, model);
         expected.push(ExpectedPass {
             model: model.number,
             pass: one_based(this),
@@ -367,13 +376,13 @@ pub(crate) fn expected_passes(events: &[Event]) -> Vec<ExpectedPass> {
             generates: pass.generates(),
             draft_passes: match model.is_draft {
                 true => 0,
-                false => u32::try_from(helpers).unwrap_or(u32::MAX),
+                false => u32::try_from(drafts).unwrap_or(u32::MAX),
             },
-            disk_shared_with: sharing_interval(events, model, &own, this),
-            unattributed_reads: unattributed_reads(events, model, pass),
-            traffic_after_pass: traffic_after_pass(events, model, pass, next),
+            disk_shared_with: sharing_interval(events, model, &parts, &own, this),
+            unattributed_reads: unattributed_reads(events, model, &parts, pass),
+            traffic_after_pass: traffic_after_pass(events, model, &parts, pass, next),
             unattributed_reads_after_pass: sum_unattributed(&intervals_after(
-                events, model, pass, next,
+                events, model, &parts, pass, next,
             )),
             cache_bytes: pass.graph.cache_bytes,
             read_ahead_bytes: model.read_ahead_bytes,
@@ -383,9 +392,9 @@ pub(crate) fn expected_passes(events: &[Event]) -> Vec<ExpectedPass> {
     expected
 }
 
-/// Whether `pass` was a helper of `this`: either a pass of a draft model, or a pass of the same
+/// Whether `pass` was a draft pass for `this`: either a pass of a draft model, or a pass of the same
 /// model on another scheduler. `counted` was the main scheduler until then, so its passes don't
-/// count as helpers.
+/// count.
 fn is_draft_pass_of(
     events: &[Event],
     pass: &RecordedPass,
@@ -402,18 +411,19 @@ fn is_draft_pass_of(
 fn sharing_interval(
     events: &[Event],
     model: &Model,
+    parts: &Parts,
     passes: &[RecordedPass],
     this: usize,
 ) -> Vec<u64> {
-    let call = passes[this].begin.call;
-    let intervals = disk::intervals(events, model.number);
-    let with_it = |other: u64| {
-        intervals
-            .iter()
-            .any(|interval| interval.calls.contains(&call) && interval.calls.contains(&other))
+    let is_in = |pass: usize, interval: &DiskInterval| {
+        let mut parts = parts.of(&passes[pass]).iter();
+        parts.any(|part| part.is_in(interval))
     };
+    let mut intervals = disk::intervals(events, model.number);
+    intervals.retain(|interval| is_in(this, interval));
+    let with_it = |other: &usize| intervals.iter().any(|interval| is_in(*other, interval));
     (0..passes.len())
-        .filter(|other| *other != this && with_it(passes[*other].begin.call))
+        .filter(|other| *other != this && with_it(other))
         .map(one_based)
         .collect()
 }
@@ -421,11 +431,15 @@ fn sharing_interval(
 fn unattributed_reads(
     events: &[Event],
     model: &Model,
+    parts: &Parts,
     pass: &RecordedPass,
 ) -> Option<UnattributedTraffic> {
     let mut intervals = disk::intervals(events, model.number);
-    let is_partial = is_partial(events, model, pass, &intervals);
-    intervals.retain(|interval| interval.calls.contains(&pass.begin.call));
+    let parts = parts.of(pass);
+    let is_partial = parts
+        .iter()
+        .any(|part| is_partial(events, model, part, &intervals));
+    intervals.retain(|interval| parts.iter().any(|part| part.is_in(interval)));
     Some(UnattributedTraffic {
         is_partial,
         ..sum_unattributed(&intervals)?
@@ -446,27 +460,29 @@ fn sum_unattributed(intervals: &[&DiskInterval]) -> Option<UnattributedTraffic> 
 fn traffic_after_pass(
     events: &[Event],
     model: &Model,
+    parts: &Parts,
     pass: &RecordedPass,
     next: Option<&RecordedPass>,
 ) -> Option<crate::DiskTraffic> {
-    let intervals = intervals_after(events, model, pass, next);
+    let intervals = intervals_after(events, model, parts, pass, next);
     if intervals.is_empty() {
         return None;
     }
-    disk::traffic(events, &queries(model, &Part::WholeModel), &intervals)
+    disk::traffic(parts, &queries(model, &Part::WholeModel), &[], &intervals)
 }
 
-/// The intervals between a pass and the next one. Only helper passes can have run in them.
+/// The intervals between a pass and the next one. Only draft passes that aren't a part of any pass
+/// yet can have run in them.
 fn intervals_after<'a>(
     events: &'a [Event],
     model: &Model,
+    parts: &Parts,
     pass: &RecordedPass,
     next: Option<&RecordedPass>,
 ) -> Vec<&'a DiskInterval> {
-    let own = passes::passes_of(events, model);
-    let is_own = |call: &u64| own.iter().any(|pass| pass.begin.call == *call);
+    let own = parts.of_all(&passes::passes_of(events, model));
     let between = |interval: &&DiskInterval| {
-        !interval.calls.iter().any(is_own)
+        !own.iter().any(|part| part.is_in(interval))
             && interval.at > pass.begin.at
             && next.is_none_or(|next| interval.at <= next.begin.at)
     };

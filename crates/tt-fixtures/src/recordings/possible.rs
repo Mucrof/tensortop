@@ -488,7 +488,7 @@ impl<'a> ReplayState<'a> {
     }
 
     /// Checks that everything a pass used from the file was in RAM or was read while the pass ran,
-    /// and that helpers read less than the main scheduler.
+    /// and that other schedulers read less than the main one.
     fn finish(&self) -> Result<(), String> {
         for (call, end) in &self.ends {
             let (Some(available), begin) = (self.available.get(call), self.begins[call]) else {
@@ -534,8 +534,8 @@ impl<'a> ReplayState<'a> {
                 )?;
             }
         }
-        // A scheduler whose graphs read less is a helper, unless the story makes it the main one
-        // later.
+        // A scheduler whose graphs read less computes draft passes, unless the recording makes it
+        // the main one later.
         let bytes = |graph: &Graph| -> u64 {
             let tensors: BTreeSet<usize> = graph.reads.iter().map(|read| read.tensor).collect();
             let sizes = tensors

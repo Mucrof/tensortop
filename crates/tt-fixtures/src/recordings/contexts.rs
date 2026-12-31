@@ -104,8 +104,8 @@ pub(super) fn contexts() -> Scenario {
     }
 }
 
-/// The second context doesn't read the output matrix, so it could be a helper of the first one.
-/// With call 67 it has run 65 passes in a row, more than any helper does.
+/// The second context doesn't read the output matrix, so its passes could be draft passes for the
+/// first one. With call 67, it has run 65 passes in a row, which is too many for that.
 pub(super) fn smaller() -> Scenario {
     let mut recording = RecordingBuilder::new();
     start(&mut recording, vec![(67, 2)]);

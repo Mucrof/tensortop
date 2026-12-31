@@ -35,6 +35,8 @@ pub struct ReferenceSession {
     found_locations: Vec<(usize, FoundLocations)>,
     snapshots: Vec<(usize, RamSnapshot)>,
     begins: Vec<(usize, PassBegan)>,
+    /// For each entry of `begins`: the pass itself and its draft passes, as indices into `begins`.
+    parts: Vec<Vec<usize>>,
     /// The lines of passes that began before the last unload or reload of their model, but were
     /// reported after it.
     late_begins: Vec<(usize, ModelId)>,
@@ -161,6 +163,7 @@ impl ReferenceSession {
                 }
                 self.begins.push((line, pass));
                 self.update_main_context();
+                self.parts.push(self.parts_of(self.begins.len() - 1));
             }
             Observation::PassEnded(pass) => {
                 let began = self
@@ -705,6 +708,43 @@ impl ReferenceSession {
         })
     }
 
+    /// Returns all passes since the last one of this scheduler or of the main one, except for those
+    /// from before the model was loaded.
+    fn passes_since_previous(&self, index: usize) -> Vec<usize> {
+        let (line, begin) = &self.begins[index];
+        let (model, _) = self.context_of(begin);
+        let counted = [
+            Some(self.context_of(begin)),
+            self.main_context_before(model, *line),
+        ];
+        let is_counted = |index: &usize| {
+            let context = self.context_of(&self.begins[*index].1);
+            counted.contains(&Some(context))
+        };
+        let load_states = self.load_states_of(model).filter(|(at, ..)| at <= line);
+        let loaded_line = load_states.map(|(line, ..)| line).max().unwrap_or(0);
+        let previous = (0..index).rev().find(is_counted);
+        let first = previous.map_or(0, |previous| previous + 1);
+        let is_since_load = |index: &usize| self.begins[*index].0 >= loaded_line;
+        (first..index).filter(is_since_load).collect()
+    }
+
+    /// Returns a pass and its draft passes. Those are the last 64 passes that other schedulers have
+    /// run with the same model since the previous pass. Only a pass of the main scheduler has any.
+    fn parts_of(&self, index: usize) -> Vec<usize> {
+        let (line, begin) = &self.begins[index];
+        let context = self.context_of(begin);
+        let mut parts = vec![index];
+        if self.main_context_before(context.0, line + 1) == Some(context) {
+            let has_same_model =
+                |other: &usize| self.context_of(&self.begins[*other].1).0 == context.0;
+            let mut drafts = self.passes_since_previous(index);
+            drafts.retain(has_same_model);
+            parts.extend(&drafts[drafts.len().saturating_sub(64)..]);
+        }
+        parts
+    }
+
     pub fn passes(&self, model: ModelId) -> Vec<Pass> {
         let indices = self.passes_of(model);
         (0..indices.len())
@@ -714,35 +754,18 @@ impl ReferenceSession {
     }
 
     fn pass(&self, indices: &[usize], nth: usize) -> Pass {
-        let (line, begin) = &self.begins[indices[nth]];
+        let begin = &self.begins[indices[nth]].1;
         let graph = self.graph_of(begin);
         let is_draft = self.models.keys().any(|other| {
             let ranks = self.rank(*other).zip(self.rank(graph.model));
             ranks.is_some_and(|(other, this)| other < this)
                 && self.were_loaded_together(*other, graph.model)
         });
-        // Helper passes are all those since the last pass of this scheduler or of the main one.
-        let counted = [
-            Some(self.context_of(begin)),
-            self.main_context_before(graph.model, *line),
-        ];
-        let mut before = self.begins[..indices[nth]].iter().rev();
-        let before = before.find(|(_, begin)| counted.contains(&Some(self.context_of(begin))));
-        // Passes from before the model was loaded don't count.
-        let load_states = self
-            .load_states_of(graph.model)
-            .filter(|(at, ..)| at <= line);
-        let loaded_line = load_states.map(|(line, ..)| line).max().unwrap_or(0);
-        let first = before.map_or(loaded_line, |(line, _)| loaded_line.max(line + 1));
-        let others = self
-            .begins
-            .iter()
-            .filter(|(other, _)| (first..*line).contains(other));
         let end = self.ends.get(&begin.call);
         let mut shared = BTreeSet::new();
         for (_, interval) in self.intervals_of(indices[nth]) {
             for (other, index) in indices.iter().enumerate() {
-                if other != nth && interval.calls.contains(&self.begins[*index].1.call) {
+                if other != nth && self.is_in(interval, *index) {
                     shared.insert(pass_number(other));
                 }
             }
@@ -765,7 +788,8 @@ impl ReferenceSession {
             draft_passes: if is_draft {
                 0
             } else {
-                others.count().try_into().unwrap_or(u32::MAX)
+                let others = self.passes_since_previous(indices[nth]).len();
+                others.try_into().unwrap_or(u32::MAX)
             },
             disk_shared_with: shared.into_iter().collect(),
             text: end.and_then(|(_, end)| end.text.clone()),
@@ -781,7 +805,7 @@ impl ReferenceSession {
         let (began_line, begin) = &self.begins[index];
         let end = self.ends.get(&begin.call).map(|(line, _)| *line);
         let next = indices.get(nth + 1).map(|next| self.begins[*next].0);
-        let last_period = self.intervals_of(index).last().map(|(line, _)| *line);
+        let last_period = self.intervals_of_part(index).last().map(|(line, _)| *line);
         let ram_line = match (end, next) {
             (None, None) => self.lines,
             (end, next) => last_period
@@ -822,18 +846,27 @@ impl ReferenceSession {
         point.pass.map(|index| self.graph_of(&self.begins[index].1))
     }
 
-    /// Returns the disk intervals of a pass, without those of other models.
+    /// Returns the disk intervals of a pass and its draft passes, without those of other models.
     fn intervals_of(&self, index: usize) -> Vec<(usize, &DiskInterval)> {
-        let begin = &self.begins[index].1;
-        let model = self.graph_of(begin).model;
-        let is_of_pass = |interval: &DiskInterval| {
-            interval.model == model && interval.calls.contains(&begin.call)
-        };
-        self.intervals
-            .iter()
-            .filter(|(_, interval)| is_of_pass(interval))
-            .map(|(line, p)| (*line, p))
-            .collect()
+        let model = self.context_of(&self.begins[index].1).0;
+        let intervals = self.intervals.iter();
+        let own = intervals
+            .filter(|(_, interval)| interval.model == model && self.is_in(interval, index));
+        own.map(|(line, interval)| (*line, interval)).collect()
+    }
+
+    /// Same as `intervals_of`, but only for the pass itself.
+    fn intervals_of_part(&self, index: usize) -> Vec<(usize, &DiskInterval)> {
+        let call = self.begins[index].1.call;
+        let mut intervals = self.intervals_of(index);
+        intervals.retain(|(_, interval)| interval.calls.contains(&call));
+        intervals
+    }
+
+    /// Returns whether an interval contains a pass or one of its draft passes.
+    fn is_in(&self, interval: &DiskInterval, index: usize) -> bool {
+        let mut parts = self.parts[index].iter();
+        parts.any(|part| interval.calls.contains(&self.begins[*part].1.call))
     }
 
     // Byte ranges.
@@ -1179,9 +1212,55 @@ impl ReferenceSession {
 
     // What a pass used.
 
-    /// Returns how many of the queried bytes a pass is known to have used, and if it may have used
-    /// more, the reason why this is unknown.
-    fn used_by_access(
+    /// Returns how many of the queried bytes a pass and its draft passes are known to have used, and
+    /// if they may have used more, the reason why this is unknown.
+    fn used_by_pass(
+        &self,
+        model: &Model,
+        index: usize,
+        tensor: TensorId,
+        ranges: &[(u64, u64)],
+    ) -> (Option<u64>, Option<Reason>) {
+        let mut parts = self.parts[index].clone();
+        parts.retain(|part| !self.accesses(*part, tensor, None).is_empty());
+        match parts[..] {
+            [] => (None, None),
+            [part] => self.used_by_part(model, part, tensor, ranges),
+            _ => {
+                let used = self.combined_usage(model, &parts, tensor, ranges, None);
+                let whole = Some(total_length(ranges)) == size_of(model, tensor);
+                let mut parts = parts.iter();
+                let reason = parts.find_map(|part| self.unknown_reason(*part, tensor, whole));
+                let is_more = used.may_be_more && used.bytes() < total_length(ranges);
+                (
+                    Some(used.bytes()).filter(|bytes| *bytes > 0),
+                    reason.filter(|_| is_more),
+                )
+            }
+        }
+    }
+
+    /// Returns why it isn't completely known what one part of a pass used of a tensor.
+    fn unknown_reason(&self, index: usize, tensor: TensorId, whole: bool) -> Option<Reason> {
+        let accesses = self.accesses(index, tensor, None);
+        let begin = &self.begins[index].1;
+        let Some((_, end)) = self.ends.get(&begin.call) else {
+            return (!accesses.is_empty()).then_some(Reason::NotEnded);
+        };
+        if accesses.is_empty() || accesses.contains(&Access::Whole) {
+            None
+        } else if accesses.contains(&Access::Rows) {
+            let has_rows = self.rows(index, tensor) > 0;
+            (has_rows && !whole).then_some(Reason::RowsRevealText)
+        } else if self.are_experts_known(index, tensor).0 {
+            None
+        } else {
+            self.used_experts(index, tensor, end).0.incomplete.clone()
+        }
+    }
+
+    /// Same as `used_by_pass`, but without the draft passes.
+    fn used_by_part(
         &self,
         model: &Model,
         index: usize,
@@ -1293,7 +1372,7 @@ impl ReferenceSession {
         let mut cause = None;
         for (tensor, ranges) in queried {
             let (certain_bytes, uncertain_reason) =
-                self.used_by_access(model, index, *tensor, ranges);
+                self.used_by_pass(model, index, *tensor, ranges);
             sum += certain_bytes.unwrap_or(0);
             cause = cause.or(uncertain_reason);
         }
@@ -1307,10 +1386,12 @@ impl ReferenceSession {
 
     // Disk reads.
 
+    /// Returns what was read in these intervals. `run` contains the passes that the query is about.
     fn disk_activity(
         &self,
         model: ModelId,
         intervals: &[&DiskInterval],
+        run: &[usize],
         queried: &ByteRanges,
     ) -> Option<DiskActivity> {
         if intervals.is_empty() {
@@ -1327,7 +1408,11 @@ impl ReferenceSession {
                 let begin = &self.begins[*index].1;
                 self.graph_of(begin).model == model && interval.calls.contains(&begin.call)
             };
-            let passes: Vec<usize> = (0..self.begins.len()).filter(ran).collect();
+            // A part of a queried pass can use what was read during another part.
+            let queried_parts = run.iter().map(|index| &self.parts[*index]);
+            let queried_parts = queried_parts.filter(|parts| parts.iter().any(ran));
+            let passes = (0..self.begins.len()).filter(ran);
+            let passes: BTreeSet<usize> = passes.chain(queried_parts.flatten().copied()).collect();
             let (mut read_pages, gone_pages) = (
                 self.pages(info, &interval.read),
                 self.pages(info, &interval.evicted),
@@ -1540,7 +1625,7 @@ impl ReferenceSession {
             disk: point.pass.and_then(|pass| {
                 let intervals: Vec<&DiskInterval> =
                     self.intervals_of(pass).iter().map(|p| p.1).collect();
-                let disk = self.disk_activity(point.model, &intervals, &queried)?;
+                let disk = self.disk_activity(point.model, &intervals, &[pass], &queried)?;
                 let is_partial = self.is_partial(pass);
                 Some(DiskActivity { is_partial, ..disk })
             }),
@@ -1551,7 +1636,8 @@ impl ReferenceSession {
     pub fn reads_after_pass(&self, point: StatePoint, pieces: &[Piece]) -> Option<DiskActivity> {
         let model = self.model(point.model)?;
         let intervals = self.intervals_after(point);
-        self.disk_activity(point.model, &intervals, &self.query_ranges(model, pieces))
+        let queried = self.query_ranges(model, pieces);
+        self.disk_activity(point.model, &intervals, &[], &queried)
     }
 
     pub fn unattributed_reads_after_pass(&self, point: StatePoint) -> Option<UnattributedReads> {
@@ -1720,7 +1806,7 @@ impl ReferenceSession {
         let queried = self.query_ranges(self.model(model)?, pieces);
         let disk = match intervals.is_empty() {
             true => DiskActivity::default(),
-            false => self.disk_activity(model, &intervals, &queried)?,
+            false => self.disk_activity(model, &intervals, &[], &queried)?,
         };
         Some(DiskActivity {
             used: Amount::AtLeast(0),
@@ -1741,7 +1827,7 @@ impl ReferenceSession {
         let intervals: Vec<(u64, u64, u64, u64)> = intervals
             .into_iter()
             .map(|(_, began, interval)| {
-                let activity = self.disk_activity(model, &[interval], &all);
+                let activity = self.disk_activity(model, &[interval], &[], &all);
                 let read_bytes = activity.expect("all tensors are asked").read_bytes;
                 (
                     until - interval.end.0,
@@ -1775,14 +1861,11 @@ impl ReferenceSession {
         slices.map(read).collect()
     }
 
-    /// Returns the disk intervals between a pass and the next one, or before the first pass.
+    /// Returns the disk intervals between a pass and the next one, or before the first pass, without
+    /// those of draft passes that are a part of the next one.
     fn intervals_after(&self, point: StatePoint) -> Vec<&DiskInterval> {
         let passes = self.passes_of(point.model);
         let began = |index: &usize| self.begins[*index].1.at;
-        let calls: BTreeSet<CallId> = passes
-            .iter()
-            .map(|index| self.begins[*index].1.call)
-            .collect();
         let from = point.pass.map(|pass| began(&pass));
         let line = point.pass.map_or(0, |pass| self.begins[pass].0);
         let next = passes
@@ -1796,7 +1879,7 @@ impl ReferenceSession {
             .map(|(_, interval)| interval)
             .filter(|interval| {
                 interval.model == point.model
-                    && !interval.calls.iter().any(|call| calls.contains(call))
+                    && !passes.iter().any(|index| self.is_in(interval, *index))
                     && from.is_none_or(|from| interval.end > from)
                     && to.is_none_or(|to| interval.end <= to)
             });
@@ -1892,8 +1975,8 @@ impl ReferenceSession {
             intervals.extend(pass_intervals);
         }
         let intervals: Vec<&DiskInterval> = intervals.into_values().collect();
-        let disk =
-            self.disk_activity(point.model, &intervals, &self.query_ranges(model, pieces))?;
+        let queried = self.query_ranges(model, pieces);
+        let disk = self.disk_activity(point.model, &intervals, run, &queried)?;
         let is_partial = run.iter().any(|index| self.is_partial(*index));
         Some(DiskActivity { is_partial, ..disk })
     }
@@ -1927,10 +2010,16 @@ impl ReferenceSession {
         run.iter().filter(is_known).copied().collect()
     }
 
-    /// Returns whether more disk intervals can follow for this pass: either it's still running, or
-    /// no interval reaches its end. If the time of its end is unknown, the pass is over when an
-    /// interval doesn't contain it.
+    /// Returns whether more disk intervals can follow for this pass or one of its draft passes.
     fn is_partial(&self, index: usize) -> bool {
+        let mut parts = self.parts[index].iter();
+        parts.any(|part| self.is_part_partial(*part))
+    }
+
+    /// Returns whether more disk intervals can follow for a part of a pass: either it's still
+    /// running, or no interval reaches its end. If the time of its end is unknown, it's over when an
+    /// interval doesn't contain it.
+    fn is_part_partial(&self, index: usize) -> bool {
         let begin = &self.begins[index].1;
         let graph = self.graph_of(begin);
         let end = self.ends.get(&begin.call);
@@ -1943,7 +2032,10 @@ impl ReferenceSession {
                 return true;
             }
         }
-        let intervals = self.intervals_of(index);
+        let intervals = self.intervals_of_part(index);
+        if intervals.is_empty() {
+            return true;
+        }
         if let Some(duration_ns) = end.and_then(|(_, end)| end.duration_ns) {
             let ended_at = begin.at.0.saturating_add(duration_ns);
             return intervals
@@ -1973,6 +2065,7 @@ impl ReferenceSession {
         let mut more = false;
         let mut pages: BTreeSet<(u32, u64)> = BTreeSet::new();
         let mut other_bytes = 0;
+        let run = &self.all_parts(run);
         for (tensor, ranges) in self.query_ranges(model, pieces) {
             let all = self.combined_usage(model, run, tensor, &ranges, None);
             used_bytes += all.bytes();
@@ -2007,15 +2100,24 @@ impl ReferenceSession {
         }
     }
 
-    /// Returns those passes of a run for which it's completely known what they used.
+    /// Returns several passes and all of their draft passes.
+    fn all_parts(&self, run: &[usize]) -> Vec<usize> {
+        let parts = run.iter().flat_map(|index| &self.parts[*index]);
+        parts.copied().collect()
+    }
+
+    /// Returns those passes of a run for which it's completely known what they and their draft
+    /// passes used.
     pub fn complete_passes(&self, run: &[usize]) -> Vec<usize> {
-        let is_complete = |index: &&usize| {
-            let graph = self.graph_of(&self.begins[**index].1);
+        let is_complete = |index: &usize| {
+            let graph = self.graph_of(&self.begins[*index].1);
             let tensors = graph.selections.iter().map(|selection| selection.tensor);
-            let is_known = |tensor| self.are_experts_known(**index, tensor).0;
-            self.has_ended(**index) && tensors.into_iter().all(is_known)
+            let is_known = |tensor| self.are_experts_known(*index, tensor).0;
+            self.has_ended(*index) && tensors.into_iter().all(is_known)
         };
-        run.iter().filter(is_complete).copied().collect()
+        let run = run.iter();
+        let complete = run.filter(|index| self.parts[**index].iter().all(is_complete));
+        complete.copied().collect()
     }
 
     /// Returns everything that these passes used, in file order and with its size. These are folios
@@ -2029,6 +2131,7 @@ impl ReferenceSession {
     ) -> (BTreeMap<(u32, u64), u64>, u64) {
         let model = self.model(point.model).expect("the model exists");
         let all: Vec<Piece> = model.tensors().map(|(id, _)| Piece::Tensor(id)).collect();
+        let run = &self.all_parts(run);
         let (mut units, mut rows_bytes) = (BTreeMap::new(), 0);
         for (tensor, ranges) in self.query_ranges(model, &all) {
             let used = self.combined_usage(model, run, tensor, &ranges, None);
@@ -2096,7 +2199,8 @@ impl ReferenceSession {
         (passes, read_bytes, hits)
     }
 
-    /// Returns which of the queried bytes these passes used, optionally only from one location.
+    /// Returns which of the queried bytes these passes used, optionally only from one location. Their
+    /// draft passes have to be in the list as well.
     fn combined_usage(
         &self,
         model: &Model,

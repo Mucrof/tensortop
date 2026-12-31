@@ -1,6 +1,6 @@
 //! A main model with a draft model, and then the main model alone with an MTP head.
 
-use tt_fixtures::{ExpectedEnd, ExpectedSourceState, ExpectedUsage, Part};
+use tt_fixtures::{DiskTraffic, ExpectedEnd, ExpectedSourceState, ExpectedUsage, Part};
 
 use crate::{EMPTY_RANGE, at_end, at_pass, exactly, in_ram, pass, recording, tensor, traffic};
 
@@ -53,26 +53,36 @@ fn split_model_counts_both_files() {
     assert_eq!(output.traffic, traffic(4096, 4096, 0));
 }
 
-/// Calls 6 and 7 share an interval. Only the MTP head uses the last tensor, but its passes don't
-/// count as passes of the model.
+/// Only the MTP head uses the last tensor. Its calls 7 and 9 are a part of the passes 2 and 3, which
+/// begin with the calls 8 and 10.
 #[test]
-fn mtp_head_pass_counts_as_user_of_shared_traffic() {
-    let last = at_pass("models", 3, 1, &tensor(HEAD));
-    assert_eq!((last.usage, last.last_use), (ExpectedUsage::No, None));
-    assert_eq!(last.traffic, traffic(8192, 8192, 0));
-    // Two rows for call 6, one for call 7.
-    let table = at_pass("models", 3, 1, &tensor("token_embd.weight"));
-    assert_eq!(table.usage, exactly(2 * 256));
-    assert_eq!(table.traffic, traffic(4096, 3 * 256, 0));
-    // Call 9 has its own interval, between two passes of the model.
-    assert_eq!(
-        pass("models", 3, 2).traffic_after_pass,
-        traffic(4096, 4096, 0)
-    );
-    assert_eq!(
-        at_pass("models", 3, 2, &tensor(HEAD)).traffic,
-        traffic(0, 0, 4096)
-    );
+fn mtp_head_pass_is_a_part_of_the_next_pass() {
+    let head = |pass| at_pass("models", 3, pass, &tensor(HEAD));
+    let table = |pass| at_pass("models", 3, pass, &tensor("token_embd.weight"));
+    assert_eq!((head(1).usage, head(1).last_use), (ExpectedUsage::No, None));
+    assert_eq!((head(2).usage, head(2).last_use), (exactly(8192), Some(2)));
+    // Two rows for call 6, one for call 7, and two for call 8.
+    assert_eq!(table(1).usage, exactly(2 * 256));
+    assert_eq!(table(2).usage, exactly(3 * 256));
+
+    // Calls 6 and 7 share an interval. Call 8 didn't run in it, but as another part of pass 2, it
+    // can have used what was read for call 7.
+    let shared = |number| pass("models", 3, number).disk_shared_with.clone();
+    assert_eq!((shared(1), shared(2)), (vec![2], vec![1]));
+    assert_eq!(table(1).traffic, traffic(4096, 3 * 256, 0));
+    assert_eq!(table(2).traffic, traffic(4096, 5 * 256, 0));
+    assert_eq!(head(1).traffic, traffic(8192, 8192, 0));
+    // A page of the head was evicted during call 8, and call 9 read it again.
+    assert_eq!(head(2).traffic, traffic(8192, 8192, 4096));
+    assert_eq!(pass("models", 3, 2).traffic_after_pass, None);
+    // There were no disk events during call 10.
+    let incomplete = DiskTraffic {
+        read_bytes: 4096,
+        used_bytes: 4096,
+        is_partial: true,
+        ..DiskTraffic::default()
+    };
+    assert_eq!(head(3).traffic, Some(incomplete));
 }
 
 /// Calls 11 and 12 share an interval, which is reported before call 12 ends.
@@ -113,10 +123,14 @@ fn final_state_covers_only_loaded_model() {
         [("tensors".to_owned(), 1), ("disk".to_owned(), 2 + 3)]
     );
     // Three passes have generated tokens since the model was loaded again, and the disk traffic of
-    // one of them is unknown. The last pass processes a prompt.
+    // one of them is incomplete. The last pass processes a prompt.
     let now = at_end("models", 3, 5, &tensor("output.weight"));
     assert_eq!((now.window.passes, now.window.used_in), (3, 3));
-    assert_eq!(now.window.traffic, None);
+    let incomplete = DiskTraffic {
+        is_partial: true,
+        ..DiskTraffic::default()
+    };
+    assert_eq!(now.window.traffic, Some(incomplete));
     assert_eq!((now.prompt.passes, now.prompt.used_bytes), (1, 16384));
     assert_eq!(at_pass("models", 3, 4, &tensor(HEAD)).prompt, EMPTY_RANGE);
 }

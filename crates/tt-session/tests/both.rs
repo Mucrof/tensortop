@@ -292,7 +292,7 @@ impl Pair {
 #[test]
 fn fast_and_slow_agree_on_all_recordings() {
     for recording in tt_fixtures::recordings() {
-        for keep_bytes in [usize::MAX, 30_000] {
+        for keep_bytes in [usize::MAX, 36_000] {
             let label = format!("{} with keep_bytes {keep_bytes}", recording.label);
             let mut both = Pair::new(keep_bytes, 1, label);
             for line in Reader::new(recording.text.as_bytes()).unwrap() {
@@ -367,7 +367,7 @@ fn fast_and_slow_agree_on_run_usage() {
 }
 
 /// Four contexts of the same model take turns. Each one runs several passes in a row, sometimes
-/// more than a helper ever does.
+/// more than a draft context ever does.
 #[test]
 fn fast_and_slow_agree_on_main_scheduler() {
     let mut changes = 0;

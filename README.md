@@ -85,6 +85,12 @@ You can pause, step back through earlier passes, open a layer to list its
 tensors, and open a tensor to see which of its pages are in RAM. Press `?` for
 help and `s` to see where the data comes from.
 
+With speculative decoding, the engine first proposes several tokens and then
+checks them in a single pass. If a prediction head of the model itself proposes
+them (MTP), the passes of that head count as a part of the pass that checks its
+tokens. A separate draft model has its own map, and `m` switches between the
+two.
+
 The engine needs no patch, no special build and no restart. Some views only work
 if the engine was started with certain options. See [Supported
 configurations](#supported-configurations).

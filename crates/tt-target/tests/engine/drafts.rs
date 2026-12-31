@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use tt_fixtures::{Routed, Server, routed, routed_with_head};
-use tt_model::Model;
-use tt_session::{ModelId, Observation, Pass, Session, UsedExperts};
+use tt_model::{ExpertSet, Model, Piece, SetId};
+use tt_session::{ModelId, Observation, Pass, Session, Usage, UsedExperts};
 
 use crate::{engine, experts_in_layer, model, model_dir, start_with_library, trace};
 
@@ -179,9 +179,41 @@ fn compare_with_expected_passes(models: &Models, server: &Server, on_gpu: bool) 
     let listed: Vec<&Pass> = session.passes(main.model).collect();
     let listed = &listed[listed.len() - 1 - ROUNDS..];
     let numbers = |pass: &&Pass| (pass.tokens as usize, pass.draft_passes as usize);
-    let mut expected = vec![(DRAFTED + 1, DRAFTED + 1); 1 + ROUNDS];
-    expected[0] = (prompt.len(), 1);
-    assert_eq!(listed.iter().map(numbers).collect::<Vec<_>>(), expected);
+    let mut shapes = vec![(DRAFTED + 1, DRAFTED + 1); 1 + ROUNDS];
+    shapes[0] = (prompt.len(), 1);
+    assert_eq!(listed.iter().map(numbers).collect::<Vec<_>>(), shapes);
+
+    // The draft passes of a head are a part of the next pass of the main model. So that pass uses
+    // the experts of the head.
+    if models.draft.is_some() {
+        return;
+    }
+    let head = models.main.layers;
+    let sets = tables[&main.model].expert_sets();
+    let is_in_head = |set: &ExpertSet| set.layer == Some(head);
+    let set = sets.iter().position(is_in_head).unwrap();
+    let used_experts = |pass: &Pass| -> Vec<u32> {
+        let view = session.at_pass(main.model, pass.number).unwrap();
+        let is_used = |expert: &u32| {
+            let expert = Piece::Expert {
+                set: SetId(u32::try_from(set).unwrap()),
+                expert: *expert,
+            };
+            match view.usage(&[expert]) {
+                Usage::Yes(_) => true,
+                Usage::No => false,
+                Usage::Unknown(reason) => panic!("{:?}, {expert:?}: {reason:?}", pass.number),
+            }
+        };
+        (0..sets[set].experts).filter(is_used).collect()
+    };
+    let rounds = expected[1..].split_inclusive(|pass| !pass.drafts);
+    for (pass, parts) in listed[1..].iter().zip(rounds) {
+        let drafts = parts.iter().filter(|pass| pass.drafts);
+        let tokens: Vec<u32> = drafts.flat_map(|pass| &pass.tokens).copied().collect();
+        let wanted = experts_in_layer(&models.main, &tokens, head).experts;
+        assert_eq!(used_experts(pass), wanted, "{:?}", pass.number);
+    }
 }
 
 /// The engine builds a new graph for every second pass. With such small models, a pass would be over

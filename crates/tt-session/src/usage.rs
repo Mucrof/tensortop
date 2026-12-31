@@ -19,7 +19,31 @@ const ALL_LOCATIONS: u16 = WHOLE | ROWS | EXPERTS;
 
 impl ModelState {
     /// Returns the bytes of a tensor that a pass definitely used, and why it may have used more.
+    /// Includes its draft passes.
     fn definitely_used<'a>(
+        &'a self,
+        pass: &'a PassRecord,
+        query: &TensorQuery,
+    ) -> (u64, Option<&'a Reason>) {
+        let used = self.used_by_part(pass, query);
+        let is_read = |graph: &usize| {
+            let graph = self.graphs.get(*graph);
+            graph.is_some_and(|graph| graph.access(query.index) != 0)
+        };
+        if (used.0 > 0 && used.0 == query.bytes) || !pass.draft_graphs.iter().any(is_read) {
+            return used;
+        }
+        let groups = self.group_by_graph(self.parts(pass));
+        let read = self.combined_reads(&groups, query, ALL_LOCATIONS);
+        let mut reasons = self
+            .parts(pass)
+            .filter_map(|part| self.unknown_reason(part, query));
+        let reason = read.may_be_more(query).then(|| reasons.next());
+        (read.bytes(query), reason.flatten())
+    }
+
+    /// Same as `definitely_used`, but only for the pass itself.
+    fn used_by_part<'a>(
         &self,
         pass: &'a PassRecord,
         query: &TensorQuery,
@@ -64,6 +88,22 @@ impl ModelState {
         )
     }
 
+    /// Returns why it isn't completely known what one part of a pass used of a tensor.
+    fn unknown_reason<'a>(&self, part: &'a PassRecord, query: &TensorQuery) -> Option<&'a Reason> {
+        let graph = self.graphs.get(part.graph)?;
+        let access = graph.access(query.index);
+        match &part.end {
+            _ if access == 0 => None,
+            None => Some(&NOT_ENDED),
+            Some(_) if access & WHOLE != 0 => None,
+            Some(end) if access & ROWS != 0 => {
+                let has_rows = rows_of(graph, end, query.index) > 0;
+                (has_rows && !query.is_whole()).then_some(&ROWS_REVEAL_TEXT)
+            }
+            Some(end) => end.reason(query.layout.set),
+        }
+    }
+
     pub(crate) fn usage(&self, pass: &PassRecord, query: &Query) -> Usage {
         let (mut sum, mut cause) = (0, None);
         for tensor in query.tensors(&self.layout) {
@@ -95,7 +135,8 @@ impl ModelState {
     /// This can be true even if none of them did.
     fn may_have_used<'a>(&'a self, passes: &Summary, tensors: &mut GraphQueries<'a>) -> bool {
         passes.graphs.iter().any(|number| {
-            tensors.in_graph(self, *number).iter().any(|tensor| {
+            let tensors = tensors.in_graphs(self, [*number].into_iter());
+            tensors.iter().any(|tensor| {
                 let access = self
                     .graphs
                     .get(*number)
@@ -120,7 +161,7 @@ impl ModelState {
                 Entry::Pass(pass) => pass,
             };
             let mut is_unknown = false;
-            let is_used = tensors.in_graph(self, pass.graph).iter().any(|tensor| {
+            let is_used = tensors.in_graphs(self, pass.graphs()).iter().any(|tensor| {
                 let (certain_bytes, uncertain_reason) = self.definitely_used(pass, tensor);
                 is_unknown |= uncertain_reason.is_some();
                 certain_bytes > 0
@@ -138,7 +179,7 @@ impl ModelState {
         let last = self.passes()?.latest(up_to, |entry| match entry {
             Entry::Summary(passes) => self.may_have_used(passes, &mut tensors),
             Entry::Pass(pass) => {
-                let mut tensors = tensors.in_graph(self, pass.graph).iter();
+                let mut tensors = tensors.in_graphs(self, pass.graphs()).iter();
                 tensors.any(|tensor| self.definitely_used(pass, tensor).0 > 0)
             }
         })?;
@@ -153,7 +194,8 @@ impl ModelState {
     // Queries about several passes.
 
     pub(crate) fn working_set(&self, run: &[u64], query: &Query, line: Option<Line>) -> WorkingSet {
-        let groups = self.group_by_graph(run);
+        let parts = self.records(run).flat_map(|pass| self.parts(pass));
+        let groups = self.group_by_graph(parts);
         let is_known = |line: &Line| self.first_folio_info.is_some_and(|first| first <= *line);
         let line = line.filter(is_known);
         let (mut used_bytes, mut is_more) = (0, false);
@@ -216,10 +258,13 @@ impl ModelState {
         sizes.into_iter().collect()
     }
 
-    /// Groups the passes of a run by compute graph.
-    fn group_by_graph(&self, run: &[u64]) -> Vec<GraphGroup<'_>> {
+    /// Groups the parts of one or more passes by compute graph.
+    fn group_by_graph<'a>(
+        &'a self,
+        parts: impl Iterator<Item = &'a PassRecord>,
+    ) -> Vec<GraphGroup<'a>> {
         let mut groups: Vec<GraphGroup> = Vec::new();
-        for pass in self.records(run) {
+        for pass in parts {
             let Some(graph) = self.graphs.get(pass.graph) else {
                 continue;
             };
@@ -328,13 +373,13 @@ impl ModelState {
     }
 }
 
-/// The queried tensors that a graph reads, without duplicates. An expert has slices in several
+/// The queried tensors that a pass reads, without duplicates. An expert has slices in several
 /// tensors. If they are all read in the same way, the first one is enough to tell whether the
 /// expert was used. The tensors are cached, because consecutive passes almost always have the same
-/// graph.
+/// graphs.
 struct GraphQueries<'a> {
     query: &'a Query,
-    graph: Option<usize>,
+    graphs: Vec<usize>,
     tensors: Vec<TensorQuery<'a>>,
 }
 
@@ -342,27 +387,40 @@ impl<'a> GraphQueries<'a> {
     fn new(query: &'a Query) -> GraphQueries<'a> {
         GraphQueries {
             query,
-            graph: None,
+            graphs: Vec::new(),
             tensors: Vec::new(),
         }
     }
 
-    fn in_graph(&mut self, model: &'a ModelState, number: usize) -> &[TensorQuery<'a>] {
-        if self.graph.replace(number) != Some(number) {
-            let graph = model.graphs.get(number);
-            let access = |tensor: &TensorQuery| graph.map_or(0, |graph| graph.access(tensor.index));
+    /// Returns the tensors that any of these graphs reads.
+    fn in_graphs(
+        &mut self,
+        model: &'a ModelState,
+        graphs: impl Iterator<Item = usize> + Clone,
+    ) -> &[TensorQuery<'a>] {
+        if !self.graphs.iter().copied().eq(graphs.clone()) {
+            self.graphs.clear();
+            self.graphs.extend(graphs);
+            let graphs = || {
+                self.graphs
+                    .iter()
+                    .filter_map(|graph| model.graphs.get(*graph))
+            };
             let read = self.query.tensors(&model.layout);
             self.tensors.clear();
-            self.tensors
-                .extend(read.filter(|tensor| access(tensor) != 0));
-            self.tensors
-                .dedup_by(|next, last| next.has_same_experts(last) && access(next) == access(last));
+            self.tensors.extend(
+                read.filter(|tensor| graphs().any(|graph| graph.access(tensor.index) != 0)),
+            );
+            self.tensors.dedup_by(|next, last| {
+                next.has_same_experts(last)
+                    && graphs().all(|graph| graph.access(next.index) == graph.access(last.index))
+            });
         }
         &self.tensors
     }
 }
 
-/// The passes of a run that have the same compute graph.
+/// Parts of passes that have the same compute graph.
 struct GraphGroup<'a> {
     graph: &'a Graph,
     has_open: bool,

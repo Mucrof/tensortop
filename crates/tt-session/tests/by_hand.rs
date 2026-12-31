@@ -5,8 +5,8 @@
 use tt_model::{Piece, SetId, TensorId};
 use tt_session::recording::from_line;
 use tt_session::{
-    Accessed, Amount, BytesRead, DiskActivity, EngineState, LoadState, ModelId, PassEnd, PassKind,
-    PassNumber, Session, Time,
+    Accessed, Amount, BytesRead, DiskActivity, EngineState, LoadState, ModelId, ModelView, PassEnd,
+    PassKind, PassNumber, Reason, Session, Time, Usage,
 };
 
 const START: &str = r#"{"tensortop":1,"version":"0.1.0","page":4096,"sources":{"tensors":"working","experts":"working","ram":"working","disk":"working"}}"#;
@@ -573,9 +573,9 @@ fn new_context_becomes_main_when_old_one_is_abandoned() {
     for (passes, counted) in [
         // They take turns, then B runs twice in a row.
         ("AABABBBAA".to_owned(), "AAAAABBBA".to_owned()),
-        // Helper passes in between make no difference.
+        // Draft passes in between make no difference.
         ("ACBCCBCACA".to_owned(), "AAAAABBBBA".to_owned()),
-        // A helper runs before the first pass of A, as if to read the prompt, and after it.
+        // C runs before the first pass of A, as if to read the prompt, and after it.
         ("CCAC".to_owned(), "CCAA".to_owned()),
         (format!("A{sixty_four}C"), format!("{all_a}C")),
         (
@@ -606,6 +606,86 @@ fn new_context_becomes_main_when_old_one_is_abandoned() {
             );
         }
     }
+}
+
+/// A prediction head proposes tokens. It's the only one that reads the norm. Its passes are a part
+/// of the next pass of the main context, even if they end after that one has begun.
+#[test]
+fn draft_passes_are_a_part_of_the_next_pass() {
+    fn pass(session: &Session, number: u64) -> ModelView<'_> {
+        session.at_pass(THIS_PASS, PassNumber(number)).unwrap()
+    }
+    let (table, norm) = (Piece::Tensor(TensorId(0)), Piece::Tensor(TensorId(3)));
+    let mut session = session_after(&[
+        START,
+        MODEL,
+        r#"{"list":7,"model":1,"scheduler":1,"reads":[[0,"rows","file"],[1,"whole","file"],[2,"experts","file"]],"experts":[[2,2]],"matched":3}"#,
+        r#"{"list":8,"model":1,"scheduler":2,"reads":[[0,"rows","file"],[3,"whole","file"]],"experts":[],"matched":2}"#,
+        r#"{"begin":1,"at":1000,"list":7,"tokens":3,"outputs":1}"#,
+        r#"{"pass":1,"ns":900,"experts":[[0,2]],"rows":[[0,3]]}"#,
+        r#"{"disk":[1],"at":1950,"model":1,"read":[],"gone":[],"tables":[]}"#,
+        r#"{"begin":2,"at":2000,"list":8,"tokens":1,"outputs":1}"#,
+        r#"{"pass":2,"ns":900,"experts":[],"rows":[[0,1]]}"#,
+        r#"{"disk":[2],"at":2950,"model":1,"read":[[0,17,1,0]],"gone":[],"tables":[]}"#,
+    ]);
+    // The next pass hasn't begun yet. Page 17 contains the norm and the last 1024 bytes of expert 3.
+    let first = pass(&session, 1);
+    assert_eq!(first.usage(&[norm]), Usage::No);
+    let read = DiskActivity {
+        read_bytes: 1024 + 256,
+        used: Amount::Exactly(256),
+        ..DiskActivity::default()
+    };
+    assert_eq!(first.reads_after_pass(&whole_model()), Some(read));
+
+    play(
+        &mut session,
+        r#"{"begin":3,"at":3000,"list":7,"tokens":2,"outputs":2}"#,
+    );
+    assert_eq!(pass(&session, 1).reads_after_pass(&whole_model()), None);
+    let second = pass(&session, 2);
+    assert_eq!(second.usage(&[norm]), Usage::Yes(Amount::Exactly(256)));
+    let disk = second.disk(&whole_model()).unwrap();
+    assert_eq!((disk.read_bytes, disk.is_partial), (1024 + 256, true));
+
+    for line in [
+        r#"{"pass":3,"ns":900,"experts":[[0,2]],"rows":[[0,2]]}"#,
+        r#"{"disk":[3],"at":3950,"model":1,"read":[[0,9,1,0]],"gone":[],"tables":[]}"#,
+    ] {
+        play(&mut session, line);
+    }
+    let second = pass(&session, 2);
+    // The head has looked up one row, and the main context two.
+    assert_eq!(second.usage(&[table]), Usage::Yes(Amount::Exactly(3 * 256)));
+    // Page 9 contains the router and the first 3072 bytes of expert 0.
+    let read = DiskActivity {
+        read_bytes: 1024 + 256 + 4096,
+        used: Amount::Exactly(256 + 4096),
+        ..DiskActivity::default()
+    };
+    assert_eq!(second.disk(&whole_model()), Some(read));
+
+    // On a GPU, the end of a draft pass can be reported after the next pass.
+    for line in [
+        r#"{"begin":4,"at":4000,"list":8,"tokens":1,"outputs":1}"#,
+        r#"{"begin":5,"at":5000,"list":7,"tokens":2,"outputs":2}"#,
+        r#"{"pass":5,"ns":900,"experts":[[0,2]],"rows":[[0,2]]}"#,
+    ] {
+        play(&mut session, line);
+    }
+    let last_use = |session: &Session| pass(session, 3).stats(&[norm]).last_use;
+    let unknown = Usage::Unknown(Reason::NotEnded);
+    assert_eq!(pass(&session, 3).usage(&[norm]), unknown);
+    assert_eq!(last_use(&session), Some(PassNumber(2)));
+    play(
+        &mut session,
+        r#"{"pass":4,"ns":1500,"experts":[],"rows":[[0,1]]}"#,
+    );
+    let third = pass(&session, 3);
+    assert_eq!(third.usage(&[norm]), Usage::Yes(Amount::Exactly(256)));
+    assert_eq!(last_use(&session), Some(PassNumber(3)));
+    let generating = third.window(PassKind::Generating, 64);
+    assert_eq!(generating.use_count(&[norm]).used, 2);
 }
 
 /// If the input isn't text, no rows of the embedding table are looked up, and the graph reads it as
@@ -775,12 +855,12 @@ fn listing_pages_of_a_counted_tensor_is_rejected() {
 }
 
 /// An engine can create a new context for every request and never use the old ones again. Each of
-/// them has its own scheduler, and with this many experts, its last pass needs some memory. Only
-/// the last 16 passes and the last one of the main scheduler may stay.
+/// them has its own scheduler, and with this many experts, a pass needs 3.6 kB. The limit leaves
+/// room for 80 passes: the last 16, which are always kept, and 64 draft passes of the oldest one.
 #[test]
 fn abandoned_contexts_are_freed() {
-    const MAX_CONTEXTS: usize = 80_000;
-    let mut session = Session::new(MAX_CONTEXTS);
+    const KEEP_BYTES: usize = 290_000;
+    let mut session = Session::new(KEEP_BYTES);
     play(&mut session, START);
     let many_experts = MODEL.replace("[64,32,4]", "[1,1,8192]");
     play(&mut session, &many_experts.replace("[64,4]", "[1,256]"));
@@ -797,7 +877,7 @@ fn abandoned_contexts_are_freed() {
         ] {
             play(session, &line);
             let kept = session.history_bytes();
-            assert!(kept <= MAX_CONTEXTS, "{kept} bytes after pass {call}");
+            assert!(kept <= KEEP_BYTES, "{kept} bytes after pass {call}");
         }
     };
     let counted = |session: &Session| -> Vec<(u64, u64)> {
