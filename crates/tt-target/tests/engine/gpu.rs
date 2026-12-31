@@ -7,9 +7,9 @@ use tt_model::{Model, TensorKind};
 use tt_session::{Access, Location, Observation, Reason, UsedExperts};
 
 use crate::{
-    compare_with_known_routing, engine, expected_experts,
+    NO_CHECKPOINTS, compare_with_known_routing, engine, expected_experts,
     idle::{found_locations, locations_in_graphs, trace_until},
-    model, trace,
+    model, model_with_biases, trace,
 };
 
 /// Only the embedding table and the experts stay in CPU memory with `--cpu-moe`. If the engine
@@ -52,7 +52,7 @@ fn root_gpu_locations_of_all_tensors_are_reported() {
             .iter()
             .map(|(graph, begin, _)| (begin.tokens, graph.matched));
         let passes: Vec<_> = passes.collect();
-        let tensors = 3 + 6 * 12;
+        let tensors = routed.tensors;
         assert_eq!(passes, [(40, tensors), (1, tensors)], "{mode}");
     }
 }
@@ -108,6 +108,34 @@ fn root_gpu_cached_experts_are_reported() {
                 };
                 assert_eq!(read.location, expected, "{test}: {:?}", read.tensor);
             }
+        }
+    }
+}
+
+/// llama.cpp adds the biases of the experts in a separate operation. The GPU takes over an operation
+/// with weights in CPU memory if it has at least 32 rows. That's one row per token for the
+/// multiplication, but one per token and used expert for the biases. So with 20 tokens, the CPU
+/// multiplies and the GPU adds the biases. With the expert cache, the GPU always multiplies, and the
+/// CPU adds the biases if there are less than 16 tokens.
+// ENGINE(llama.cpp b13710): ggml/src/ggml-vulkan/ggml-vulkan.cpp ggml_backend_vk_device_offload_op
+#[test]
+#[ignore = "needs root and an engine with Vulkan"]
+fn root_gpu_experts_with_biases_are_reported() {
+    let cache = ["--moe-cache-mib", "1"];
+    for (options, prompt) in [(&[][..], 20), (&[], 40), (&cache, 10), (&cache, 20)] {
+        let test = format!("{prompt}-{}", options.len());
+        let routed = model_with_biases(&format!("gpu-biases-{test}"));
+        let options = [&["--cpu-moe"], &NO_CHECKPOINTS[..], options].concat();
+        let server = Server::start_on_gpu(&routed.file, &options, &[]).unwrap();
+        let prompt: Vec<u32> = [3, 50, 101].into_iter().cycle().take(prompt).collect();
+        let trace = compare_with_known_routing(&routed, &server, &prompt, 20);
+        for (graph, ..) in trace.passes() {
+            let experts = graph
+                .reads
+                .iter()
+                .filter(|read| read.access == Access::Experts);
+            let locations: Vec<Location> = experts.map(|read| read.location).collect();
+            assert_eq!(locations, [Location::File; 6 * 6], "{test}");
         }
     }
 }

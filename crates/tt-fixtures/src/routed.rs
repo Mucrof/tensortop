@@ -23,12 +23,14 @@ const TOKENS: u32 = 128;
 const KINDS: u32 = 16;
 const ALIGNMENT: u32 = 4096;
 
-/// A model file written by [`routed`].
+/// A model file written by [`routed`] or [`routed_with_biases`].
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Routed {
     pub file: PathBuf,
     /// Limited by `WIDTH`, because the experts of every layer write to dimensions of their own.
     pub layers: u32,
+    /// Number of tensors in the file.
+    pub tensors: u32,
 }
 
 /// Writes a model with this number of layers to `dir`.
@@ -37,9 +39,23 @@ pub struct Routed {
 /// probe that fires too late still finds the numbers in the compute buffer. With six, they have
 /// been overwritten by then.
 pub fn routed(dir: &Path, layers: u32) -> io::Result<Routed> {
-    let file = dir.join(format!("routed-{layers}.gguf"));
-    fs::write(&file, bytes(layers)?)?;
-    Ok(Routed { file, layers })
+    write(dir.join(format!("routed-{layers}.gguf")), layers, false)
+}
+
+/// Like [`routed`], but with the architecture of gpt-oss, whose experts also have biases. llama.cpp
+/// adds them in a separate operation, which can run on another device than the multiplication.
+pub fn routed_with_biases(dir: &Path, layers: u32) -> io::Result<Routed> {
+    write(dir.join(format!("biases-{layers}.gguf")), layers, true)
+}
+
+fn write(file: PathBuf, layers: u32, has_biases: bool) -> io::Result<Routed> {
+    let tensors = tensors(layers, has_biases);
+    fs::write(&file, bytes(layers, has_biases, &tensors)?)?;
+    Ok(Routed {
+        file,
+        layers,
+        tensors: u32::try_from(tensors.len()).map_err(io::Error::other)?,
+    })
 }
 
 impl Routed {
@@ -114,11 +130,15 @@ fn one_if(is_it: bool) -> f32 {
     if is_it { 1.0 } else { 0.0 }
 }
 
-fn bytes(layers: u32) -> io::Result<Vec<u8>> {
+/// Name, shape, type and data of a tensor.
+type Tensor = (String, Vec<u64>, Type, Vec<u8>);
+
+// ENGINE(llama.cpp b13710): src/models/qwen3moe.cpp, src/models/openai-moe.cpp load_arch_tensors
+fn tensors(layers: u32, has_biases: bool) -> Vec<Tensor> {
     let is = |expert: u64, wanted: u32| expert == u64::from(wanted);
     let token = |number: u64| u32::try_from(number).unwrap_or(u32::MAX);
     let ones = |count: u64| f32_bytes(&matrix(count, 1, |_, _| 1.0));
-    let zeros = f32_bytes(&matrix(WIDTH, WIDTH, |_, _| 0.0));
+    let zeros = |columns: u64, rows: u64| f32_bytes(&matrix(columns, rows, |_, _| 0.0));
     let head_width = WIDTH / u64::from(HEADS);
     let end = output_dimension(layers);
 
@@ -128,7 +148,7 @@ fn bytes(layers: u32) -> io::Result<Vec<u8>> {
         let strength = if t < u64::from(EXPERTS) { 10.0 } else { 4.0 };
         strength * one_if(is_layer_output && t == at - u64::from(KINDS))
     };
-    let mut tensors: Vec<(String, Vec<u64>, Type, Vec<u8>)> = vec![
+    let mut tensors: Vec<Tensor> = vec![
         (
             "token_embd.weight".to_owned(),
             vec![WIDTH, TOKENS.into()],
@@ -166,85 +186,127 @@ fn bytes(layers: u32) -> io::Result<Vec<u8>> {
                 })
             })
             .collect();
-        let square = vec![WIDTH, WIDTH];
-        let layer_tensors = [
-            ("attn_norm", vec![WIDTH], Type::F32, ones(WIDTH)),
-            ("attn_q", square.clone(), Type::F32, zeros.clone()),
-            ("attn_k", square.clone(), Type::F32, zeros.clone()),
-            ("attn_v", square.clone(), Type::F32, zeros.clone()),
-            ("attn_output", square, Type::F32, zeros.clone()),
-            ("attn_q_norm", vec![head_width], Type::F32, ones(head_width)),
-            ("attn_k_norm", vec![head_width], Type::F32, ones(head_width)),
-            ("ffn_norm", vec![WIDTH], Type::F32, ones(WIDTH)),
+        let square = |name| (name, vec![WIDTH, WIDTH], Type::F32, zeros(WIDTH, WIDTH));
+        let norm = |name, width| (name, vec![width], Type::F32, ones(width));
+        let mut layer_tensors = vec![
+            norm("attn_norm.weight", WIDTH),
+            square("attn_q.weight"),
+            square("attn_k.weight"),
+            square("attn_v.weight"),
+            square("attn_output.weight"),
+        ];
+        layer_tensors.extend(if has_biases {
+            vec![norm("post_attention_norm.weight", WIDTH)]
+        } else {
+            vec![
+                norm("attn_q_norm.weight", head_width),
+                norm("attn_k_norm.weight", head_width),
+                norm("ffn_norm.weight", WIDTH),
+            ]
+        });
+        let experts = u64::from(EXPERTS);
+        layer_tensors.extend([
             (
-                "ffn_gate_inp",
-                vec![WIDTH, EXPERTS.into()],
+                "ffn_gate_inp.weight",
+                vec![WIDTH, experts],
                 Type::F32,
                 f32_bytes(&router),
             ),
             (
-                "ffn_gate_exps",
-                vec![WIDTH, EXPERT_WIDTH, EXPERTS.into()],
+                "ffn_gate_exps.weight",
+                vec![WIDTH, EXPERT_WIDTH, experts],
                 Type::Q4_0,
                 q4_0_bytes(&up),
             ),
             (
-                "ffn_down_exps",
-                vec![EXPERT_WIDTH, WIDTH, EXPERTS.into()],
+                "ffn_down_exps.weight",
+                vec![EXPERT_WIDTH, WIDTH, experts],
                 Type::Q4_0,
                 q4_0_bytes(&down),
             ),
             (
-                "ffn_up_exps",
-                vec![WIDTH, EXPERT_WIDTH, EXPERTS.into()],
+                "ffn_up_exps.weight",
+                vec![WIDTH, EXPERT_WIDTH, experts],
                 Type::Q4_0,
                 q4_0_bytes(&up),
             ),
-        ];
-        let named =
-            |(name, shape, ty, data)| (format!("blk.{layer}.{name}.weight"), shape, ty, data);
+        ]);
+        if has_biases {
+            // They are zero, so they don't change the result.
+            let vector = |name, width| (name, vec![width], Type::F32, zeros(width, 1));
+            let stacked = |name, width| {
+                let shape = vec![width, experts];
+                (name, shape, Type::F32, zeros(width, experts))
+            };
+            layer_tensors.extend([
+                vector("attn_output.bias", WIDTH),
+                vector("attn_sinks.weight", u64::from(HEADS)),
+                vector("ffn_gate_inp.bias", experts),
+                stacked("ffn_gate_exps.bias", EXPERT_WIDTH),
+                stacked("ffn_down_exps.bias", WIDTH),
+                stacked("ffn_up_exps.bias", EXPERT_WIDTH),
+            ]);
+        }
+        let named = |(name, shape, ty, data)| (format!("blk.{layer}.{name}"), shape, ty, data);
         tensors.extend(layer_tensors.into_iter().map(named));
     }
+    tensors
+}
 
+fn bytes(layers: u32, has_biases: bool, tensors: &[Tensor]) -> io::Result<Vec<u8>> {
+    let architecture = if has_biases { "gpt-oss" } else { "qwen3moe" };
     let tokens: Vec<Value> = (0..TOKENS)
         .map(|t| Value::string(&format!("tok_{t}")))
         .collect();
-    let keys = [
-        ("general.architecture", Value::string("qwen3moe")),
-        ("general.alignment", Value::u32(ALIGNMENT)),
-        ("qwen3moe.context_length", Value::u32(4096)),
-        (
-            "qwen3moe.embedding_length",
-            Value::u32(u32::try_from(WIDTH).unwrap_or(0)),
-        ),
-        ("qwen3moe.block_count", Value::u32(layers)),
-        ("qwen3moe.attention.head_count", Value::u32(HEADS)),
-        (
-            "qwen3moe.attention.layer_norm_rms_epsilon",
-            Value::f32(1e-5),
-        ),
-        ("qwen3moe.expert_count", Value::u32(EXPERTS)),
-        ("qwen3moe.expert_used_count", Value::u32(2)),
-        (
-            "qwen3moe.expert_feed_forward_length",
-            Value::u32(u32::try_from(EXPERT_WIDTH).unwrap_or(0)),
-        ),
-        // The vocabulary can't tokenize text, so requests have to contain token IDs.
-        ("tokenizer.ggml.model", Value::string("llama")),
-        ("tokenizer.ggml.tokens", Value::array(&tokens)),
-        // The model never generates these tokens. By default, 0 to 2 would be the special ones.
-        ("tokenizer.ggml.unknown_token_id", Value::u32(TOKENS - 3)),
-        ("tokenizer.ggml.bos_token_id", Value::u32(TOKENS - 2)),
-        ("tokenizer.ggml.eos_token_id", Value::u32(TOKENS - 1)),
-    ];
+    let number = |number: u64| Value::u32(u32::try_from(number).unwrap_or(0));
+    let of_architecture = |(name, value)| (format!("{architecture}.{name}"), value);
+    let general = |(name, value): (&str, Value)| (name.to_owned(), value);
+    let mut keys = Vec::from(
+        [
+            ("general.architecture", Value::string(architecture)),
+            ("general.alignment", Value::u32(ALIGNMENT)),
+        ]
+        .map(general),
+    );
+    keys.extend(
+        [
+            ("context_length", Value::u32(4096)),
+            ("embedding_length", number(WIDTH)),
+            ("block_count", Value::u32(layers)),
+            ("attention.head_count", Value::u32(HEADS)),
+            ("attention.layer_norm_rms_epsilon", Value::f32(1e-5)),
+            ("expert_count", Value::u32(EXPERTS)),
+            ("expert_used_count", Value::u32(2)),
+            ("expert_feed_forward_length", number(EXPERT_WIDTH)),
+        ]
+        .map(of_architecture),
+    );
+    if has_biases {
+        keys.push(of_architecture((
+            "attention.sliding_window",
+            Value::u32(4096),
+        )));
+    }
+    keys.extend(
+        [
+            // The vocabulary can't tokenize text, so requests have to contain token IDs.
+            ("tokenizer.ggml.model", Value::string("llama")),
+            ("tokenizer.ggml.tokens", Value::array(&tokens)),
+            // The model never generates these tokens. By default, 0 to 2 would be the special ones.
+            ("tokenizer.ggml.unknown_token_id", Value::u32(TOKENS - 3)),
+            ("tokenizer.ggml.bos_token_id", Value::u32(TOKENS - 2)),
+            ("tokenizer.ggml.eos_token_id", Value::u32(TOKENS - 1)),
+        ]
+        .map(general),
+    );
     let count = |count: usize| u64::try_from(count).map_err(io::Error::other);
     let mut file = gguf::header(gguf::VERSION, count(tensors.len())?, count(keys.len())?);
     file.extend(keys.iter().flat_map(|(name, value)| gguf::key(name, value)));
     let mut data = Vec::new();
     for (name, shape, ty, contents) in tensors {
         file.extend(gguf::tensor_info(
-            &name,
-            &shape,
+            name,
+            shape,
             ty.number(),
             count(data.len())?,
         ));

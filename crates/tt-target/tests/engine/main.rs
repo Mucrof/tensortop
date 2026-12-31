@@ -13,14 +13,14 @@ mod pages;
 use std::{
     fs,
     ops::ControlFlow,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
 
-use tt_fixtures::{Routed, Server, is_ik_llama_cpp, routed};
+use tt_fixtures::{Routed, Server, is_ik_llama_cpp, routed, routed_with_biases};
 use tt_model::{Model, TensorKind};
 use tt_session::{
     Access, ComputeGraph, Observation, PassBegan, PassEnded, Reason, Session, Source, UsedExperts,
@@ -192,9 +192,18 @@ impl Trace {
 
 /// Creates a model with six layers in a directory with this name.
 fn model(name: &str) -> Routed {
+    routed(&model_dir(name), 6).unwrap()
+}
+
+/// The same with the architecture of gpt-oss, whose experts also have biases.
+fn model_with_biases(name: &str) -> Routed {
+    routed_with_biases(&model_dir(name), 6).unwrap()
+}
+
+fn model_dir(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("routed-{name}"));
     fs::create_dir_all(&dir).unwrap();
-    routed(&dir, 6).unwrap()
+    dir
 }
 
 /// Starts the engine with a preloaded library that does something in the middle of every pass,
@@ -210,6 +219,12 @@ fn start_with_library(routed: &Routed, variable: (&str, &str)) -> Server {
     let variables = [("LD_PRELOAD", library.to_str().unwrap()), variable];
     Server::start(&routed.file, &[], &variables).unwrap()
 }
+
+/// Lets the server process a short prompt in a single pass. If the attention of the model has a
+/// sliding window, the last four tokens would otherwise get their own pass, so that the server can
+/// save its state before them.
+// ENGINE(llama.cpp b13710): tools/server/server-context.cpp checkpoint_offsets
+const NO_CHECKPOINTS: [&str; 2] = ["--ctx-checkpoints", "0"];
 
 /// Returns the experts that a pass over these tokens uses in each layer. The last layer is only
 /// computed for tokens with logits, which is the last one.
@@ -285,8 +300,7 @@ fn compare_with_known_routing(
         assert_eq!(end.rows.len(), 1, "pass {i}");
         assert_eq!(end.rows[0].rows, u64::from(begin.tokens), "pass {i}");
         assert_eq!(
-            graph.matched,
-            3 + 6 * 12,
+            graph.matched, routed.tensors,
             "the graph contains every tensor of the file"
         );
         token = routed.next(token);
@@ -340,6 +354,14 @@ fn root_experts_are_reported_with_other_load_options() {
         trace_a_known_model(&["-muge", "-mqkv"], 40, 20);
         trace_a_known_model(&["-muge", "-mqkv", "-rtr"], 40, 20);
     }
+}
+
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_experts_with_biases_are_reported() {
+    let routed = model_with_biases("biases");
+    let server = Server::start(&routed.file, &NO_CHECKPOINTS, &[]).unwrap();
+    compare_with_known_routing(&routed, &server, &[3, 50, 101, 7], 20);
 }
 
 /// Lets the engine process a prompt that is longer than the micro-batch size and generate 40
