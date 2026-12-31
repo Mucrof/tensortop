@@ -98,9 +98,10 @@ pub struct Graph {
     pub selections: Vec<Selection>,
     /// Number of rows that `GET_ROWS` reads from each embedding table.
     pub rows: Vec<(WeightId, u64)>,
-    /// The tensor with the input token IDs.
+    /// The tensor with the input token IDs. `None` if the graph gets embeddings instead, for example
+    /// those of an image.
     pub token_ids: Option<Address>,
-    /// Number of input tokens. `None` if the graph doesn't have this input.
+    /// Number of input tokens or their embeddings. `None` if the graph has neither, as in an encoder.
     pub tokens: Option<u32>,
     /// Whether the engine needs logits. If not, it computes something else, such as an embedding.
     pub computes_logits: bool,
@@ -382,6 +383,15 @@ impl GraphReader {
         // ENGINE(llama.cpp b13710): src/models/qwen35moe.cpp llama_model_qwen35moe::graph_mtp
         if let Some((ids, tokens)) = input(b"inp_tokens") {
             (graph.token_ids, graph.tokens) = (Some(ids), Some(tokens));
+        }
+        if graph.tokens.is_none()
+            && let Some(name) = self.layout.variant.embeddings
+        {
+            // Some models scale this input. Then only the result has the name.
+            let leaves = leaves.iter().filter_map(|leaf| block.struct_at(*leaf));
+            let mut tensors = nodes.iter().map(|(_, node)| *node).chain(leaves);
+            let embeddings = tensors.find(|tensor| tensor.name() == name);
+            graph.tokens = embeddings.map(|tensor| to_u32(tensor.sizes()[1]));
         }
         graph.computes_logits = self.computes_logits(&nodes, &graph);
         if graph.computes_logits {
@@ -2187,6 +2197,30 @@ mod tests {
         // The embeddings of all tokens, or text of a model with a prediction head in ik_llama.cpp
         assert_eq!(outputs_of(&LLAMA_CPP, &[embeddings, logits]), None);
         assert_eq!(outputs_of(&IK_LLAMA_CPP, &[embeddings, logits]), Some(5));
+    }
+
+    /// The embeddings of an image: directly as an input, or scaled as in Granite.
+    #[test]
+    fn tokens_without_ids_are_counted_by_their_embeddings() {
+        for (variant, expected) in [(&IK_LLAMA_CPP, Some(5)), (&LLAMA_CPP, None)] {
+            for names in [["inp_embd", "norm"], ["leaf_2", "inp_embd"]] {
+                let mut memory = TestMemory::with_variant(variant);
+                let [input, result] = names.map(|name| NewTensor {
+                    name,
+                    sizes: [8, 5, 1, 1],
+                    ..NewTensor::default()
+                });
+                let input = memory.add_tensor(&input);
+                let result = memory.add_tensor(&NewTensor {
+                    operation: MULTIPLY,
+                    sources: &[input],
+                    ..result
+                });
+                let graph = memory.add_graph(&[result], &[input]);
+                let graph = graph_reader_for(variant).read(graph, || true).0.unwrap();
+                assert_eq!((graph.tokens, graph.token_ids), (expected, None));
+            }
+        }
     }
 
     /// Without a name, logits are recognized by the matrix that they are computed with.

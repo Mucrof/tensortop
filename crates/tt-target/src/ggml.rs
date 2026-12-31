@@ -53,6 +53,10 @@ pub struct Variant {
     pub compute_flag: Option<u32>,
     /// Name of the graph input that lists the tokens whose logits are requested.
     pub output_ids: &'static [u8],
+    /// Name of the tensor with the embedding of each input token, if the graph has no input for the
+    /// token IDs when the engine processes an image. `None` if the graph always has this input. A
+    /// tensor with this name can then also belong to the encoder of a draft model.
+    pub embeddings: Option<&'static [u8]>,
     /// Whether the graph also contains the node for the embeddings if the engine generates text with a
     /// model that has a prediction head. The logits are then computed after it.
     pub embeds_generated_text: bool,
@@ -91,6 +95,8 @@ pub static LLAMA_CPP: Variant = Variant {
     leafs: 40,
     compute_flag: Some(16),
     output_ids: b"out_ids",
+    // ENGINE(llama.cpp b13710): src/llama-graph.cpp build_inp_embd, src/models/eagle3.cpp
+    embeddings: None,
     embeds_generated_text: false,
     // Only Ollama's build merges tensors, while it reads them from the file.
     keeps_merged_parts: false,
@@ -131,6 +137,8 @@ pub static IK_LLAMA_CPP: Variant = Variant {
     leafs: 48,
     compute_flag: None,
     output_ids: b"inp_out_ids",
+    // ENGINE(ik_llama.cpp 34eb4f67): src/llama-build-context.cpp llm_build_inp_embd
+    embeddings: Some(b"inp_embd"),
     // ENGINE(ik_llama.cpp 34eb4f67): src/llama-build-context.cpp append_pooling
     embeds_generated_text: true,
     keeps_merged_parts: true,
