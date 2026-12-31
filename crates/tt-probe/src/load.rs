@@ -7,7 +7,7 @@
 //! uprobe_unregister_nosync then leaves the breakpoint in place
 
 use std::{
-    io,
+    fs, io,
     mem::MaybeUninit,
     os::fd::{AsFd, BorrowedFd},
     path::Path,
@@ -36,7 +36,7 @@ pub enum Error {
     /// Only a privileged user may load them.
     PermissionDenied,
     /// The kernel rejected something. `log` contains all messages of libbpf and the verifier and
-    /// can have many lines.
+    /// can have many lines. It is empty if the reason is known.
     Rejected {
         subject: &'static str,
         reason: String,
@@ -81,20 +81,32 @@ pub(crate) fn rejected(subject: &'static str) -> impl Fn(libbpf_rs::Error) -> Er
         if error.kind() == libbpf_rs::ErrorKind::PermissionDenied && !was_read {
             return Error::PermissionDenied;
         }
-        let missing_part = missing_part(&log).map(str::to_owned);
+        let lockdown = fs::read_to_string("/sys/kernel/security/lockdown").unwrap_or_default();
+        let (reason, log) = match known_reason(&log, &lockdown) {
+            Some(reason) => (reason.to_owned(), String::new()),
+            None => (error.to_string(), log),
+        };
         Error::Rejected {
             subject,
-            reason: missing_part.unwrap_or_else(|| error.to_string()),
+            reason,
             log,
         }
     }
 }
 
-/// Returns which part of the system is missing, if the messages of libbpf show that. The error that
-/// it returns is only ESRCH or ENOENT.
-fn missing_part(log: &str) -> Option<&'static str> {
+/// Returns why this system can't run our programs, if the messages of libbpf or the kernel's
+/// lockdown mode show that. The error that libbpf returns is only EINVAL, ESRCH or ENOENT.
+fn known_reason(log: &str, lockdown: &str) -> Option<&'static str> {
     if log.contains("failed to find valid kernel BTF") {
         return Some("it has no type information (CONFIG_DEBUG_INFO_BTF)");
+    }
+    // The file lists all modes, with the active one in brackets. "integrity", which distributions
+    // use with Secure Boot, has no effect on us.
+    // KERNEL(7.0, 7.4): kernel/bpf/helpers.c bpf_base_func_proto
+    if lockdown.contains("[confidentiality]") {
+        return Some(
+            "its lockdown mode \"confidentiality\" doesn't let eBPF programs read kernel memory",
+        );
     }
     // If tracefs is mounted, the kernel lacks this tracepoint.
     let is_mounted = Path::new("/sys/kernel/tracing/events").exists();
@@ -424,5 +436,24 @@ impl EventReader<'_> {
         // SAFETY: as above.
         let reserved = unsafe { libbpf_sys::ring__producer_pos(ring) };
         (read, reserved)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lockdown_is_only_a_reason_if_it_forbids_reading_kernel_memory() {
+        let log = "program of this type cannot use helper bpf_probe_read#4";
+        for harmless in [
+            "",
+            "[none] integrity confidentiality\n",
+            "none [integrity] confidentiality\n",
+        ] {
+            assert_eq!(known_reason(log, harmless), None);
+        }
+        let reason = known_reason(log, "none integrity [confidentiality]\n").unwrap();
+        assert!(reason.contains("lockdown mode"), "{reason}");
     }
 }

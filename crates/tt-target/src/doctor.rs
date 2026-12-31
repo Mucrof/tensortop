@@ -535,7 +535,7 @@ fn page_bytes() -> Result<u64, Error> {
 /// none of its pages is in the page cache yet.
 fn temporary_file() -> Result<(File, u64), Error> {
     let page_bytes = page_bytes()?;
-    let mut error = io::Error::other("no writable directory on a disk");
+    let mut error = io::Error::other("they are in RAM");
     for dir in [
         PathBuf::from("/var/tmp"),
         env::temp_dir(),
@@ -557,7 +557,9 @@ fn temporary_file() -> Result<(File, u64), Error> {
             Err(other) => error = other,
         }
     }
-    Err(failed("cannot create a test file")(error))
+    let detail = "cannot create a test file on a disk in /var/tmp, the temporary directory or the \
+                  current directory";
+    Err(failed(detail)(error))
 }
 
 #[cfg(test)]
