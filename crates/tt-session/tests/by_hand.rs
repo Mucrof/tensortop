@@ -1041,6 +1041,38 @@ fn passes_take_precedence_over_loading_another_model() {
     assert_eq!(session.models(), [THIS_PASS, ModelId(2)]);
 }
 
+/// llama-server frees its text model about a second before it exits, and that it has freed the image
+/// encoder can't always be detected.
+#[test]
+fn image_encoder_does_not_replace_the_unloaded_text_model() {
+    let encoder = MODEL
+        .replace(r#""model":1"#, r#""model":2"#)
+        .replace(r#""architecture":"llama""#, r#""architecture":"clip""#);
+    // The encoder is larger than the text model.
+    let encoder = encoder.replace("[64],0,70656,256]", "[128],0,70656,512]");
+    let session = session_after(&[START, &encoder, MODEL]);
+    assert_eq!(session.models(), [THIS_PASS, ModelId(2)]);
+    assert_eq!(session.engine().state, EngineState::Waiting);
+
+    let mut session = session_after(&[START, &encoder, MODEL, GRAPH]);
+    for line in [
+        r#"{"begin":1,"at":1000,"list":7,"tokens":1,"outputs":1}"#,
+        r#"{"pass":1,"ns":5000,"experts":[[0,2]],"rows":[[0,1]]}"#,
+        r#"{"model_gone":1,"at":9000000000}"#,
+    ] {
+        play(&mut session, line);
+    }
+    assert_eq!(session.models(), [THIS_PASS, ModelId(2)]);
+    let engine = session.engine();
+    assert_eq!(
+        (engine.state, engine.since),
+        (EngineState::NoModel, Time(9_000_000_000))
+    );
+    // Without a text model, the encoder is the only thing to show.
+    let session = session_after(&[START, &encoder]);
+    assert_eq!(session.models(), [ModelId(2)]);
+}
+
 /// The engine doesn't need the CPU while it waits for a GPU or for another machine. The locations of
 /// the tensors don't always show that: with unified memory, a GPU reads them from anonymous memory.
 #[test]

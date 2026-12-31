@@ -258,7 +258,9 @@ impl Generator {
             ("blk.2.nextn.eh_proj.weight", vec![30, 1 + random.below(60)]),
             ("output.weight", vec![16, 8 + random.below(60)]),
         ];
-        if random.one_in(3) {
+        // In a real recording, an image encoder has no passes.
+        let is_encoder = random.one_in(3);
+        if is_encoder {
             wanted.pop();
         }
         let second = random.below(12);
@@ -284,7 +286,7 @@ impl Generator {
         };
         TensorTable {
             name: "synthetic".to_owned(),
-            architecture: "llama".to_owned(),
+            architecture: if is_encoder { "clip" } else { "llama" }.to_owned(),
             files: files.iter().map(file).collect(),
             entries,
             experts_used: Vec::new(),

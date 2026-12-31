@@ -569,6 +569,11 @@ impl ReferenceSession {
             .collect()
     }
 
+    /// Returns whether this is an image encoder, which has no passes.
+    fn is_encoder(&self, model: ModelId) -> bool {
+        self.models[&model].1.table().architecture == "clip"
+    }
+
     pub fn models(&self) -> Vec<ModelId> {
         let there = [LoadState::Loading, LoadState::Loaded]
             .map(|load_state| self.models_in_state(load_state));
@@ -577,13 +582,13 @@ impl ReferenceSession {
             .flatten()
             .map(|(model, _)| model)
             .collect();
-        if shown.is_empty() {
+        if shown.iter().all(|model| self.is_encoder(*model)) {
             let unloaded = self.models_in_state(LoadState::Unloaded);
             let last = unloaded.values().max().map_or(0, |last| last.0);
             let late = unloaded
                 .into_iter()
                 .filter(|(_, at)| at.0 + IDLE_TIMEOUT_NS >= last);
-            shown = late.map(|(model, _)| model).collect();
+            shown.extend(late.map(|(model, _)| model));
         }
         shown.sort_by_key(|id| {
             let (line, model) = &self.models[id];
@@ -592,7 +597,8 @@ impl ReferenceSession {
                 .map(|(_, graph)| self.read_bytes(graph))
                 .max()
                 .unwrap_or(0);
-            (std::cmp::Reverse((read, model.size_bytes())), *line)
+            let bytes = std::cmp::Reverse((read, model.size_bytes()));
+            (self.is_encoder(*id), bytes, *line)
         });
         shown
     }
@@ -2456,9 +2462,10 @@ impl ReferenceSession {
             return (EngineState::Idle, last_activity.max(self.last_active()));
         }
         // This is the state unless the process has been using the CPU for some time.
+        let text_models = loaded.iter().filter(|(model, _)| !self.is_encoder(**model));
         let (state, since) = if let Some(last_activity) = last_activity {
             (EngineState::Idle, last_activity)
-        } else if let Some(first) = loaded.values().min() {
+        } else if let Some(first) = text_models.map(|(_, since)| since).min() {
             (EngineState::Waiting, first.0)
         } else {
             let unloaded = self.models_in_state(LoadState::Unloaded);

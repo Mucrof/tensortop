@@ -135,7 +135,9 @@ pub(crate) fn engine_state<'a>(
     if let Some(last) = last.filter(|_| open().next().is_some()) {
         return (EngineState::Idle, last.max(pulse.last_active));
     }
-    let first_load = loaded().map(|model| model.state_since.0).min();
+    // An image encoder has no passes, so there is no first one to wait for.
+    let first_load = loaded().filter(|model| !model.model.is_encoder());
+    let first_load = first_load.map(|model| model.state_since.0).min();
     let last_unload = models_in(LoadState::Unloaded)
         .map(|model| model.state_since.0)
         .max();

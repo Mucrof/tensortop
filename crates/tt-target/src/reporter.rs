@@ -357,7 +357,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             self.report_ram(now_ns);
             self.update_access_checks();
         }
-        let pause = match self.is_loading() || !self.any_model(LoadState::Loaded) {
+        let pause = match self.is_loading() || !self.has_text_model() {
             true => FAST_CHECK_INTERVAL,
             false => CHECK_INTERVAL,
         };
@@ -600,14 +600,18 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         &self.maps
     }
 
-    fn any_model(&self, load_state: LoadState) -> bool {
-        let mut models = self.models.values();
-        models.any(|model| model.load.state() == load_state)
-    }
-
     /// Whether the engine was loading a model at the last check.
     pub fn is_loading(&self) -> bool {
-        self.any_model(LoadState::Loading)
+        let mut models = self.models.values();
+        models.any(|model| model.load.state() == LoadState::Loading)
+    }
+
+    /// Whether a model other than an image encoder was loaded at the last check. An encoder is only
+    /// used together with a text model, and if it's small, we can't detect that it was freed.
+    fn has_text_model(&self) -> bool {
+        let is_encoder = |on_disk: usize| self.files.models[on_disk].model.is_encoder();
+        self.loaded_models()
+            .any(|(on_disk, _)| !is_encoder(on_disk))
     }
 
     /// Returns why the engine is idle, or `None` if it is computing or loading a model.
@@ -616,7 +620,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             return None;
         }
         // If `is_file_missing` is set, the engine has a model, but its file is unknown.
-        if !self.is_file_missing && !self.any_model(LoadState::Loaded) {
+        if !self.is_file_missing && !self.has_text_model() {
             return Some(IdleReason::NoModel);
         }
         let idle_ns = now_ns.saturating_sub(self.last_activity_ns);
@@ -2006,6 +2010,26 @@ mod tests {
             panic!("{observations:?}");
         };
         assert!(reason.starts_with(path.to_str().unwrap()), "{reason}");
+    }
+
+    /// If a server frees its model and a small encoder, only the unload of the model is visible.
+    #[test]
+    fn engine_with_only_an_image_encoder_has_no_model() {
+        let dir = Directory::new("only-encoder");
+        let path = dir.0.join("model.gguf");
+        sparse_model(&path, 64);
+        let shell = Shell::new(&[]);
+        for (architecture, pause, reason) in [
+            ("llama", CHECK_INTERVAL, IdleReason::Idle),
+            ("clip", FAST_CHECK_INTERVAL, IdleReason::NoModel),
+        ] {
+            let files = Files::new(shell.process(), std::slice::from_ref(&path)).unwrap();
+            let files = with_architecture(files, architecture);
+            let mut reporter = Reporter::new(shell.process(), files, 0, |_| {});
+            assert_eq!(reporter.poll(|| 0), pause, "{architecture}");
+            assert_eq!(reporter.loaded_models().count(), 1);
+            assert_eq!(reporter.idle_reason(3_000_000_000), Some(reason));
+        }
     }
 
     #[test]

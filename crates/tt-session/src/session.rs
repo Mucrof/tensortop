@@ -727,20 +727,26 @@ impl Session {
     }
 
     /// The models that are loaded or loading, starting with the one of which the engine reads the
-    /// most. If there are none, the ones that were unloaded last.
+    /// most. If there are none, the ones that were unloaded last. An image encoder has no passes, so
+    /// it comes last, and the unloaded models are also returned if nothing else is loaded.
     pub fn models(&self) -> Vec<ModelId> {
         let mut shown: Vec<(&ModelId, &ModelState)> = self.models.iter().collect();
         let is_unloaded = |model: &ModelState| model.load_state == LoadState::Unloaded;
-        if shown.iter().all(|(_, model)| is_unloaded(model)) {
-            let last = shown.iter().map(|(_, model)| model.state_since.0).max();
+        let is_encoder = |model: &ModelState| model.model.is_encoder();
+        if shown
+            .iter()
+            .all(|(_, model)| is_unloaded(model) || is_encoder(model))
+        {
+            let unloaded = shown.iter().filter(|(_, model)| is_unloaded(model));
+            let last = unloaded.map(|(_, model)| model.state_since.0).max();
             let since = last.unwrap_or(0).saturating_sub(IDLE_TIMEOUT_NS);
-            shown.retain(|(_, model)| model.state_since.0 >= since);
+            shown.retain(|(_, model)| !is_unloaded(model) || model.state_since.0 >= since);
         } else {
             shown.retain(|(_, model)| !is_unloaded(model));
         }
         shown.sort_by_key(|(_, model)| {
             let bytes = (model.max_graph_bytes(), model.model.size_bytes());
-            (Reverse(bytes), model.line)
+            (is_encoder(model), Reverse(bytes), model.line)
         });
         shown.into_iter().map(|(id, _)| *id).collect()
     }
