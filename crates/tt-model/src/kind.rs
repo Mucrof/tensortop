@@ -173,6 +173,14 @@ pub(crate) fn is_mtp_tensor(name: TensorName) -> bool {
     name.layer.is_some() && name.base.starts_with("nextn.")
 }
 
+/// Returns whether this is the name of an embedding table that is read with the token IDs of the
+/// input. A layer for multi-token prediction can have its own one.
+// ENGINE(llama.cpp b13710): src/models/deepseek4.cpp llama_model_deepseek4::graph_mtp
+pub fn is_token_table(name: &str) -> bool {
+    let name = TensorName::parse(name);
+    ["token_embd", "nextn.embed_tokens"].contains(&name.base) && name.suffix == "weight"
+}
+
 /// Returns whether this architecture has a decision head, which scores answer options from the
 /// prompt instead of computing logits. These models read `output.weight` by row.
 // ENGINE(llama.cpp b13710): src/models/clef.cpp llama_clef_head::load_tensors
@@ -267,6 +275,21 @@ mod tests {
         );
         assert_eq!(parts("blk.70000.a"), (None, "blk.70000.a", ""));
         assert_eq!(parts("blk.7"), (None, "blk.7", ""));
+    }
+
+    #[test]
+    fn other_tables_are_not_read_with_token_ids() {
+        for name in ["token_embd.weight", "blk.61.nextn.embed_tokens.weight"] {
+            assert!(is_token_table(name), "{name}");
+        }
+        // The last one is also read for images, with a single padding token.
+        for name in [
+            "position_embd.weight",
+            "token_types.weight",
+            "per_layer_token_embd.weight",
+        ] {
+            assert!(!is_token_table(name), "{name}");
+        }
     }
 
     #[test]

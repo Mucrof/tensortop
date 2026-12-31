@@ -19,6 +19,7 @@ use std::{
     io,
 };
 
+use tt_model::is_token_table;
 use tt_session::Access;
 
 use crate::{
@@ -95,7 +96,7 @@ pub struct Graph {
     pub selections: Vec<Selection>,
     /// Number of rows that `GET_ROWS` reads from each embedding table.
     pub rows: Vec<(WeightId, u64)>,
-    /// The tensor with the input token IDs (`inp_tokens`).
+    /// The tensor with the input token IDs.
     pub token_ids: Option<Address>,
     /// Number of input tokens. `None` if the graph doesn't have this input.
     pub tokens: Option<u32>,
@@ -357,7 +358,11 @@ impl GraphReader {
             let (at, record) = own.find(|(_, record)| record.name() == name)?;
             Some((at, to_u32(record.sizes()[0])))
         };
-        (graph.token_ids, graph.tokens) = input(b"inp_tokens").unzip();
+        // This input has no name in the graphs of prediction heads. `reads` recognizes it by its use.
+        // ENGINE(llama.cpp b13710): src/models/qwen35moe.cpp llama_model_qwen35moe::graph_mtp
+        if let Some((ids, tokens)) = input(b"inp_tokens") {
+            (graph.token_ids, graph.tokens) = (Some(ids), Some(tokens));
+        }
         let outputs = input(self.layout.variant.output_ids).map(|(_, outputs)| outputs);
         graph.outputs = outputs.or_else(|| self.output_rows(block, &nodes, graph.tokens?));
         Ok(graph)
@@ -369,11 +374,6 @@ impl GraphReader {
     /// computed matrix with one row per token.
     /// ENGINE(llama.cpp b8681): src/llama-graph.cpp build_inp_out_ids
     fn output_rows(&self, block: &StructBlock<'_>, nodes: &[Node<'_>], tokens: u32) -> Option<u32> {
-        let operations = &self.layout.operations;
-        let is_computed = |at: Address| {
-            let tensor = block.struct_at(at);
-            tensor.is_some_and(|tensor| tensor.operation() != operations.none)
-        };
         let takes_outputs = |(_, node): &&Node<'_>| {
             let (all, ids) = (node.source(0), node.source(1));
             let Some(matrix) = block.struct_at(all) else {
@@ -385,13 +385,19 @@ impl GraphReader {
             };
             // The states of a recurrent model are a view of the memory that contains them.
             let owner = Some(matrix.view_of()).filter(|v| !v.is_none());
-            node.operation() == operations.get_rows
+            node.operation() == self.layout.operations.get_rows
                 && has_all_tokens
-                && is_computed(owner.unwrap_or(all))
-                && !is_computed(ids)
+                && self.is_result(block, owner.unwrap_or(all))
+                && !self.is_result(block, ids)
         };
         let (_, node) = nodes.iter().rfind(takes_outputs)?;
         Some(to_u32(node.sizes()[1]))
+    }
+
+    /// Returns whether an operation of the graph computes this tensor.
+    fn is_result(&self, block: &StructBlock<'_>, at: Address) -> bool {
+        let tensor = block.struct_at(at);
+        tensor.is_some_and(|tensor| tensor.operation() != self.layout.operations.none)
     }
 
     /// Reads the addresses of a graph's nodes and leafs.
@@ -515,6 +521,13 @@ impl GraphReader {
                         match graph.rows.iter_mut().find(|r| r.0 == weight) {
                             Some(known) => known.1 = known.1.saturating_add(rows),
                             None => graph.rows.push((weight, rows)),
+                        }
+                        let (table, ids) = (&self.known_structs.by_id[weight.0], node.source(1));
+                        if graph.token_ids.is_none()
+                            && is_token_table(&table.name)
+                            && !self.is_result(block, ids)
+                        {
+                            (graph.token_ids, graph.tokens) = (Some(ids), Some(to_u32(rows)));
                         }
                     }
                     Access::Experts => {
@@ -1302,6 +1315,47 @@ mod tests {
             graphs.read(graph, || true),
             (Ok(expected), WeightChanges::default())
         );
+    }
+
+    /// As in the graph of a prediction head.
+    #[test]
+    fn unnamed_token_ids_are_recognized_by_the_embedding_table() {
+        let mut memory = TestMemory::new();
+        let buffer = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
+        let tables = ["position_embd.weight", "token_embd.weight"].map(|name| {
+            memory.add_tensor(&NewTensor {
+                name,
+                sizes: [8, 100, 1, 1],
+                buffer,
+                ..NewTensor::default()
+            })
+        });
+        memory.used += 80 << 10;
+        let mut add = |name, operation, sources: &[Address]| {
+            memory.add_tensor(&NewTensor {
+                name,
+                operation,
+                sizes: [5, 1, 1, 1],
+                sources,
+                ..NewTensor::default()
+            })
+        };
+        let [positions, tokens] = ["leaf_1", "leaf_2"].map(|name| add(name, NONE, &[]));
+        let candidates = add("node_0", MULTIPLY, &[positions]);
+        let lookups = [
+            add("node_1", LOOK_UP, &[tables[0], positions]),
+            // The graph calculates these tokens itself.
+            add("node_2", LOOK_UP, &[tables[1], candidates]),
+            add("node_3", LOOK_UP, &[tables[1], tokens]),
+        ];
+        let leaves = [tables[0], positions, tables[1], tokens];
+        let found = [&lookups[..2], &lookups].map(|lookups| {
+            let nodes = [&[candidates], lookups].concat();
+            let graph = memory.add_graph(&nodes, &leaves);
+            let graph = graph_reader().read(graph, || true).0.unwrap();
+            (graph.token_ids, graph.tokens)
+        });
+        assert_eq!(found, [(None, None), (Some(tokens), Some(5))]);
     }
 
     /// With Vulkan, the data of a tensor is given as an offset, which isn't an address.

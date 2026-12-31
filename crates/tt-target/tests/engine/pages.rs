@@ -310,7 +310,7 @@ fn root_reads_from_other_files_are_reported_separately() {
     let routed = model("elsewhere");
     let path = routed.file.with_file_name("another-file");
     let file = File::create(&path).unwrap();
-    let server = start_with_library(&routed, ("READ_FILE", path.to_str().unwrap()));
+    let server = start_with_library(&routed, &[], ("READ_FILE", path.to_str().unwrap()));
     let start = read_bytes(server.pid());
     let mut read = 0;
     let traces = trace(&server, vec![engine(&server)], || {

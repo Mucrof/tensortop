@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used, reason = "panicking is fine in tests")]
 
+mod drafts;
 mod files;
 mod gpu;
 mod idle;
@@ -208,7 +209,7 @@ fn model_dir(name: &str) -> PathBuf {
 
 /// Starts the engine with a preloaded library that does something in the middle of every pass,
 /// depending on this environment variable.
-fn start_with_library(routed: &Routed, variable: (&str, &str)) -> Server {
+fn start_with_library(routed: &Routed, options: &[&str], variable: (&str, &str)) -> Server {
     let library = routed.file.with_file_name("in_a_pass.so");
     let built = Command::new("c++")
         .args(["-shared", "-fPIC", "-o"])
@@ -217,7 +218,7 @@ fn start_with_library(routed: &Routed, variable: (&str, &str)) -> Server {
         .status();
     assert!(built.unwrap().success());
     let variables = [("LD_PRELOAD", library.to_str().unwrap()), variable];
-    Server::start(&routed.file, &[], &variables).unwrap()
+    Server::start(&routed.file, options, &variables).unwrap()
 }
 
 /// Lets the server process a short prompt in a single pass. If the attention of the model has a
@@ -229,25 +230,22 @@ const NO_CHECKPOINTS: [&str; 2] = ["--ctx-checkpoints", "0"];
 /// Returns the experts that a pass over these tokens uses in each layer. The last layer is only
 /// computed for tokens with logits, which is the last one.
 fn expected_experts(model: &Routed, tokens: &[u32]) -> Vec<UsedExperts> {
-    let layer = |layer: u32| {
-        let last = layer + 1 == model.layers;
-        let tokens = if last {
-            &tokens[tokens.len() - 1..]
-        } else {
-            tokens
-        };
-        let mut experts: Vec<u32> = tokens
-            .iter()
-            .flat_map(|t| model.experts(*t, layer))
-            .collect();
-        experts.sort_unstable();
-        experts.dedup();
-        UsedExperts {
-            experts,
-            incomplete: None,
-        }
+    let layer = |layer: u32| match layer + 1 == model.layers {
+        true => experts_in_layer(model, &tokens[tokens.len() - 1..], layer),
+        false => experts_in_layer(model, tokens, layer),
     };
     (0..model.layers).map(layer).collect()
+}
+
+fn experts_in_layer(model: &Routed, tokens: &[u32], layer: u32) -> UsedExperts {
+    let experts = tokens.iter().flat_map(|t| model.experts(*t, layer));
+    let mut experts: Vec<u32> = experts.collect();
+    experts.sort_unstable();
+    experts.dedup();
+    UsedExperts {
+        experts,
+        incomplete: None,
+    }
 }
 
 /// Compares the observations of an engine on the CPU with the known routing.
@@ -502,7 +500,7 @@ fn root_engine_exit_during_attach_is_reported() {
 fn root_engine_survives_an_exception_while_traced() {
     let routed = model("error");
     // Pass 40 is after its two warm-up passes and the request before `work`.
-    let server = start_with_library(&routed, ("THROW_AT", "40"));
+    let server = start_with_library(&routed, &[], ("THROW_AT", "40"));
     let mut answers = Vec::new();
     let traces = trace(&server, vec![engine(&server)], || {
         answers = (0..5)

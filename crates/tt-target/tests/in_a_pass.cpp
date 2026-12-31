@@ -1,5 +1,5 @@
 // Preloaded into the engine. Throws an exception or reads a file in the middle of a compute call, which
-// real engines rarely do.
+// real engines rarely do, or makes every call take as long as with a large model.
 #include <atomic>
 #include <cstdlib>
 #include <dlfcn.h>
@@ -23,12 +23,14 @@ static void read_file(const char *path) {
 extern "C" int ggml_backend_graph_compute_async(void *backend, void *graph) {
     static auto next = (int (*)(void *, void *)) dlsym(RTLD_NEXT, "ggml_backend_graph_compute_async");
     static std::atomic<int> calls{0};
-    static const char *at = getenv("THROW_AT"), *file = getenv("READ_FILE");
+    static const char *at = getenv("THROW_AT"), *file = getenv("READ_FILE"), *delay = getenv("DELAY_MS");
     ++calls;
     // Like a GPU driver would.
     if (at && calls == atoi(at))
         throw std::runtime_error("exception for a test");
     if (file)
         read_file(file);
+    if (delay)
+        usleep(1000 * atoi(delay));
     return next(backend, graph);
 }

@@ -22,12 +22,17 @@ const TOKENS: u32 = 128;
 /// The first `KINDS` dimensions of the embedding encode the token modulo `KINDS`.
 const KINDS: u32 = 16;
 const ALIGNMENT: u32 = 4096;
+/// In Qwen 3.5, every fourth layer has attention. The others have a recurrent network instead, which
+/// begins with a convolution over this number of tokens.
+const ATTENTION_INTERVAL: u32 = 4;
+const CONVOLUTION_WIDTH: u32 = 4;
 
-/// A model file written by [`routed`] or [`routed_with_biases`].
+/// A model file written by [`routed`], [`routed_with_biases`] or [`routed_with_head`].
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Routed {
     pub file: PathBuf,
-    /// Limited by `WIDTH`, because the experts of every layer write to dimensions of their own.
+    /// Number of layers, not counting the prediction head. Limited by `WIDTH`, because the experts
+    /// of every layer write to dimensions of their own.
     pub layers: u32,
     /// Number of tensors in the file.
     pub tensors: u32,
@@ -39,18 +44,36 @@ pub struct Routed {
 /// probe that fires too late still finds the numbers in the compute buffer. With six, they have
 /// been overwritten by then.
 pub fn routed(dir: &Path, layers: u32) -> io::Result<Routed> {
-    write(dir.join(format!("routed-{layers}.gguf")), layers, false)
+    let file = dir.join(format!("routed-{layers}.gguf"));
+    write(file, layers, Architecture::Qwen3Moe)
 }
 
 /// Like [`routed`], but with the architecture of gpt-oss, whose experts also have biases. llama.cpp
 /// adds them in a separate operation, which can run on another device than the multiplication.
 pub fn routed_with_biases(dir: &Path, layers: u32) -> io::Result<Routed> {
-    write(dir.join(format!("biases-{layers}.gguf")), layers, true)
+    let file = dir.join(format!("biases-{layers}.gguf"));
+    write(file, layers, Architecture::GptOss)
 }
 
-fn write(file: PathBuf, layers: u32, has_biases: bool) -> io::Result<Routed> {
-    let tensors = tensors(layers, has_biases);
-    fs::write(&file, bytes(layers, has_biases, &tensors)?)?;
+/// Like [`routed`], but with the architecture of Qwen 3.5 MoE and a prediction head, which llama.cpp
+/// uses to draft tokens if it is started with `--spec-type draft-mtp`. The head is one more layer
+/// with its own experts and its own embedding table. It always predicts the same token as the model,
+/// so the engine accepts every draft.
+pub fn routed_with_head(dir: &Path, layers: u32) -> io::Result<Routed> {
+    let file = dir.join(format!("head-{layers}.gguf"));
+    write(file, layers, Architecture::Qwen35Moe)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Architecture {
+    Qwen3Moe,
+    GptOss,
+    Qwen35Moe,
+}
+
+fn write(file: PathBuf, layers: u32, architecture: Architecture) -> io::Result<Routed> {
+    let tensors = tensors(layers, architecture);
+    fs::write(&file, bytes(layers, architecture, &tensors)?)?;
     Ok(Routed {
         file,
         layers,
@@ -59,7 +82,8 @@ fn write(file: PathBuf, layers: u32, has_biases: bool) -> io::Result<Routed> {
 }
 
 impl Routed {
-    /// Experts that this token uses in this layer, in ascending order.
+    /// Experts that this token uses in this layer, in ascending order. The prediction head has the
+    /// number after the last layer.
     pub fn experts(&self, token: u32, layer: u32) -> [u32; 2] {
         let mut both = [first_expert(token, layer), second_expert(token, layer)];
         both.sort_unstable();
@@ -133,8 +157,9 @@ fn one_if(is_it: bool) -> f32 {
 /// Name, shape, type and data of a tensor.
 type Tensor = (String, Vec<u64>, Type, Vec<u8>);
 
-// ENGINE(llama.cpp b13710): src/models/qwen3moe.cpp, src/models/openai-moe.cpp load_arch_tensors
-fn tensors(layers: u32, has_biases: bool) -> Vec<Tensor> {
+// ENGINE(llama.cpp b13710): src/models/qwen3moe.cpp, src/models/openai-moe.cpp,
+// src/models/qwen35moe.cpp load_arch_tensors
+fn tensors(layers: u32, architecture: Architecture) -> Vec<Tensor> {
     let is = |expert: u64, wanted: u32| expert == u64::from(wanted);
     let token = |number: u64| u32::try_from(number).unwrap_or(u32::MAX);
     let ones = |count: u64| f32_bytes(&matrix(count, 1, |_, _| 1.0));
@@ -142,7 +167,10 @@ fn tensors(layers: u32, has_biases: bool) -> Vec<Tensor> {
     let head_width = WIDTH / u64::from(HEADS);
     let end = output_dimension(layers);
 
-    let embedding = |t: u64, at: u64| 8.0 * one_if(at == t % u64::from(KINDS));
+    let embeddings = matrix(WIDTH, TOKENS.into(), |t, at| {
+        8.0 * one_if(at == t % u64::from(KINDS))
+    });
+    let embeddings = f32_bytes(&embeddings);
     let output = |t: u64, at: u64| {
         let is_layer_output = (u64::from(KINDS)..end).contains(&at);
         let strength = if t < u64::from(EXPERTS) { 10.0 } else { 4.0 };
@@ -153,7 +181,7 @@ fn tensors(layers: u32, has_biases: bool) -> Vec<Tensor> {
             "token_embd.weight".to_owned(),
             vec![WIDTH, TOKENS.into()],
             Type::F32,
-            f32_bytes(&matrix(WIDTH, TOKENS.into(), embedding)),
+            embeddings.clone(),
         ),
         (
             "output_norm.weight".to_owned(),
@@ -168,7 +196,9 @@ fn tensors(layers: u32, has_biases: bool) -> Vec<Tensor> {
             f32_bytes(&matrix(WIDTH, TOKENS.into(), output)),
         ),
     ];
-    for layer in 0..layers {
+    let head = (architecture == Architecture::Qwen35Moe).then_some(layers);
+    for layer in (0..layers).chain(head) {
+        let is_head = head == Some(layer);
         let router = matrix(WIDTH, EXPERTS.into(), |expert, at| {
             let known = at < u64::from(KINDS);
             2.0 * one_if(known && is(expert, first_expert(token(at), layer)))
@@ -180,29 +210,67 @@ fn tensors(layers: u32, has_biases: bool) -> Vec<Tensor> {
             .collect();
         let down: Vec<f32> = (0..EXPERTS)
             .flat_map(|expert| {
-                let to = output_dimension(layer) + u64::from(expert);
+                // The experts of the head write what layer 0 writes for the same token.
+                let to = if is_head {
+                    let kind = (0..KINDS).find(|kind| first_expert(*kind, layer) == expert);
+                    output_dimension(0) + u64::from(first_expert(kind.unwrap_or(0), 0))
+                } else {
+                    output_dimension(layer) + u64::from(expert)
+                };
                 matrix(EXPERT_WIDTH, WIDTH, move |row, at| {
                     one_if(at == 0 && row == to)
                 })
             })
             .collect();
-        let square = |name| (name, vec![WIDTH, WIDTH], Type::F32, zeros(WIDTH, WIDTH));
+        // Everything outside of the experts is zero, so it adds nothing.
+        let empty = |name, columns, rows| {
+            let shape = vec![columns, rows];
+            (name, shape, Type::F32, zeros(columns, rows))
+        };
+        let vector = |name, width| (name, vec![width], Type::F32, zeros(width, 1));
+        let square = |name| empty(name, WIDTH, WIDTH);
         let norm = |name, width| (name, vec![width], Type::F32, ones(width));
-        let mut layer_tensors = vec![
-            norm("attn_norm.weight", WIDTH),
-            square("attn_q.weight"),
-            square("attn_k.weight"),
-            square("attn_v.weight"),
-            square("attn_output.weight"),
-        ];
-        layer_tensors.extend(if has_biases {
-            vec![norm("post_attention_norm.weight", WIDTH)]
-        } else {
+        let mut layer_tensors = vec![norm("attn_norm.weight", WIDTH)];
+        let is_recurrent = architecture == Architecture::Qwen35Moe
+            && !is_head
+            && (layer + 1) % ATTENTION_INTERVAL != 0;
+        layer_tensors.extend(if is_recurrent {
+            let heads = u64::from(HEADS);
             vec![
+                empty("attn_qkv.weight", WIDTH, 3 * WIDTH),
+                empty("attn_gate.weight", WIDTH, WIDTH),
+                empty("ssm_conv1d.weight", CONVOLUTION_WIDTH.into(), 3 * WIDTH),
+                vector("ssm_dt.bias", heads),
+                vector("ssm_a", heads),
+                empty("ssm_beta.weight", WIDTH, heads),
+                empty("ssm_alpha.weight", WIDTH, heads),
+                norm("ssm_norm.weight", head_width),
+                square("ssm_out.weight"),
+            ]
+        } else {
+            let query_rows = match architecture {
+                Architecture::Qwen3Moe | Architecture::GptOss => WIDTH,
+                // The second half is a gate for the result of the attention.
+                Architecture::Qwen35Moe => 2 * WIDTH,
+            };
+            vec![
+                empty("attn_q.weight", WIDTH, query_rows),
+                square("attn_k.weight"),
+                square("attn_v.weight"),
+                square("attn_output.weight"),
+            ]
+        });
+        if architecture != Architecture::GptOss && !is_recurrent {
+            layer_tensors.extend([
                 norm("attn_q_norm.weight", head_width),
                 norm("attn_k_norm.weight", head_width),
-                norm("ffn_norm.weight", WIDTH),
-            ]
+            ]);
+        }
+        layer_tensors.push(match architecture {
+            Architecture::Qwen3Moe => norm("ffn_norm.weight", WIDTH),
+            Architecture::GptOss | Architecture::Qwen35Moe => {
+                norm("post_attention_norm.weight", WIDTH)
+            }
         });
         let experts = u64::from(EXPERTS);
         layer_tensors.extend([
@@ -231,20 +299,43 @@ fn tensors(layers: u32, has_biases: bool) -> Vec<Tensor> {
                 q4_0_bytes(&up),
             ),
         ]);
-        if has_biases {
-            // They are zero, so they don't change the result.
-            let vector = |name, width| (name, vec![width], Type::F32, zeros(width, 1));
-            let stacked = |name, width| {
-                let shape = vec![width, experts];
-                (name, shape, Type::F32, zeros(width, experts))
-            };
-            layer_tensors.extend([
+        layer_tensors.extend(match architecture {
+            Architecture::Qwen3Moe => vec![],
+            Architecture::GptOss => vec![
                 vector("attn_output.bias", WIDTH),
                 vector("attn_sinks.weight", u64::from(HEADS)),
                 vector("ffn_gate_inp.bias", experts),
-                stacked("ffn_gate_exps.bias", EXPERT_WIDTH),
-                stacked("ffn_down_exps.bias", WIDTH),
-                stacked("ffn_up_exps.bias", EXPERT_WIDTH),
+                empty("ffn_gate_exps.bias", EXPERT_WIDTH, experts),
+                empty("ffn_down_exps.bias", WIDTH, experts),
+                empty("ffn_up_exps.bias", EXPERT_WIDTH, experts),
+            ],
+            Architecture::Qwen35Moe => vec![
+                vector("ffn_gate_inp_shexp.weight", WIDTH),
+                empty("ffn_gate_shexp.weight", WIDTH, EXPERT_WIDTH),
+                empty("ffn_down_shexp.weight", EXPERT_WIDTH, WIDTH),
+                empty("ffn_up_shexp.weight", WIDTH, EXPERT_WIDTH),
+            ],
+        });
+        if is_head {
+            // The input is the embedding of the token, followed by the last state of the model,
+            // which the head ignores.
+            let only_token = matrix(2 * WIDTH, WIDTH, |row, at| one_if(at == row));
+            layer_tensors.extend([
+                (
+                    "nextn.embed_tokens.weight",
+                    vec![WIDTH, TOKENS.into()],
+                    Type::F32,
+                    embeddings.clone(),
+                ),
+                (
+                    "nextn.eh_proj.weight",
+                    vec![2 * WIDTH, WIDTH],
+                    Type::F32,
+                    f32_bytes(&only_token),
+                ),
+                norm("nextn.enorm.weight", WIDTH),
+                norm("nextn.hnorm.weight", WIDTH),
+                norm("nextn.shared_head_norm.weight", WIDTH),
             ]);
         }
         let named = |(name, shape, ty, data)| (format!("blk.{layer}.{name}"), shape, ty, data);
@@ -253,17 +344,21 @@ fn tensors(layers: u32, has_biases: bool) -> Vec<Tensor> {
     tensors
 }
 
-fn bytes(layers: u32, has_biases: bool, tensors: &[Tensor]) -> io::Result<Vec<u8>> {
-    let architecture = if has_biases { "gpt-oss" } else { "qwen3moe" };
+fn bytes(layers: u32, architecture: Architecture, tensors: &[Tensor]) -> io::Result<Vec<u8>> {
+    let (name, head_layers) = match architecture {
+        Architecture::Qwen3Moe => ("qwen3moe", 0),
+        Architecture::GptOss => ("gpt-oss", 0),
+        Architecture::Qwen35Moe => ("qwen35moe", 1),
+    };
     let tokens: Vec<Value> = (0..TOKENS)
         .map(|t| Value::string(&format!("tok_{t}")))
         .collect();
     let number = |number: u64| Value::u32(u32::try_from(number).unwrap_or(0));
-    let of_architecture = |(name, value)| (format!("{architecture}.{name}"), value);
+    let of_architecture = |(key, value)| (format!("{name}.{key}"), value);
     let general = |(name, value): (&str, Value)| (name.to_owned(), value);
     let mut keys = Vec::from(
         [
-            ("general.architecture", Value::string(architecture)),
+            ("general.architecture", Value::string(name)),
             ("general.alignment", Value::u32(ALIGNMENT)),
         ]
         .map(general),
@@ -272,7 +367,7 @@ fn bytes(layers: u32, has_biases: bool, tensors: &[Tensor]) -> io::Result<Vec<u8
         [
             ("context_length", Value::u32(4096)),
             ("embedding_length", number(WIDTH)),
-            ("block_count", Value::u32(layers)),
+            ("block_count", Value::u32(layers + head_layers)),
             ("attention.head_count", Value::u32(HEADS)),
             ("attention.layer_norm_rms_epsilon", Value::f32(1e-5)),
             ("expert_count", Value::u32(EXPERTS)),
@@ -281,12 +376,25 @@ fn bytes(layers: u32, has_biases: bool, tensors: &[Tensor]) -> io::Result<Vec<u8
         ]
         .map(of_architecture),
     );
-    if has_biases {
-        keys.push(of_architecture((
-            "attention.sliding_window",
-            Value::u32(4096),
-        )));
-    }
+    let more = match architecture {
+        Architecture::Qwen3Moe => vec![],
+        Architecture::GptOss => vec![("attention.sliding_window", Value::u32(4096))],
+        Architecture::Qwen35Moe => vec![
+            ("nextn_predict_layers", Value::u32(head_layers)),
+            ("expert_shared_feed_forward_length", number(EXPERT_WIDTH)),
+            (
+                "rope.dimension_sections",
+                Value::array(&[6, 5, 5, 0].map(Value::u32)),
+            ),
+            ("full_attention_interval", Value::u32(ATTENTION_INTERVAL)),
+            ("ssm.conv_kernel", Value::u32(CONVOLUTION_WIDTH)),
+            ("ssm.inner_size", number(WIDTH)),
+            ("ssm.state_size", number(WIDTH / u64::from(HEADS))),
+            ("ssm.time_step_rank", Value::u32(HEADS)),
+            ("ssm.group_count", Value::u32(HEADS)),
+        ],
+    };
+    keys.extend(more.into_iter().map(of_architecture));
     keys.extend(
         [
             // The vocabulary can't tokenize text, so requests have to contain token IDs.
