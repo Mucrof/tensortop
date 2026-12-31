@@ -383,9 +383,7 @@ fn damaged_recordings_are_rejected_with_a_reason() {
     replay(&whole, "99", "there is no pass 99, the last one is 9");
     let without_passes: String = whole.lines().take(1).collect();
     replay(&without_passes, "1", "it contains no passes");
-    report(&without_passes, "it contains no generated text");
-    let prompts_only = whole.replace(r#""tokens":1,"outputs":1"#, r#""tokens":9,"outputs":1"#);
-    report(&prompts_only, "it contains no generated text");
+    report(&without_passes, "it contains no passes");
 
     let table = [
         (

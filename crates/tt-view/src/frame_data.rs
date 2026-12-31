@@ -289,7 +289,7 @@ impl<'a> ShownModel<'a> {
         };
         let pass = after.pass();
         let reads_prompt = pass.is_some_and(|pass| pass.kind == PassKind::Prompt);
-        let window = after.window(WINDOW);
+        let window = after.window(PassKind::Generating, WINDOW);
         let mut kept = session.passes(id).map(|pass| pass.number);
         let oldest = kept.next();
         let newest = kept.next_back().or(oldest);

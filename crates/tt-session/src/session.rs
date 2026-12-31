@@ -1062,11 +1062,11 @@ impl<'a> ModelView<'a> {
         self.state.unattributed_reads_after_pass(self.pass)
     }
 
-    /// The last `passes` generating passes up to this one.
-    pub fn window(&self, passes: u32) -> PassRange<'a> {
+    /// The last `passes` passes of this kind up to this one.
+    pub fn window(&self, kind: PassKind, passes: u32) -> PassRange<'a> {
         let up_to_this = self.passes_up_to_here();
-        let generating = up_to_this.filter(|(_, pass)| pass.kind == PassKind::Generating);
-        let last = generating.map(|(number, _)| number).take(index(passes));
+        let same_kind = up_to_this.filter(|(_, pass)| pass.kind == kind);
+        let last = same_kind.map(|(number, _)| number).take(index(passes));
         self.run(last.collect())
     }
 

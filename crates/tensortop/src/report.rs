@@ -10,12 +10,12 @@ use tt_session::{Observation, Session};
 use crate::message;
 use crate::replay::{self, MAX_HISTORY_BYTES};
 
-/// Returns one report for each engine and model that has generated text.
+/// Returns one report for each engine and model that has computed a pass.
 pub fn report(file: &Path) -> anyhow::Result<String> {
     let error_text = || format!("Cannot create a report from {}", message::file_name(file));
     let (reports, is_truncated) = read(file).with_context(error_text)?;
     if reports.is_empty() {
-        return Err(anyhow!("it contains no generated text")).with_context(error_text);
+        return Err(anyhow!("it contains no passes")).with_context(error_text);
     }
     if is_truncated {
         message::print_message(

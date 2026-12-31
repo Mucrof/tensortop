@@ -152,7 +152,7 @@ fn stats(after: &ModelView<'_>, expected: &ExpectedStats) -> ExpectedStats {
         },
         traffic: stats.disk.map(disk_traffic),
         last_use: stats.last_use.map(|pass| pass.0),
-        window: expected_range(&after.window(64), &pieces),
+        window: expected_range(&after.window(PassKind::Generating, 64), &pieces),
         prompt: expected_range(&after.prompt(), &pieces),
     }
 }

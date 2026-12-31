@@ -5,7 +5,7 @@
 use tt_model::{Piece, SetId, TensorId};
 use tt_session::recording::from_line;
 use tt_session::{
-    Accessed, Amount, BytesRead, DiskActivity, EngineState, LoadState, ModelId, PassEnd,
+    Accessed, Amount, BytesRead, DiskActivity, EngineState, LoadState, ModelId, PassEnd, PassKind,
     PassNumber, Session, Time,
 };
 
@@ -465,7 +465,7 @@ fn disk_reads_are_partial_until_last_interval_is_reported() {
     let both = session
         .current(THIS_PASS)
         .unwrap()
-        .window(64)
+        .window(PassKind::Generating, 64)
         .disk(&whole_model());
     let wanted = DiskActivity {
         read_bytes: 16384,
@@ -824,8 +824,18 @@ fn abandoned_contexts_are_freed() {
     };
     let now = session.current(THIS_PASS).unwrap();
     assert_eq!(now.stats(&[expert(2)]).last_use, Some(PassNumber(3)));
-    assert_eq!(now.window(64).use_count(&[expert(2), expert(3)]).used, 2);
-    assert_eq!(now.window(64).use_count(&[expert(3)]).used, 0);
+    assert_eq!(
+        now.window(PassKind::Generating, 64)
+            .use_count(&[expert(2), expert(3)])
+            .used,
+        2
+    );
+    assert_eq!(
+        now.window(PassKind::Generating, 64)
+            .use_count(&[expert(3)])
+            .used,
+        0
+    );
     // The first pass of context 1 was kept while that was the main one. Now it's dropped.
     for _ in 0..40 {
         pass(&mut session, 3);

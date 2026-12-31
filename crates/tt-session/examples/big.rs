@@ -16,7 +16,7 @@ use tt_model::{
 };
 use tt_session::{
     Access, CallId, ComputeGraph, DiskInterval, ExpertSelection, GraphId, Location, ModelId,
-    ModelView, Observation, PageRun, PassBegan, PassEnded, PassNumber, ProcessCounters,
+    ModelView, Observation, PageRun, PassBegan, PassEnded, PassKind, PassNumber, ProcessCounters,
     RamSnapshot, Read, SchedulerId, Session, Start, TableRows, Time, UsedExperts,
 };
 
@@ -386,7 +386,9 @@ fn query_frame(session: &Session, after: ModelView<'_>, times: &mut Times) {
         (session.engine(), session.models())
     });
     times.measure("facts about the whole model", || after.stats(&everything));
-    let window = times.measure("the last 64 passes", || after.window(64));
+    let window = times.measure("the last 64 passes", || {
+        after.window(PassKind::Generating, 64)
+    });
     times.measure("working set of 64 passes", || {
         window.working_set(&everything)
     });

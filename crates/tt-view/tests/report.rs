@@ -51,15 +51,23 @@ fn assert_rounded(number: &str, unit: &str, expected_bytes: u64, context: &str) 
 }
 
 /// Returns the reports of a recording with the numbers of their models. Only models that have
-/// generated text have one.
+/// computed a pass have one.
 fn reports_by_model(recording: &SyntheticRecording) -> Vec<(u32, String)> {
-    let generating = recording.passes.iter().filter(|pass| pass.generates);
-    let mut models: Vec<u32> = generating.map(|pass| pass.model).collect();
+    let mut models: Vec<u32> = recording.passes.iter().map(|pass| pass.model).collect();
     models.sort_unstable();
     models.dedup();
     let reports = reports_of(&recording.text);
     assert_eq!(reports.len(), models.len(), "{}", recording.label);
     models.into_iter().zip(reports).collect()
+}
+
+/// Returns the passes of a model that its report is about.
+fn reported_passes(recording: &SyntheticRecording, model: u32) -> Vec<&ExpectedPass> {
+    let of_model = || recording.passes.iter().filter(|pass| pass.model == model);
+    let generates_text = of_model().any(|pass| pass.generates);
+    of_model()
+        .filter(|pass| pass.generates || !generates_text)
+        .collect()
 }
 
 /// Undoes the line breaks.
@@ -96,8 +104,7 @@ fn numbers_match_the_expected_answers() {
     for recording in recordings() {
         for (model, report) in reports_by_model(&recording) {
             let context = format!("{}, model {model}:\n{report}", recording.label);
-            let of_model = recording.passes.iter().filter(|pass| pass.model == model);
-            let passes: Vec<&ExpectedPass> = of_model.filter(|pass| pass.generates).collect();
+            let passes = reported_passes(&recording, model);
             let answers = passes.iter().map(|pass| {
                 let is_answer = |answer: &&ExpectedStats| {
                     (answer.model, answer.pass) == (model, pass.pass)
@@ -202,11 +209,11 @@ fn totals_by_group(
 ) -> (BTreeMap<&'static str, Option<Totals>>, u64) {
     let has_output_matrix = tensors.iter().any(|name| name == "output.weight");
     let (mut groups, mut passes) = (BTreeMap::new(), 0);
-    for pass in &recording.passes {
+    for pass in reported_passes(recording, model) {
         let is_known = pass
             .unattributed_reads
             .is_some_and(|reads| !reads.is_partial);
-        if pass.model != model || !pass.generates || !is_known {
+        if !is_known {
             continue;
         }
         passes += 1;
@@ -394,10 +401,31 @@ fn pages_that_were_read_twice_count_twice() {
 }
 
 #[test]
-fn models_without_generated_text_have_no_report() {
+fn models_without_passes_have_no_report() {
     for label in ["waiting", "idle"] {
         assert_eq!(reports_of(&recording(label).text), Vec::<String>::new());
     }
+}
+
+/// An engine that only computes embeddings, for example.
+#[test]
+fn report_without_generated_text_is_about_all_passes() {
+    let text = recording("units").text;
+    let prompts = text.replace("\"outputs\":1", "\"outputs\":0");
+    assert_ne!(text, prompts);
+    let mut expected = unwrapped(&reports_of(&text)[0]);
+    for (generated, prompt) in [
+        (
+            "generated 4 tokens in 4 passes, 1,111 tokens/s.",
+            "prompts 4 tokens in 4 passes.",
+        ),
+        ("the passes that generated text", "all passes"),
+        ("passes that generate text.", "passes."),
+    ] {
+        assert!(expected.contains(generated), "{expected}");
+        expected = expected.replace(generated, prompt);
+    }
+    assert_eq!(unwrapped(&reports_of(&prompts)[0]), expected);
 }
 
 #[test]

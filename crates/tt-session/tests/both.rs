@@ -11,8 +11,8 @@ use reference::ReferenceSession;
 use tt_model::Piece;
 use tt_session::recording::Reader;
 use tt_session::{
-    CallId, ComputeGraph, GraphId, ModelId, ModelView, Observation, Pass, PassBegan, PassNumber,
-    PredictedReads, SchedulerId, Session, Time, WindowSize,
+    CallId, ComputeGraph, GraphId, ModelId, ModelView, Observation, Pass, PassBegan, PassKind,
+    PassNumber, PredictedReads, SchedulerId, Session, Time, WindowSize,
 };
 
 /// Both implementations, and the random numbers that select the queries.
@@ -130,9 +130,11 @@ impl Pair {
             all.unattributed_reads_after_pass(slow),
             "{label}"
         );
+        let window = |kind, passes| (fast.window(kind, passes), all.window(slow, kind, passes));
         let runs = [
-            (fast.window(4), all.window(slow, 4)),
-            (fast.window(64), all.window(slow, 64)),
+            window(PassKind::Generating, 4),
+            window(PassKind::Generating, 64),
+            window(PassKind::Prompt, 64),
             (fast.prompt(), all.prompt(slow)),
         ];
         for (fast, indices) in runs {
@@ -171,17 +173,21 @@ impl Pair {
         }
     }
 
-    /// Compares the working sets and the predicted disk reads of all passes. Returns for how many
+    /// Compares the working sets and the predicted disk reads of all passes of a kind. Returns for how many
     /// cache sizes only a part of the needed data was cached. These are the cases in which it
     /// matters what is evicted first.
     fn compare_run_usage(&mut self) -> u32 {
         let mut partial = 0;
         for model in self.model.model_numbers().collect::<Vec<_>>() {
-            let fast = self.fast.current(model).unwrap().window(u32::MAX);
+            let kind = match self.random.one_in(4) {
+                true => PassKind::Prompt,
+                false => PassKind::Generating,
+            };
+            let fast = self.fast.current(model).unwrap().window(kind, u32::MAX);
             let (fast_run, slow) = (fast.run_usage(), self.model.current(model).unwrap());
-            let all = self.model.window(slow, u32::MAX);
+            let all = self.model.window(slow, kind, u32::MAX);
             let run = self.model.complete_passes(&all);
-            let label = format!("{}, {model:?}", self.label);
+            let label = format!("{}, {model:?}, {kind:?}", self.label);
             assert_eq!(usize::try_from(fast_run.passes()), Ok(run.len()), "{label}");
             let left_out = fast_run.left_out();
             assert_eq!(left_out.len(), all.len() - run.len(), "{label}");

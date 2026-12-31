@@ -7,8 +7,8 @@ use std::thread;
 
 use tt_model::{Piece, ReadPattern, Tensor, TensorKind};
 use tt_session::{
-    Amount, BytesByLocation, ModelId, ModelView, Pass, PassEnd, PassKind, PredictedReads, Reason,
-    Residency, RunUsage, Session, Source, Start, Stats, WindowSize,
+    Amount, BytesByLocation, ModelId, ModelView, Pass, PassEnd, PassKind, PassRange,
+    PredictedReads, Reason, Residency, RunUsage, Session, Source, Start, Stats, WindowSize,
 };
 
 use crate::canvas::wrap;
@@ -46,7 +46,7 @@ const GROUPS: [&str; 7] = [
 /// tokens these passes happen to contain.
 const MIN_PASSES: u32 = 16;
 
-/// Describes each model that has generated text. Empty if there is none.
+/// Describes each model that has computed a pass. Empty if there is none.
 pub fn reports(session: &Session) -> Vec<String> {
     let models = session.known_models().into_iter();
     models
@@ -57,20 +57,21 @@ pub fn reports(session: &Session) -> Vec<String> {
 fn report(session: &Session, start: &Start, id: ModelId) -> Option<String> {
     let last = session.passes(id).next_back()?;
     let model = session.at_pass(id, last.number)?;
-    let run = model.window(u32::MAX);
-    if run.passes() == 0 {
-        return None;
-    }
+    let generates = model.window(PassKind::Generating, 1).passes() > 0;
     let all = all_tensors(model.model());
     let report = Report {
         session,
         id,
         start,
         model,
+        kind: match generates {
+            true => PassKind::Generating,
+            false => PassKind::Prompt,
+        },
         stats: model.stats(&all),
         all,
     };
-    let usage = run.run_usage();
+    let usage = report.passes().run_usage();
     let lengths = window_lengths(usage.passes());
     let [small, large] = FOLIO_SIZES.map(Some);
     let sizes = in_parallel([None, small, large], |folio| {
@@ -105,12 +106,19 @@ struct Report<'a> {
     start: &'a Start,
     /// The model after the last pass.
     model: ModelView<'a>,
+    /// The passes that the averages and working sets are about: those that generate text, or all if
+    /// there are none, for example because the engine only computes embeddings.
+    kind: PassKind,
     /// Totals of all tensors.
     stats: Stats,
     all: Vec<Piece>,
 }
 
-impl Report<'_> {
+impl<'a> Report<'a> {
+    fn passes(&self) -> PassRange<'a> {
+        self.model.window(self.kind, u32::MAX)
+    }
+
     /// Where the numbers come from, and what was measured.
     fn context(&self) -> String {
         let name = model_name(self.model.model());
@@ -136,7 +144,9 @@ impl Report<'_> {
         if !prompts.is_empty() {
             text += &labeled("prompts", &self.prompts(&prompts));
         }
-        text += &labeled("generated", &generation_text(&generating));
+        if !generating.is_empty() {
+            text += &labeled("generated", &generation_text(&generating));
+        }
         text += &labeled("from disk", &self.disk_reads());
         if let Some(locations) = locations(&self.stats) {
             text += &labeled("location", &locations);
@@ -174,9 +184,9 @@ impl Report<'_> {
         format!("{tokens} in {passes}.{}", used.unwrap_or_default())
     }
 
-    /// What the generating passes read from disk on average.
+    /// What a pass read from disk on average.
     fn disk_reads(&self) -> String {
-        let run = self.model.window(u32::MAX).with_known_reads();
+        let run = self.passes().with_known_reads();
         let reread_bytes = run.unattributed_reads().map(|read| read.reread_bytes);
         let total = run.disk(&self.all).zip(reread_bytes);
         let passes = u64::from(run.passes());
@@ -204,10 +214,10 @@ impl Report<'_> {
         )
     }
 
-    /// How much of each group of tensors the generating passes used and read from disk. Empty if
-    /// they read nothing or if that is unknown.
+    /// How much of each group of tensors the passes used and read from disk. Empty if they read
+    /// nothing or if that is unknown.
     fn reads_by_group(&self) -> String {
-        let run = self.model.window(u32::MAX).with_known_reads();
+        let run = self.passes().with_known_reads();
         let passes = u64::from(run.passes());
         if passes == 0 {
             return String::new();
@@ -241,10 +251,14 @@ impl Report<'_> {
             lines.push(line(&format!("  {:<17}{:>17}{read:>17}", "read again", "")));
         }
         let mut text = heading("Disk reads by kind of tensor");
-        text += &paragraph(
-            "Averages of the passes that generated text. They read nothing of the kinds that are \
-             not listed. Data that was read but not used comes from the kernel's read-ahead.",
-        );
+        let averaged = match self.kind {
+            PassKind::Generating => "the passes that generated text",
+            PassKind::Prompt => "all passes",
+        };
+        text += &paragraph(&format!(
+            "Averages of {averaged}. They read nothing of the kinds that are not listed. Data \
+             that was read but not used comes from the kernel's read-ahead."
+        ));
         text += &line(&format!(
             "  {:17}{:>17}{:>17}{:>13}",
             "", "used by a pass", "read from disk", "of it used"
@@ -391,10 +405,13 @@ impl Report<'_> {
                 ));
         }
         if usage.passes() <= MIN_PASSES {
+            let passes = match self.kind {
+                PassKind::Generating => "passes that generate text",
+                PassKind::Prompt => "passes",
+            };
             return text
                 + &paragraph(&format!(
-                    "Unknown. This needs a recording with more than {MIN_PASSES} passes that \
-                     generate text."
+                    "Unknown. This needs a recording with more than {MIN_PASSES} {passes}."
                 ));
         }
         text += &paragraph(

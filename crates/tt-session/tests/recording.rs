@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use tt_model::{Piece, SetId};
 use tt_session::recording::{ReadError, Reader, VERSION, Writer, from_line, to_line};
-use tt_session::{Observation, PassNumber, Session, Source, SourceState};
+use tt_session::{Observation, PassKind, PassNumber, Session, Source, SourceState};
 
 /// The observations of all fixture recordings.
 fn recordings() -> Vec<(String, Vec<Observation>)> {
@@ -136,7 +136,7 @@ fn run_queries(session: &Session) {
             for piece in &pieces {
                 after.stats(&[*piece]);
             }
-            for run in [after.window(64), after.prompt()] {
+            for run in [after.window(PassKind::Generating, 64), after.prompt()] {
                 run.use_count(&pieces);
                 run.working_set(&pieces);
             }

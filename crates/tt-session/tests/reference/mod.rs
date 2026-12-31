@@ -1803,13 +1803,12 @@ impl ReferenceSession {
         intervals.collect()
     }
 
-    /// Returns the last `passes` generating passes up to this one.
-    pub fn window(&self, point: StatePoint, passes: u32) -> Vec<usize> {
+    /// Returns the last `passes` passes of this kind up to this one.
+    pub fn window(&self, point: StatePoint, of_kind: PassKind, passes: u32) -> Vec<usize> {
         let kept = self.kept_passes_of(point.model).into_iter();
         let up_to_this = kept.filter(|index| point.pass.is_some_and(|this| *index <= this));
-        let generating =
-            up_to_this.filter(|index| kind(&self.begins[*index].1) == PassKind::Generating);
-        let mut last: Vec<usize> = generating
+        let same_kind = up_to_this.filter(|index| kind(&self.begins[*index].1) == of_kind);
+        let mut last: Vec<usize> = same_kind
             .rev()
             .take(usize::try_from(passes).unwrap_or(usize::MAX))
             .collect();
