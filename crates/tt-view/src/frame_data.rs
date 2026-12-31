@@ -61,6 +61,8 @@ pub struct ShownModel<'a> {
     pub position: Option<usize>,
     /// Number of models that the user can switch between.
     pub model_count: usize,
+    /// Whether one of these models contains an encoder for images or audio.
+    pub has_encoder: bool,
     /// `None` if there hasn't been a pass yet.
     pub pass: Option<&'a Pass>,
     /// The oldest and the latest pass that the session still keeps.
@@ -307,6 +309,10 @@ impl<'a> ShownModel<'a> {
             };
             Stats { disk, ..stats }
         };
+        let has_encoder = |id: &ModelId| {
+            let model = session.current(*id).map(|now| now.model());
+            model.is_some_and(Model::has_encoder)
+        };
         let tensors = session.sources().get(&Source::Tensors);
         let is_untraceable = !has_pass && matches!(tensors, Some(SourceState::Unavailable(_)));
         let has_window = is_untraceable && session.accessed(id, &all).is_some();
@@ -316,6 +322,7 @@ impl<'a> ShownModel<'a> {
             load_state: session.load_state(id).unwrap_or(LoadState::Unloaded),
             position: index.map(|index| index + 1),
             model_count: models.len(),
+            has_encoder: models.iter().any(has_encoder),
             pass,
             available_passes: oldest.zip(newest),
             window: total(window.clone()),

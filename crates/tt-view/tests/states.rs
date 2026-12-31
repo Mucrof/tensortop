@@ -150,6 +150,40 @@ fn every_engine_state_has_a_label_and_a_message() {
     assert!(legend.starts_with("█ used"), "{legend}");
 }
 
+/// The passes of an encoder for images are ignored, so no page may say that it wasn't used.
+#[test]
+fn encoder_is_shown_as_not_traced() {
+    let message = "This is an encoder for images or audio. Its passes are not traced.";
+    let mut scene = scenes::image_encoder();
+    for state in [EngineState::Live, EngineState::Waiting, EngineState::Idle] {
+        scene.state(state, 60);
+        let rows = drawn(&scene);
+        assert!(rows[1].starts_with(" passes      not traced "), "{rows:#?}");
+        let text = rows.join("\n");
+        assert_eq!(text.matches(message).count(), 1, "{text}");
+        assert!(!text.contains("request"), "{text}");
+    }
+    for (page, unknown) in [
+        (Page::Layer, " ?  "),
+        (Page::Tensor, " used        unknown"),
+        (Page::Passes, message),
+    ] {
+        let mut settings = ViewSettings::default();
+        settings.page = page;
+        let text = draw_rows(&scene, &mut settings, 80, 40).join("\n");
+        assert!(text.contains(unknown), "{text}");
+        assert!(text.contains(message), "{text}");
+    }
+
+    // The page of the text model, while the engine computes for several seconds without a pass.
+    let mut scene = scenes::low_memory();
+    scene.has_encoder = true;
+    scene.state(EngineState::NoPasses, 9);
+    let text = drawn(&scene).join("\n");
+    let message = "The engine is busy without a pass. It may be encoding an image or audio.";
+    assert!(text.contains(message), "{text}");
+}
+
 /// Some programs start an engine for every model and stop it when it hasn't been used for a while.
 #[test]
 fn next_engine_is_announced() {

@@ -89,9 +89,19 @@ fn no_tensors_reason<'a>(frame: &'a FrameData) -> Option<&'a Reason> {
     }
 }
 
+/// Whether the pages are about an encoder for images or audio. Its passes aren't traced, although
+/// those of the text model may be.
+pub(crate) fn shows_encoder(frame: &FrameData) -> bool {
+    let model = frame.model.as_ref();
+    model.is_some_and(|shown| shown.model.is_encoder())
+}
+
+const ENCODER: &str = "This is an encoder for images or audio. Its passes are not traced.";
+
 /// Replaces the list of passes if there is none.
 pub(crate) fn no_passes_message(frame: &FrameData) -> String {
     match no_tensors_reason(frame) {
+        _ if shows_encoder(frame) => ENCODER.to_owned(),
         Some(reason) => format!(
             "The passes of this engine can't be traced: {}.",
             reason_text(reason)
@@ -210,7 +220,9 @@ pub(crate) fn page_messages(frame: &FrameData, findings: Option<PageFindings>) -
     }
     let model = frame.model.as_ref();
     let passes = model.map(|shown| shown.window.passes);
-    if passes == Some(0)
+    if shows_encoder(frame) {
+        lines.push(ENCODER.to_owned());
+    } else if passes == Some(0)
         && findings
             .as_ref()
             .is_some_and(|findings| findings.shows_use_counts)
@@ -391,11 +403,15 @@ fn engine_message(frame: &FrameData) -> Option<String> {
                 Some(message) => message,
                 None => "Waiting for a request. The map shows the last pass.".to_owned(),
             },
+            None if shows_encoder(frame) => return None,
             None if recorded => "No passes yet.".to_owned(),
             None => "Attached. Send a request to the engine to see its passes.".to_owned(),
         },
         EngineState::Working => {
             "This pass is still running, so its numbers are incomplete.".to_owned()
+        }
+        EngineState::NoPasses if shown.is_some_and(|shown| shown.has_encoder) => {
+            "The engine is busy without a pass. It may be encoding an image or audio.".to_owned()
         }
         EngineState::NoPasses => {
             "The engine is busy, but no pass was detected. It may be loading a model.".to_owned()

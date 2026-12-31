@@ -108,6 +108,8 @@ pub struct Scene {
     pub has_next: bool,
     /// Position of the model among those that can be shown, and their number.
     pub position: (usize, usize),
+    /// One of these models is an encoder for images or audio.
+    pub has_encoder: bool,
     /// `None` if no model has been found yet.
     pub load_state: Option<LoadState>,
     /// The oldest and the latest pass that are kept.
@@ -189,6 +191,7 @@ impl Scene {
             awaits_next: false,
             has_next: false,
             position: (1, 1),
+            has_encoder: false,
             load_state: Some(LoadState::Loaded),
             kept: None,
             cache_bytes: Some(123 << 20),
@@ -560,6 +563,7 @@ impl Scene {
             load_state,
             position: Some(self.position.0),
             model_count: self.position.1,
+            has_encoder: self.has_encoder,
             pass: latest.map(|pass| &pass.pass),
             available_passes: self
                 .kept

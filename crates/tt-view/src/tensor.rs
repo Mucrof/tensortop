@@ -17,7 +17,7 @@ use crate::layout::Layout;
 use crate::live::{ViewSettings, draw_detail_header, hints};
 use crate::map_text::{UnknownLocation, accessed_amount, in_ram, locations};
 use crate::palette::{Brightness, DataLocation, symbol_color};
-use crate::state::{PageFindings, page_messages, passes_are_unavailable};
+use crate::state::{PageFindings, page_messages, passes_are_unavailable, shows_encoder};
 use crate::strip::Strip;
 use crate::symbols::{Symbol, main_location, ram_symbol};
 use crate::{ColorSupport, file, legend};
@@ -84,7 +84,9 @@ pub(crate) fn draw_page(
             let accessed = accessed(&[Piece::Tensor(id)]);
             ("accessed", access_text(&accessed, stats.size_bytes))
         }
-        None if passes_are_unavailable(frame) => ("used", "unknown".to_owned()),
+        None if passes_are_unavailable(frame) || shows_encoder(frame) => {
+            ("used", "unknown".to_owned())
+        }
         None => ("used", usage_text(shown, id, &stats.used)),
     };
     let mut entries = file_values(model, tensor);

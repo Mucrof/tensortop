@@ -14,7 +14,7 @@ const MIB: u64 = 1 << 20;
 
 /// All scenes in this file. Unused in the example, which refers to each of them by name.
 #[allow(dead_code)]
-pub const ALL: [fn() -> Scene; 33] = [
+pub const ALL: [fn() -> Scene; 34] = [
     low_memory,
     text,
     lost_text,
@@ -25,6 +25,7 @@ pub const ALL: [fn() -> Scene; 33] = [
     deepseek,
     prompt,
     draft_model,
+    image_encoder,
     shared_interval,
     shared_interval_without_end,
     waiting,
@@ -192,6 +193,17 @@ pub fn draft_model() -> Scene {
             ..ONE_TOKEN
         },
     )
+}
+
+/// The encoder for images of a model with vision. The text model is generating text.
+pub fn image_encoder() -> Scene {
+    let model = models::image_encoder();
+    let all: Vec<_> = model.tensors().map(|(id, _)| id).collect();
+    let mut scene = Scene::new(model, 0).with_location(Location::Copied, &all);
+    scene.position = (2, 2);
+    scene.has_encoder = true;
+    scene.state(EngineState::Live, 60);
+    scene
 }
 
 /// Two passes ended within the same interval, so their disk reads can't be told apart.

@@ -176,6 +176,12 @@ impl Model {
         self.is_encoder() || has_encoder_name(name)
     }
 
+    /// Whether the model is or contains an encoder for images or audio.
+    pub fn has_encoder(&self) -> bool {
+        let mut names = self.tensors.iter().map(|tensor| tensor.name.as_str());
+        names.any(|name| self.is_encoder_tensor(name))
+    }
+
     /// Finds a tensor by its name in the file or in the engine.
     pub fn find(&self, name: &str) -> Option<TensorId> {
         self.by_name.get(name).copied()

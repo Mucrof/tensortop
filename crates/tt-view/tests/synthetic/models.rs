@@ -3,6 +3,7 @@
 use tt_model::{FileIndex, Model, ModelFile, TableEntry, TensorTable, TensorType};
 
 const F32: TensorType = TensorType(0);
+const F16: TensorType = TensorType(1);
 const Q8_0: TensorType = TensorType(8);
 const Q4_K: TensorType = TensorType(12);
 const Q6_K: TensorType = TensorType(14);
@@ -116,6 +117,28 @@ pub fn dense() -> Model {
     tensors.add("rope_freqs", F32, &[64]);
     tensors.add("output", Q6_K, &[width, 128_256]);
     tensors.model("Llama 3.1 8B Instruct Q4_K_M", "llama", &[])
+}
+
+/// The encoder for images of a model with vision, which is in a separate file.
+pub fn image_encoder() -> Model {
+    let (width, layers) = (1152, 27);
+    let mut tensors = Tensors::new();
+    tensors.add("v.patch_embd", F16, &[14, 14, 3, width]);
+    tensors.add("v.position_embd", F32, &[width, 4096]);
+    for layer in 0..layers {
+        let mut add = |name: &str, ty, shape: &[u64]| {
+            tensors.add(&format!("v.blk.{layer}.{name}"), ty, shape);
+        };
+        add("ln1", F32, &[width]);
+        for matrix in ["attn_q", "attn_k", "attn_v", "attn_out"] {
+            add(matrix, F16, &[width, width]);
+        }
+        add("ln2", F32, &[width]);
+        add("ffn_up", F16, &[width, 4304]);
+        add("ffn_down", F16, &[4304, width]);
+    }
+    tensors.add("mm.input_projection", F16, &[2560, width]);
+    tensors.model("mmproj-gemma-3-4b-it-f16", "clip", &[])
 }
 
 /// 36 layers with 128 experts each. Too large for the RAM of most machines.

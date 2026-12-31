@@ -121,6 +121,7 @@ impl Header<'_> {
         }
         let Some(pass) = self.shown.pass else {
             let (name, no_value) = match self.passes_unavailable {
+                _ if self.shown.model.is_encoder() => ("passes", "not traced"),
                 true => ("passes", "can't be traced"),
                 false => ("pass", "none yet"),
             };
