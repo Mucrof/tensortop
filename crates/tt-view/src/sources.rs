@@ -196,8 +196,11 @@ fn accessed_text(frame: &FrameData, stats: Option<&Stats>) -> String {
     });
     let shared = accessed.map_or(0, |accessed| accessed.shared_bytes);
     if stats.is_some_and(|total| shared > total.size_bytes / 100) {
+        // KERNEL(7.4): mm/khugepaged.c collapse_file
         text += " A huge page can contain several experts or tensors. The kernel uses fewer huge \
-                 pages if the disk read-ahead is small while the engine loads the model.";
+                 pages if the disk read-ahead is small while the model is read. Since Linux 7.2, \
+                 it also merges small pages later, unless transparent huge pages are set to \
+                 madvise or never.";
     }
     text
 }

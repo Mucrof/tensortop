@@ -310,6 +310,11 @@ none was reported as accessed. But tensortop doesn't find every access:
   128 KiB, all used experts were found, and with 8 MiB between 1 and 18 %,
   depending on the run. `cat /sys/block/sda/queue/read_ahead_kb` prints the value
   for the disk `sda`.
+- **Since Linux 7.2, the kernel also merges the pages of a running engine** into
+  huge pages if `/sys/kernel/mm/transparent_hugepage/enabled` is set to `always`,
+  as on Arch and CachyOS. With a model of 0.8 GB, 78 % of the used experts were
+  found after two minutes and none after nine. If the setting was changed to
+  `madvise` before the engine started, all were found.
 - **If the model doesn't fit into RAM**, the kernel clears the bits as well. With
   2.5 GiB of RAM for the 3.9 GiB of OLMoE, 95 % of the used experts were found and
   5 % were missed. Small tensors, such as norms, are mostly unknown in this case.

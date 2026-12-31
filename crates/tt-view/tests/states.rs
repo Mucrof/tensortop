@@ -771,7 +771,7 @@ fn sources_text(scene: &Scene) -> String {
 #[test]
 fn accessed_bits_are_described_on_the_sources_page() {
     let accuracy = "no access was reported wrongly, and 1 to 4 % were missed";
-    let advice = "The kernel uses fewer huge pages if the disk read-ahead is small";
+    let advice = "unless transparent huge pages are set to madvise or never";
     let text = sources_text(&scenes::accessed_bits());
     assert!(text.contains(accuracy) && !text.contains(advice), "{text}");
     let text = sources_text(&scenes::accessed_huge_pages());
