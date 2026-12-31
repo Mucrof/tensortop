@@ -34,7 +34,7 @@ use crate::{
 const INPUTS_BYTES: u64 = 64 << 10;
 /// Structs that are closer together than this are read in one piece, including the gap between
 /// them. The gap is always mapped, because it is smaller than a page.
-const MAX_GAP_BYTES: u64 = 1024;
+const MAX_GAP_BYTES: usize = 1024;
 /// Size limits for a graph, because any process can pretend to be an engine. Real graphs have a few
 /// thousand nodes.
 const MAX_STRUCTS: usize = 1 << 17;
@@ -876,8 +876,7 @@ impl GraphReader {
         removed
     }
 
-    /// Reads the structs at these addresses and returns them one after the other. The addresses
-    /// must be in ascending order.
+    /// Reads the structs at these addresses and returns them one after the other.
     fn read_structs(&self, addresses: &[Address]) -> io::Result<Vec<u8>> {
         let ranges = struct_ranges(addresses, self.layout.tensor_bytes);
         let mut buffer = vec![0; ranges.iter().map(|(_, bytes)| bytes).sum()];
@@ -910,34 +909,55 @@ impl GraphReader {
 /// single one, but the views of the matrices in the expert cache are in another part of the memory.
 /// ENGINE(llama.cpp b13710): src/llama-moe-cache.cpp init_ctx
 fn graph_ranges(nodes: &[Address], leaves: &[Address], struct_bytes: usize) -> Vec<MemoryRange> {
-    let mut nodes = nodes.to_vec();
-    nodes.sort_unstable();
+    let mut ranges = struct_ranges(nodes, struct_bytes);
+    // Leafs inside of a range are copied anyway.
     let is_input = |leaf: &&Address| {
-        let next = nodes.get(nodes.partition_point(|node| node < *leaf));
-        next.is_some_and(|node| node.0 - leaf.0 < INPUTS_BYTES)
+        let next = ranges.get(ranges.partition_point(|(start, _)| start <= *leaf));
+        next.is_some_and(|(start, _)| start.0 - leaf.0 < INPUTS_BYTES)
     };
     let inputs: Vec<Address> = leaves.iter().filter(is_input).copied().collect();
-    nodes.extend(inputs);
-    nodes.sort_unstable();
-    struct_ranges(&nodes, struct_bytes)
+    ranges.extend(struct_ranges(&inputs, struct_bytes));
+    join_ranges(&mut ranges);
+    ranges
 }
 
-/// Returns the memory ranges that contain the structs at these addresses, which must be in
-/// ascending order.
+/// Returns the memory ranges that contain the structs at these addresses, in ascending order.
+///
+/// The engine may be about to overwrite the structs, so this doesn't sort the addresses. Most of
+/// them are close to the one before, because the engine allocates the nodes of a graph almost in
+/// the order in which it computes them. That leaves only a few ranges to sort.
 fn struct_ranges(addresses: &[Address], struct_bytes: usize) -> Vec<MemoryRange> {
     let mut ranges: Vec<MemoryRange> = Vec::new();
     for at in addresses {
-        if let Some((start, length)) = ranges.last_mut()
-            && let distance = at.0 - start.0
-            && distance <= as_u64(*length) + MAX_GAP_BYTES
-            && let Ok(distance) = usize::try_from(distance)
+        let new = (*at, struct_bytes);
+        if let Some(last) = ranges.last_mut()
+            && let Some(joined) = join(*last, new)
         {
-            *length = distance + struct_bytes;
+            *last = joined;
         } else {
-            ranges.push((*at, struct_bytes));
+            ranges.push(new);
         }
     }
+    join_ranges(&mut ranges);
     ranges
+}
+
+/// Sorts the ranges and joins those that are close together.
+fn join_ranges(ranges: &mut Vec<MemoryRange>) {
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, previous| {
+        let joined = join(*previous, *next);
+        *previous = joined.unwrap_or(*previous);
+        joined.is_some()
+    });
+}
+
+/// Returns the range that contains both ranges, or `None` if the gap between them is too large.
+fn join(one: MemoryRange, other: MemoryRange) -> Option<MemoryRange> {
+    let ((start, bytes), (next, next_bytes)) = (one.min(other), one.max(other));
+    let distance = usize::try_from(next.0 - start.0).ok()?;
+    let is_near = distance <= bytes + MAX_GAP_BYTES;
+    is_near.then(|| (start, bytes.max(distance + next_bytes)))
 }
 
 /// Returns whether a GPU computes this operation, or another device that isn't the CPU. The result
@@ -952,10 +972,6 @@ fn check_whole(whole: &impl Fn() -> bool) -> Result<(), String> {
         true => Ok(()),
         false => Err("the engine has started a new graph".to_owned()),
     }
-}
-
-fn as_u64(bytes: usize) -> u64 {
-    u64::try_from(bytes).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -982,6 +998,10 @@ mod tests {
     const FLAG: u32 = 16;
     /// The data of all tensors.
     const DATA: Address = Address(0x1000);
+
+    fn as_u64(bytes: usize) -> u64 {
+        u64::try_from(bytes).unwrap()
+    }
 
     fn graph_reader() -> GraphReader {
         graph_reader_for(&LLAMA_CPP)
@@ -1666,6 +1686,19 @@ mod tests {
         ];
         let ranges = ranges.map(|(start, bytes)| (Address(start), bytes));
         assert_eq!(graph_ranges(&nodes, &leaves, BYTES), ranges);
+    }
+
+    /// The engine computes some nodes in another order than it has allocated them.
+    #[test]
+    fn order_of_the_nodes_does_not_change_the_ranges() {
+        let offsets = [0, 0x100, 0x300, 0x500, 0xa00, 0xf00, 0x40_0000, 0x40_0100];
+        let nodes = offsets.map(|offset| Address(0x10_0000 + offset));
+        let ranges = [(Address(0x10_0000), 0x1000), (Address(0x50_0000), 0x200)];
+        // Each of these steps visits all eight nodes once. The last one goes backwards.
+        for step in [1, 3, 5, 7] {
+            let order: Vec<Address> = (0..8).map(|i| nodes[i * step % 8]).collect();
+            assert_eq!(graph_ranges(&order, &[], 0x100), ranges, "step {step}");
+        }
     }
 
     #[test]
