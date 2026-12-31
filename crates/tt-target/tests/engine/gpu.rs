@@ -75,6 +75,47 @@ fn root_gpu_experts_in_cpu_memory_are_reported() {
     }
 }
 
+/// A common way to save GPU memory is to keep only some of a layer's expert tensors in CPU memory.
+/// The CPU and the GPU then multiply with the same experts, but read copies of their numbers.
+#[test]
+#[ignore = "needs root and an engine with Vulkan"]
+fn root_gpu_layer_with_experts_on_both_devices_is_reported() {
+    for (in_cpu_memory, prompt) in [
+        (&["ffn_up_exps", "ffn_down_exps"][..], 31),
+        (&["ffn_gate_exps"], 100),
+    ] {
+        let test = format!("gpu-split-{prompt}-{}", in_cpu_memory.len());
+        let routed = model(&test);
+        let places: Vec<String> = in_cpu_memory
+            .iter()
+            .map(|name| format!("{name}=CPU"))
+            .collect();
+        let options = ["--override-tensor", &places.join(",")];
+        let server = Server::start_on_gpu(&routed.file, &options, &[]).unwrap();
+        let prompt: Vec<u32> = [3, 50, 101].into_iter().cycle().take(prompt).collect();
+        let trace = compare_with_known_routing(&routed, &server, &prompt, 20);
+        let table = trace.all.iter().find_map(|observation| match observation {
+            Observation::ModelFound { table, .. } => Some(table.clone()),
+            _ => None,
+        });
+        let model = Model::new(table.unwrap()).unwrap();
+        for (graph, ..) in trace.passes() {
+            for read in graph
+                .reads
+                .iter()
+                .filter(|read| read.access == Access::Experts)
+            {
+                let name = &model.tensor(read.tensor).unwrap().name;
+                let expected = match in_cpu_memory.iter().any(|part| name.contains(part)) {
+                    true => Location::File,
+                    false => Location::Gpu,
+                };
+                assert_eq!(read.location, expected, "{test}: {name}");
+            }
+        }
+    }
+}
+
 /// The engine's expert cache has room for a part of the experts. A pass with up to 32 tokens computes
 /// with the copies in the cache. In a longer one, only the last layer does, because it only
 /// processes the last token.
