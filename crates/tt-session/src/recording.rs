@@ -142,7 +142,8 @@
 //! unknown how much of its graph was computed.
 //!
 //! `ns` is the time that the pass took. The key is missing if that's unknown: a GPU can still be
-//! computing when the engine starts the next pass, for example during a long prompt.
+//! computing when the engine starts the next pass, for example during a long prompt, and the first
+//! pass can end before the recorder is able to detect that.
 //!
 //! `experts` has one entry for each entry in `experts` of the graph: the numbers of the experts
 //! that were used, in ascending order. An empty list means that none was used. If some are unknown,

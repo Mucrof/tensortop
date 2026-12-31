@@ -388,8 +388,8 @@ impl Engine {
                 (Source::Text, text_state()),
             ];
             // The first compute call tells us its return address, and we have to attach a probe
-            // there before the call returns. Without real-time priority we may miss the end of this
-            // one call.
+            // there before the call returns. Otherwise the time of this pass is unknown, which is
+            // more likely without real-time priority.
             if on_compute.is_some() {
                 let _ = system::set_realtime(true);
             }

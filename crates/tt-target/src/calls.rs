@@ -15,6 +15,9 @@
 //! ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_sched_compute_splits,
 //! tools/server/server-context.cpp
 //!
+//! The first call often returns before the probe at its return address is attached, in particular
+//! with a GPU. The next event of the same thread or scheduler shows that it's over.
+//!
 //! Every event contains the number of events that were lost before it. A lost event can be the end
 //! of any call or the reset of any scheduler, so everything known from before a gap is discarded.
 //! Lost expert events are counted separately. They only make the experts of the running calls
@@ -81,7 +84,7 @@ pub enum Message {
     },
     /// `experts` has one entry per expert selection of the graph. `tokens` contains the input token
     /// IDs, or `None` if the text is turned off or some of them were lost. `duration_ns` is `None`
-    /// if it's unknown when the GPU started or finished this pass.
+    /// if it's unknown when the GPU started or finished this pass, or if the return was missed.
     Ended {
         call: u64,
         duration_ns: Option<u64>,
@@ -212,7 +215,7 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
             } => {
                 self.add_return_address(returns_to, false);
                 let scheduler = Address(scheduler);
-                self.drop_finished_calls(event, scheduler);
+                self.finish_calls(event, scheduler);
                 let is_queued = match self.gpu.remove(&scheduler) {
                     Some(GpuState::Computing { run, .. }) => {
                         self.report_end(run, None);
@@ -248,9 +251,10 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
             EventKind::Reset { scheduler } => {
                 let scheduler = Address(scheduler);
                 self.current.remove(&scheduler);
-                // If a call still seems to be running, we either missed its end, or it is
-                // allocating its graph itself. In both cases it's unknown what it computes.
-                self.drop_finished_calls(event, scheduler);
+                // If a call still seems to be running, its end was missed. A call could also reset
+                // the scheduler itself, but only if its graph isn't allocated yet, and such a
+                // graph can't be read.
+                self.finish_calls(event, scheduler);
                 self.close_spans(event.thread, scheduler, self.interval);
             }
             EventKind::Wait {
@@ -259,7 +263,7 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
             } => {
                 self.add_return_address(returns_to, true);
                 let scheduler = Address(scheduler);
-                self.drop_finished_calls(event, scheduler);
+                self.finish_calls(event, scheduler);
                 self.close_spans(event.thread, scheduler, self.interval);
                 self.wait(event, scheduler, returns_to);
             }
@@ -325,30 +329,25 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
         }
     }
 
-    /// Removes the calls that must be over, because this event is on the same thread or belongs to
-    /// the same scheduler, which only computes one graph at a time. Usually their end is missing
-    /// because an exception was thrown out of the call. But if the probe at the return address has
-    /// never fired, it may have been attached too late, so the call is reported as lost. If the
-    /// engine was waiting for the results of the call, only its time is unknown.
-    fn drop_finished_calls(&mut self, event: &Event<'_>, scheduler: Address) {
-        let before = |thread: &u32, run: &mut RunningCall| {
+    /// Finishes the calls that must be over, because this event is on the same thread or belongs to
+    /// the same scheduler, which only computes one graph at a time. If the probe at the return
+    /// address has fired before, the end is missing because an exception was thrown out of the call,
+    /// and nothing is reported. Otherwise the call returned before the probe was attached. Its
+    /// result is unknown then, and it counts as successful, because errors are rare.
+    /// ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_sched_alloc_splits doesn't
+    /// call `ggml_backend_sched_synchronize`, so a wait never begins during a compute call.
+    fn finish_calls(&mut self, event: &Event<'_>, scheduler: Address) {
+        let is_over = |thread: &u32, run: &mut RunningCall| {
             *thread == event.thread || run.scheduler == scheduler
         };
-        let finished: Vec<(u32, RunningCall)> = self.running.extract_if(before).collect();
-        let mut count = 0;
+        let finished: Vec<(u32, RunningCall)> = self.running.extract_if(is_over).collect();
         for (_, run) in finished {
             if run.gap_ns.is_some() {
+                // The engine was waiting for the results, so only the time is unknown.
                 self.report_end(run, None);
             } else if self.return_addresses.get(&run.return_address) != Some(&true) {
-                count += 1;
+                self.handle_return(run, None, event.lost_lookups);
             }
-        }
-        if count > 0 {
-            (self.send)(Message::Lost {
-                source: Source::Tensors,
-                count,
-                at_ns: event.at_ns,
-            });
         }
     }
 
@@ -498,24 +497,31 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
             return;
         };
         span.last_interval = Some(interval);
-        let Some(mut run) = self.running.remove(&event.thread) else {
+        let Some(run) = self.running.remove(&event.thread) else {
             return;
         };
-        let has_waited = run.gap_ns.is_some();
-        // A failed call didn't compute the whole graph. The function that waits has no result.
-        // ENGINE(llama.cpp b13710): ggml/include/ggml.h GGML_STATUS_SUCCESS
-        if status != 0 && !has_waited {
-            return;
+        if run.gap_ns.is_some() {
+            // The engine has waited for the GPU.
+            self.gpu.insert(run.scheduler, GpuState::Idle);
+            self.report_end(run, Some(event.at_ns));
+        } else if status == 0 {
+            // Otherwise the call has failed and didn't compute the whole graph.
+            // ENGINE(llama.cpp b13710): ggml/include/ggml.h GGML_STATUS_SUCCESS
+            self.handle_return(run, Some(event.at_ns), event.lost_lookups);
         }
+    }
+
+    /// Handles the return of a successful compute call. `returned_ns` is `None` if it was missed.
+    fn handle_return(&mut self, mut run: RunningCall, returned_ns: Option<u64>, lost_lookups: u32) {
         // The engine only looks up experts during the compute call, not while it waits for the GPU.
-        run.has_lost_experts |=
-            !has_waited && growth(run.lost_lookups, event.lost_lookups).is_some();
+        run.has_lost_experts |= growth(run.lost_lookups, lost_lookups).is_some();
         let scheduler = run.scheduler;
-        let state = if run.graph.ends_on_gpu && !has_waited {
-            let returned_ns = event.at_ns;
+        let state = if run.graph.ends_on_gpu {
+            // If the return was missed, the call may have returned right after it began.
+            let returned_ns = returned_ns.unwrap_or(run.began_ns);
             GpuState::Computing { run, returned_ns }
         } else {
-            self.report_end(run, Some(event.at_ns));
+            self.report_end(run, returned_ns);
             GpuState::Idle
         };
         self.gpu.insert(scheduler, state);
@@ -546,8 +552,7 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
         self.running.insert(event.thread, run);
     }
 
-    /// Reports the end of a successful call. `ended_ns` is `None` if it's unknown when the GPU has
-    /// finished.
+    /// Reports the end of a successful call. `ended_ns` is `None` if it's unknown when it ended.
     fn report_end(&mut self, run: RunningCall, ended_ns: Option<u64>) {
         let selections = run.graph.selections.iter().zip(&run.experts);
         let missing_reason = self.expert_status.reason();
@@ -1237,17 +1242,25 @@ mod tests {
         );
     }
 
+    /// The probe at the return address can only be attached after the first call has begun.
     #[test]
-    fn call_that_ends_before_its_probe_is_attached_counts_as_lost() {
-        let last = "3 took 0: []";
-        for (event, lists) in [(begin(2), 1), (reset(1), 2)] {
-            let log = messages(
-                (0..lists).map(|_| list(0)).collect(),
-                &[begin(1), event, begin(3), back(3)],
-            );
-            assert_eq!(log[..2], ["1: Some(0) tokens", "lost 1"]);
-            assert_eq!(log.last().map(String::as_str), Some(last));
+    fn missed_return_makes_only_the_time_unknown() {
+        let ids = raw(&[3, 70, 99, 3, 0, 70]);
+        let ids = EventKind::RowLookup(RowIds::new((5, NUMBERS), (2, 3, 0), &ids));
+        let ids = event(1, STACK - 64, ids);
+        for events in [
+            &[begin(1), ids, begin(2), back(2)][..],
+            &[begin(1), ids, reset(1), begin(2), back(2)],
+        ] {
+            let log = messages(vec![list(3); 2], events);
+            let first = "1 took unknown time: [([0, 3, 70, 99], None)]";
+            assert_eq!(log[..2], ["1: Some(3) tokens", first]);
+            assert!(log[3].starts_with("2 took 0: "), "{log:?}");
         }
+        // The lost lookup may have been one of this call.
+        let log = messages(vec![list(3)], &[begin(1), after_loss(1, begin(2))]);
+        let first = "1 took unknown time: [([], Some(Lost { events: 1 }))]";
+        assert_eq!(log[1..3], ["lost 1 expert lookups", first]);
     }
 
     #[test]
@@ -1327,9 +1340,13 @@ mod tests {
             "4 took 0: []",
         ];
         let mut graphs = vec![list_on_gpu(0); 4];
-        let mut log = messages(graphs.clone(), &events);
-        log.retain(|line| line.contains("took"));
-        assert_eq!(log, expected);
+        let mut without_first_return = events.clone();
+        without_first_return.remove(3);
+        for events in [&events, &without_first_return] {
+            let mut log = messages(graphs.clone(), events);
+            log.retain(|line| line.contains("took"));
+            assert_eq!(log, expected);
+        }
         // The time of a pass that ends on the CPU is unknown as well if it begins behind them.
         graphs[2] = list(0);
         let mut log = messages(graphs, &events);
@@ -1372,15 +1389,13 @@ mod tests {
     /// The GPU may have finished long before the engine waits for it.
     #[test]
     fn time_is_unknown_if_the_engine_waits_late() {
+        let begins = [at(0, wait(0)), at(0, waited(0)), at(100, begin(1))];
+        let waits = |from| [at(from, wait(1)), at(1100, waited(1))];
         for (gap, expected) in [(50, "1 took 1000: []"), (51, "1 took unknown time: []")] {
-            let events = [
-                at(0, wait(0)),
-                at(0, waited(0)),
-                at(100, begin(1)),
-                at(200, back(1)),
-                at(200 + gap, wait(1)),
-                at(1100, waited(1)),
-            ];
+            let events = [&begins[..], &[at(200, back(1))], &waits(200 + gap)].concat();
+            assert_eq!(ends(list_on_gpu(0), &events), [expected]);
+            // If the return was missed, the call may have returned right after it began.
+            let events = [&begins[..], &waits(100 + gap)].concat();
             assert_eq!(ends(list_on_gpu(0), &events), [expected]);
         }
     }

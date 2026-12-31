@@ -1,10 +1,10 @@
 //! An engine that computes on a GPU, or on a software driver for Vulkan that replaces it.
 
-use std::time::Duration;
+use std::{mem, thread, time::Duration};
 
 use tt_fixtures::Server;
 use tt_model::{Model, TensorKind};
-use tt_session::{Access, Location, Observation, Reason, UsedExperts};
+use tt_session::{Access, CallId, Location, Observation, Reason, UsedExperts};
 
 use crate::{
     NO_CHECKPOINTS, compare_with_known_routing, engine, expected_experts,
@@ -209,6 +209,34 @@ fn root_gpu_experts_in_gpu_memory_are_unknown() {
             tokens = vec![routed.next(tokens[tokens.len() - 1])];
         }
     }
+}
+
+/// The first compute call returns before a probe can be attached to its return address.
+#[test]
+#[ignore = "needs root and an engine with Vulkan"]
+fn root_gpu_first_pass_after_attaching_is_reported() {
+    let routed = model("gpu-first-pass");
+    let server = Server::start_on_gpu(&routed.file, &[], &[]).unwrap();
+    // The first call after the start takes longer, because the driver compiles the shaders.
+    assert!(server.complete(&[3; 8], 3).unwrap());
+    let mut is_attached = false;
+    let observations = thread::scope(|scope| {
+        trace_until(&server, Duration::from_secs(20), |observation| {
+            // The first observation is reported once all probes are attached.
+            if !mem::replace(&mut is_attached, true) {
+                scope.spawn(|| assert!(server.complete(&[3; 8], 3).unwrap()));
+            }
+            matches!(observation, Observation::PassEnded(end) if end.call == CallId(3))
+        })
+    });
+    let ends = observations
+        .iter()
+        .filter_map(|observation| match observation {
+            Observation::PassEnded(end) => Some(end.call),
+            Observation::Lost { source, count, .. } => panic!("{count} lost: {source:?}"),
+            _ => None,
+        });
+    assert_eq!(ends.collect::<Vec<_>>(), [1, 2, 3].map(CallId));
 }
 
 /// With a GPU, the compute call can return long before the pass is over.

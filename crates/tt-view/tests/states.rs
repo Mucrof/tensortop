@@ -354,7 +354,7 @@ fn unknown_time_of_a_pass_is_explained() {
     for paused in [false, true] {
         scene.paused = paused;
         let text = draw_rows(&scene, &mut ViewSettings::default(), 80, 30).join("\n");
-        let message = "It's unknown when the GPU started or finished this pass.";
+        let message = "The exact start or end of this pass is unknown, so no time is shown.";
         assert!(text.contains(message), "{text}");
     }
     let mut settings = ViewSettings::default();

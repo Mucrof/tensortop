@@ -325,8 +325,9 @@ pub struct PassEnded {
     pub call: CallId,
     /// Time from the start of the compute call until the result was complete. `None` if unknown: a
     /// GPU can still be computing when the call returns, and the engine doesn't always wait for it
-    /// before it starts the next pass. A known time can be up to 5 % too long, because the GPU may
-    /// have finished shortly before the engine began to wait.
+    /// before it starts the next pass. The end of the first pass after attaching can also be
+    /// missed. A known time can be up to 5 % too long, because the GPU may have finished shortly
+    /// before the engine began to wait.
     pub duration_ns: Option<u64>,
     /// One entry for each set in [`ComputeGraph::selections`], in the same order.
     pub experts: Vec<UsedExperts>,

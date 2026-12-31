@@ -438,16 +438,16 @@ fn loading_message(frame: &FrameData, shown: Option<&ShownModel>) -> String {
 
 /// Doesn't give a reason, because it's unknown: the pass may have failed, or it may have ended
 /// before the probe for its end was attached. The address for that probe is only known after the
-/// first compute call.
+/// first compute call has begun, and only the next call shows that the first one is over.
 fn missing_end_message(pass: &Pass) -> Option<String> {
     (pass.end == PassEnd::Missing)
         .then(|| "The end of this pass was not recorded, so its usage is unknown.".to_owned())
 }
 
 /// llama.cpp hands the parts of a long prompt to the GPU one after another, and only waits for the
-/// last one. The time of the first pass after attaching can be unknown as well.
+/// last one. The time of the first pass after attaching can be unknown as well, also without a GPU.
 fn unknown_time_message(pass: &Pass) -> Option<String> {
-    let message = "It's unknown when the GPU started or finished this pass.";
+    let message = "The exact start or end of this pass is unknown, so no time is shown.";
     (pass.end == PassEnd::Completed { ns: None }).then(|| message.to_owned())
 }
 
