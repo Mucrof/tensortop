@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tt_fixtures::{Mapper, Routed, engine_directory, server_command};
+use tt_fixtures::{Mapper, Routed, engine_directory, lock_engine_search, server_command};
 use tt_model::{Model, Piece, SetId};
 use tt_session::{ModelId, Observation, PieceList, Reason, Source, SourceState, UncheckedReason};
 use tt_target::{Engine, EngineSearch, Error, IdleReason};
@@ -222,6 +222,7 @@ fn root_process_is_opened_again_when_it_has_loaded_ggml() {
     let mut process = Mapper::start(&routed.file, &[]).unwrap();
     let pid = process.pid();
     let traced = Some((pid, IdleReason::NoPasses { has_model: true }));
+    let _lock = lock_engine_search().unwrap();
     let mut search = EngineSearch::new(None, &[]);
     let mut poll = || {
         let found = search.poll(traced).ok();
@@ -267,6 +268,7 @@ fn root_child_with_ggml_replaces_its_parent_without() {
 
         // If nothing was selected, tensortop has chosen this process because of its model, and
         // stays with it as long as it has one.
+        let _lock = lock_engine_search().unwrap();
         let mut search = EngineSearch::new(None, &[]);
         assert!(next_engine(&mut search, traced(true), THREE_SCANS).is_none());
         // This search covers the whole machine and returns the engine that was started last, which

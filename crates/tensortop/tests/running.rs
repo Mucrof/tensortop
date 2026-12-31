@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime};
 
 use pty::{TIMEOUT, Terminal, test_dir, wait_until};
 use rustix::pipe::fcntl_setpipe_size;
-use tt_fixtures::{Mapper, Routed, Server, is_ik_llama_cpp, routed};
+use tt_fixtures::{Mapper, Routed, Server, is_ik_llama_cpp, lock_engine_search, routed};
 use tt_model::Tensor;
 use tt_session::{CallId, Observation, PassEnded, PieceList};
 
@@ -955,7 +955,9 @@ fn root_model_file_can_be_passed_if_not_detected() {
 
 /// Returns the list of engines that the program prints, without the help below it.
 fn engine_list(command: &mut Command) -> String {
+    let lock = lock_engine_search().unwrap();
     let output = command.output().unwrap();
+    drop(lock);
     assert_eq!(str::from_utf8(&output.stderr).unwrap(), "");
     assert!(output.status.success());
     let printed = String::from_utf8(output.stdout).unwrap();
@@ -986,11 +988,13 @@ fn root_multiple_engines_are_listed() {
     let unnamed = Server::start_unnamed(&model.file, &["--load-mode", "none"]).unwrap();
     let (_, one) = engine(&dir);
     let (_, two) = engine(&dir);
+    let lock = lock_engine_search().unwrap();
     let output = Command::new(PROGRAM)
         .args(["record", "--out", "none"])
         .current_dir(&dir)
         .output()
         .unwrap();
+    drop(lock);
     assert_eq!(output.status.code(), Some(1));
     let output_text = String::from_utf8(output.stderr).unwrap();
     let list = engine_list(&mut Command::new(PROGRAM));
@@ -1045,7 +1049,10 @@ fn engine_of_the_same_user_is_listed_without_root() {
 
 /// Returns what `tensortop doctor` prints about each data source.
 fn source_lines(command: &mut Command) -> Vec<String> {
+    // The program also lists all engines.
+    let lock = lock_engine_search().unwrap();
     let output = command.output().unwrap();
+    drop(lock);
     assert_eq!(str::from_utf8(&output.stderr).unwrap(), "");
     assert!(output.status.success());
     let printed = String::from_utf8(output.stdout).unwrap();

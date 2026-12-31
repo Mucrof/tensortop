@@ -12,7 +12,7 @@ mod next;
 mod pages;
 
 use std::{
-    fs,
+    fs::{self, File},
     ops::ControlFlow,
     path::{Path, PathBuf},
     process::Command,
@@ -21,7 +21,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tt_fixtures::{Routed, Server, is_ik_llama_cpp, routed, routed_with_biases};
+use tt_fixtures::{
+    Routed, Server, delay_engine_searches, is_ik_llama_cpp, routed, routed_with_biases,
+};
 use tt_model::{Model, TensorKind};
 use tt_session::{
     Access, ComputeGraph, Location, Observation, PassBegan, PassEnded, Reason, Session, Source,
@@ -39,6 +41,8 @@ struct Trace {
     all: Vec<Observation>,
     /// Number of observations before the test's own work started.
     warm_up: usize,
+    /// Prevents other tests from loading pages of the model file until the test has checked them.
+    _no_searches: File,
 }
 
 /// Stops tracing on drop, even if the test panics. Otherwise the test would wait for its threads
@@ -78,6 +82,7 @@ fn wait_until_quiet(logs: &[Mutex<Vec<Observation>>]) -> Vec<usize> {
 /// comes first, because a pass of these small models takes less than a millisecond, which is too
 /// short to read the first compute graph or to catch the end of the first pass.
 fn trace(server: &Server, engines: Vec<Engine>, callback: impl FnOnce()) -> Vec<Trace> {
+    let no_searches = delay_engine_searches().unwrap();
     let stop = StopSignal::new().unwrap();
     let logs: Vec<Mutex<Vec<Observation>>> = engines.iter().map(|_| Mutex::default()).collect();
     let before = thread::scope(|scope| {
@@ -118,6 +123,7 @@ fn trace(server: &Server, engines: Vec<Engine>, callback: impl FnOnce()) -> Vec<
         .map(|(all, before)| Trace {
             all,
             warm_up: before,
+            _no_searches: no_searches.try_clone().unwrap(),
         })
         .collect()
 }
@@ -125,6 +131,7 @@ fn trace(server: &Server, engines: Vec<Engine>, callback: impl FnOnce()) -> Vec<
 /// Traces an engine until its process exits, which `callback` has to cause. It gets the
 /// observations so far.
 fn trace_until_exit(engine: Engine, callback: impl FnOnce(&Mutex<Vec<Observation>>)) -> Trace {
+    let no_searches = delay_engine_searches().unwrap();
     let stop = StopSignal::new().unwrap();
     let all: Mutex<Vec<Observation>> = Mutex::default();
     let push = |observation| {
@@ -145,6 +152,7 @@ fn trace_until_exit(engine: Engine, callback: impl FnOnce(&Mutex<Vec<Observation
     Trace {
         all: all.into_inner().unwrap(),
         warm_up: 0,
+        _no_searches: no_searches,
     }
 }
 

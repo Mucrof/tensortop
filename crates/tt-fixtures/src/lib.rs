@@ -36,6 +36,24 @@ pub fn lock_idle_page_tracking() -> io::Result<File> {
     Ok(directory)
 }
 
+/// Waits until no test checks the page cache of a model file. A test needs this lock while
+/// tensortop searches the whole machine for engines, because that reads the header of every model
+/// file. The kernel's read-ahead then loads other pages as well, or all of a small file. The lock
+/// is released when the file is dropped.
+pub fn lock_engine_search() -> io::Result<File> {
+    let directory = File::open("/proc")?;
+    directory.lock()?;
+    Ok(directory)
+}
+
+/// Waits until no test searches the whole machine for engines, and delays such searches until the
+/// file is dropped. Several tests can do this at the same time.
+pub fn delay_engine_searches() -> io::Result<File> {
+    let directory = File::open("/proc")?;
+    directory.lock_shared()?;
+    Ok(directory)
+}
+
 /// Row of the map in which a tensor is shown.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Row {
