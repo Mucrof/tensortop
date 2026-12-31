@@ -102,7 +102,8 @@ pub struct Graph {
     pub token_ids: Option<Address>,
     /// Number of input tokens. `None` if the graph doesn't have this input.
     pub tokens: Option<u32>,
-    /// Number of tokens that request logits. `None` if the graph computes those of all tokens.
+    /// Number of tokens that request logits. `None` if it's unknown, or if the engine computes
+    /// something else, such as an embedding.
     pub outputs: Option<u32>,
     /// Whether a GPU computes the last operation, or another device that isn't the CPU. The compute
     /// call can then return before that device has finished. If the last operation is computed by
@@ -365,8 +366,10 @@ impl GraphReader {
         if let Some((ids, tokens)) = input(b"inp_tokens") {
             (graph.token_ids, graph.tokens) = (Some(ids), Some(tokens));
         }
-        let outputs = input(self.layout.variant.output_ids).map(|(_, outputs)| outputs);
-        graph.outputs = outputs.or_else(|| self.output_rows(block, &nodes, graph.tokens?));
+        if self.computes_logits(&nodes) {
+            let outputs = input(self.layout.variant.output_ids).map(|(_, outputs)| outputs);
+            graph.outputs = outputs.or_else(|| self.output_rows(block, &nodes, graph.tokens?));
+        }
         Ok(graph)
     }
 
@@ -387,6 +390,21 @@ impl GraphReader {
             .ok()?;
         let sizes = buffers.values().map(|(buffer, _)| buffer.size_bytes);
         (!buffers.is_empty()).then(|| sizes.fold(0, u64::saturating_add))
+    }
+
+    /// Returns whether the engine needs the logits of this graph. For embeddings and rankings, and in
+    /// the encoder of a model such as T5, it requests an output for every token, as if it had
+    /// generated them. Some versions then still compute the logits.
+    /// ENGINE(llama.cpp b8681, b13710): src/llama-graph.cpp build_pooling, src/models/t5.cpp,
+    /// src/llama-context.cpp llama_context::encode, llama_context::decode
+    fn computes_logits(&self, nodes: &[Node<'_>]) -> bool {
+        let position = |name: &[u8]| nodes.iter().rposition(|(_, node)| node.name() == name);
+        let Some(logits) = position(b"result_output") else {
+            return false;
+        };
+        let embeddings = position(b"result_embd_pooled");
+        let has_both = self.layout.variant.embeds_generated_text;
+        embeddings.is_none_or(|at| has_both && at < logits)
     }
 
     /// Returns the number of tokens that request logits if the input with their positions has no
@@ -1201,6 +1219,16 @@ mod tests {
         }
     }
 
+    /// Adds an operation with this name, such as `result_output` for the logits.
+    fn add_result(memory: &mut TestMemory, name: &'static str) -> Address {
+        memory.add_tensor(&NewTensor {
+            name,
+            operation: MULTIPLY,
+            sizes: [1; 4],
+            ..NewTensor::default()
+        })
+    }
+
     /// A weight, directly followed by a graph with a single node that multiplies it with the
     /// tokens.
     struct SmallGraph {
@@ -1315,6 +1343,7 @@ mod tests {
             node(MULTIPLY, one, true, &[unused, tokens]),
             node(MULTIPLY, [8, 0, 1, 1], false, &[unused, tokens]),
             node(VIEW, one, false, &[unused]),
+            add_result(&mut memory, "result_output"),
         ];
         let graph = memory.add_graph(&nodes, &[table, tokens, outputs, ids]);
         let mut graphs = graph_reader();
@@ -2006,6 +2035,7 @@ mod tests {
         let tokens = memory.add_tensor(&new("inp_tokens", NONE, [5, 1]));
         let ids = memory.add_tensor(&new("leaf_1", NONE, [2, 1]));
         let states = memory.add_tensor(&new("cache_r_l0", NONE, [40, 1]));
+        let logits = add_result(&mut memory, "result_output");
         let mut node = |operation, sizes, view_of, sources: &[Address]| {
             memory.add_tensor(&NewTensor {
                 view_of,
@@ -2032,6 +2062,7 @@ mod tests {
             look_up(3, all, selected),
             look_up(3, groups, ids),
             product,
+            logits,
         ];
         let cases = [
             (look_up(2, all, ids), Some(2)),
@@ -2047,6 +2078,38 @@ mod tests {
             let (graph, _) = graph_reader().read(graph, || true);
             assert_eq!(graph.unwrap().outputs, expected, "case {i}");
         }
+    }
+
+    #[test]
+    fn outputs_are_unknown_if_the_engine_needs_no_logits() {
+        let outputs_of = |variant, results: &[&'static str]| {
+            let mut memory = TestMemory::with_variant(variant);
+            let inputs = ["inp_tokens", "out_ids", "inp_out_ids"].map(|name| {
+                memory.add_tensor(&NewTensor {
+                    name,
+                    sizes: [5, 1, 1, 1],
+                    ..NewTensor::default()
+                })
+            });
+            let nodes = results.iter().map(|name| add_result(&mut memory, name));
+            let nodes: Vec<Address> = nodes.collect();
+            let graph = memory.add_graph(&nodes, &inputs);
+            let mut graphs = graph_reader_for(variant);
+            graphs.read(graph, || true).0.unwrap().outputs
+        };
+        let (logits, embeddings) = ("result_output", "result_embd_pooled");
+        for variant in [&LLAMA_CPP, &IK_LLAMA_CPP] {
+            let outputs = |results: &[_]| outputs_of(variant, results);
+            // The engine can select the next token in the same graph.
+            assert_eq!(outputs(&["result_norm", logits, ""]), Some(5));
+            assert_eq!(outputs(&["result_norm", embeddings]), None);
+            assert_eq!(outputs(&["result_norm", logits, embeddings]), None);
+            // An encoder
+            assert_eq!(outputs(&["result_norm"]), None);
+        }
+        // The embeddings of all tokens, or text of a model with a prediction head in ik_llama.cpp
+        assert_eq!(outputs_of(&LLAMA_CPP, &[embeddings, logits]), None);
+        assert_eq!(outputs_of(&IK_LLAMA_CPP, &[embeddings, logits]), Some(5));
     }
 
     /// ik_llama.cpp has larger structs, multiplies two matrices of an expert in one operation, and
@@ -2099,6 +2162,8 @@ mod tests {
                 ..NewTensor::default()
             })
         });
+        let logits = add_result(&mut memory, "result_output");
+        let nodes = [&nodes[..], &[logits]].concat();
         let graph = memory.add_graph(&nodes, &[tokens, ids, outputs]);
         let (graph, changes) = graph_reader_for(&IK_LLAMA_CPP).read(graph, || true);
         let (graph, name) = (graph.unwrap(), |id: &WeightId| &*changes.added[id.0].name);

@@ -53,6 +53,9 @@ pub struct Variant {
     pub compute_flag: Option<u32>,
     /// Name of the graph input that lists the tokens whose logits are requested.
     pub output_ids: &'static [u8],
+    /// Whether the graph also contains the node for the embeddings if the engine generates text with a
+    /// model that has a prediction head. The logits are then computed after it.
+    pub embeds_generated_text: bool,
     /// Whether the parts of a merged tensor still have a struct each, as views of the merged one.
     pub keeps_merged_parts: bool,
     /// The probes that report the experts, and the functions where they are attached.
@@ -88,6 +91,7 @@ pub static LLAMA_CPP: Variant = Variant {
     leafs: 40,
     compute_flag: Some(16),
     output_ids: b"out_ids",
+    embeds_generated_text: false,
     // Only Ollama's build merges tensors, while it reads them from the file.
     keeps_merged_parts: false,
     expert_probes: &[
@@ -127,6 +131,8 @@ pub static IK_LLAMA_CPP: Variant = Variant {
     leafs: 48,
     compute_flag: None,
     output_ids: b"inp_out_ids",
+    // ENGINE(ik_llama.cpp 34eb4f67): src/llama-build-context.cpp append_pooling
+    embeds_generated_text: true,
     keeps_merged_parts: true,
     // This one reports all experts that the CPU computes, even if a GPU has selected them.
     expert_probes: &[(Probe::ExpertMatrix, "iqk_mul_mat_moe")],

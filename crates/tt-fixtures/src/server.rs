@@ -291,6 +291,14 @@ impl Client {
         Ok(answer.starts_with("HTTP/1.1 200 "))
     }
 
+    /// Computes the embedding of these tokens. Returns whether the request succeeded. The server has
+    /// to be started with `--embeddings`.
+    pub fn embed(&self, tokens: &[u32]) -> Result<bool> {
+        let body = format!(r#"{{"input":{tokens:?}}}"#);
+        let answer = self.request("POST /v1/embeddings", &body)?;
+        Ok(answer.starts_with("HTTP/1.1 200 "))
+    }
+
     /// Asks a router to stop the child server of this model, without waiting for it to exit.
     /// Returns false if it isn't running.
     pub fn unload(&self, model: &str) -> Result<bool> {

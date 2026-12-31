@@ -1018,7 +1018,8 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         };
         let on_disk = matched.model_index;
         self.remember_pass(call, at_ns, Some(on_disk));
-        let outputs = graph.outputs.unwrap_or(tokens).min(tokens);
+        // Without this number, a pass with several tokens most likely processes a prompt.
+        let outputs = graph.outputs.unwrap_or(1).min(tokens);
         self.report(Observation::PassBegan(PassBegan {
             call: CallId(call),
             at,

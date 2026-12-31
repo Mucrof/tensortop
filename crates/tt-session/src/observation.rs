@@ -310,7 +310,8 @@ pub struct PassBegan {
     pub at: Time,
     pub graph: GraphId,
     pub tokens: u32,
-    /// Number of tokens that request logits. Equal to `tokens` in a pass that generates text.
+    /// Number of tokens that request logits. Equal to `tokens` in a pass that generates text. At most
+    /// 1 if the number is unknown, or if the engine computes something else, such as an embedding.
     pub outputs: u32,
 }
 

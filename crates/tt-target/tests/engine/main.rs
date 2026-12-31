@@ -412,6 +412,30 @@ fn root_text_of_each_pass_is_reported() {
     assert_eq!(texts, expected);
 }
 
+/// To compute an embedding, the engine requests an output for every token, as if it had generated
+/// them.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_embeddings_do_not_count_as_generated_text() {
+    let routed = model("embeddings");
+    let options = ["--embeddings", "--pooling", "mean"];
+    let server = Server::start(&routed.file, &options, &[]).unwrap();
+    let tokens = [5, 7, 9];
+    let traces = trace(&server, vec![engine(&server)], || {
+        assert!(server.embed(&tokens).unwrap());
+        assert!(server.complete(&[5], 2).unwrap());
+    });
+    let passes = traces[0].passes();
+    let outputs = passes
+        .iter()
+        .map(|(_, pass, _)| (pass.tokens, pass.outputs));
+    assert_eq!(outputs.collect::<Vec<_>>(), [(3, 1), (1, 1), (1, 1)]);
+    // The last layer also computes all tokens.
+    let experts = (0..routed.layers).map(|layer| experts_in_layer(&routed, &tokens, layer));
+    let end = passes[0].2.unwrap();
+    assert_eq!(end.experts, experts.collect::<Vec<_>>());
+}
+
 /// Two traces don't disturb each other, even if one of them runs without experts.
 #[test]
 #[ignore = "needs root and the engine"]
