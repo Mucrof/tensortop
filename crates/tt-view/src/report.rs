@@ -7,7 +7,7 @@ use std::thread;
 
 use tt_model::{Piece, ReadPattern, Tensor, TensorKind};
 use tt_session::{
-    Amount, BytesByLocation, ModelId, ModelView, Pass, PassEnd, PassKind, PassRange,
+    Amount, BytesByLocation, DiskActivity, ModelId, ModelView, Pass, PassEnd, PassKind, PassRange,
     PredictedReads, Reason, Residency, RunUsage, Session, Source, Start, Stats, WindowSize,
 };
 
@@ -184,34 +184,72 @@ impl<'a> Report<'a> {
         format!("{tokens} in {passes}.{}", used.unwrap_or_default())
     }
 
-    /// What a pass read from disk on average.
+    /// What a pass read from disk on average, and what the prompts read if they aren't included.
     fn disk_reads(&self) -> String {
         let run = self.passes().with_known_reads();
-        let reread_bytes = run.unattributed_reads().map(|read| read.reread_bytes);
-        let total = run.disk(&self.all).zip(reread_bytes);
-        let passes = u64::from(run.passes());
-        let average = total.and_then(|(disk, reread_bytes)| {
-            let per_pass = (disk.read_bytes + reread_bytes).checked_div(passes)?;
-            Some((disk, per_pass))
-        });
-        let Some((disk, per_pass)) = average else {
+        let Some((disk, read_bytes)) = self.total_reads(&run) else {
             return self.unknown(Source::Disk);
         };
-        let read_ahead = self.model.read_ahead_bytes().map(read_ahead_text);
-        let read_ahead = read_ahead.map_or(String::new(), |text| format!(" {text}"));
-        if per_pass == 0 {
-            return format!("Nothing.{read_ahead}");
-        }
-        let (used, bound) = match disk.used {
-            Amount::Exactly(used) => (used, ""),
-            Amount::AtLeast(used) => (used, "at least "),
+        let prompts = match self.kind {
+            PassKind::Generating => self.prompt_reads(),
+            PassKind::Prompt => None,
         };
-        format!(
-            "{}{} per pass, {bound}{} of it used.{read_ahead}",
-            if disk.uncertain { "At most " } else { "" },
-            bytes(per_pass),
-            bytes(used / passes)
-        )
+        let reads = if read_bytes > 0 {
+            // A few pages can be less than one byte per pass.
+            let (passes, unit) = match read_bytes / u64::from(run.passes()) {
+                0 => (1, "in total"),
+                _ => (u64::from(run.passes()), "per pass"),
+            };
+            let (used, bound) = match disk.used {
+                Amount::Exactly(used) => (used, ""),
+                Amount::AtLeast(used) => (used, "at least "),
+            };
+            format!(
+                "{}{} {unit}, {bound}{} of it used.",
+                if disk.uncertain { "At most " } else { "" },
+                bytes(read_bytes / passes),
+                bytes(used / passes)
+            )
+        } else if prompts.is_some() {
+            "Nothing for generated tokens.".to_owned()
+        } else {
+            "Nothing.".to_owned()
+        };
+        let read_ahead = self.model.read_ahead_bytes().map(read_ahead_text);
+        let sentences = [Some(reads), prompts, read_ahead].into_iter().flatten();
+        sentences.collect::<Vec<_>>().join(" ")
+    }
+
+    /// Describes what all prompts together read from disk. `None` if they read nothing.
+    fn prompt_reads(&self) -> Option<String> {
+        let prompts = self.model.window(PassKind::Prompt, u32::MAX);
+        let passes = prompts.passes();
+        let known = prompts.with_known_reads();
+        let is_complete = known.passes() == passes;
+        let (is_uncertain, read_bytes) = self
+            .total_reads(&known)
+            .map_or((false, 0), |(disk, read_bytes)| {
+                (disk.uncertain, read_bytes)
+            });
+        let bound = match (is_complete, is_uncertain) {
+            (true, _) if read_bytes == 0 => return None,
+            (true, false) => "",
+            (true, true) => "at most ",
+            (false, false) if read_bytes > 0 => "at least ",
+            (false, _) => return Some("It's unknown how much the prompts read.".to_owned()),
+        };
+        Some(format!(
+            "The prompts read {bound}{} in total.",
+            bytes(read_bytes)
+        ))
+    }
+
+    /// What these passes read from disk, and the total with everything that was read again. `None`
+    /// if that's unknown or if there are none.
+    fn total_reads(&self, run: &PassRange) -> Option<(DiskActivity, u64)> {
+        let disk = run.disk(&self.all).filter(|_| run.passes() > 0)?;
+        let reread_bytes = run.unattributed_reads()?.reread_bytes;
+        Some((disk, disk.read_bytes.saturating_add(reread_bytes)))
     }
 
     /// How much of each group of tensors the passes used and read from disk. Empty if they read

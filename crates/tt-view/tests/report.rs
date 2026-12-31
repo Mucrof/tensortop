@@ -61,13 +61,48 @@ fn reports_by_model(recording: &SyntheticRecording) -> Vec<(u32, String)> {
     models.into_iter().zip(reports).collect()
 }
 
-/// Returns the passes of a model that its report is about.
-fn reported_passes(recording: &SyntheticRecording, model: u32) -> Vec<&ExpectedPass> {
-    let of_model = || recording.passes.iter().filter(|pass| pass.model == model);
-    let generates_text = of_model().any(|pass| pass.generates);
-    of_model()
-        .filter(|pass| pass.generates || !generates_text)
-        .collect()
+/// Returns the passes of a model that its report is about, and then the prompts that aren't among
+/// them.
+fn reported_passes(
+    recording: &SyntheticRecording,
+    model: u32,
+) -> (Vec<&ExpectedPass>, Vec<&ExpectedPass>) {
+    let of_model = recording.passes.iter().filter(|pass| pass.model == model);
+    let (generating, prompts): (Vec<_>, Vec<_>) = of_model.partition(|pass| pass.generates);
+    match generating.is_empty() {
+        true => (prompts, generating),
+        false => (generating, prompts),
+    }
+}
+
+/// Returns the state of the whole model after each of these passes. `None` if the recording doesn't
+/// contain all of these answers, which is the case for the longest ones.
+fn answers_after<'a>(
+    recording: &'a SyntheticRecording,
+    passes: &[&ExpectedPass],
+) -> Option<Vec<&'a ExpectedStats>> {
+    let answers = passes.iter().map(|pass| {
+        let is_answer = |answer: &&ExpectedStats| {
+            (answer.model, answer.pass) == (pass.model, pass.pass)
+                && answer.part == Part::WholeModel
+        };
+        recording.answers.iter().find(is_answer)
+    });
+    answers.collect()
+}
+
+/// Returns what each of these passes read from disk, without those for which that's unknown. `None`
+/// if some of them share their disk reads, or if the recording doesn't contain the answers.
+fn disk_reads(recording: &SyntheticRecording, passes: &[&ExpectedPass]) -> Option<Vec<u64>> {
+    if passes.iter().any(|pass| !pass.disk_shared_with.is_empty()) {
+        return None;
+    }
+    let answers = answers_after(recording, passes)?;
+    let known = passes.iter().zip(&answers).filter_map(|(pass, answer)| {
+        let traffic = answer.traffic.filter(|traffic| !traffic.is_partial)?;
+        Some(traffic.read_bytes + pass.unattributed_reads?.reread_bytes)
+    });
+    Some(known.collect())
 }
 
 /// Undoes the line breaks.
@@ -95,24 +130,16 @@ fn reports_fit_into_80_columns() {
     assert!(count > 10, "{count}");
 }
 
-/// Compares the amount in RAM, the disk reads per pass and the first row of the working sets, which
-/// contains the median and the maximum of what single passes used. The recordings contain the exact
-/// numbers for each pass, except for the longest ones.
+/// Compares the amount in RAM and the first row of the working sets, which contains the median and
+/// the maximum of what single passes used.
 #[test]
 fn numbers_match_the_expected_answers() {
-    let (mut compared, mut compared_disk) = (0, 0);
+    let mut compared = 0;
     for recording in recordings() {
         for (model, report) in reports_by_model(&recording) {
             let context = format!("{}, model {model}:\n{report}", recording.label);
-            let passes = reported_passes(&recording, model);
-            let answers = passes.iter().map(|pass| {
-                let is_answer = |answer: &&ExpectedStats| {
-                    (answer.model, answer.pass) == (model, pass.pass)
-                        && answer.part == Part::WholeModel
-                };
-                recording.answers.iter().find(is_answer)
-            });
-            let Some(answers) = answers.collect::<Option<Vec<&ExpectedStats>>>() else {
+            let (passes, _) = reported_passes(&recording, model);
+            let Some(answers) = answers_after(&recording, &passes) else {
                 continue;
             };
 
@@ -127,26 +154,6 @@ fn numbers_match_the_expected_answers() {
             let text = text.split(" in RAM ").nth(1).unwrap();
             let words: Vec<&str> = text.trim_start_matches("At least ").split(' ').collect();
             assert_rounded(words[0], words[1], in_ram.iter().sum(), &context);
-
-            let known = passes.iter().zip(&answers).filter_map(|(pass, answer)| {
-                let traffic = answer.traffic.filter(|traffic| !traffic.is_partial)?;
-                Some(traffic.read_bytes + pass.unattributed_reads?.reread_bytes)
-            });
-            let reads: Vec<u64> = known.collect();
-            let shares_reads = passes.iter().any(|pass| !pass.disk_shared_with.is_empty());
-            if !shares_reads && !reads.is_empty() {
-                let average = reads.iter().sum::<u64>() / u64::try_from(reads.len()).unwrap();
-                let text = unwrapped(&report);
-                let text = text.split("from disk ").nth(1).unwrap();
-                let text = text.trim_start_matches("At most ");
-                let words: Vec<&str> = text.split(' ').take(2).collect();
-                match words[..] {
-                    ["Nothing.", _] => assert_eq!(average, 0, "{context}"),
-                    [number, unit] => assert_rounded(number, unit, average, &context),
-                    _ => panic!("{context}"),
-                }
-                compared_disk += 1;
-            }
 
             let exact = answers.iter().filter_map(|answer| match answer.usage {
                 ExpectedUsage::Yes {
@@ -170,8 +177,78 @@ fn numbers_match_the_expected_answers() {
             }
         }
     }
-    let enough = compared > 20 && compared_disk > 8;
-    assert!(enough, "{compared} sizes, {compared_disk} disk reads");
+    assert!(compared > 20, "{compared}");
+}
+
+/// The average doesn't include the prompts, whose disk reads are shown separately.
+#[test]
+fn disk_reads_match_the_expected_answers() {
+    let (mut averages, mut totals) = (0, 0);
+    for recording in recordings() {
+        for (model, report) in reports_by_model(&recording) {
+            let context = format!("{}, model {model}:\n{report}", recording.label);
+            let (passes, prompts) = reported_passes(&recording, model);
+            let reads = disk_reads(&recording, &passes);
+            let prompt_reads = disk_reads(&recording, &prompts);
+            let (Some(reads), Some(prompt_reads)) = (reads, prompt_reads) else {
+                continue;
+            };
+            let text = unwrapped(&report);
+            let text = text.split(" from disk ").nth(1).unwrap();
+            let text = text.split(" location ").next().unwrap();
+            let words = |text: &str| -> Vec<String> {
+                let text = text.trim_start_matches("At most ");
+                text.split(' ').take(3).map(str::to_owned).collect()
+            };
+            // The recordings contain no prompt with unknown disk reads.
+            assert_eq!(prompt_reads.len(), prompts.len(), "{context}");
+            let prompt_bytes: u64 = prompt_reads.iter().sum();
+            let sentence = text.split("The prompts read ").nth(1).map(words);
+            assert_eq!(sentence.is_some(), prompt_bytes > 0, "{context}");
+            if let Some(words) = sentence {
+                assert_rounded(&words[0], &words[1], prompt_bytes, &context);
+                totals += 1;
+            }
+
+            if !reads.is_empty() {
+                let average = reads.iter().sum::<u64>() / u64::try_from(reads.len()).unwrap();
+                let words = words(text);
+                match words[0].as_str() {
+                    "Nothing" => assert!(average == 0 && prompt_bytes > 0, "{context}"),
+                    "Nothing." => assert!(average == 0 && prompt_bytes == 0, "{context}"),
+                    number => assert_rounded(number, &words[1], average, &context),
+                }
+                averages += 1;
+            }
+        }
+    }
+    assert!(averages > 8 && totals > 5, "{averages}, {totals}");
+}
+
+/// The disk reads of a pass are unknown if it began before tensortop was attached, for example.
+#[test]
+fn unknown_or_uncertain_disk_reads_of_prompts_are_mentioned() {
+    let without_reads_of = |call: u64, label: &str| {
+        let text = recording(label).text;
+        let disk = format!("{{\"disk\":[{call}]");
+        let lines = text.lines().filter(|line| !line.starts_with(&disk));
+        let text: String = lines.map(|line| format!("{line}\n")).collect();
+        unwrapped(&reports_of(&text)[0])
+    };
+    // Call 2 is one of four prompts, which read 92 KiB together. It read 12 KiB.
+    let report = without_reads_of(2, "passes");
+    let expected = " The prompts read at least 80 KiB in total.";
+    assert!(report.contains(expected), "{report}");
+    // This recording only has one prompt.
+    let report = without_reads_of(1, "asked");
+    let expected = " Nothing for generated tokens. It's unknown how much the prompts read.";
+    assert!(report.contains(expected), "{report}");
+    // Another process may have read a part of it.
+    let text = recording("asked").text;
+    let text = text.replace("{\"disk\":[1],", "{\"disk\":[1],\"uncertain\":true,");
+    let report = unwrapped(&reports_of(&text)[0]);
+    let expected = " The prompts read at most 256 B in total.";
+    assert!(report.contains(expected), "{report}");
 }
 
 /// Returns the group of a tensor in the table of disk reads. The report derives it from the kind of
@@ -209,7 +286,7 @@ fn totals_by_group(
 ) -> (BTreeMap<&'static str, Option<Totals>>, u64) {
     let has_output_matrix = tensors.iter().any(|name| name == "output.weight");
     let (mut groups, mut passes) = (BTreeMap::new(), 0);
-    for pass in reported_passes(recording, model) {
+    for pass in reported_passes(recording, model).0 {
         let is_known = pass
             .unattributed_reads
             .is_some_and(|reads| !reads.is_partial);
