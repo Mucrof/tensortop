@@ -85,8 +85,11 @@ fn root_run_traces_the_engine_and_stops_it_at_the_end() {
     let engine = descendants(&terminal.pid());
     let owner = fs::metadata(format!("/proc/{}", engine[0])).unwrap().uid();
     assert_eq!((engine.len(), owner), (1, user()));
+    // The probe for the end of a pass can only be attached during the first pass. These passes take
+    // 1 ms, so many ends can be missing on a busy machine. The second request has all of them.
     assert!(client.complete(&[1, 2, 3], 100).unwrap());
     terminal.wait_for_text(" tokens/s ");
+    assert!(client.complete(&[1, 2, 3], 100).unwrap());
     terminal.press("q");
     assert_eq!(terminal.wait_for_exit().status, "0");
     assert_exited(&engine);
@@ -111,8 +114,16 @@ fn root_run_traces_the_engine_and_stops_it_at_the_end() {
         _ => None,
     };
     assert_eq!(all.iter().filter_map(pid).collect::<Vec<_>>(), engine);
-    let is_pass_end = |observation: &&Observation| matches!(observation, Observation::PassEnded(_));
-    assert!(all.iter().filter(is_pass_end).count() >= 50);
+    let (mut begun, mut ended) = (Vec::new(), Vec::new());
+    for observation in &all {
+        match observation {
+            Observation::PassBegan(begin) => begun.push(begin.call),
+            Observation::PassEnded(end) => ended.push(end.call),
+            _ => {}
+        }
+    }
+    let second = &begun[begun.len() - 100..];
+    assert!(second.iter().all(|call| ended.contains(call)));
 }
 
 /// The router starts an engine for the first request. Until then, the user has to see what it
