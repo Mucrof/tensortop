@@ -1070,15 +1070,16 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         }
     }
 
-    /// Returns whether a compute call without input tokens prepares a pass of its model. A separate
-    /// file with an encoder for images never has a pass. A graph that doesn't match any file isn't
-    /// an error here, because it isn't needed to trace the passes.
+    /// Returns whether a compute call without input tokens prepares a pass of its model. Encoders
+    /// for images and audio aren't traced: they are usually in a separate file, which never has a
+    /// pass. A graph that doesn't match any file isn't an error here, because it isn't needed to
+    /// trace the passes.
     fn prepares_pass(&self, graph: &Graph) -> bool {
         self.find_model(graph).is_some_and(|(on_disk, reads)| {
             let found = &self.files.models[on_disk];
-            // ENGINE(llama.cpp b13710): gguf-py/gguf/constants.py MODEL_ARCH.MMPROJ
-            found.model.table().architecture != "clip"
-                && self.find_misplaced(&reads, found).is_none()
+            let mut weights = reads.iter().filter_map(|(id, _)| self.weights.get(*id));
+            let is_encoder = weights.any(|weight| found.model.is_encoder_tensor(&weight.name));
+            !is_encoder && self.find_misplaced(&reads, found).is_none()
         })
     }
 
@@ -4580,9 +4581,15 @@ mod tests {
             reported_passes(&observe(files(), model.weight(name))),
             [(1, 0, 0)]
         );
-        // The encoder for images is in a separate file.
+        // The encoder for images is in a separate file, or in the same file as the text model.
         let images = with_architecture(files(), "clip");
         assert_eq!(observe(images, model.weight(name)), []);
+        let combined = TestModel::new("ollama-format", "images");
+        let files_of = |model: &TestModel| Files::new(Process::current(), &model.generated.files);
+        for (name, passes) in [(name, vec![(1, 0, 0)]), ("v.blk.0.attn_k.weight", vec![])] {
+            let observations = observe(files_of(&combined).unwrap(), combined.weight(name));
+            assert_eq!(reported_passes(&observations), passes, "{name}");
+        }
         // The file of the tensor is unknown, or the tensor is at the wrong offset in it.
         let unknown = Weight {
             name: "v.blk.0.attn_q.weight".to_owned(),

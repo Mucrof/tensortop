@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use crate::error::escape_name;
 use crate::header::check_count;
 use crate::kind::{ExpertFamily, TensorName, family, has_tied_output, is_mtp_tensor, never_loaded};
-use crate::ollama::is_outside_text_model;
+use crate::ollama::{ENCODER, has_encoder_name, is_outside_text_model};
 use crate::{
     ByteRange, Error, ModelFile, ReadPattern, SetId, Tensor, TensorId, TensorKind, TensorTable,
 };
@@ -161,6 +161,19 @@ impl Model {
     /// isn't necessarily a bug in the caller.
     pub fn tensor(&self, id: TensorId) -> Option<&Tensor> {
         self.tensors.get(usize::try_from(id.0).ok()?)
+    }
+
+    /// Whether the model is only an encoder for images or audio (an mmproj file). Its results are
+    /// the input of a text model in another file.
+    // ENGINE(llama.cpp b13710): gguf-py/gguf/constants.py MODEL_ARCH.MMPROJ
+    pub fn is_encoder(&self) -> bool {
+        self.table.architecture == ENCODER
+    }
+
+    /// Whether a tensor with this name in the engine belongs to an encoder for images or audio. In
+    /// Ollama's older format, the encoder can be in the same file as the text model.
+    pub fn is_encoder_tensor(&self, name: &str) -> bool {
+        self.is_encoder() || has_encoder_name(name)
     }
 
     /// Finds a tensor by its name in the file or in the engine.

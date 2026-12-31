@@ -53,9 +53,12 @@ const RENAMED: [(&[&str], &str, &str); 15] = [
     (&["lfm2"], "output_norm.weight", "token_embd_norm.weight"),
 ];
 
-/// Start of the names of tensors that don't belong to the text model: the encoders for images and
-/// audio, the projector after them, and MTP layers. No text model of llama.cpp has such names.
-const OTHER_PARTS: [&str; 6] = ["v.", "mm.", "a.", "s.", "mtp.", "model.vision_tower."];
+/// The architecture of a file that only contains an encoder for images or audio.
+pub(crate) const ENCODER: &str = "clip";
+
+/// Start of the names of tensors that belong to an encoder for images or audio, or to the projector
+/// after it. No text model of llama.cpp has such names.
+const ENCODER_PARTS: [&str; 5] = ["v.", "mm.", "a.", "s.", "model.vision_tower."];
 
 /// Returns the name of this tensor in the engine if it differs from the one in the file.
 pub(crate) fn renamed(architecture: &str, name: &str) -> Option<String> {
@@ -69,8 +72,12 @@ pub(crate) fn renamed(architecture: &str, name: &str) -> Option<String> {
     Some(format!("{}{new}", &name[..name.len() - general.len()]))
 }
 
-/// Whether the tensor isn't part of the text model. A file that only contains an encoder has the
-/// architecture `clip`.
+/// Whether a tensor with this name belongs to an encoder.
+pub(crate) fn has_encoder_name(name: &str) -> bool {
+    ENCODER_PARTS.iter().any(|start| name.starts_with(start))
+}
+
+/// Whether the tensor belongs to an encoder or an MTP layer in the file of a text model.
 pub(crate) fn is_outside_text_model(architecture: &str, name: &str) -> bool {
-    architecture != "clip" && OTHER_PARTS.iter().any(|start| name.starts_with(start))
+    architecture != ENCODER && (has_encoder_name(name) || name.starts_with("mtp."))
 }

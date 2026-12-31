@@ -34,10 +34,10 @@ impl Model {
     fn is_repacked(&self, tensor: &Tensor) -> bool {
         // Multimodal encoders (mmproj files) are loaded by mtmd, which doesn't repack anything.
         // ENGINE(llama.cpp b13710): tools/mtmd/mtmd-model.cpp load_tensors
-        let architecture = self.table().architecture.as_str();
-        if architecture == "clip" {
+        if self.is_encoder() {
             return false;
         }
+        let architecture = self.table().architecture.as_str();
         // Repacking only supports the weights of MUL_MAT, which have two dimensions, and those of
         // MUL_MAT_ID, which have one matrix per expert. Other weights are never quantized to one of
         // these types.

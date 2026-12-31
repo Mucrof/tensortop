@@ -321,6 +321,10 @@ fn encoder_is_only_used_if_the_file_contains_nothing_else() {
     let output: TensorSpec = ("output.weight", F32, &[64, 96]);
     for (architecture, encoder_bytes) in [("gemma4", 0), ("clip", 2 * 64 * 256)] {
         let model = model(architecture, &[output, encoder[0], encoder[1]]);
+        let is_encoder = architecture == "clip";
+        assert_eq!(model.is_encoder(), is_encoder);
+        assert_eq!(model.is_encoder_tensor("output.weight"), is_encoder);
+        assert!(names.iter().all(|name| model.is_encoder_tensor(name)));
         assert_eq!(
             model.one_token_reads().total_bytes(),
             96 * 256 + encoder_bytes
