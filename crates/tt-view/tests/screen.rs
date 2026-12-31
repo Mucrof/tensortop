@@ -254,7 +254,7 @@ fn uncertain_and_lost_numbers_are_reported_on_every_page() {
                     "{}, pass {}, {page}: {text}",
                     recording.label, expected.pass
                 );
-                let uncertain_reason = " may belong to other passes or programs.";
+                let uncertain_reason = " may be for other passes or programs, or ZFS cache hits.";
                 assert_eq!(text.contains(uncertain_reason), in_doubt, "{context}");
                 let lost_events = " lost. Press s for details.";
                 assert_eq!(text.contains(lost_events), lost > 0, "{context}");

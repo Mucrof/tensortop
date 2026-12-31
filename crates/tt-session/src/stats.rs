@@ -160,8 +160,8 @@ pub struct DiskActivity {
     /// event, or if the experts or rows that it used aren't all known.
     pub used: Amount,
     pub evicted_bytes: u64,
-    /// Some of the data may have been read for something else: by another process, or by a pass
-    /// that is unknown because its events were lost or its graph doesn't match any model.
+    /// Some of the data may have been read for something else, or come from ZFS's own cache. See
+    /// [`DiskInterval::uncertain`](crate::DiskInterval::uncertain).
     pub uncertain: bool,
     /// The numbers can still grow, because a pass or one of its draft passes is running, or because
     /// its last interval hasn't been reported yet. A long pass spans several intervals, and the last

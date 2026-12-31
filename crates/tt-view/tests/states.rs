@@ -881,7 +881,7 @@ fn disk_reads_are_shown_before_the_first_pass() {
     let rows = draw_rows(&scene, &mut settings, 80, 40);
     for text in [
         "● read from disk  · in RAM  blank: not in RAM",
-        "Some of these disk reads may belong to other programs.",
+        "Some of these reads may be for other programs, or ZFS cache hits.",
     ] {
         assert!(rows.iter().any(|row| row.trim() == text), "{rows:#?}");
     }
@@ -939,7 +939,7 @@ fn messages_are_sorted_by_importance() {
         [
             "The recording has stopped: no space left on device. The map continues.",
             "13 events were lost. Press s for details.",
-            "Some of these disk reads may belong to other passes or programs.",
+            "Some of these reads may be for other passes or programs, or ZFS cache hits.",
             "Model 1 of 2. Press m to switch.",
         ]
     );

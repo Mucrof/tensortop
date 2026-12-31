@@ -387,7 +387,8 @@ pub struct DiskInterval {
     pub other_bytes: u64,
     /// Some of the data may have been read for something other than these passes: by another
     /// process, or by a pass that is unknown because its events were lost or its graph doesn't
-    /// match any model.
+    /// match any model. Or it may not have been read from disk, but copied from a cache of the file
+    /// system, which only ZFS has.
     pub uncertain: bool,
 }
 

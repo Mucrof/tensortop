@@ -901,17 +901,27 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         let known = || passes().filter_map(|(call, model)| Some((call, model?)));
         let ran: Vec<(u64, ModelId)> = known().take(MAX_PASSES).collect();
         let unknown = has_unknown_calls || passes().count() > ran.len();
+        // The engine's I/O counter contains many reads from ZFS twice, so what remains without the
+        // model isn't necessarily other data.
+        // OpenZFS 2.4: module/os/linux/zfs/zfs_racct.c zfs_racct_read
+        // KERNEL(7.0, 7.4): block/blk-core.c submit_bio
+        let other_bytes = match self.files.models.iter().any(ModelOnDisk::is_on_zfs) {
+            true => 0,
+            false => other_bytes,
+        };
         for (on_disk, activity) in activity.into_iter().enumerate() {
             // The interval ended before this model's files were traced, so having no events doesn't
             // mean that nothing was read.
-            let traced_since_ns = self.files.models[on_disk].traced_since_ns;
+            let files = &self.files.models[on_disk];
+            let traced_since_ns = files.traced_since_ns;
             if traced_since_ns.is_none_or(|since_ns| interval.ended_ns < since_ns) {
                 continue;
             }
             let Some(model) = self.models.get(&on_disk).map(|model| model.id) else {
                 continue;
             };
-            let uncertain = activity.has_reads() && (unknown || activity.by_others);
+            let may_be_less = unknown || activity.by_others || files.is_on_zfs();
+            let uncertain = activity.has_reads() && may_be_less;
             (self.report)(Observation::Disk(DiskInterval {
                 model,
                 calls: ran.iter().map(|(call, _)| CallId(*call)).collect(),
@@ -4280,6 +4290,45 @@ mod tests {
             reported_intervals(&observations),
             [(2000, vec![CallId(2)], true)]
         );
+    }
+
+    /// The pages can come from the cache of ZFS, and the engine's counter isn't reliable.
+    #[test]
+    fn reads_from_zfs_are_uncertain() {
+        let (model, query) = (TestModel::new("dense", "zfs"), "blk.0.attn_q.weight");
+        let ram = RamTracker::new(PageSize::new(4096).unwrap(), channel().0);
+        let mut observations = Vec::new();
+        let mut files = Files::new(Process::current(), &model.generated.files).unwrap();
+        files.models[0].assume_zfs();
+        let reporter = Reporter::new(Process::current(), files, 1000, |observation| {
+            observations.push(observation)
+        });
+        let tracer = TestTracer::since(1000);
+        let mut reporter = reporter.with_ram(ram, &tracer);
+        reporter.start(start(&[Source::Tensors, Source::Ram, Source::Disk]), 1000);
+        reporter.handle(weights_message(vec![model.weight(query)]), 1000);
+        reporter.handle(begin_message(1, 1, &graph_reading(&[0])), 1000);
+        let mut with_reads = interval_message(2000, &[1], model.reads(query, &reporter.files));
+        if let Message::Interval { other_bytes, .. } = &mut with_reads {
+            *other_bytes = 512;
+        }
+        reporter.handle(with_reads, 2000);
+        reporter.handle(interval_message(3000, &[1], Vec::new()), 3000);
+        drop(reporter);
+        assert_eq!(
+            reported_intervals(&observations),
+            [
+                (1000, vec![CallId(1)], true),
+                (2000, vec![CallId(1)], false)
+            ]
+        );
+        let other_bytes = observations
+            .iter()
+            .filter_map(|observation| match observation {
+                Observation::Disk(interval) => Some(interval.other_bytes),
+                _ => None,
+            });
+        assert_eq!(other_bytes.sum::<u64>(), 0);
     }
 
     /// The session must accept all observations and arrive at the same numbers.

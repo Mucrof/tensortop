@@ -354,6 +354,13 @@ kernel uses the same bits to decide which pages to evict.
   `--no-repack` to see disk reads. Also, with default options the engine can't
   run at all if there is less RAM than the copies need, unless the system has
   swap.
+- **On ZFS, disk reads are an upper bound.** ZFS has its own cache, the ARC, in
+  addition to the page cache. When it copies a page of the model from there, the
+  kernel reports the same event as for a disk read, so tensortop marks all reads
+  from ZFS with `≤`. A tensor that is only in the ARC counts as not in RAM. Loading
+  a model without mmap (`--load-mode none` and `dio`) isn't shown, because ZFS
+  doesn't use the page cache for that. Reads from swap or other files aren't shown
+  either, because the kernel's counter contains many reads from ZFS twice.
 - **Direct I/O is only traced on file systems that report it**, such as ext4,
   XFS, Btrfs and F2FS. On others, such as exFAT and NFS, these reads count as
   "other data", because tensortop can't tell which tensors they belong to. This

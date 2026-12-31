@@ -121,11 +121,13 @@ pub(crate) struct PageFindings<'a> {
 }
 
 /// Shown if some of the disk reads may not belong to the passes. Either another process read the
-/// file at the same time, or there were passes that we know nothing about. The data doesn't show
-/// which of the two it was.
-const UNCERTAIN: &str = "Some of these disk reads may belong to other passes or programs.";
+/// file at the same time, or there were passes that we know nothing about, or the file is on ZFS,
+/// which has its own cache. The data doesn't show which of these it was.
+const UNCERTAIN: &str =
+    "Some of these reads may be for other passes or programs, or ZFS cache hits.";
 /// The same if there are no passes to which the reads could belong.
-const UNCERTAIN_WITHOUT_PASS: &str = "Some of these disk reads may belong to other programs.";
+const UNCERTAIN_WITHOUT_PASS: &str =
+    "Some of these reads may be for other programs, or ZFS cache hits.";
 
 const NO_TENSORS: &str = "Tensor usage is unavailable";
 const NO_ACCESSES: &str = "Accessed tensors are unknown";

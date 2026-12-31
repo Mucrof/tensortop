@@ -31,9 +31,9 @@ const WORDS_END: u16 = 38;
 const HEADING: u16 = 2;
 const ROWS: u16 = HEADING + 1;
 
-/// Shown if another process read the file at the same time, or if there was a pass that we know
-/// nothing about.
-const AT_MOST: &str = "≤ means that some of it may belong to other passes or programs.";
+/// Shown if another process read the file at the same time, if there was a pass that we know nothing
+/// about, or if the file is on ZFS.
+const AT_MOST: &str = "≤ means that some may be for other passes or programs, or ZFS cache hits.";
 
 /// Enough passes to fill the list, no matter where the selected one is in it.
 pub(crate) fn neighbors(height: u16) -> Neighbors {
@@ -140,7 +140,7 @@ impl PassList<'_> {
         shown.map(move |row| (is_chosen(row), row))
     }
 
-    /// Whether some of these disk reads may belong to something else.
+    /// Whether some of these disk reads may belong to something else, or be ZFS cache hits.
     fn is_uncertain(&self, row: &Row) -> bool {
         let read = match row {
             Row::Pass(pass) => (self.shown.disk)(pass.number),

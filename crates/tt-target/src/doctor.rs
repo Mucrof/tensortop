@@ -8,10 +8,7 @@ use std::{
     hint::black_box,
     io::{self, Read},
     mem::offset_of,
-    os::unix::{
-        fs::{FileExt, MetadataExt},
-        process::parent_id,
-    },
+    os::unix::{fs::MetadataExt, process::parent_id},
     path::PathBuf,
     process,
     sync::atomic::AtomicBool,
@@ -401,8 +398,8 @@ fn test_pages(
     file: &File,
     page_bytes: u64,
 ) -> Result<(TestResult, TestResult), Error> {
-    let bytes = usize::try_from(PAGES * page_bytes).unwrap_or(usize::MAX);
-    let mapped = FileMapping::new(file, bytes).map_err(failed("cannot map the test file"))?;
+    let size = |pages: u64| usize::try_from(pages * page_bytes).unwrap_or(usize::MAX);
+    let mapped = FileMapping::new(file, size(PAGES)).map_err(failed("cannot map the test file"))?;
     let files = [MappedFile {
         address: mapped.address().0,
         pages: PAGES,
@@ -411,8 +408,7 @@ fn test_pages(
     pages.add_files(&files)?;
     // The counter of missed events must be readable, too.
     pages.lost_events()?;
-    file.read_exact_at(&mut [0; 1], PAGE * page_bytes)
-        .map_err(failed("cannot read the test file"))?;
+    system::load_mapped_page(file, size(PAGE)).map_err(failed("cannot read the test file"))?;
     pages.end_interval(now_ns());
     let events = programs.events()?;
     let interval = events.reader(|_| ())?.take_interval(&pages)?;

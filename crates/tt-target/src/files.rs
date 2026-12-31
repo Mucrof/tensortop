@@ -82,6 +82,7 @@ struct FilePart {
     size_bytes: u64,
     /// The file is on a RAM-based file system, so it's never read from disk.
     is_in_memory: bool,
+    is_on_zfs: bool,
 }
 
 impl FilePart {
@@ -95,6 +96,7 @@ impl FilePart {
             mapping: Some(mapped),
             size_bytes,
             is_in_memory: system::is_in_memory(&file),
+            is_on_zfs: system::is_on_zfs(&file),
             file: Some(file),
         })
     }
@@ -319,6 +321,17 @@ impl ModelOnDisk {
     /// Whether all files are on a RAM-based file system.
     pub fn is_in_memory(&self) -> bool {
         self.parts.iter().all(|part| part.is_in_memory)
+    }
+
+    /// Whether some of the files are on ZFS. If ZFS has a page in its own cache, it copies it into
+    /// the page cache without reading from disk, and the events don't show the difference.
+    pub fn is_on_zfs(&self) -> bool {
+        self.parts.iter().any(|part| part.is_on_zfs)
+    }
+
+    #[cfg(test)]
+    pub fn assume_zfs(&mut self) {
+        self.parts[0].is_on_zfs = true;
     }
 }
 

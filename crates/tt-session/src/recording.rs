@@ -197,7 +197,9 @@
 //! last event was an eviction. A page can be in both. After the interval, a page is in RAM if it's
 //! in `read` but not in `gone`, and not in RAM if it's in `gone`. `"uncertain":true` means that
 //! some of the data may have been read for something else: by another process, or by a pass that
-//! isn't in the recording because its events were lost or its graph doesn't match any model.
+//! isn't in the recording because its events were lost or its graph doesn't match any model. It's
+//! also set if the files are on ZFS, because a page can then come from ZFS's own cache instead of
+//! the disk.
 //!
 //! `direct` and `direct_tables` are missing if they are empty. `direct` contains the pages that were
 //! read with direct I/O. It bypasses the page cache, so it doesn't change what is in RAM, and `unit`
@@ -209,7 +211,8 @@
 //! model is the sum of the pages in `read` and `direct`, the bytes read in `tables` and
 //! `direct_tables`, and `again`. `other` is the number of bytes that the engine itself read from
 //! other places during the interval, such as swap or another file. It isn't part of that sum. If an
-//! interval has lines for several models, `other` is repeated in each of them.
+//! interval has lines for several models, `other` is repeated in each of them. If one of the models
+//! is on ZFS, `other` is unknown and missing, because the kernel counts reads from ZFS twice.
 //!
 //! Every interval of a pass has a line, even if nothing happened. Without one, it's unknown what
 //! the pass read. A long pass has several intervals. The start of a pass ends the previous

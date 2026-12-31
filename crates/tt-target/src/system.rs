@@ -351,15 +351,28 @@ pub fn fd_path(file: &File) -> PathBuf {
 /// Whether the file is on a file system that only exists in RAM, such as tmpfs. Returns false if
 /// that can't be determined.
 pub fn is_in_memory(file: &File) -> bool {
+    // KERNEL(7.0, 7.4): include/uapi/linux/magic.h TMPFS_MAGIC, RAMFS_MAGIC, HUGETLBFS_MAGIC
+    let types = [0x0102_1994, 0x8584_58f6, 0x9584_58f6];
+    file_system_type(file).is_some_and(|ty| types.contains(&ty))
+}
+
+/// Whether the file is on ZFS, which has its own cache in addition to the page cache. Returns false
+/// if that can't be determined.
+pub fn is_on_zfs(file: &File) -> bool {
+    // OpenZFS 2.4: include/sys/fs/zfs.h ZFS_SUPER_MAGIC
+    file_system_type(file) == Some(0x2fc1_2fc1)
+}
+
+/// Returns the number with which `statfs` identifies the file system.
+fn file_system_type(file: &File) -> Option<i64> {
     // SAFETY: all fields are integers, so zero is a valid value.
     let mut info: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: the descriptor is open, and `info` is valid for writes.
-    let answered = checked(unsafe { libc::fstatfs(file.as_raw_fd(), &raw mut info) }).is_ok();
-    // KERNEL(7.0, 7.4): include/uapi/linux/magic.h TMPFS_MAGIC, RAMFS_MAGIC, HUGETLBFS_MAGIC
-    answered && [0x0102_1994, 0x8584_58f6, 0x9584_58f6].contains(&info.f_type)
+    checked(unsafe { libc::fstatfs(file.as_raw_fd(), &raw mut info) }).ok()?;
+    Some(info.f_type)
 }
 
-/// A mapping of the first bytes of a file. It's never accessed. We only need it to query the kernel
+/// A mapping of the first bytes of a file. We never access it, and only need it to query the kernel
 /// about the file, for example with `mincore`.
 pub struct FileMapping {
     start: std::ptr::NonNull<libc::c_void>,
@@ -371,10 +384,13 @@ unsafe impl Send for FileMapping {}
 
 impl FileMapping {
     pub fn new(file: &File, bytes: usize) -> io::Result<FileMapping> {
+        FileMapping::with_access(file, bytes, libc::PROT_NONE)
+    }
+
+    fn with_access(file: &File, bytes: usize, access: libc::c_int) -> io::Result<FileMapping> {
         let (any_address, fd) = (std::ptr::null_mut(), file.as_raw_fd());
-        // SAFETY: the kernel chooses an unused address, and `PROT_NONE` prevents any access.
-        let address =
-            unsafe { libc::mmap(any_address, bytes, libc::PROT_NONE, libc::MAP_SHARED, fd, 0) };
+        // SAFETY: the kernel chooses an unused address, so this doesn't change existing memory.
+        let address = unsafe { libc::mmap(any_address, bytes, access, libc::MAP_SHARED, fd, 0) };
         if address == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
@@ -398,6 +414,17 @@ impl Drop for FileMapping {
         // SAFETY: address and length come from `mmap`, and there are no references to the memory.
         unsafe { libc::munmap(self.start.as_ptr(), self.bytes) };
     }
+}
+
+/// Loads a page of a file into the page cache through a mapping, as an engine does. A `read` doesn't
+/// use the page cache on every file system. `offset` is the start of the page.
+pub fn load_mapped_page(file: &File, offset: usize) -> io::Result<()> {
+    let mapping = FileMapping::with_access(file, offset.saturating_add(1), libc::PROT_READ)?;
+    let page = mapping.start.as_ptr().wrapping_byte_add(offset);
+    // If the disk fails, this returns an error, while an access would end the program.
+    // KERNEL(7.0, 7.4): mm/madvise.c madvise_populate
+    // SAFETY: the mapping contains this page, and loading it doesn't modify any data.
+    checked(unsafe { libc::madvise(page, 1, libc::MADV_POPULATE_READ) }).map(drop)
 }
 
 /// Wakes a thread that is blocked in [`wait`].
