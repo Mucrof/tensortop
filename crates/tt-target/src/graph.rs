@@ -705,15 +705,22 @@ impl GraphReader {
                 found.push(*at);
             }
         }
+        // The scheduler also copies views, such as "token_types.weight (view)".
+        let viewed_weight = |node: &Address| {
+            let owner = block.struct_at(*node)?.view_of();
+            self.known_structs.weights.get(&owner).copied().flatten()
+        };
         let copies = copies.iter().map(|(at, bytes)| {
             let name = name_of(bytes);
+            let found = name.map_or(&[][..], |name| &results[name]);
+            let weight = name.and_then(|name| by_name.get(name)).copied();
             let copy = CopiedTensor {
-                weight: name.and_then(|name| by_name.get(name)).copied(),
+                weight: weight.or_else(|| found.iter().find_map(viewed_weight)),
                 // A name that occurs twice doesn't show which of the two was copied.
-                result: name.and_then(|name| match results[name][..] {
-                    [only] => Some(only),
+                result: match found {
+                    [only] => Some(*only),
                     _ => None,
-                }),
+                },
                 sizes: RawTensor::new(bytes, self.layout.variant).sizes(),
             };
             (*at, copy)
@@ -1453,6 +1460,45 @@ mod tests {
         let (second, changes) = graphs.read(graph, || true);
         assert_eq!(second.unwrap().reads, [(WeightId(1), Access::Experts)]);
         assert!(changes.added.is_empty() && changes.removed.is_empty());
+    }
+
+    /// BERT adds a row of a table to the embeddings. The table is in main memory, and the GPU
+    /// computes the sum.
+    #[test]
+    fn copied_view_counts_as_its_weight() {
+        let mut memory = TestMemory::new();
+        let model = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
+        let gpu = memory.add_gpu_buffer(4096, 0);
+        let new = |name, sizes, buffer| NewTensor {
+            name,
+            sizes,
+            buffer,
+            ..NewTensor::default()
+        };
+        let table = memory.add_tensor(&new("token_types.weight", [8, 2, 1, 1], model));
+        memory.used += 80 << 10;
+        let copy = new("Vulkan0#token_types.weight (view)#s1", [8, 1, 1, 1], gpu);
+        let copy = memory.add_tensor(&copy);
+        memory.used += 80 << 10;
+        let tokens = memory.add_tensor(&new("inp_tokens", [5, 1, 1, 1], gpu));
+        let row = memory.add_tensor(&NewTensor {
+            operation: VIEW,
+            view_of: table,
+            sources: &[table],
+            ..new("token_types.weight (view)", [8, 1, 1, 1], model)
+        });
+        let sum = memory.add_tensor(&NewTensor {
+            operation: MULTIPLY,
+            sources: &[tokens, copy],
+            ..new("inp_embd", [8, 5, 1, 1], gpu)
+        });
+        // Some models use two rows, whose views have the same name.
+        for nodes in [&[row, sum][..], &[row, row, sum]] {
+            let graph = memory.add_graph(nodes, &[tokens, table]);
+            let (graph, changes) = graph_reader().read(graph, || true);
+            assert_eq!(changes.added[0].name, "token_types.weight");
+            assert_eq!(graph.unwrap().reads, [(WeightId(0), Access::Whole)]);
+        }
     }
 
     /// Builds graphs with the expert cache (`--moe-cache-mib`). Layer 3 has 16 experts, and the cache
