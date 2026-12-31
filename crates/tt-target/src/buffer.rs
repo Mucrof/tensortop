@@ -98,12 +98,17 @@ impl BufferData {
     /// unknown, because the buffer belongs to a backend that we don't know. The tensors of the RPC
     /// backend, for example, are on another machine.
     pub fn memory_of(&self, data: Address) -> Option<Memory> {
-        // Tensors that are split between several GPUs all have the same offset, which is outside of
-        // the buffer.
-        // ENGINE(llama.cpp b13710): ggml/src/ggml-backend-meta.cpp
-        // ggml_backend_meta_buffer_type_alloc_buffer_n
-        let is_known = self.memory == Memory::GpuOffset || self.contains(data);
+        let is_known = self.is_split(data) || self.contains(data);
         is_known.then_some(self.memory)
+    }
+
+    /// Returns whether a tensor of this buffer is split between several GPUs. All such tensors have
+    /// the same offset, which is outside of the buffer, and the size of the buffer is only that of
+    /// the largest part.
+    /// ENGINE(llama.cpp b13710): ggml/src/ggml-backend-meta.cpp
+    /// ggml_backend_meta_buffer_type_alloc_buffer_n
+    pub fn is_split(&self, data: Address) -> bool {
+        self.memory == Memory::GpuOffset && !self.contains(data)
     }
 }
 

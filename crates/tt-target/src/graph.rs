@@ -14,7 +14,7 @@
 //! llama.cpp can also multiply matrices from its expert cache, see [`expert_cache`].
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     hash::{BuildHasherDefault, Hasher},
     io,
 };
@@ -369,6 +369,8 @@ impl GraphReader {
         let results = nodes.iter().filter(uses_experts).chain(last);
         let results = self.read_buffers(results.map(|(_, node)| node.buffer()))?;
         check_whole(whole)?;
+        // The engine can free the context right after the pass, so read this before the rest.
+        let cache_bytes = self.cache_bytes(block, &nodes);
         let ends_on_gpu = last.is_some_and(|(_, node)| is_on_gpu(node, &results));
         changes.removed = self.remove_unloaded();
         self.forget_replaced(leaves, changes)?;
@@ -380,7 +382,7 @@ impl GraphReader {
             graph = self.reads(block, &nodes, &results, &copies, changes).0;
         }
         graph.ends_on_gpu = ends_on_gpu;
-        graph.cache_bytes = self.cache_bytes(block, &nodes);
+        graph.cache_bytes = cache_bytes;
         // ENGINE(llama.cpp b13710): src/llama-graph.cpp build_inp_embd, build_inp_out_ids
         let input = |name: &[u8]| {
             let mut own = leaves
@@ -412,9 +414,8 @@ impl GraphReader {
     }
 
     /// Returns the total size of the buffers that contain the KV cache and the recurrent state. The
-    /// graph accesses them through views, which have the same buffer. These buffers were read when
-    /// `reads` came across the cache, and `remove_unloaded` has checked them before. Reading them
-    /// again would be too late if the engine frees the context right after the pass.
+    /// graph accesses them through views, which have the same buffer. `None` if there are no such
+    /// views, or if the size is unknown.
     /// ENGINE(llama.cpp b13710): src/llama-kv-cache.cpp "cache_%sk_l%d",
     /// src/llama-memory-recurrent.cpp "cache_r_l%d"
     fn cache_bytes(&self, block: &StructBlock<'_>, nodes: &[Node<'_>]) -> Option<u64> {
@@ -422,12 +423,22 @@ impl GraphReader {
             let owner = node.view_of();
             node.name().starts_with(b"cache_") && !owner.is_none() && !self.is_result(block, owner)
         };
-        let views = nodes.iter().filter(is_view);
-        let mut buffers: Vec<Address> = views.map(|(_, node)| node.buffer()).collect();
-        buffers.sort_unstable();
-        buffers.dedup();
-        let size = |at| Some(self.known_structs.other_buffers.get(at)?.size_bytes);
-        let sizes: Vec<u64> = buffers.iter().map(size).collect::<Option<_>>()?;
+        let mut largest_views: BTreeMap<Address, RawTensor<'_>> = BTreeMap::new();
+        for (_, view) in nodes.iter().filter(is_view) {
+            let largest = largest_views.entry(view.buffer()).or_insert(*view);
+            if view.size_bytes() > largest.size_bytes() {
+                *largest = *view;
+            }
+        }
+        let size = |(at, view): (Address, RawTensor<'_>)| {
+            let buffer = Buffer::read(self.process, &self.layout, at).ok()?;
+            let data = buffer.data(self.process, &self.layout).ok()?;
+            // If the view doesn't fit into the buffer, the engine has already freed the context and
+            // uses the memory of the buffer's struct for something else.
+            let is_known = buffer.size_bytes >= view.size_bytes() && !data.is_split(view.data());
+            is_known.then_some(buffer.size_bytes)
+        };
+        let sizes: Vec<u64> = largest_views.into_iter().map(size).collect::<Option<_>>()?;
         (!sizes.is_empty()).then(|| sizes.into_iter().fold(0, u64::saturating_add))
     }
 
@@ -1545,6 +1556,56 @@ mod tests {
         assert_eq!(sizes, [Some(12288), Some(16384), None]);
     }
 
+    /// Adds a graph with a KV cache in this buffer. Returns the view of the cache, and the graph.
+    fn add_graph_with_cache(memory: &mut TestMemory, buffer: Address) -> (Address, Address) {
+        let new = NewTensor {
+            name: "cache_k_l0",
+            sizes: [8, 4, 1, 1],
+            buffer,
+            ..NewTensor::default()
+        };
+        let cache = memory.add_tensor(&new);
+        memory.used += 80 << 10;
+        let view = memory.add_tensor(&NewTensor {
+            operation: VIEW,
+            view_of: cache,
+            ..new
+        });
+        let node = memory.add_tensor(&NewTensor {
+            operation: MULTIPLY,
+            sizes: [1; 4],
+            sources: &[view],
+            ..NewTensor::default()
+        });
+        (view, memory.add_graph(&[view, node], &[cache]))
+    }
+
+    /// The engine has freed the context right after a short pass, and the memory of the buffer's
+    /// struct contains something else now.
+    #[test]
+    fn cache_size_is_unknown_if_the_context_is_already_freed() {
+        let mut memory = TestMemory::new();
+        let buffer = memory.add_buffer(4096, 0);
+        let (_, graph) = add_graph_with_cache(&mut memory, buffer);
+        let size = || graph_reader().read(graph, || true).0.unwrap().cache_bytes;
+        assert_eq!(size(), Some(4096));
+        memory.write(memory.index(buffer) + SIZE, &0_u64.to_le_bytes());
+        assert_eq!(size(), None);
+    }
+
+    /// The buffer contains the size of the largest part.
+    #[test]
+    fn cache_size_is_unknown_if_the_cache_is_split_between_gpus() {
+        let mut memory = TestMemory::new();
+        let buffer = memory.add_gpu_buffer(4096, 0);
+        let (view, graph) = add_graph_with_cache(&mut memory, buffer);
+        let size = || graph_reader().read(graph, || true).0.unwrap().cache_bytes;
+        assert_eq!(size(), Some(4096));
+        let data = memory.index(view) + LLAMA_CPP.data;
+        memory.write(data, &0x2000_0000_0000_0000_u64.to_le_bytes());
+        assert_eq!(size(), None);
+    }
+
     /// As in the graph of a prediction head.
     #[test]
     fn unnamed_token_ids_are_recognized_by_the_embedding_table() {
@@ -2464,7 +2525,7 @@ mod tests {
         // KV cache buffers whose total size overflows.
         let caches = [
             ("cache_k_l0", huge),
-            ("cache_k_l1", memory.add_buffer(1, 0)),
+            ("cache_k_l1", memory.add_buffer(4096, 0)),
         ];
         let caches = caches.map(|(name, buffer)| {
             let cache = memory.add_tensor(&new(name, buffer, Address::NONE));
