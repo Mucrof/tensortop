@@ -541,7 +541,16 @@ impl GraphReader {
                         // The biases of the experts can be on another device than the matrices.
                         let is_on_gpu =
                             Some(operation) == operations.add_id || is_on_gpu(node, results);
-                        if let Some(known) = chosen.iter().rposition(|known| *known == ids.chosen) {
+                        // With LLAMA_MOE_RANDOM_ROUTING, all layers have the same random experts.
+                        // ENGINE(llama.cpp b13710): src/llama-graph.cpp build_inp_moe_ids
+                        let layer_of =
+                            |weight: WeightId| layer_of(&self.known_structs.by_id[weight.0].name);
+                        let is_known = |(known, selection): (&Address, &Selection)| {
+                            *known == ids.chosen && layer_of(selection.weight) == layer_of(weight)
+                        };
+                        if let Some(known) =
+                            chosen.iter().zip(&graph.selections).rposition(is_known)
+                        {
                             let known = &mut graph.selections[known];
                             known.matrices = known.matrices.or(matrices);
                             known.is_on_gpu &= is_on_gpu;
@@ -982,6 +991,12 @@ fn join(one: MemoryRange, other: MemoryRange) -> Option<MemoryRange> {
     let distance = usize::try_from(next.0 - start.0).ok()?;
     let is_near = distance <= bytes + MAX_GAP_BYTES;
     is_near.then(|| (start, bytes.max(distance + next_bytes)))
+}
+
+/// Returns the beginning of a tensor's name up to the number of the layer, such as `blk.3`.
+fn layer_of(name: &str) -> &str {
+    let end = name.match_indices('.').nth(1).map_or(0, |(at, _)| at);
+    &name[..end]
 }
 
 /// Returns whether a GPU computes this operation, or another device that isn't the CPU. The result
@@ -1460,6 +1475,47 @@ mod tests {
         let (second, changes) = graphs.read(graph, || true);
         assert_eq!(second.unwrap().reads, [(WeightId(1), Access::Experts)]);
         assert!(changes.added.is_empty() && changes.removed.is_empty());
+    }
+
+    /// An option for benchmarks replaces the router's choice with the same random experts in every
+    /// layer.
+    #[test]
+    fn layers_with_shared_expert_ids_have_separate_selections() {
+        let mut memory = TestMemory::new();
+        let model = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
+        let new = |name, sizes| NewTensor {
+            name,
+            sizes,
+            ..NewTensor::default()
+        };
+        let experts = ["blk.0.ffn_up_exps.weight", "blk.1.ffn_up_exps.weight"].map(|name| {
+            memory.add_tensor(&NewTensor {
+                buffer: model,
+                ..new(name, MATRICES)
+            })
+        });
+        memory.used += 80 << 10;
+        let shared = memory.add_tensor(&new("inp_moe_ids", IDS));
+        let mut nodes = Vec::new();
+        let ids = experts.map(|experts| {
+            let ids = memory.add_tensor(&NewTensor {
+                operation: CONTINUOUS,
+                sources: &[shared],
+                ..new("", IDS)
+            });
+            let product = memory.add_tensor(&NewTensor {
+                operation: EXPERTS,
+                sources: &[experts, shared, ids],
+                ..new("", [1; 4])
+            });
+            nodes.extend([ids, product]);
+            ids
+        });
+        let graph = memory.add_graph(&nodes, &[experts[0], experts[1], shared]);
+        let graph = graph_reader().read(graph, || true).0.unwrap();
+        let selections = graph.selections.iter().map(|s| (s.weight, &s.ids[..]));
+        let expected = [(WeightId(0), &ids[..1]), (WeightId(1), &ids[1..])];
+        assert_eq!(selections.collect::<Vec<_>>(), expected);
     }
 
     /// BERT adds a row of a table to the embeddings. The table is in main memory, and the GPU

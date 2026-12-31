@@ -555,10 +555,12 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
         // `GET_ROWS` is used for many things. The tensor that contains the row numbers shows which
         // one this is.
         let record = Address(ids.tensor);
-        let is_it = |product: &Selection| product.ids.contains(&record);
-        if let Some(at) = run.graph.selections.iter().position(is_it) {
-            run.experts[at].add(&run.graph.selections[at], ids);
-        } else if run.graph.token_ids == Some(record) {
+        for (selection, experts) in run.graph.selections.iter().zip(&mut run.experts) {
+            if selection.ids.contains(&record) {
+                experts.add(selection, ids);
+            }
+        }
+        if run.graph.token_ids == Some(record) {
             run.token_ids.add(ids);
         }
     }
