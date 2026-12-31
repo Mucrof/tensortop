@@ -1036,8 +1036,16 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         let on_disk = matched.model_index;
         self.remember_pass(call, at_ns, Some(on_disk));
         let tokens = graph.tokens.unwrap_or(0);
-        // Without this number, a pass with several tokens most likely processes a prompt.
-        let outputs = graph.outputs.unwrap_or(1).min(tokens);
+        let model = &self.files.models[on_disk].model;
+        let outputs = match model.table().architecture.as_str() {
+            // These draft models predict a token at the position of each input token. The graph
+            // doesn't show it.
+            // ENGINE(llama.cpp b13710): common/speculative.cpp
+            // common_speculative_impl_draft_dflash::draft
+            "dflash" => tokens,
+            // Without this number, a pass with several tokens most likely processes a prompt.
+            _ => graph.outputs.unwrap_or(1).min(tokens),
+        };
         self.report(Observation::PassBegan(PassBegan {
             call: CallId(call),
             at,
@@ -2169,6 +2177,16 @@ mod tests {
             scheduler: Address(scheduler),
             graph,
         }
+    }
+
+    /// Changes the architecture of the first model.
+    fn with_architecture(mut files: Files, name: &str) -> Files {
+        let table = TensorTable {
+            architecture: name.to_owned(),
+            ..files.models[0].model.table().clone()
+        };
+        files.models[0].model = Model::new(table).unwrap();
+        files
     }
 
     /// The graph, the number of tokens and the number of outputs of each pass.
@@ -4526,6 +4544,27 @@ mod tests {
     }
 
     #[test]
+    fn dflash_model_has_an_output_for_every_token() {
+        let model = TestModel::new("dense", "dflash");
+        let block = Graph {
+            tokens: Some(5),
+            outputs: None,
+            ..graph_reading(&[0])
+        };
+        for (architecture, outputs) in [("llama", 1), ("dflash", 5)] {
+            let files = Files::new(Process::current(), &model.generated.files).unwrap();
+            let messages = vec![
+                weights_message(vec![model.weight("blk.0.attn_q.weight")]),
+                begin_message(1, 1, &block),
+                begin_message(2, 1, &without_tokens(&block)),
+            ];
+            let observations = observe_with(with_architecture(files, architecture), messages);
+            let passes = [(1, 5, outputs), (2, 0, 0)];
+            assert_eq!(reported_passes(&observations), passes, "{architecture}");
+        }
+    }
+
+    #[test]
     fn call_without_tokens_is_ignored_if_it_prepares_no_pass() {
         let model = TestModel::new("dense", "images");
         let name = "blk.0.attn_q.weight";
@@ -4542,13 +4581,7 @@ mod tests {
             [(1, 0, 0)]
         );
         // The encoder for images is in a separate file.
-        let mut images = files();
-        let table = images.models[0].model.table().clone();
-        let table = TensorTable {
-            architecture: "clip".to_owned(),
-            ..table
-        };
-        images.models[0].model = Model::new(table).unwrap();
+        let images = with_architecture(files(), "clip");
         assert_eq!(observe(images, model.weight(name)), []);
         // The file of the tensor is unknown, or the tensor is at the wrong offset in it.
         let unknown = Weight {

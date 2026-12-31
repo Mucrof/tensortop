@@ -21,6 +21,8 @@ const EXPERTS: u32 = 16;
 const TOKENS: u32 = 128;
 /// The first `KINDS` dimensions of the embedding encode the token modulo `KINDS`.
 const KINDS: u32 = 16;
+/// Stands for a token that a DFlash draft model has to predict. The main model never generates it.
+pub const MASK_TOKEN: u32 = TOKENS - 4;
 const ALIGNMENT: u32 = 4096;
 /// In Qwen 3.5, every fourth layer has attention. The others have a recurrent network instead, which
 /// begins with a convolution over this number of tokens.
@@ -74,48 +76,100 @@ pub fn routed_with_head(dir: &Path, layers: u32) -> io::Result<Routed> {
 /// the one that follows it, so it always predicts the same tokens as the main model.
 // ENGINE(llama.cpp b13710): src/models/eagle3.cpp, common/speculative.cpp
 // common_speculative_impl_draft_eagle3
-pub fn draft_with_encoder(dir: &Path) -> io::Result<PathBuf> {
-    let keys = [
-        ("context_length", Value::u32(4096)),
-        ("embedding_length", number(WIDTH)),
-        ("block_count", Value::u32(1)),
-        ("feed_forward_length", number(WIDTH)),
-        ("attention.head_count", Value::u32(HEADS)),
-        ("attention.layer_norm_rms_epsilon", Value::f32(1e-5)),
-        ("target_hidden_size", number(WIDTH)),
-        ("target_layers", Value::array(&[1, 3, 5].map(Value::u32))),
-    ];
-    let empty = |name, columns| (name, vec![columns, WIDTH], zeros(columns, WIDTH));
-    let square = |name, values: &[f32]| (name, vec![WIDTH, WIDTH], f32_bytes(values));
-    let norm = |name| (name, vec![WIDTH], ones(WIDTH));
+pub fn eagle3_draft(dir: &Path) -> io::Result<PathBuf> {
     let first_input = matrix(3 * WIDTH, WIDTH, |row, at| one_if(at == row));
-    // Layer 0 writes the next token to the dimensions from this one on.
-    let first = output_dimension(0);
-    let select = matrix(WIDTH, WIDTH, |token, at| {
-        one_if(token < u64::from(KINDS) && at == first + token)
-    });
-    let replace = matrix(WIDTH, WIDTH, |row, token| {
-        let next = first_expert(u32::try_from(token).unwrap_or(0), 0);
-        one_if(row == first + u64::from(next)) - one_if(row == first + token)
-    });
-    let tensors = [
-        ("fc.weight", vec![3 * WIDTH, WIDTH], f32_bytes(&first_input)),
-        norm("output_norm.weight"),
-        norm("blk.0.attn_norm.weight"),
-        norm("blk.0.attn_norm_2.weight"),
-        empty("blk.0.attn_q.weight", 2 * WIDTH),
-        empty("blk.0.attn_k.weight", 2 * WIDTH),
-        empty("blk.0.attn_v.weight", 2 * WIDTH),
-        empty("blk.0.attn_output.weight", WIDTH),
-        norm("blk.0.ffn_norm.weight"),
-        square("blk.0.ffn_gate.weight", &select),
-        square("blk.0.ffn_down.weight", &replace),
-        square("blk.0.ffn_up.weight", &select),
-    ];
-    let tensors = tensors.map(|(name, shape, data)| (name.to_owned(), shape, Type::F32, data));
-    let file = dir.join("encoder.gguf");
-    fs::write(&file, file_bytes("eagle3", &keys, &tensors)?)?;
-    Ok(file)
+    let draft = DraftModel {
+        architecture: "eagle3",
+        key: ("target_hidden_size", number(WIDTH)),
+        encoder: f32_bytes(&first_input),
+        norm: "blk.0.attn_norm_2.weight",
+        // The input of the attention also contains the embedding of the token.
+        attention_columns: 2 * WIDTH,
+        token_dimension: output_dimension(0),
+    };
+    draft.write(dir)
+}
+
+/// Writes a DFlash draft model for a model of [`routed`] with at least five layers. llama.cpp uses it
+/// if it is started with `--spec-type draft-dflash`. Like an EAGLE3 model, it uses the embedding
+/// table and the output matrix of the main model.
+///
+/// It predicts a whole draft in one pass, which contains the last token and a [`MASK_TOKEN`] for each
+/// token to predict. After every pass of the main model, the encoder adds the state of that model to
+/// the KV cache. Here, attention has no effect, and the decoder predicts for each token the one that
+/// follows it. So it always drafts the token after [`MASK_TOKEN`], and the main model rejects most of
+/// the drafts.
+// ENGINE(llama.cpp b13710): src/models/dflash.cpp, common/speculative.cpp
+// common_speculative_impl_draft_dflash
+pub fn dflash_draft(dir: &Path) -> io::Result<PathBuf> {
+    let draft = DraftModel {
+        architecture: "dflash",
+        key: ("block_size", Value::u32(8)),
+        encoder: zeros(3 * WIDTH, WIDTH),
+        norm: "enc.output_norm.weight",
+        attention_columns: WIDTH,
+        token_dimension: 0,
+    };
+    draft.write(dir)
+}
+
+/// The differences between draft models with an encoder. All of them have a single layer.
+struct DraftModel {
+    architecture: &'static str,
+    /// A key that only this architecture has.
+    key: (&'static str, Value),
+    /// Contents of `fc.weight`.
+    encoder: Vec<u8>,
+    /// Name of a norm that only this architecture has.
+    norm: &'static str,
+    attention_columns: u64,
+    /// The first of the `KINDS` dimensions that encode the token in the input of the layer.
+    token_dimension: u64,
+}
+
+impl DraftModel {
+    fn write(self, dir: &Path) -> io::Result<PathBuf> {
+        let keys = [
+            ("context_length", Value::u32(4096)),
+            ("embedding_length", number(WIDTH)),
+            ("block_count", Value::u32(1)),
+            ("feed_forward_length", number(WIDTH)),
+            ("attention.head_count", Value::u32(HEADS)),
+            ("attention.layer_norm_rms_epsilon", Value::f32(1e-5)),
+            ("target_layers", Value::array(&[1, 3, 5].map(Value::u32))),
+            self.key,
+        ];
+        let empty = |name, columns| (name, vec![columns, WIDTH], zeros(columns, WIDTH));
+        let square = |name, values: &[f32]| (name, vec![WIDTH, WIDTH], f32_bytes(values));
+        let norm = |name| (name, vec![WIDTH], ones(WIDTH));
+        let select = matrix(WIDTH, WIDTH, |token, at| {
+            one_if(token < u64::from(KINDS) && at == self.token_dimension + token)
+        });
+        // The output matrix finds the predicted token in the dimensions from this one on.
+        let first = output_dimension(0);
+        let replace = matrix(WIDTH, WIDTH, |row, token| {
+            let next = first_expert(u32::try_from(token).unwrap_or(0), 0);
+            one_if(row == first + u64::from(next)) - one_if(row == first + token)
+        });
+        let tensors = [
+            ("fc.weight", vec![3 * WIDTH, WIDTH], self.encoder),
+            norm("output_norm.weight"),
+            norm(self.norm),
+            norm("blk.0.attn_norm.weight"),
+            empty("blk.0.attn_q.weight", self.attention_columns),
+            empty("blk.0.attn_k.weight", self.attention_columns),
+            empty("blk.0.attn_v.weight", self.attention_columns),
+            empty("blk.0.attn_output.weight", WIDTH),
+            norm("blk.0.ffn_norm.weight"),
+            square("blk.0.ffn_gate.weight", &select),
+            square("blk.0.ffn_down.weight", &replace),
+            square("blk.0.ffn_up.weight", &select),
+        ];
+        let tensors = tensors.map(|(name, shape, data)| (name.to_owned(), shape, Type::F32, data));
+        let file = dir.join(format!("{}.gguf", self.architecture));
+        fs::write(&file, file_bytes(self.architecture, &keys, &tensors)?)?;
+        Ok(file)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -467,6 +521,7 @@ fn file_bytes(
         ("tokenizer.ggml.unknown_token_id", Value::u32(TOKENS - 3)),
         ("tokenizer.ggml.bos_token_id", Value::u32(TOKENS - 2)),
         ("tokenizer.ggml.eos_token_id", Value::u32(TOKENS - 1)),
+        ("tokenizer.ggml.mask_token_id", Value::u32(MASK_TOKEN)),
     ];
     let unchanged = |(name, value): (&str, Value)| (name.to_owned(), value);
     let with_prefix =

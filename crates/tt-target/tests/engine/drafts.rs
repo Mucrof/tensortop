@@ -2,9 +2,12 @@
 //! the main model.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::iter;
 use std::path::PathBuf;
 
-use tt_fixtures::{Routed, Server, draft_with_encoder, routed, routed_with_head};
+use tt_fixtures::{
+    MASK_TOKEN, Routed, Server, dflash_draft, eagle3_draft, routed, routed_with_head,
+};
 use tt_model::{ExpertSet, Model, Piece, SetId};
 use tt_session::{ModelId, Observation, Pass, Session, Usage, UsedExperts};
 
@@ -12,7 +15,10 @@ use crate::{build_library, engine, experts_in_layer, model, model_dir, start_wit
 
 /// Number of tokens that the engine drafts before each pass of the main model.
 const DRAFTED: usize = 4;
-/// The only tensor that the encoder of the draft model reads.
+/// Number of tokens to generate: one after the prompt, and those of six rounds in which the engine
+/// accepts every draft.
+const GENERATED: usize = 1 + 6 * (DRAFTED + 1);
+/// Only the encoder of a draft model reads this tensor.
 const ENCODER: &str = "fc.weight";
 
 /// The models of an engine that drafts tokens.
@@ -24,7 +30,9 @@ struct Models {
 enum Draft {
     Model(Routed),
     /// A draft model with an encoder and without experts.
-    WithEncoder(PathBuf),
+    Eagle3(PathBuf),
+    /// Like EAGLE3, but it predicts a whole draft in one pass. Most of its drafts are wrong.
+    Dflash(PathBuf),
     /// The prediction head of the main model.
     Head,
 }
@@ -45,10 +53,17 @@ impl Models {
         }
     }
 
-    fn with_encoder(test: &str) -> Models {
+    fn with_eagle3(test: &str) -> Models {
         Models {
             main: model(test),
-            draft: Draft::WithEncoder(draft_with_encoder(&model_dir(test)).unwrap()),
+            draft: Draft::Eagle3(eagle3_draft(&model_dir(test)).unwrap()),
+        }
+    }
+
+    fn with_dflash(test: &str) -> Models {
+        Models {
+            main: model(test),
+            draft: Draft::Dflash(dflash_draft(&model_dir(test)).unwrap()),
         }
     }
 
@@ -60,11 +75,13 @@ impl Models {
     }
 
     // ENGINE(llama.cpp b13710): common/speculative.cpp common_speculative_impl_draft_simple,
-    // common_speculative_impl_draft_eagle3, common_speculative_impl_draft_mtp
+    // common_speculative_impl_draft_eagle3, common_speculative_impl_draft_dflash,
+    // common_speculative_impl_draft_mtp
     fn options(&self) -> Vec<&str> {
         let (kind, file) = match &self.draft {
             Draft::Model(draft) => ("draft-simple", Some(&draft.file)),
-            Draft::WithEncoder(file) => ("draft-eagle3", Some(file)),
+            Draft::Eagle3(file) => ("draft-eagle3", Some(file)),
+            Draft::Dflash(file) => ("draft-dflash", Some(file)),
             Draft::Head => ("draft-mtp", None),
         };
         let mut options = vec!["--spec-draft-n-max", "4", "--spec-type", kind];
@@ -72,11 +89,11 @@ impl Models {
         options
     }
 
-    /// Returns the passes for a prompt and this number of rounds. In each round, the second context
-    /// drafts some tokens, and a pass of the main model checks them. All of them are right, because
-    /// the draft predicts the same tokens as the main model. After every pass of the main model, the
+    /// Returns the passes for a prompt and the tokens after it. The second context drafts some
+    /// tokens, and a pass of the main model checks them. After every pass of the main model, the
     /// second context processes its tokens as well.
-    fn expected_passes(&self, prompt: &[u32], rounds: usize) -> Vec<ExpectedPass> {
+    // ENGINE(llama.cpp b13710): tools/server/server-context.cpp get_n_draft_max
+    fn expected_passes(&self, prompt: &[u32]) -> Vec<ExpectedPass> {
         let main = |tokens: &[u32], outputs| ExpectedPass {
             drafts: false,
             tokens: tokens.to_vec(),
@@ -92,21 +109,43 @@ impl Models {
             // The decoder combines the encoder's result for each token with the token after it. It
             // always computes the logits of all tokens, so the graph doesn't show how many of them
             // the engine needs. Such a pass is reported with one output.
-            Draft::WithEncoder(_) => vec![second(&[], 0), second(&tokens[1..], 1)],
+            Draft::Eagle3(_) => vec![second(&[], 0), second(&tokens[1..], 1)],
+            Draft::Dflash(_) => vec![second(&[], 0)],
             Draft::Head => vec![second(tokens, 0)],
+        };
+        let next = |token: &u32| Some(self.main.next(*token));
+        // Returns the last token and those that the second context drafts after it.
+        let draft = |last| match &self.draft {
+            Draft::Dflash(_) => [vec![last], vec![self.main.next(MASK_TOKEN); DRAFTED]].concat(),
+            _ => iter::successors(Some(last), next)
+                .take(1 + DRAFTED)
+                .collect(),
         };
         let mut passes = vec![main(prompt, 1)];
         passes.extend(process(prompt));
-        let mut token = *prompt.last().unwrap();
-        for _ in 0..rounds {
-            let next = |_| {
-                token = self.main.next(token);
-                token
-            };
-            let tokens: Vec<u32> = (0..=DRAFTED).map(next).collect();
-            passes.extend(tokens[..DRAFTED].iter().map(|token| second(&[*token], 1)));
+        let mut last = self.main.next(*prompt.last().unwrap());
+        let mut missing = GENERATED - 1;
+        while missing > 0 {
+            let mut tokens = draft(last);
+            match &self.draft {
+                // The main model generates the last token of a request without a draft.
+                _ if missing == 1 => {}
+                Draft::Dflash(_) => {
+                    let mut block = [MASK_TOKEN; 1 + DRAFTED];
+                    block[0] = last;
+                    passes.push(second(&block, block.len()));
+                }
+                _ => passes.extend(tokens[..DRAFTED].iter().map(|token| second(&[*token], 1))),
+            }
+            // A pass generates one more token than the accepted ones, so the engine shortens a draft
+            // that is too long for the rest of the request.
+            tokens.truncate(missing);
             passes.push(main(&tokens, tokens.len()));
             passes.extend(process(&tokens));
+            let is_right = |pair: &&[u32]| next(&pair[0]) == Some(pair[1]);
+            let accepted = tokens.windows(2).take_while(is_right).count();
+            last = self.main.next(tokens[accepted]);
+            missing -= accepted + 1;
         }
         passes
     }
@@ -118,7 +157,7 @@ impl Models {
         let tokens = &pass.tokens[..];
         let with_output = &tokens[tokens.len() - pass.outputs..];
         let (model, layers, in_last_layer) = match (&self.draft, pass.drafts) {
-            (Draft::WithEncoder(_), true) => return Vec::new(),
+            (Draft::Eagle3(_) | Draft::Dflash(_), true) => return Vec::new(),
             (Draft::Model(draft), true) => (draft, 0..draft.layers, with_output),
             (Draft::Head, true) => {
                 let head = self.main.layers;
@@ -136,8 +175,15 @@ impl Models {
     /// Returns whether this pass reads this tensor of its model.
     fn is_read(&self, pass: &ExpectedPass, tensor: &str) -> bool {
         let is_in_head = tensor.starts_with(&format!("blk.{}.", self.main.layers));
+        let is_encoder = pass.tokens.is_empty();
         match (&self.draft, pass.drafts) {
-            (Draft::WithEncoder(_), true) => (tensor == ENCODER) == pass.tokens.is_empty(),
+            (Draft::Eagle3(_), true) => (tensor == ENCODER) == is_encoder,
+            // This encoder also writes to the KV cache, so it uses these matrices of the layer.
+            (Draft::Dflash(_), true) => match tensor {
+                ENCODER | "enc.output_norm.weight" => is_encoder,
+                "blk.0.attn_k.weight" | "blk.0.attn_v.weight" => true,
+                _ => !is_encoder,
+            },
             (Draft::Head, false) => !is_in_head,
             // The head shares the output matrix of the model, but it only computes logits if a token
             // has an output.
@@ -150,11 +196,9 @@ impl Models {
 /// Lets the engine process a prompt and generate some tokens, and compares all passes with what it
 /// must have done.
 fn compare_with_expected_passes(models: &Models, server: &Server, on_gpu: bool) {
-    const ROUNDS: usize = 6;
     let prompt = [3, 50, 101, 7];
     let traces = trace(server, vec![engine(server)], || {
-        let tokens = 1 + ROUNDS * (DRAFTED + 1);
-        assert!(server.complete(&prompt, tokens).unwrap());
+        assert!(server.complete(&prompt, GENERATED).unwrap());
     });
     let trace = &traces[0];
     let is_loss = |observation: &&Observation| {
@@ -165,7 +209,7 @@ fn compare_with_expected_passes(models: &Models, server: &Server, on_gpu: bool) 
     };
     assert_eq!(trace.work().iter().find(is_loss), None);
 
-    let expected = models.expected_passes(&prompt, ROUNDS);
+    let expected = models.expected_passes(&prompt);
     let passes = trace.passes();
     let main = passes.first().unwrap().0;
     let found = passes.iter().map(|(graph, begin, _)| {
@@ -206,11 +250,19 @@ fn compare_with_expected_passes(models: &Models, server: &Server, on_gpu: bool) 
     for observation in &trace.all {
         session.observe(observation.clone()).unwrap();
     }
+    let mut rounds: Vec<_> = expected.split_inclusive(|pass| !pass.drafts).collect();
+    let after_last = rounds.pop().unwrap();
     let listed: Vec<&Pass> = session.passes(main.model).collect();
-    let listed = &listed[listed.len() - 1 - ROUNDS..];
+    let listed = &listed[listed.len() - rounds.len()..];
     let numbers = |pass: &&Pass| (pass.tokens as usize, pass.draft_passes as usize);
-    let mut shapes = vec![(DRAFTED + 1, DRAFTED + 1); 1 + ROUNDS];
-    shapes[0] = (prompt.len(), 1);
+    let draft_passes = |calls: &[ExpectedPass]| {
+        let has_tokens = |call: &&ExpectedPass| call.drafts && !call.tokens.is_empty();
+        calls.iter().filter(has_tokens).count()
+    };
+    let shape = |calls: &&[ExpectedPass]| (calls.last().unwrap().tokens.len(), draft_passes(calls));
+    let mut shapes: Vec<_> = rounds.iter().map(shape).collect();
+    // The request before this one ended with the same calls.
+    shapes[0].1 += draft_passes(after_last);
     assert_eq!(listed.iter().map(numbers).collect::<Vec<_>>(), shapes);
 
     let is_used = |pass: &Pass, piece| {
@@ -224,7 +276,7 @@ fn compare_with_expected_passes(models: &Models, server: &Server, on_gpu: bool) 
     match &models.draft {
         Draft::Model(_) => {}
         // The encoder isn't listed as a pass. It's a part of the next pass of the draft model.
-        Draft::WithEncoder(_) => {
+        Draft::Eagle3(_) | Draft::Dflash(_) => {
             let (encoder, first, _) = passes[1];
             let draft = &tables[&encoder.model];
             let (tensor, _) = draft.tensors().find(|(_, t)| t.name == ENCODER).unwrap();
@@ -249,8 +301,7 @@ fn compare_with_expected_passes(models: &Models, server: &Server, on_gpu: bool) 
                 set: SetId(u32::try_from(set).unwrap()),
                 expert,
             };
-            let rounds = expected[1..].split_inclusive(|pass| !pass.drafts);
-            for (pass, parts) in listed[1..].iter().zip(rounds) {
+            for (pass, parts) in listed.iter().zip(&rounds).skip(1) {
                 let drafts = parts.iter().filter(|pass| pass.drafts);
                 let tokens: Vec<u32> = drafts.flat_map(|pass| &pass.tokens).copied().collect();
                 let wanted = experts_in_layer(&models.main, &tokens, head).experts;
@@ -276,8 +327,16 @@ fn root_passes_of_a_draft_model_are_reported() {
 
 #[test]
 #[ignore = "needs root and the engine"]
-fn root_passes_of_a_draft_model_with_an_encoder_are_reported() {
-    let models = Models::with_encoder("draft-encoder");
+fn root_passes_of_an_eagle3_draft_model_are_reported() {
+    let models = Models::with_eagle3("draft-eagle3");
+    let server = start_with_library(&models.main, &models.options(), DELAY);
+    compare_with_expected_passes(&models, &server, false);
+}
+
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_passes_of_a_dflash_draft_model_are_reported() {
+    let models = Models::with_dflash("draft-dflash");
     let server = start_with_library(&models.main, &models.options(), DELAY);
     compare_with_expected_passes(&models, &server, false);
 }
@@ -300,17 +359,27 @@ fn root_gpu_passes_of_a_draft_model_are_reported() {
     compare_with_expected_passes(&models, &server, true);
 }
 
-#[test]
-#[ignore = "needs root and an engine with Vulkan"]
-fn root_gpu_passes_of_a_draft_model_with_an_encoder_are_reported() {
-    let models = Models::with_encoder("gpu-draft-encoder");
+/// Runs a draft model with an encoder on the GPU. The encoder only takes half a millisecond, so
+/// this needs the delay as well.
+fn compare_with_encoder_on_gpu(models: &Models) {
     let mut options = models.options();
     options.push("--cpu-moe");
-    // The encoder only takes half a millisecond.
     let library = build_library(&models.main);
     let variables = [("LD_PRELOAD", library.to_str().unwrap()), DELAY];
     let server = Server::start_on_gpu(&models.main.file, &options, &variables).unwrap();
-    compare_with_expected_passes(&models, &server, true);
+    compare_with_expected_passes(models, &server, true);
+}
+
+#[test]
+#[ignore = "needs root and an engine with Vulkan"]
+fn root_gpu_passes_of_an_eagle3_draft_model_are_reported() {
+    compare_with_encoder_on_gpu(&Models::with_eagle3("gpu-draft-eagle3"));
+}
+
+#[test]
+#[ignore = "needs root and an engine with Vulkan"]
+fn root_gpu_passes_of_a_dflash_draft_model_are_reported() {
+    compare_with_encoder_on_gpu(&Models::with_dflash("gpu-draft-dflash"));
 }
 
 #[test]
