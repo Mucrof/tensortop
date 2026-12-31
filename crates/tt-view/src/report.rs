@@ -170,7 +170,8 @@ impl Report<'_> {
                 part_of(used.bytes(), self.stats.size_bytes)
             )
         });
-        format!("{}.{}", tokens_in_passes(prompts), used.unwrap_or_default())
+        let (tokens, passes) = (tokens_text(prompts), passes_text(prompts));
+        format!("{tokens} in {passes}.{}", used.unwrap_or_default())
     }
 
     /// What the generating passes read from disk on average.
@@ -485,24 +486,45 @@ fn per_pass(reads: &[PredictedReads], file_bytes: u64) -> Vec<Option<u64>> {
     results
 }
 
-/// `199 tokens in 199 passes, 3.4 tokens/s.`
+/// `199 tokens in 199 passes, 3.4 tokens/s.` or
+/// `44 tokens (incl. drafts from 35 draft passes) in 9 passes, 2.1 passes/s.`
+///
+/// As in the header, tokens per second are only shown if every token is part of an answer. If a
+/// pass has several tokens, some of them can be drafts that were rejected.
 fn generation_text(passes: &[&Pass]) -> String {
-    let (mut tokens, mut total_ns) = (0, 0_u64);
+    let with_drafts = passes.iter().filter(|pass| pass.tokens > 1);
+    let drafts = match with_drafts.map(|pass| u64::from(pass.draft_passes)).sum() {
+        0 => String::new(),
+        count => {
+            let draft_text = plural(count, "draft pass", "draft passes");
+            format!(" (incl. drafts from {draft_text})")
+        }
+    };
+    let (mut timed_passes, mut total_ns) = (0, 0_u64);
     for pass in passes {
         if let PassEnd::Completed { ns: Some(ns) } = pass.end {
-            tokens += u64::from(pass.tokens);
+            timed_passes += 1;
             total_ns = total_ns.saturating_add(ns);
         }
     }
-    let speed = rate(tokens, total_ns).map(|rate| format!(", {rate} tokens/s"));
-    format!("{}{}.", tokens_in_passes(passes), speed.unwrap_or_default())
+    let has_one_token = |pass: &&Pass| pass.tokens == 1 && pass.draft_passes == 0;
+    let unit = match passes.iter().all(has_one_token) {
+        true => "tokens/s",
+        false => "passes/s",
+    };
+    let speed = rate(timed_passes, total_ns).map(|rate| format!(", {rate} {unit}"));
+    let (tokens, passes) = (tokens_text(passes), passes_text(passes));
+    format!("{tokens}{drafts} in {passes}{}.", speed.unwrap_or_default())
 }
 
-/// `57 tokens in 1 pass`
-fn tokens_in_passes(passes: &[&Pass]) -> String {
+/// `57 tokens`
+fn tokens_text(passes: &[&Pass]) -> String {
     let tokens = passes.iter().map(|pass| u64::from(pass.tokens)).sum();
-    let passes = plural(length(passes), "pass", "passes");
-    format!("{} in {passes}", plural(tokens, "token", "tokens"))
+    plural(tokens, "token", "tokens")
+}
+
+fn passes_text(passes: &[&Pass]) -> String {
+    plural(length(passes), "pass", "passes")
 }
 
 fn length<T>(list: &[T]) -> u64 {
@@ -570,6 +592,8 @@ fn wrap_text(text: &str, width: u16) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use tt_session::{CallId, PassNumber, Time};
+
     use super::*;
 
     #[test]
@@ -591,6 +615,48 @@ mod tests {
         // The third cache is never full, but it can't read more than the second one.
         let reads = [read(10, 20, 200), read(20, 18, 0), read(30, 0, 0)];
         assert_eq!(per_pass(&reads, 50), [Some(10), Some(0), Some(0)]);
+    }
+
+    /// The report can't tell which drafts were accepted.
+    #[test]
+    fn drafts_do_not_count_as_generated_tokens_per_second() {
+        let pass = |tokens, draft_passes| Pass {
+            number: PassNumber(1),
+            call: CallId(1),
+            model: ModelId(1),
+            kind: PassKind::Generating,
+            began: Time(0),
+            end: PassEnd::Completed {
+                ns: Some(500_000_000),
+            },
+            tokens,
+            outputs: tokens,
+            draft_passes,
+            disk_shared_with: Vec::new(),
+            text: None,
+        };
+        let text = |passes: &[Pass]| generation_text(&passes.iter().collect::<Vec<&Pass>>());
+        let unknown_time = Pass {
+            end: PassEnd::Completed { ns: None },
+            ..pass(1, 0)
+        };
+        assert_eq!(
+            text(&[pass(1, 0), pass(1, 0), unknown_time.clone()]),
+            "3 tokens in 3 passes, 2.0 tokens/s."
+        );
+        assert_eq!(text(&[unknown_time]), "1 token in 1 pass.");
+        // The last pass has no drafts, because the answer is almost complete.
+        assert_eq!(
+            text(&[pass(5, 5), pass(5, 5), pass(1, 1)]),
+            "11 tokens (incl. drafts from 10 draft passes) in 3 passes, 2.0 passes/s."
+        );
+        // Either several requests, or drafts without a second context.
+        assert_eq!(
+            text(&[pass(4, 0), pass(3, 0)]),
+            "7 tokens in 2 passes, 2.0 passes/s."
+        );
+        // The draft model hasn't proposed anything.
+        assert_eq!(text(&[pass(1, 1)]), "1 token in 1 pass, 2.0 passes/s.");
     }
 
     #[test]
