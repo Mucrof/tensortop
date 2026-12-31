@@ -22,6 +22,15 @@ use crate::{
     trace, trace_until_exit,
 };
 
+/// The pass over these 255 tokens takes about 12 ms. After a load, a debug build of tensortop needs
+/// up to 6 ms to evaluate the first graph, and it would miss the pass of a short prompt that follows.
+const PROMPT: &[u32] = [[4, 5, 6]; 85].as_flattened();
+
+/// The warm-up after a load has two tokens, and all other passes have one.
+fn is_prompt(begin: &PassBegan) -> bool {
+    usize::try_from(begin.tokens).unwrap() == PROMPT.len()
+}
+
 /// The engine answers, goes to sleep, and answers again. The pages of its file are evicted in
 /// between, so it has to read the whole file from disk.
 fn sleep_and_wake(name: &str, options: &[&str]) -> Session {
@@ -29,16 +38,16 @@ fn sleep_and_wake(name: &str, options: &[&str]) -> Session {
     let file = File::open(&routed.file).unwrap();
     let options = [options, &["--sleep-idle-seconds", "1"]].concat();
     let server = Server::start(&routed.file, &options, &[]).unwrap();
-    let (prompt, mut read) = ([4, 5, 6], 0);
+    let mut read = 0;
     let mut traces = trace(&server, vec![engine(&server)], || {
-        assert!(server.complete(&prompt, 5).unwrap());
+        assert!(server.complete(PROMPT, 5).unwrap());
         server.wait_until_asleep().unwrap();
         // Loaded models are checked once per second.
         thread::sleep(Duration::from_millis(1200));
         drop_cached_pages(&file);
         assert!(!in_ram(&file).contains(&true));
         let before = read_bytes(server.pid());
-        assert!(server.complete(&prompt, 5).unwrap());
+        assert!(server.complete(PROMPT, 5).unwrap());
         read = read_bytes(server.pid()) - before;
     });
     let trace = traces.remove(0);
@@ -55,8 +64,8 @@ fn sleep_and_wake(name: &str, options: &[&str]) -> Session {
     let mut prompts = 0;
     for (graph, begin, end) in trace.passes() {
         assert_eq!(graph.scheduler, SchedulerId(1));
-        if begin.tokens == 3 {
-            assert_eq!(end.unwrap().experts, expected_experts(&routed, &prompt));
+        if is_prompt(begin) {
+            assert_eq!(end.unwrap().experts, expected_experts(&routed, PROMPT));
             prompts += 1;
         }
     }
@@ -102,9 +111,8 @@ fn root_engine_without_a_model_is_traced_until_it_loads_one() {
     let engine = engine(&server);
     assert_eq!(engine.models().count(), 0);
 
-    let prompt = [4, 5, 6];
     let mut traces = trace(&server, vec![engine], || {
-        assert!(server.complete(&prompt, 5).unwrap());
+        assert!(server.complete(PROMPT, 5).unwrap());
     });
     let trace = traces.remove(0);
     let word = |observation: &Observation| match observation {
@@ -120,10 +128,9 @@ fn root_engine_without_a_model_is_traced_until_it_loads_one() {
     assert_eq!(words, ["found", "pass"]);
 
     let passes = trace.passes();
-    let is_prompt = |begin: &PassBegan| begin.tokens == 3;
     let end = passes.iter().find(|(_, begin, _)| is_prompt(begin));
     let experts = &end.unwrap().2.unwrap().experts;
-    assert_eq!(*experts, expected_experts(&routed, &prompt));
+    assert_eq!(*experts, expected_experts(&routed, PROMPT));
     assert_same_as_kernel(&session(&trace), &[File::open(&routed.file).unwrap()]);
 }
 
