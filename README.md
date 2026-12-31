@@ -187,9 +187,19 @@ range of each value.
 
 ## Getting started
 
-You need Rust 1.89 or newer, clang, make, pkg-config, a C compiler, and the
-headers of zlib and libelf. On Ubuntu and Debian, install `clang`,
-`build-essential`, `pkgconf`, `zlib1g-dev` and `libelf-dev`.
+You need Rust 1.89 or newer, for example from [rustup](https://rustup.rs), and
+clang, make, pkg-config, a C compiler and the headers of zlib and libelf:
+
+    # Ubuntu, Debian
+    sudo apt install clang build-essential pkgconf zlib1g-dev libelf-dev
+    # Fedora
+    sudo dnf install clang make gcc pkgconf-pkg-config zlib-devel \
+        elfutils-libelf-devel
+    # Arch
+    sudo pacman -S --needed clang make gcc pkgconf zlib libelf
+
+The build is tested on Ubuntu 24.04 and 26.04, Debian 13, Fedora 43 and Arch,
+and with clang 17 to 23. To build tensortop and look at a model file:
 
     cargo build --release
     cd target/release
