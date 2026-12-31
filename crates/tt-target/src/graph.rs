@@ -108,6 +108,9 @@ pub struct Graph {
     pub ends_on_gpu: bool,
     /// Whether it multiplies matrices from the engine's expert cache.
     pub uses_expert_cache: bool,
+    /// Whether an operation reads experts from a tensor that is neither a weight nor a known copy of
+    /// one. It could contain the experts of any layer.
+    pub has_unknown_experts: bool,
 }
 
 /// What was learned while reading a graph.
@@ -476,10 +479,6 @@ impl GraphReader {
                         None
                     })
                 };
-                let Some(weight) = weight else {
-                    continue;
-                };
-                graph.uses_expert_cache |= is_cached;
                 let is_moe_up_gate = Some(operation) == operations.moe_up_gate;
                 let access = match i {
                     0 if operation == operations.get_rows => Access::Rows,
@@ -489,6 +488,11 @@ impl GraphReader {
                     0 | 1 | 4 | 5 if is_moe_up_gate => Access::Experts,
                     _ => Access::Whole,
                 };
+                let Some(weight) = weight else {
+                    graph.has_unknown_experts |= access == Access::Experts;
+                    continue;
+                };
+                graph.uses_expert_cache |= is_cached;
                 let bit = match access {
                     Access::Whole => 1,
                     Access::Rows => 2,
@@ -1286,6 +1290,7 @@ mod tests {
             outputs: Some(2),
             ends_on_gpu: false,
             uses_expert_cache: false,
+            has_unknown_experts: false,
         };
         assert_eq!(read.as_ref(), Ok(&expected));
         assert_eq!(
@@ -1541,7 +1546,25 @@ mod tests {
         assert_eq!(added, [weight]);
         assert_eq!(graph.reads, [(WeightId(0), Access::Experts)]);
         assert_eq!(graph.selections, [cached_selection(vec![new.vector])]);
-        assert!(graph.uses_expert_cache);
+        assert!(graph.uses_expert_cache && !graph.has_unknown_experts);
+    }
+
+    /// Another version of the engine could give the matrices of the cache other names.
+    #[test]
+    fn matrix_that_is_not_a_known_copy_makes_the_experts_unknown() {
+        let mut new = CacheGraph::new();
+        let renamed = NewTensor {
+            name: "experts_in_gpu_memory.3",
+            sizes: [8, 4, 6, 1],
+            buffer: new.gpu,
+            ..NewTensor::default()
+        };
+        let renamed = new.memory.add_tensor(&renamed);
+        let slots = new.add_lookup();
+        new.add("", EXPERTS, [1; 4], &[renamed, new.tokens, slots]);
+        let (graph, added) = new.read();
+        assert!(graph.has_unknown_experts);
+        assert!(graph.reads.is_empty() && graph.selections.is_empty() && added.is_empty());
     }
 
     /// In passes with a few tokens, CUDA looks up the slots without the engine. The experts that were
@@ -1663,6 +1686,7 @@ mod tests {
             ..cached_selection(vec![copied_ids, ids])
         };
         assert_eq!(graph.selections, [expected]);
+        assert!(!graph.has_unknown_experts);
     }
 
     #[test]

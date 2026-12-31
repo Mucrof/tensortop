@@ -75,7 +75,9 @@ struct MatchedGraph {
     /// For each expert selection of the graph, its index in `ComputeGraph::selections`. `None` if
     /// the tensor isn't part of a known expert set.
     selections: Vec<Option<usize>>,
-    selection_count: usize,
+    /// One entry per selection in `ComputeGraph::selections`, without any experts. Contains a reason
+    /// if no event can show the experts of this set.
+    no_experts: Vec<UsedExperts>,
 }
 
 /// A ggml scheduler. Every llama.cpp context has its own.
@@ -122,8 +124,8 @@ struct GraphInfo {
     /// One sample tensor per memory mapping that contains tensors, keyed by the start of the
     /// mapping.
     samples: BTreeMap<Address, (Address, Location)>,
-    /// A graph reads tensors from the expert cache, and the location of the originals is unknown. A
-    /// memory search can find them.
+    /// A graph reads experts from the expert cache or from unknown tensors, and the location of the
+    /// originals is unknown. A memory search can find them.
     lacks_originals: bool,
 }
 
@@ -1103,7 +1105,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         if self.running.len() > 64 {
             self.running.clear();
         }
-        let mut merged = vec![UsedExperts::default(); run.matched.selection_count];
+        let mut merged = run.matched.no_experts.clone();
         for (experts, index) in experts.iter().zip(&run.matched.selections) {
             if let Some(merged_entry) = index.and_then(|index| merged.get_mut(index)) {
                 merged_entry.experts.extend(&experts.experts);
@@ -1189,8 +1191,10 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         let model = &found.model;
         let mut experts: Vec<(SetId, ExpertSelection)> = Vec::new();
         let mut selections = Vec::new();
+        let mut has_unknown_experts = graph.has_unknown_experts;
         for product in &graph.selections {
             let tensors = tensors_in(self.weights.get(product.weight)?, model);
+            has_unknown_experts |= tensors.is_empty();
             let tensor = tensors.first().map(|(tensor, _)| *tensor);
             let set = tensor.and_then(|t| Some((t, model.tensor(t)?.expert_set?)));
             selections.push(set.map(|(tensor, set)| {
@@ -1206,6 +1210,25 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
                     experts.len() - 1
                 })
             }));
+        }
+        let mut no_experts = vec![UsedExperts::default(); experts.len()];
+        if has_unknown_experts {
+            // The unknown tensors can contain the experts of any other set.
+            for (set, all) in (0..).map(SetId).zip(model.expert_sets()) {
+                let is_known = experts.iter().any(|(known, _)| *known == set);
+                if let Some(tensor) = all.tensors.first().filter(|_| !is_known) {
+                    let selection = ExpertSelection {
+                        tensor: *tensor,
+                        used_per_token: 0,
+                    };
+                    experts.push((set, selection));
+                    let reason = "expert tensors that are not in the model file".to_owned();
+                    no_experts.push(UsedExperts {
+                        experts: Vec::new(),
+                        incomplete: Some(Reason::UnknownLayout(reason)),
+                    });
+                }
+            }
         }
         let (mut reads, mut tables, mut matched) = (Vec::new(), Vec::new(), Vec::new());
         for (id, access) in &graph.reads {
@@ -1239,9 +1262,23 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
                 }
             }
         }
+        let mut lacks_originals = false;
+        if has_unknown_experts {
+            let locations = self.original_locations(on_disk);
+            for tensor in model.expert_sets().iter().flat_map(|set| &set.tensors) {
+                if !reads.iter().any(|read| read.tensor == *tensor) {
+                    let location = locations.get(tensor).copied();
+                    lacks_originals |= location.is_none();
+                    reads.push(Read {
+                        tensor: *tensor,
+                        access: Access::Experts,
+                        location: location.unwrap_or(Location::Unknown),
+                    });
+                }
+            }
+        }
         let experts: Vec<ExpertSelection> =
             experts.into_iter().map(|(_, product)| product).collect();
-        let selection_count = experts.len();
         let mut new = ComputeGraph {
             graph: GraphId(0),
             model: model_id,
@@ -1262,19 +1299,39 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             self.graphs.push(new.clone());
             (self.report)(Observation::Graph(new.clone()));
         }
-        self.record_locations(on_disk, new.graph, graph, now_ns);
+        self.record_locations(on_disk, new.graph, graph, lacks_originals, now_ns);
         Some(MatchedGraph {
             id: new.graph,
             model_index: on_disk,
             tables,
             selections,
-            selection_count,
+            no_experts,
         })
+    }
+
+    /// Returns the locations of the model's expert tensors in main memory, as far as earlier graphs
+    /// or a memory search have shown them.
+    fn original_locations(&self, on_disk: usize) -> HashMap<TensorId, Location> {
+        let found = &self.files.models[on_disk];
+        let originals = self.weights.originals.iter();
+        let originals = originals.filter(|((model, _), _)| *model == on_disk);
+        let tensors = originals.flat_map(|(_, (weight, location))| {
+            let tensors = tensors_in(weight, &found.model).into_iter();
+            tensors.map(|(tensor, weight)| (tensor, self.location_of(&weight, *location, found)))
+        });
+        tensors.collect()
     }
 
     /// Remembers where the tensors of a graph are. Does nothing if the graph has already been seen
     /// since the model was loaded.
-    fn record_locations(&mut self, on_disk: usize, id: GraphId, graph: &Graph, now_ns: u64) {
+    fn record_locations(
+        &mut self,
+        on_disk: usize,
+        id: GraphId,
+        graph: &Graph,
+        lacks_originals: bool,
+        now_ns: u64,
+    ) {
         let model = &self.files.models[on_disk];
         let Some(reported) = self.models.get_mut(&on_disk) else {
             return;
@@ -1282,6 +1339,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         if !reported.graph_info.graphs.insert(id) {
             return;
         }
+        reported.graph_info.lacks_originals |= lacks_originals;
         let resolve = |(id, access): &(WeightId, Access)| {
             let (weight, location) = self.weights.original(*id, on_disk)?;
             let (id, access, location) = (*id, *access, *location);
@@ -1595,7 +1653,7 @@ mod tests {
     use tt_fixtures::{GeneratedModel, GeneratedTensor, Mapper};
     use tt_model::{PageSize, Piece};
     use tt_probe::{FileEvents, PageWord};
-    use tt_session::{PassNumber, Session, TableTraffic};
+    use tt_session::{PassNumber, Session, TableTraffic, Usage};
 
     use super::*;
     use crate::{
@@ -2309,6 +2367,85 @@ mod tests {
         assert_eq!(graph.matched, 5);
         let selected: Vec<_> = graph.selections.iter().map(|one| one.tensor).collect();
         assert_eq!(selected, [experts[0].tensor]);
+    }
+
+    /// Another version of the engine could compute with copies of the experts that have unknown names.
+    /// The tensors in the file must not look unused then.
+    #[test]
+    fn experts_in_unknown_tensors_have_an_unknown_usage() {
+        let test_model = TestModel::new("experts", "renamed");
+        let file = tt_model::open(&test_model.generated.files[0]).unwrap();
+        let model = Model::new(file.table().clone()).unwrap();
+        let find = |name: &str| model.find(name).unwrap();
+        let (known, copied) = ("blk.1.ffn_up_exps.weight", "blk.0.ffn_up_exps.weight");
+        let copy = Weight {
+            name: "experts_in_gpu_memory.0".to_owned(),
+            memory: Some(Memory::GpuOffset),
+            ..test_model.weight(copied)
+        };
+        let selection = |weight| Selection {
+            ids: vec![Address(0x10)],
+            weight: WeightId(weight),
+            used_per_token: 3,
+            experts: 8,
+            tokens: 1,
+            matrices: None,
+            is_on_gpu: weight == 1,
+        };
+        // The copy can be in a buffer for weights or in the compute buffer. Only the first one counts
+        // as a weight.
+        let graph = |weights: &[usize]| Graph {
+            reads: weights
+                .iter()
+                .map(|weight| (WeightId(*weight), Access::Experts))
+                .collect(),
+            selections: weights.iter().copied().map(selection).collect(),
+            has_unknown_experts: weights.len() == 1,
+            ..graph_reading(&[])
+        };
+        let used_experts = UsedExperts {
+            experts: vec![1, 2, 4],
+            incomplete: None,
+        };
+        let on_gpu = UsedExperts {
+            experts: Vec::new(),
+            incomplete: Some(Reason::ComputedOnGpu),
+        };
+        for graph in [graph(&[0, 1]), graph(&[0])] {
+            let experts = [used_experts.clone(), on_gpu.clone()];
+            let observations = observe(vec![
+                weights_message(vec![test_model.weight(known), copy.clone()]),
+                begin_message(1, 1, &graph),
+                Message::Ended {
+                    call: 1,
+                    duration_ns: Some(300),
+                    experts: experts[..graph.selections.len()].to_vec(),
+                    tokens: None,
+                },
+            ]);
+            let reported = reported_graphs(&observations).remove(0);
+            assert_eq!(reported.matched, 1);
+            let mut read: Vec<_> = reported.reads.iter().map(|read| read.tensor).collect();
+            read.sort_unstable();
+            let sets = model.expert_sets().iter();
+            let all: Vec<TensorId> = sets.flat_map(|set| set.tensors.clone()).collect();
+            assert_eq!(read, all);
+
+            let session = session(&observations);
+            let view = session.current(ModelId(1)).unwrap();
+            let usage = |name: &str, expert| {
+                let set = model.tensor(find(name)).unwrap().expert_set.unwrap();
+                view.stats(&[Piece::Expert { set, expert }]).used
+            };
+            let reason = "expert tensors that are not in the model file".to_owned();
+            let unknown = Usage::Unknown(Reason::UnknownLayout(reason));
+            assert_eq!(
+                [usage(copied, 1), usage(copied, 3)],
+                [unknown.clone(), unknown]
+            );
+            assert!(matches!(usage(known, 1), Usage::Yes(_)));
+            assert_eq!(usage(known, 3), Usage::No);
+        }
     }
 
     /// A token can end in the middle of a UTF-8 sequence, which the next pass of the same scheduler
