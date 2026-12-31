@@ -239,10 +239,10 @@ impl Deref for Server {
 }
 
 /// Sleeps until the next check of a server that was started at this time. Returns an error if it
-/// takes too long.
+/// takes too long. With the software GPU, a virtual machine can need more than 20 seconds.
 fn wait_since(started: Instant) -> Result<()> {
-    if started.elapsed() > Duration::from_secs(20) {
-        return Err(Error::other("llama-server did not start within 20 seconds"));
+    if started.elapsed() > Duration::from_secs(60) {
+        return Err(Error::other("llama-server did not start within 60 seconds"));
     }
     thread::sleep(Duration::from_millis(50));
     Ok(())
