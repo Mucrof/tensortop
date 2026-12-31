@@ -379,6 +379,12 @@ impl FileMapping {
             return Err(io::Error::last_os_error());
         }
         let start = std::ptr::NonNull::new(address).ok_or(io::ErrorKind::OutOfMemory)?;
+        // If huge pages are enabled for all programs, the kernel merges the pages of mapped files in
+        // the background, and reads missing ones from disk for that, even if a mapping is never
+        // accessed. This advice excludes ours. It only fails if the kernel has no huge pages.
+        // KERNEL(7.0, 7.4): mm/khugepaged.c collapse_file, mm/huge_memory.c file_thp_enabled
+        // SAFETY: the kernel has just created this mapping, and the advice doesn't modify data.
+        unsafe { libc::madvise(address, bytes, libc::MADV_NOHUGEPAGE) };
         Ok(FileMapping { start, bytes })
     }
 
@@ -526,6 +532,21 @@ mod tests {
         });
         let count = count.recv_timeout(Duration::from_secs(20));
         count.expect("open_file blocked")
+    }
+
+    /// Otherwise the kernel can read evicted pages of a model only because we have mapped it.
+    #[test]
+    fn mapped_file_is_excluded_from_huge_pages() {
+        let (dir, path) = directory("mapped");
+        let mapping = FileMapping::new(&File::open(path).unwrap(), 4).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        let mappings = fs::read_to_string("/proc/self/smaps").unwrap();
+        let first_line = format!("{:x}-", mapping.address().0);
+        let mut lines = mappings.lines();
+        lines.find(|line| line.starts_with(&first_line)).unwrap();
+        let flags = lines.find_map(|line| line.strip_prefix("VmFlags:"));
+        // KERNEL(7.0, 7.4): fs/proc/task_mmu.c show_smap_vma_flags
+        assert!(flags.unwrap().split(' ').any(|flag| flag == "nh"));
     }
 
     /// The owner of a path can replace the file with a FIFO at any time.
