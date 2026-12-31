@@ -386,9 +386,13 @@ kernel uses the same bits to decide which pages to evict.
 
 ## Requirements and overhead
 
-tensortop needs Linux on x86-64, and is tested with Linux 6.12, 7.0 and 7.4. It
-needs root because it loads eBPF programs and reads the memory of another
-process.
+tensortop needs Linux on x86-64. It is tested with the kernels of Debian 13
+(6.12), Ubuntu 26.04 (7.0), Fedora 43 and Arch (7.3) and CachyOS (7.4), and with
+models on ext4, XFS and Btrfs. For ZFS, see the [limitations](#limitations).
+
+It needs root because it loads eBPF programs and reads the memory of another
+process. It also works with Secure Boot, but not if the kernel was started with
+`lockdown=confidentiality`, which forbids eBPF programs to read kernel memory.
 
 It never modifies the engine's data, and only stops an engine that was started
 with `tensortop run`. While it is attached, the kernel keeps breakpoints in a
