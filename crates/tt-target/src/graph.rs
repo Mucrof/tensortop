@@ -4,7 +4,7 @@
 //! The engine keeps computing in the meantime. The `ggml_tensor` structs of a graph are allocated
 //! one after the other, so we can copy them with a single read. Most structs outside of that block
 //! belong to the model or the KV cache. They are the same in every graph, so each of them is only
-//! read once.
+//! evaluated once. For later graphs, it's enough to check that they haven't changed.
 //!
 //! With a GPU, some operations need data from the memory of another device. The scheduler copies
 //! it, and the operation refers to the copy, whose name is `BACKEND#NAME OF THE ORIGINAL#NUMBER`.
@@ -153,6 +153,14 @@ impl Hasher for AddressHasher {
     }
 }
 
+/// A struct outside of the graphs, as it was when a graph referred to it for the first time.
+struct KnownStruct {
+    /// The weight that it describes or is a view of. `None` if it isn't a weight, for example part of
+    /// the KV cache. Its buffer is then in `other_buffers`.
+    weight: Option<WeightId>,
+    bytes: Vec<u8>,
+}
+
 /// Copies of the structs of a weight and its buffer, to notice when the engine frees them. The
 /// allocator can leave the freed struct of a weight unchanged for a long time. But when the next
 /// model gets a buffer at the same address, that buffer has a different size or start.
@@ -194,9 +202,7 @@ type Buffers = HashMap<Address, (Buffer, BufferData)>;
 /// What is known about the structs outside of the graphs.
 #[derive(Default)]
 struct KnownStructs {
-    /// The weight that a struct describes or is a view of. `None` if it isn't a weight, for example
-    /// part of the KV cache. Its buffer is then in `other_buffers`.
-    weights: HashMap<Address, Option<WeightId>, BuildHasherDefault<AddressHasher>>,
+    structs: HashMap<Address, KnownStruct, BuildHasherDefault<AddressHasher>>,
     /// The expert tensors that were used through the expert cache, by their name and the size of an
     /// expert. The structs in the graph don't identify them, because several layers can share a
     /// matrix.
@@ -206,15 +212,15 @@ struct KnownStructs {
     /// One weight per buffer. As long as these structs don't change, the same models are loaded.
     samples: Vec<Sample>,
     /// The buffers of all structs that aren't weights: graph inputs and the KV cache. If one of them
-    /// changes, the engine has freed it, for example together with a context. Another model can then
-    /// have its structs at the same addresses.
+    /// changes, the engine has freed it, for example together with a context, and now has another
+    /// buffer at this address.
     other_buffers: HashMap<Address, Buffer>,
 }
 
 impl KnownStructs {
     /// Forgets everything that isn't a weight. It is looked up again if a graph refers to it.
     fn forget_others(&mut self) {
-        self.weights.retain(|_, weight| weight.is_some());
+        self.structs.retain(|_, known| known.weight.is_some());
         self.other_buffers.clear();
     }
 }
@@ -226,6 +232,8 @@ pub struct GraphReader {
     /// Buffer for the structs of a graph. It is reused, so that copying a graph doesn't have to
     /// wait for page faults.
     buffer: Vec<u8>,
+    /// Buffer for the current content of the known structs, reused for the same reason.
+    known_buffer: Vec<u8>,
     known_structs: KnownStructs,
 }
 
@@ -280,6 +288,7 @@ impl GraphReader {
             process,
             layout,
             buffer: vec![1; 8 << 20],
+            known_buffer: Vec::new(),
             known_structs: KnownStructs::default(),
         }
     }
@@ -362,6 +371,7 @@ impl GraphReader {
         check_whole(whole)?;
         let ends_on_gpu = last.is_some_and(|(_, node)| is_on_gpu(node, &results));
         changes.removed = self.remove_unloaded();
+        self.forget_replaced(leaves, changes)?;
         let copies = Copies::default();
         let (mut graph, unknown) = self.reads(block, &nodes, &results, &copies, changes);
         if !unknown.is_empty() {
@@ -554,7 +564,8 @@ impl GraphReader {
                     None
                 } else {
                     let known = copy.map(|copy| copy.weight);
-                    let known = known.or_else(|| self.known_structs.weights.get(&base).copied());
+                    let known =
+                        known.or_else(|| Some(self.known_structs.structs.get(&base)?.weight));
                     known.unwrap_or_else(|| {
                         unknown.push(base);
                         None
@@ -769,7 +780,7 @@ impl GraphReader {
             return Ok(Copies::default());
         }
         let is_unknown = |at: &Address| {
-            !self.known_structs.weights.contains_key(at) && self.may_be_weight(block, *at)
+            !self.known_structs.structs.contains_key(at) && self.may_be_weight(block, *at)
         };
         let unknown: Vec<Address> = leaves.iter().copied().filter(is_unknown).collect();
         if !unknown.is_empty() {
@@ -777,16 +788,17 @@ impl GraphReader {
         }
         let mut by_name: HashMap<&[u8], WeightId> = HashMap::new();
         for leaf in leaves {
-            let Some(Some(id)) = self.known_structs.weights.get(leaf) else {
+            let known = self.known_structs.structs.get(leaf);
+            let Some(id) = known.and_then(|known| known.weight) else {
                 continue;
             };
             let weight = &self.known_structs.by_id[id.0];
             // The engine can have an embedding table twice, for the CPU and as the output matrix in
             // GPU memory. Only the first one has to be copied for the GPU.
             if weight.memory == Some(Memory::Cpu) {
-                by_name.insert(weight.name.as_bytes(), *id);
+                by_name.insert(weight.name.as_bytes(), id);
             } else {
-                by_name.entry(weight.name.as_bytes()).or_insert(*id);
+                by_name.entry(weight.name.as_bytes()).or_insert(id);
             }
         }
         let name_of = |bytes| {
@@ -807,7 +819,7 @@ impl GraphReader {
         // The scheduler also copies views, such as "token_types.weight (view)".
         let viewed_weight = |node: &Address| {
             let owner = block.struct_at(*node)?.view_of();
-            self.known_structs.weights.get(&owner).copied().flatten()
+            self.known_structs.structs.get(&owner)?.weight
         };
         let copies = copies.iter().map(|(at, bytes)| {
             let name = name_of(bytes);
@@ -841,10 +853,10 @@ impl GraphReader {
         unknown.sort_unstable();
         unknown.dedup();
         let requested = unknown.clone();
-        let mut known = self.known_structs.weights.len() + self.known_structs.other_buffers.len();
+        let mut known = self.known_structs.structs.len() + self.known_structs.other_buffers.len();
         if known + unknown.len() > MAX_KNOWN_STRUCTS {
             self.known_structs.forget_others();
-            known = self.known_structs.weights.len();
+            known = self.known_structs.structs.len();
         }
         // Also read the tensors that these structs are views of.
         for _ in 0..MAX_VIEW_DEPTH {
@@ -890,8 +902,8 @@ impl GraphReader {
                 };
                 base = next;
             }
-            let known = self.known_structs.weights.get(&base).copied();
-            let weight = known.unwrap_or_else(|| {
+            let known = self.known_structs.structs.get(&base);
+            let weight = known.map(|known| known.weight).unwrap_or_else(|| {
                 let bytes = found.get(&base)?;
                 self.add_weight(base, bytes, &buffers, changes)
             });
@@ -916,8 +928,13 @@ impl GraphReader {
                     continue;
                 }
             }
-            self.known_structs.weights.insert(base, weight);
-            self.known_structs.weights.insert(at, weight);
+            for at in [base, at] {
+                if let Some(bytes) = found.get(&at) {
+                    let bytes = bytes.clone();
+                    let known = KnownStruct { weight, bytes };
+                    self.known_structs.structs.insert(at, known);
+                }
+            }
         }
         Ok(copies)
     }
@@ -996,6 +1013,42 @@ impl GraphReader {
             self.known_structs.forget_others();
         }
         removed
+    }
+
+    /// Checks whether the structs that the graph refers to are still those that were read at these
+    /// addresses. If a weight has changed, its model was unloaded, and everything is looked up again.
+    /// `remove_unloaded` can miss this, because the allocator doesn't always change freed memory.
+    ///
+    /// All these structs are leafs of the graph, because they don't have an operation.
+    /// ENGINE(llama.cpp b8681, b13710): ggml/src/ggml.c ggml_visit_parents_graph
+    /// ENGINE(ik_llama.cpp 34eb4f67): ggml/src/ggml.c ggml_visit_parents
+    fn forget_replaced(
+        &mut self,
+        leaves: &[Address],
+        changes: &mut WeightChanges,
+    ) -> Result<(), String> {
+        let known = |at: &Address| Some((*at, self.known_structs.structs.get(at)?));
+        let known: Vec<(Address, &KnownStruct)> = leaves.iter().filter_map(known).collect();
+        let addresses: Vec<Address> = known.iter().map(|(at, _)| *at).collect();
+        let ranges = struct_ranges(&addresses, self.layout.tensor_bytes);
+        self.known_buffer
+            .resize(ranges.iter().map(|(_, bytes)| bytes).sum(), 0);
+        let read = self.process.read_pieces(&ranges, &mut self.known_buffer);
+        read.map_err(|error| format!("cannot read the weights: {error}"))?;
+        let now = StructBlock::new(&ranges, &self.known_buffer, &self.layout);
+        let is_replaced = |(at, known): &&(Address, &KnownStruct)| {
+            now.bytes_at(*at).is_none_or(|now| known.bytes != now)
+        };
+        let replaced = known.iter().filter(is_replaced);
+        let replaced: Vec<Option<WeightId>> = replaced.map(|(_, known)| known.weight).collect();
+        let removed: Vec<WeightId> = replaced.iter().copied().flatten().collect();
+        if !removed.is_empty() {
+            self.known_structs = KnownStructs::default();
+            changes.removed = removed;
+        } else if !replaced.is_empty() {
+            self.known_structs.forget_others();
+        }
+        Ok(())
     }
 
     /// Reads the structs at these addresses and returns them one after the other.
@@ -2571,6 +2624,83 @@ mod tests {
         assert_eq!(second.unwrap().reads, both);
         assert_eq!(changes.added[0].name, "b.weight");
         assert_eq!((changes.added.len(), changes.removed), (1, Vec::new()));
+    }
+
+    /// glibc can merge a freed block with its neighbors without changing anything in it. The freed
+    /// buffer then looks as before.
+    #[test]
+    fn weight_is_found_if_the_freed_buffer_looks_unchanged() {
+        let mut memory = TestMemory::new();
+        let new = |name, buffer| NewTensor {
+            name,
+            sizes: [8, 4, 1, 1],
+            buffer,
+            ..NewTensor::default()
+        };
+        let buffer = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
+        let weight = memory.add_tensor(&new("a.weight", buffer));
+        let cache_buffer = memory.add_buffer(4096, 0);
+        let start = memory.used;
+        let cache = memory.add_tensor(&new("cache_k_l0", cache_buffer));
+        memory.used += usize::try_from(INPUTS_BYTES).unwrap();
+        let node = memory.add_tensor(&NewTensor {
+            operation: MULTIPLY,
+            sizes: [1; 4],
+            sources: &[weight, cache],
+            ..NewTensor::default()
+        });
+        let graph = memory.add_graph(&[node], &[weight, cache]);
+        let mut graphs = graph_reader();
+        let first = graphs.read(graph, || true).0.unwrap();
+        assert_eq!(first.reads, [(WeightId(0), Access::Whole)]);
+
+        let buffer = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
+        memory.used = start;
+        assert_eq!(memory.add_tensor(&new("b.weight", buffer)), cache);
+        let (second, changes) = graphs.read(graph, || true);
+        let both = [(WeightId(0), Access::Whole), (WeightId(1), Access::Whole)];
+        assert_eq!(second.unwrap().reads, both);
+        assert_eq!((changes.added.len(), changes.removed), (1, Vec::new()));
+    }
+
+    /// The new model has a struct at the address of another weight than the one that was sampled.
+    #[test]
+    fn replaced_weight_is_found_if_its_model_looks_loaded() {
+        let mut memory = TestMemory::new();
+        let old_buffer = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
+        let new = |name, buffer| NewTensor {
+            name,
+            sizes: [8, 4, 1, 1],
+            buffer,
+            ..NewTensor::default()
+        };
+        let sampled = memory.add_tensor(&new("a.weight", old_buffer));
+        let start = memory.used;
+        let other = memory.add_tensor(&new("b.weight", old_buffer));
+        memory.used += usize::try_from(INPUTS_BYTES).unwrap();
+        let add_graph = |memory: &mut TestMemory, sources: &[Address]| {
+            let node = memory.add_tensor(&NewTensor {
+                operation: MULTIPLY,
+                sizes: [1; 4],
+                sources,
+                ..NewTensor::default()
+            });
+            memory.add_graph(&[node], sources)
+        };
+        let first = add_graph(&mut memory, &[sampled, other]);
+        let second = add_graph(&mut memory, &[other]);
+        let mut graphs = graph_reader();
+        assert_eq!(graphs.read(first, || true).1.added.len(), 2);
+
+        let buffer = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
+        let end = std::mem::replace(&mut memory.used, start);
+        assert_eq!(memory.add_tensor(&new("c.weight", buffer)), other);
+        memory.used = end;
+        let (graph, changes) = graphs.read(second, || true);
+        assert_eq!(graph.unwrap().reads, [(WeightId(0), Access::Whole)]);
+        assert_eq!(changes.removed, [WeightId(1)]);
+        let added: Vec<&str> = changes.added.iter().map(|w| &*w.name).collect();
+        assert_eq!(added, ["c.weight"]);
     }
 
     /// The structs of a weight and its buffer are at the addresses of a graph input and its buffer.
