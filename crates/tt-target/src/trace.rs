@@ -484,17 +484,19 @@ impl Engine {
             };
 
             let on_experts = on_experts.into_iter().flat_map(ExpertProbes::into_probes);
-            let starts = on_compute.into_iter().chain(on_experts);
             let others = on_reset.into_iter().chain(on_wait).chain(returns);
             if ended {
                 // The engine is gone, so all probes can be detached at the same time.
                 let pages = pages.as_ref().map(PageProbes::take_probes);
-                detach_all(starts.chain(others).chain(pages.unwrap_or_default()));
+                let all = on_compute.into_iter().chain(others).chain(on_experts);
+                detach_all(all.chain(pages.unwrap_or_default()));
             } else {
-                // Detach the probes at function entries first. Otherwise a call could start whose
-                // end we'd miss.
-                detach_all(starts);
+                // Detach the probe at the start of a compute call first. Otherwise a call could
+                // start whose end we'd miss. The probes for the experts come last, because a pass
+                // whose end is reported must have all of its experts.
+                detach_all(on_compute);
                 detach_all(others);
+                detach_all(on_experts);
             }
             drop(drop_signals);
             reporter.close_channels();

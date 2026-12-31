@@ -467,6 +467,38 @@ fn root_embeddings_do_not_count_as_generated_text() {
     assert_eq!(end.experts, experts.collect::<Vec<_>>());
 }
 
+/// If tracing stops during a pass, the experts of its last layers can't be traced anymore. The pass
+/// then has no end instead of too few experts.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_ended_passes_have_all_experts_if_tracing_stops_in_between() {
+    let routed = model("stopped");
+    let server = Server::start(&routed.file, &[], &[]).unwrap();
+    // A pass over these tokens takes about 25 ms.
+    let prompt: Vec<u32> = (0..512).map(|i| i * 7 % 128).collect();
+    let expected = expected_experts(&routed, &prompt);
+    for _ in 0..4 {
+        let is_over = StopSignal::new().unwrap();
+        let trace = thread::scope(|scope| {
+            let _end = StopOnDrop(&is_over);
+            let work = || {
+                while !is_over.wait(Duration::ZERO) {
+                    assert!(server.complete(&prompt, 1).unwrap());
+                }
+            };
+            let start = || drop(scope.spawn(work));
+            trace(&server, vec![engine(&server)], start).remove(0)
+        });
+        let passes = trace.passes();
+        let ends: Vec<&PassEnded> = passes.iter().filter_map(|(.., end)| *end).collect();
+        println!("{} of {} passes have an end", ends.len(), passes.len());
+        assert!(ends.len() > 1);
+        for end in ends {
+            assert_eq!(end.experts, expected);
+        }
+    }
+}
+
 /// Two traces don't disturb each other, even if one of them runs without experts.
 #[test]
 #[ignore = "needs root and the engine"]
