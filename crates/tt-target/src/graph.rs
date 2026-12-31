@@ -107,6 +107,9 @@ pub struct Graph {
     /// the CPU, the call has waited for the GPU, because it needs the results in main memory.
     /// ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_sched_compute_splits
     pub ends_on_gpu: bool,
+    /// Size of the buffers with the KV cache and the recurrent state. `None` if the graph uses
+    /// neither, or if it's unknown.
+    pub cache_bytes: Option<u64>,
     /// Whether it multiplies matrices from the engine's expert cache.
     pub uses_expert_cache: bool,
     /// Whether an operation reads experts from a tensor that is neither a weight nor a known copy of
@@ -122,8 +125,6 @@ pub struct WeightChanges {
     pub removed: Vec<WeightId>,
     /// Weights that no graph contained before, in the order of their numbers.
     pub added: Vec<Weight>,
-    /// Size of the KV cache, if it was determined.
-    pub cache_bytes: Option<u64>,
 }
 
 /// Cheap hasher for struct addresses. One multiplication spreads them well enough.
@@ -193,8 +194,6 @@ struct KnownStructs {
     by_id: Vec<Weight>,
     /// One weight per buffer. As long as these structs don't change, the same models are loaded.
     samples: Vec<Sample>,
-    /// The buffers of the KV cache and their sizes.
-    cache_buffers: HashMap<Address, u64>,
     /// The buffers that contain graph inputs.
     input_buffers: HashSet<Address>,
 }
@@ -350,6 +349,7 @@ impl GraphReader {
             graph = self.reads(block, &nodes, &results, &copies, changes).0;
         }
         graph.ends_on_gpu = ends_on_gpu;
+        graph.cache_bytes = self.cache_bytes(block, &nodes);
         // ENGINE(llama.cpp b13710): src/llama-graph.cpp build_inp_embd, build_inp_out_ids
         let input = |name: &[u8]| {
             let mut own = leaves
@@ -366,6 +366,25 @@ impl GraphReader {
         let outputs = input(self.layout.variant.output_ids).map(|(_, outputs)| outputs);
         graph.outputs = outputs.or_else(|| self.output_rows(block, &nodes, graph.tokens?));
         Ok(graph)
+    }
+
+    /// Returns the total size of the buffers that contain the KV cache and the recurrent state. The
+    /// graph accesses them through views, which have the same buffer. Every context of the engine has
+    /// its own cache, and a new one can be at the address of an old one, so this is determined for
+    /// each graph.
+    /// ENGINE(llama.cpp b13710): src/llama-kv-cache.cpp "cache_%sk_l%d",
+    /// src/llama-memory-recurrent.cpp "cache_r_l%d"
+    fn cache_bytes(&self, block: &StructBlock<'_>, nodes: &[Node<'_>]) -> Option<u64> {
+        let is_view = |(_, node): &&Node<'_>| {
+            let owner = node.view_of();
+            node.name().starts_with(b"cache_") && !owner.is_none() && !self.is_result(block, owner)
+        };
+        let views = nodes.iter().filter(is_view);
+        let buffers = self
+            .read_buffers(views.map(|(_, node)| node.buffer()))
+            .ok()?;
+        let sizes = buffers.values().map(|(buffer, _)| buffer.size_bytes);
+        (!buffers.is_empty()).then(|| sizes.fold(0, u64::saturating_add))
     }
 
     /// Returns the number of tokens that request logits if the input with their positions has no
@@ -759,7 +778,6 @@ impl GraphReader {
                 .weights
                 .retain(|_, weight| weight.is_some());
             self.known_structs.input_buffers.clear();
-            self.known_structs.cache_buffers.clear();
             known = self.known_structs.weights.len();
         }
         // Also read the tensors that these structs are views of.
@@ -828,8 +846,6 @@ impl GraphReader {
             self.known_structs.weights.insert(base, weight);
             self.known_structs.weights.insert(at, weight);
         }
-        let sizes = self.known_structs.cache_buffers.values().copied();
-        changes.cache_bytes = Some(sizes.fold(0, u64::saturating_add));
         Ok(copies)
     }
 
@@ -855,11 +871,6 @@ impl GraphReader {
         let adapter = name.ends_with(b".lora_a") || name.ends_with(b".lora_b");
         let marked = known.is_some_and(|(buffer, _)| buffer.usage == USAGE_WEIGHTS) || adapter;
         if record.operation() != self.layout.operations.none || !marked {
-            // ENGINE(llama.cpp b13710): src/llama-kv-cache.cpp "cache_k_l%d", "cache_v_l%d"
-            if name.starts_with(b"cache_") {
-                let size_bytes = known.map_or(0, |(buffer, _)| buffer.size_bytes);
-                self.known_structs.cache_buffers.insert(buffer, size_bytes);
-            }
             return None;
         }
         let number = WeightId(self.known_structs.by_id.len());
@@ -1253,13 +1264,15 @@ mod tests {
             buffer: cache,
             ..NewTensor::default()
         });
-        let shown = memory.add_tensor(&NewTensor {
-            operation: VIEW,
-            view_of: kept,
-            ..NewTensor::default()
-        });
         // The graph isn't next to the structs that it refers to.
         memory.used += 8192;
+        let shown = memory.add_tensor(&NewTensor {
+            name: "cache_k_l0 (view)",
+            operation: VIEW,
+            view_of: kept,
+            buffer: cache,
+            ..NewTensor::default()
+        });
         let one = [1, 1, 1, 1];
         let input = |memory: &mut TestMemory, name, sizes| {
             memory.add_tensor(&NewTensor {
@@ -1282,6 +1295,7 @@ mod tests {
         };
         let nodes = [
             node(LOOK_UP, one, false, &[table, tokens]),
+            shown,
             node(MULTIPLY, one, false, &[shown, tokens]),
             node(EXPERTS, one, false, &[gate, tokens, ids]),
             node(ADD_EXPERTS, one, false, &[tokens, bias, ids]),
@@ -1301,7 +1315,7 @@ mod tests {
         let id_of =
             |name: &str| WeightId(changes.added.iter().position(|w| w.name == name).unwrap());
         assert_eq!(changes.added.len(), 4);
-        assert!(changes.removed.is_empty() && changes.cache_bytes == Some(4096));
+        assert!(changes.removed.is_empty());
         let expected = Graph {
             reads: vec![
                 (id_of("table"), Access::Rows),
@@ -1324,6 +1338,7 @@ mod tests {
             tokens: Some(5),
             outputs: Some(2),
             ends_on_gpu: false,
+            cache_bytes: Some(4096),
             uses_expert_cache: false,
             has_unknown_experts: false,
         };
@@ -1337,6 +1352,45 @@ mod tests {
             graphs.read(graph, || true),
             (Ok(expected), WeightChanges::default())
         );
+    }
+
+    /// A benchmark creates a new context for each measurement, and `llama-server` has a second one
+    /// for a draft model.
+    #[test]
+    fn cache_size_only_includes_the_context_of_the_graph() {
+        let mut memory = TestMemory::new();
+        // The first context has a cache on two devices, and the last one has none.
+        let contexts = [&[4096, 8192][..], &[16384], &[]].map(|sizes| {
+            let caches = sizes.iter().map(|bytes| {
+                let new = NewTensor {
+                    name: "cache_k_l0",
+                    buffer: memory.add_buffer(*bytes, 0),
+                    ..NewTensor::default()
+                };
+                (memory.add_tensor(&new), new)
+            });
+            let caches: Vec<(Address, NewTensor<'_>)> = caches.collect();
+            memory.used += 80 << 10;
+            let tokens = memory.add_tensor(&NewTensor::default());
+            let views = caches.into_iter().map(|(cache, new)| {
+                memory.add_tensor(&NewTensor {
+                    name: "cache_k_l0 (view)",
+                    operation: VIEW,
+                    view_of: cache,
+                    ..new
+                })
+            });
+            let mut nodes: Vec<Address> = views.collect();
+            nodes.push(memory.add_tensor(&NewTensor {
+                operation: MULTIPLY,
+                sources: &nodes,
+                ..NewTensor::default()
+            }));
+            memory.add_graph(&nodes, &[tokens])
+        });
+        let mut graphs = graph_reader();
+        let sizes = contexts.map(|graph| graphs.read(graph, || true).0.unwrap().cache_bytes);
+        assert_eq!(sizes, [Some(12288), Some(16384), None]);
     }
 
     /// As in the graph of a prediction head.
@@ -2112,10 +2166,14 @@ mod tests {
         let at = memory.index(one) + LLAMA_CPP.view_of;
         memory.write(at, &two.0.to_le_bytes());
         // KV cache buffers whose total size overflows.
-        let overflowing = ["cache_k_l0", "cache_v_l0"].map(|name| new(name, huge, Address::NONE));
-        let overflowing = overflowing.map(|new| memory.add_tensor(&new));
-        let cache = memory.add_buffer(1, 0);
-        let more = memory.add_tensor(&new("cache_k_l1", cache, Address::NONE));
+        let caches = [
+            ("cache_k_l0", huge),
+            ("cache_k_l1", memory.add_buffer(1, 0)),
+        ];
+        let caches = caches.map(|(name, buffer)| {
+            let cache = memory.add_tensor(&new(name, buffer, Address::NONE));
+            (name, buffer, cache)
+        });
         // The graph is far away from these structs, like in a real engine.
         memory.used += 100 << 10;
         // The number of rows overflows as well.
@@ -2123,8 +2181,14 @@ mod tests {
         let at = memory.index(rows) + tensor::SIZES;
         memory.write(at, &[(1_u64 << 40).to_le_bytes(); 4].concat());
         let table = memory.add_tensor(&new("table", model, Address::NONE));
+        let [first, second] = caches.map(|(name, buffer, cache)| {
+            memory.add_tensor(&NewTensor {
+                operation: VIEW,
+                ..new(name, buffer, cache)
+            })
+        });
         let looks_up = [table, rows];
-        let multiplies = [&[one, two], &overflowing[..], &[more]].concat();
+        let multiplies = [one, two, first, second];
         let node = |operation, sources| NewTensor {
             operation,
             sizes: [1; 4],
@@ -2133,10 +2197,11 @@ mod tests {
         };
         let look_up = memory.add_tensor(&node(LOOK_UP, &looks_up));
         let multiply = memory.add_tensor(&node(MULTIPLY, &multiplies));
-        let address = memory.add_graph(&[look_up, multiply, look_up], &[rows]);
-        let (graph, changes) = graph_reader().read(address, || true);
-        assert_eq!(graph.unwrap().rows[0].1, u64::MAX);
-        assert_eq!(changes.cache_bytes, Some(u64::MAX));
+        let nodes = [first, second, look_up, multiply, look_up];
+        let address = memory.add_graph(&nodes, &[rows]);
+        let graph = graph_reader().read(address, || true).0.unwrap();
+        assert_eq!(graph.rows[0].1, u64::MAX);
+        assert_eq!(graph.cache_bytes, Some(u64::MAX));
     }
 
     /// Every struct that a graph refers to is read and remembered, so their number is limited.

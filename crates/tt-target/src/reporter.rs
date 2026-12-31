@@ -198,7 +198,6 @@ pub struct Reporter<'a, T> {
     start_ns: u64,
     weights: NamedWeights,
     maps: Mappings,
-    cache_bytes: Option<u64>,
     schedulers: HashMap<Address, Scheduler>,
     /// The models that the session knows, keyed by their index in `Files::models`. The session only
     /// remembers the last `MAX_UNLOADED_MODELS` unloaded models, so older ones are removed here as
@@ -265,7 +264,6 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             start_ns,
             weights: NamedWeights::default(),
             maps: Mappings::default(),
-            cache_bytes: None,
             schedulers: HashMap::new(),
             models: BTreeMap::new(),
             load_changes: 0,
@@ -942,7 +940,6 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
                 model.graph_info = GraphInfo::default();
             }
         }
-        self.cache_bytes = changes.cache_bytes.or(self.cache_bytes);
         if changes.added.is_empty() {
             return;
         }
@@ -1286,7 +1283,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             reads,
             selections: experts,
             matched: u32::try_from(matched.len()).unwrap_or(u32::MAX),
-            cache_bytes: self.cache_bytes,
+            cache_bytes: graph.cache_bytes,
             uses_expert_cache: graph.uses_expert_cache,
         };
         // If the same graph was reported before, reuse its number.
@@ -2565,7 +2562,6 @@ mod tests {
         let changes = WeightChanges {
             removed: unloaded.iter().copied().map(WeightId).collect(),
             added: weights,
-            cache_bytes: None,
         };
         let at_ns = 1000 + call;
         Message::Weights { changes, at_ns }
