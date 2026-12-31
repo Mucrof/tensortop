@@ -152,6 +152,9 @@ engine_tests() {
 as_root() {
     local variables=TENSORTOP_ENGINE_DIR,TENSORTOP_GPU_ENGINE_DIR
     export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo --preserve-env=$variables"
+    # The tests compare the size of the pages with the bytes that the kernel reads from disk. If Btrfs
+    # compresses the files, it reads less. Other file systems don't have this attribute.
+    chattr +m "$target/tmp" 2>/dev/null
     local status=0
     has_engine && tests -- --ignored --test-threads=1 "$@" || status=1
     # The files they created belong to root, and "cargo clean" couldn't delete them.

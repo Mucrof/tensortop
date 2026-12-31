@@ -721,10 +721,17 @@ fn assert_direct_reads_are_recorded(file: &SparseFile, present_halves: u64, pid:
 fn root_direct_reads_are_recorded() {
     let file = SparseFile::new("direct", 4201);
     file.fill(4200 * PAGE + 100);
-    for present_halves in 0..=2 {
+    // Btrfs reads through the page cache if no page of the destination is present, or if its address
+    // is odd. `root_interrupted_direct_reads_of_btrfs_are_recorded_once` covers the first case.
+    let dir = env!("CARGO_TARGET_TMPDIR");
+    let is_on_btrfs = shell(&format!("[ $(stat -f -c %T {dir}) = btrfs ]"));
+    for present_halves in u64::from(is_on_btrfs)..=2 {
         assert_direct_reads_are_recorded(&file, present_halves, own_pid());
     }
     assert_direct_reads_are_recorded(&file, 2, 1);
+    if is_on_btrfs {
+        return;
+    }
 
     // Linux 7.4 doesn't report the end of a small read that fails, here because of the odd address.
     let direct = file.open_again(OpenOptions::new().read(true).custom_flags(libc::O_DIRECT));
