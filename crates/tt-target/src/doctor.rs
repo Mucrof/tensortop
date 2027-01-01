@@ -401,9 +401,13 @@ fn test_pages(
 ) -> Result<(TestResult, TestResult), Error> {
     let size = |pages: u64| usize::try_from(pages * page_bytes).unwrap_or(usize::MAX);
     let mapped = FileMapping::new(file, size(PAGES)).map_err(failed("cannot map the test file"))?;
+    let metadata = file
+        .metadata()
+        .map_err(failed("cannot read the metadata of the test file"))?;
     let files = [MappedFile {
         address: mapped.address().0,
         pages: PAGES,
+        device: metadata.dev(),
     }];
     let pages = programs.page_probes(own_process().0, page_bytes)?;
     pages.add_files(&files)?;

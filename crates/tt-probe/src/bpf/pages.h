@@ -71,9 +71,10 @@ struct tt_file {
 	__u64 mapping; /* address of the file's struct address_space, set by find_file */
 };
 
-/* Argument of find_file and forget_file, which only needs the address. */
+/* Argument of find_file and forget_file, which only needs the first two fields. */
 struct tt_find_file_args {
 	__u64 address; /* where user space has mapped the file */
+	__u64 device;  /* its device number according to stat(), in the kernel's format */
 	struct tt_file file;
 	__u64 read_ahead; /* read-ahead window in pages, set by find_file */
 	__u64 file_system; /* number of the file system as in statfs, set by find_file */

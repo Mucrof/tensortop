@@ -54,6 +54,10 @@ impl SparseFile {
             .unwrap();
         let file = File::open(&path).unwrap();
         fs::remove_file(&path).unwrap();
+        SparseFile::map(file, pages)
+    }
+
+    fn map(file: File, pages: u64) -> SparseFile {
         let bytes = usize::try_from(pages * PAGE).unwrap();
         let (any_address, mode) = (std::ptr::null_mut(), libc::PROT_NONE);
         // SAFETY: the kernel chooses the address, and the mapping can't be read or written.
@@ -68,11 +72,12 @@ impl SparseFile {
             )
         };
         assert_ne!(start, libc::MAP_FAILED);
-        let address = start.addr() as u64;
-        let holes = SparseFile {
-            file,
-            mapping: MappedFile { address, pages },
+        let mapping = MappedFile {
+            address: start.addr() as u64,
+            pages,
+            device: file.metadata().unwrap().dev(),
         };
+        let holes = SparseFile { file, mapping };
         holes.advise(0, pages, libc::POSIX_FADV_RANDOM);
         holes.drop(0, pages);
         holes
@@ -953,6 +958,33 @@ fn root_file_system_below_overlayfs_is_reported() {
         assert_eq!([0, 1, 2].map(|file| pages.file_system(file)), expected);
         assert_ne!(expected[0], Some(OVERLAYFS));
         assert_eq!(pages.file_system(3), None);
+    });
+    result.unwrap();
+}
+
+/// Two files in different layers of overlayfs can have the same inode number. With the option `xino`,
+/// `stat` also returns the same device number for them.
+#[test]
+#[ignore = "needs root"]
+fn root_overlayfs_files_with_the_same_numbers_can_be_traced() {
+    let dir = env!("CARGO_TARGET_TMPDIR");
+    assert!(shell(&format!(
+        "modprobe -q overlay || true; cd {dir}; mkdir -p layers; mount -t tmpfs none layers
+         cd layers; mkdir a b merged; mount -t tmpfs none a; mount -t tmpfs none b
+         truncate -s 32K a/one b/two; test $(stat -c %i a/one) = $(stat -c %i b/two)
+         mount -t overlay -o lowerdir=a:b,xino=on none merged"
+    )));
+    let files = ["one", "two"].map(|name| {
+        let path = Path::new(dir).join("layers/merged").join(name);
+        SparseFile::map(File::open(path).unwrap(), 8)
+    });
+    // The lazy unmount completes when the last file is closed.
+    assert!(shell(&format!("cd {dir}; umount -l layers; rmdir layers")));
+    let [one, two] = files.each_ref().map(|file| file.mapping);
+    assert_eq!(one.device, two.device);
+    let result = with_programs(|programs| {
+        let pages = trace(programs, 1, &[one, two]);
+        pages.remove_files(0..2).unwrap();
     });
     result.unwrap();
 }

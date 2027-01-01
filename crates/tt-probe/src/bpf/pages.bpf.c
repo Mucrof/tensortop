@@ -42,7 +42,7 @@ struct {
 	__type(value, struct tt_page_counts);
 } page_counts SEC(".maps");
 
-/* One entry per file. Only find_file and forget_file write to this map. */
+/* One or two entries per file, see find_file. Only find_file and forget_file write to this map. */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 1);
@@ -419,6 +419,12 @@ static long read_vma_file(struct task_struct *task, struct vm_area_struct *vma, 
  * events contain for the file that is mapped at this address, and starts tracing it. This also
  * works on file systems where stat() returns other numbers. Two files with the same numbers can't
  * both be traced.
+ *
+ * On btrfs, stat() returns the device number of the subvolume. In the kernels of SUSE, the page
+ * cache events contain this number as well, but the events of direct I/O contain the one of the file
+ * system. So the file gets an entry for each. In other kernels, no event contains the number of the
+ * subvolume.
+ * github.com/openSUSE/kernel-source patches.suse/vfs-add-super_operations-get_inode_dev
  */
 SEC("syscall")
 int find_file(struct tt_find_file_args *args)
@@ -436,7 +442,12 @@ int find_file(struct tt_find_file_args *args)
 	args->file_system = found_file_system;
 	if (!file.mapping)
 		return 0;
-	return bpf_map_update_elem(&files, &found_id, &file, BPF_NOEXIST);
+	error = bpf_map_update_elem(&files, &found_id, &file, BPF_NOEXIST);
+	if (error || found_id.dev == args->device)
+		return error;
+	found_id.dev = args->device;
+	/* On overlayfs, two files can have the same numbers here, but no event contains them. */
+	return bpf_map_update_elem(&files, &found_id, &file, BPF_ANY);
 }
 
 /* Called by user space. Stops tracing the file that is mapped at this address. An event that is
@@ -446,7 +457,12 @@ int forget_file(struct tt_find_file_args *args)
 {
 	long error = bpf_find_vma(bpf_get_current_task_btf(), args->address, read_vma_file, 0, 0);
 
-	return error ? error : bpf_map_delete_elem(&files, &found_id);
+	if (error)
+		return error;
+	error = bpf_map_delete_elem(&files, &found_id);
+	found_id.dev = args->device;
+	bpf_map_delete_elem(&files, &found_id); /* fails if the file has only one entry */
+	return error;
 }
 
 /*

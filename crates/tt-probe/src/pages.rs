@@ -59,6 +59,17 @@ const MAX_GROUPS: usize = 32;
 pub struct MappedFile {
     pub address: u64,
     pub pages: u64,
+    /// Device number according to `stat`.
+    pub device: u64,
+}
+
+impl MappedFile {
+    /// Returns the device number in the format that the kernel uses internally.
+    /// KERNEL(7.0, 7.4): include/linux/kdev_t.h `MKDEV`
+    fn kernel_device(&self) -> u64 {
+        let (major, minor) = (libc::major(self.device), libc::minor(self.device));
+        u64::from(major) << 20 | u64::from(minor)
+    }
 }
 
 /// Page cache events of 64 consecutive pages. The lowest bit is the first page.
@@ -166,7 +177,8 @@ impl FileGroup {
             let result = match map.name().to_str() {
                 Some("blocks") => map.set_max_entries(entries(blocks)),
                 Some("dirty_blocks") => map.set_max_entries(entries(blocks.div_ceil(64))),
-                Some("page_counts" | "files") => map.set_max_entries(entries(files.len())),
+                Some("page_counts") => map.set_max_entries(entries(files.len())),
+                Some("files") => map.set_max_entries(entries(files.len() * 2)),
                 Some("intervals") => map.reuse_fd(intervals),
                 _ => Ok(()),
             };
@@ -215,7 +227,7 @@ impl FileGroup {
         }
         let address = page.addr() as u64;
         if let Some(frame) = page_frame(address, size as u64) {
-            let _ = self.run_with_file("find_page_structs", [address, frame, 0, 0, 0, 0, 0]);
+            let _ = self.run_with_file("find_page_structs", [address, frame, 0, 0, 0, 0, 0, 0]);
         }
         // SAFETY: this is the mapping created above, and nothing refers to it.
         unsafe { libc::munmap(page, size) };
@@ -231,6 +243,7 @@ impl FileGroup {
         let number = self.files.len() as u64;
         let words = [
             file.address,
+            file.kernel_device(),
             first_block as u64,
             blocks as u64,
             number,
@@ -253,7 +266,7 @@ impl FileGroup {
 
     /// Runs a program that looks up a file by the address of our mapping, which is the first
     /// argument. Returns the arguments with the changes by the program.
-    fn run_with_file(&self, name: &str, words: [u64; 7]) -> Result<[u64; 7], Error> {
+    fn run_with_file(&self, name: &str, words: [u64; 8]) -> Result<[u64; 8], Error> {
         // The lookup fails if another of our threads holds the lock of our address space, so retry.
         for _ in 0..100 {
             let mut arguments = words.map(u64::to_ne_bytes);
@@ -410,7 +423,7 @@ impl PageProbes {
             let mapping = file.mapping.lock();
             let mapping = mapping.unwrap_or_else(PoisonError::into_inner).take();
             if let Some(mapping) = mapping {
-                let words = [mapping.address, 0, 0, 0, 0, 0, 0];
+                let words = [mapping.address, mapping.kernel_device(), 0, 0, 0, 0, 0, 0];
                 result = result.and(group.run_with_file("forget_file", words).map(|_| ()));
             }
         }

@@ -76,6 +76,8 @@ struct FilePart {
     /// The file's ID in `/proc/PID/maps`, and its ID according to `stat_id`. They can differ.
     id: FileId,
     stat_id: FileId,
+    /// Device number according to `stat`.
+    device: u64,
     /// The version whose header was read.
     version: FileVersion,
     /// `None` if too many files were already kept open. We don't notice then if this one changes.
@@ -92,9 +94,11 @@ impl FilePart {
     fn new(file: File, version: FileVersion, size_bytes: u64) -> io::Result<FilePart> {
         let bytes = usize::try_from(size_bytes).map_err(|_| io::ErrorKind::OutOfMemory)?;
         let mapped = FileMapping::new(&file, bytes)?;
+        let metadata = file.metadata()?;
         Ok(FilePart {
             id: mapping_id(&mapped)?,
-            stat_id: stat_id(&file.metadata()?),
+            stat_id: stat_id(&metadata),
+            device: metadata.dev(),
             version,
             mapping: Some(mapped),
             size_bytes,
@@ -320,6 +324,7 @@ impl ModelOnDisk {
             Some(MappedFile {
                 address: part.mapping.as_ref()?.address().0,
                 pages: part.size_bytes.div_ceil(page_bytes),
+                device: part.device,
             })
         })
     }
