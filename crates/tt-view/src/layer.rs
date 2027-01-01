@@ -79,6 +79,9 @@ const FILE_NAME_COLUMN: ColumnSpec = (Alignment::Left(58), "in file");
 /// Width of the tensor names in the smallest window. In a wider one, long names get more room and
 /// the other columns move to the right.
 const NAME_WIDTH: u16 = 19;
+/// Maximum width of a type name in the list. Only ik_llama.cpp has longer ones, for repacked
+/// tensors. The page about the tensor shows the complete name.
+const TYPE_WIDTH: u16 = 8;
 /// Maximum number of rows reserved for the text below the list.
 const MAX_TEXT_ROWS: usize = 3;
 
@@ -158,7 +161,7 @@ pub(crate) fn draw_page(
         let stats = (shown.stats)(&piece);
         let disk = stats.disk.map(|disk| bytes(disk.read_bytes));
         vec![
-            Line::from(tensor.ty.to_string()),
+            type_name(tensor),
             Line::from(bytes(tensor.range.len_bytes())),
             Line::from(match in_ram(&stats.locations) {
                 Some(Amount::Exactly(in_ram)) => bytes(in_ram),
@@ -200,6 +203,10 @@ pub(crate) fn draw_page(
     footer.draw(canvas, row, width);
 }
 
+fn type_name(tensor: &Tensor) -> Line<'static> {
+    Line::from(truncate(&tensor.ty.to_string(), TYPE_WIDTH))
+}
+
 /// `64 of 64`
 fn use_count_text(count: UseCount, passes: u32) -> String {
     match count {
@@ -229,7 +236,7 @@ pub(crate) fn draw_for_file(canvas: &mut Canvas, model: &Model, settings: &mut V
     let end = canvas.height().saturating_sub(1);
     let row = list.draw(canvas, 2..end, &columns, |_, tensor| {
         vec![
-            Line::from(tensor.ty.to_string()),
+            type_name(tensor),
             Line::from(bytes(tensor.range.len_bytes())),
             Line::from(count(tensor.range.start)),
             Line::from(format!("{} of {files}", tensor.range.file.0 + 1)),

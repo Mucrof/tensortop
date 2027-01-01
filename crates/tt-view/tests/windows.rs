@@ -254,6 +254,26 @@ fn texts_do_not_overlap_in_the_smallest_window() {
     }
 }
 
+/// The types of ik_llama.cpp's repacked tensors have the longest names.
+#[test]
+fn long_type_name_does_not_cover_the_size() {
+    let mut table = with_skipped_tensors(0, 0).table().clone();
+    let size_bytes = 256 << 20;
+    table.files[0].size_bytes = size_bytes;
+    table.entries[0].size_bytes = size_bytes;
+    table.entries[0].ty = TensorType(218);
+    let model = Model::new(table).unwrap();
+    let mut screen = FileScreen::new(ColorSupport::None);
+    let mut drawn_after = |key| {
+        screen.handle_key(key, &model);
+        rows(&screen.draw_frame(&model, 80, 24)).join("\n")
+    };
+    let layer = drawn_after(Key::Enter);
+    assert!(layer.contains("  IQ3_XXS… 256 MiB  "), "{layer}");
+    let tensor = drawn_after(Key::Enter);
+    assert!(tensor.contains("IQ3_XXS_R4"), "{tensor}");
+}
+
 /// The help page has a fixed layout, so each text has to fit into its half of the page.
 #[test]
 fn help_texts_are_complete() {
