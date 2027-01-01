@@ -109,7 +109,7 @@ pub(crate) fn draw(canvas: &mut Canvas, frame: &FrameData, colors: ColorSupport)
         ),
         (
             "need",
-            "RAM needed to cache these bytes, counted in whole page cache folios",
+            "RAM needed to cache those not on the GPU, in whole page cache folios",
         ),
     ];
     let of_seconds = ("▂▅█", "disk reads of each second");

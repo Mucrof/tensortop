@@ -657,15 +657,17 @@ impl Scene {
             };
         }
         let need_bytes = used + slices * 48 * KIB;
-        let is_hidden = self.experts_hidden.is_some();
+        let used = if self.experts_hidden.is_some() {
+            Amount::AtLeast(used)
+        } else {
+            Amount::Exactly(used)
+        };
         RangeUsage {
             passes: u32::try_from(passes.len()).unwrap(),
             used: WorkingSet {
-                used: if is_hidden {
-                    Amount::AtLeast(used)
-                } else {
-                    Amount::Exactly(used)
-                },
+                used,
+                // The synthetic models have nothing on a GPU.
+                used_without_gpu: used,
                 need_bytes: Some(need_bytes),
             },
         }

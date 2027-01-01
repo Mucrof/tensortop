@@ -76,7 +76,7 @@ fn query_view(after: &ModelView, pieces: &[Piece]) {
     ];
     for run in runs {
         run.use_count(pieces);
-        run.total_usage(pieces);
+        run.total_usage_without_gpu(pieces);
         run.working_set(pieces);
         run.disk(pieces);
         run.unattributed_reads();

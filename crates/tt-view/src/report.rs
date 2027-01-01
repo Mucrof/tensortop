@@ -59,21 +59,22 @@ pub fn reports(session: &Session) -> Vec<String> {
 fn report(session: &Session, start: &Start, id: ModelId) -> Option<String> {
     let last = session.passes(id).next_back()?;
     let model = session.at_pass(id, last.number)?;
-    let generates = model.window(PassKind::Generating, 1).passes() > 0;
+    let kind = match model.window(PassKind::Generating, 1).passes() {
+        0 => PassKind::Prompt,
+        _ => PassKind::Generating,
+    };
     let all = all_tensors(model.model());
+    let usage = model.window(kind, u32::MAX).run_usage();
     let report = Report {
         session,
         id,
         start,
         model,
-        kind: match generates {
-            true => PassKind::Generating,
-            false => PassKind::Prompt,
-        },
+        kind,
         stats: model.stats(&all),
+        size_without_gpu: usage.size_bytes(None),
         all,
     };
-    let usage = report.passes().run_usage();
     let lengths = window_lengths(usage.passes());
     let [small, large] = FOLIO_SIZES.map(Some);
     let sizes = in_parallel([None, small, large], |folio| {
@@ -113,12 +114,19 @@ struct Report<'a> {
     kind: PassKind,
     /// Totals of all tensors.
     stats: Stats,
+    /// Size of the tensors that aren't only on the GPU. All numbers about RAM refer to them.
+    size_without_gpu: u64,
     all: Vec<Piece>,
 }
 
 impl<'a> Report<'a> {
     fn passes(&self) -> PassRange<'a> {
         self.model.window(self.kind, u32::MAX)
+    }
+
+    /// Size of the tensors that are only on the GPU.
+    fn gpu_bytes(&self) -> u64 {
+        self.stats.size_bytes.saturating_sub(self.size_without_gpu)
     }
 
     /// Where the numbers come from, and what was measured.
@@ -181,16 +189,22 @@ impl<'a> Report<'a> {
         let last_passes = prompts.iter().filter(|pass| pass.outputs > 0);
         let used = last_passes.filter_map(|pass| {
             let prompt = self.session.at_pass(self.id, pass.number)?.prompt();
-            Some(prompt.working_set(&self.all).used)
+            Some(prompt.working_set(&self.all).used_without_gpu)
         });
+        let of_which = match self.gpu_bytes() {
+            0 => "",
+            _ => " of the part that isn't on the GPU",
+        };
+        // "At least 0" says nothing. The engine can read almost everything from the GPU.
+        let used = used.filter(|used| used.bytes() > 0);
         let used = used.max_by_key(|used| used.bytes()).map(|used| {
             let bound = match used {
                 Amount::Exactly(_) => "up to",
                 Amount::AtLeast(_) => "at least",
             };
             format!(
-                " A prompt used {bound} {}.",
-                part_of(used.bytes(), self.stats.size_bytes)
+                " A prompt used {bound} {}{of_which}.",
+                part_of(used.bytes(), self.size_without_gpu)
             )
         });
         let (tokens, passes) = (tokens_text(prompts), passes_text(prompts));
@@ -265,8 +279,8 @@ impl<'a> Report<'a> {
         Some((disk, disk.read_bytes.saturating_add(reread_bytes)))
     }
 
-    /// How much of each group of tensors the passes used and read from disk. Empty if they read
-    /// nothing or if that is unknown.
+    /// How much of each group of tensors the passes used outside the GPU, and how much they read from
+    /// disk. Empty if they read nothing or if that is unknown.
     fn reads_by_group(&self) -> String {
         let run = self.passes().with_known_reads();
         let passes = u64::from(run.passes());
@@ -288,7 +302,8 @@ impl<'a> Report<'a> {
             };
             let bound = if disk.uncertain { "≤ " } else { "" };
             let read = format!("{bound}{}", bytes(disk.read_bytes / passes));
-            let (used, used_of_it) = (average(run.total_usage(&tensors)), average(disk.used));
+            let used = average(run.total_usage_without_gpu(&tensors));
+            let used_of_it = average(disk.used);
             lines.push(line(&format!(
                 "  {group:<17}{used:>17}{read:>17}{used_of_it:>13}"
             )));
@@ -306,9 +321,13 @@ impl<'a> Report<'a> {
             PassKind::Generating => "the passes that generated text",
             PassKind::Prompt => "all passes",
         };
+        let without_gpu = match self.gpu_bytes() {
+            0 => "",
+            _ => " The first column doesn't include tensors on the GPU.",
+        };
         text += &paragraph(&format!(
             "Averages of {averaged}. They read nothing of the kinds that are not listed. Data \
-             that was read but not used comes from the kernel's read-ahead."
+             that was read but not used comes from the kernel's read-ahead.{without_gpu}"
         ));
         text += &line(&format!(
             "  {:17}{:>17}{:>17}{:>13}",
@@ -338,7 +357,7 @@ impl<'a> Report<'a> {
             Some(Amount::AtLeast(bytes)) => (bytes, "At least "),
             None => return self.unknown(Source::Ram),
         };
-        let total_bytes = locations.all().iter().map(|(_, at)| at.bytes()).sum();
+        let total_bytes = without_gpu.all().iter().map(|(_, at)| at.bytes()).sum();
         let mut folios = self.model.folio_sizes();
         let cached_bytes: u64 = folios.iter().map(|(_, cached)| cached).sum();
         folios.sort_by_key(|(_, cached)| Reverse(*cached));
@@ -395,8 +414,28 @@ impl<'a> Report<'a> {
             text += &paragraph(&format!("{passes} not included, because {reason}."));
         }
 
+        let gpu_bytes = self.gpu_bytes();
+        if gpu_bytes > 0 && usage.is_only_rows() {
+            let rows = sizes[0].first().map_or(0, |one_pass| one_pass.max_bytes);
+            return text + &paragraph(&only_rows_text(rows));
+        }
         let [used, needed @ ..] = sizes;
-        let total_bytes = self.stats.size_bytes;
+        let total_bytes = self.size_without_gpu;
+        if gpu_bytes > 0 {
+            text += &paragraph(&format!(
+                "Tensors that are only on the GPU ({}) are not included. The percentages refer to \
+                 the other {}.",
+                bytes(gpu_bytes),
+                bytes(total_bytes)
+            ));
+        }
+        if self.model.uses_expert_cache() {
+            text += &paragraph(
+                "llama.cpp keeps some experts in its expert cache on the GPU, but it's unknown \
+                 which ones. The numbers include all used experts, as if the engine read each of \
+                 them from RAM.",
+            );
+        }
         let unit = unit_name_of(total_bytes);
         let used_title = format!("used, {unit}");
         let needed_title = format!("RAM needed, {unit}, with folios of");
@@ -426,16 +465,26 @@ impl<'a> Report<'a> {
         let options = [
             (locations.repacked, "--no-repack"),
             (locations.copied, "--load-mode mmap"),
-            (locations.gpu, "--n-gpu-layers 0"),
         ];
         let options = options.into_iter().filter(|(at, _)| at.bytes() > 0);
         let options: Vec<String> = options.map(|(_, option)| option.to_owned()).collect();
         if !options.is_empty() {
+            let which = match gpu_bytes {
+                0 => "all tensors",
+                _ => "all tensors that aren't on the GPU",
+            };
             text += &paragraph(&format!(
                 "The needed RAM and the disk reads below don't apply to this run, but to one in \
-                 which the engine reads all tensors from the mapped file, for example llama.cpp \
-                 with {}.",
+                 which the engine reads {which} from the mapped file, for example llama.cpp with \
+                 {}.",
                 enumerate(&options)
+            ));
+        }
+        if locations.unknown.bytes() > 0 {
+            text += &paragraph(&format!(
+                "The location of {} is unknown. The numbers include them as if the engine read \
+                 them from the file.",
+                bytes(locations.unknown.bytes())
             ));
         }
         text
@@ -446,15 +495,22 @@ impl<'a> Report<'a> {
         let Some(one_pass) = one_pass else {
             return String::new();
         };
+        if self.gpu_bytes() > 0 && usage.is_only_rows() {
+            return String::new();
+        }
         let mut text = heading("Disk reads with less RAM");
         // Even without experts, passes can differ: the encoder of a draft model and the prediction
         // head of a model aren't a part of every pass.
-        if self.model.model().expert_sets().is_empty() && usage.all_passes_use_the_same() {
+        if !usage.has_experts() && usage.all_passes_use_the_same() {
+            let experts = match self.model.model().expert_sets() {
+                [] => "The model has no experts",
+                _ => "The experts are on the GPU",
+            };
             return text
                 + &paragraph(&format!(
-                    "The model has no experts, and every pass used the same {}. If the page cache \
-                     can't hold all of it and evicts the least recently used data first, every \
-                     pass has to read all of it again.",
+                    "{experts}, and every pass used the same {}. If the page cache can't hold all \
+                     of it and evicts the least recently used data first, every pass has to read \
+                     all of it again.",
                     bytes(one_pass.max_bytes)
                 ));
         }
@@ -473,12 +529,15 @@ impl<'a> Report<'a> {
              much of the model. The calculation assumes that the kernel evicts the least recently \
              used folios first, which is not exactly what it does. Its read-ahead comes on top.",
         );
-        let file_bytes = self.model.model().size_bytes();
-        let caches = cache_sizes(one_pass.median_bytes, file_bytes);
         let [small, large] = FOLIO_SIZES;
+        let largest_cache = usage.size_bytes(Some(large));
+        let caches = cache_sizes(one_pass.median_bytes, largest_cache);
         let folio_sizes = [self.start.page.bytes(), small, large];
         let columns = in_parallel(folio_sizes.map(Some), |folio| {
-            per_pass(&usage.predicted_reads(&caches, folio), file_bytes)
+            per_pass(
+                &usage.predicted_reads(&caches, folio),
+                usage.size_bytes(folio),
+            )
         });
         let names = folio_sizes.map(|folio| format!("{:>12}", bytes(folio)));
         text += &line(&format!("{:15}read per pass with folios of", ""));
@@ -487,7 +546,7 @@ impl<'a> Report<'a> {
             let cells = columns.iter().filter_map(|cells| cells.get(row));
             let cells = cells.map(|cell| cell.map_or("?".to_owned(), bytes));
             let cells: String = cells.map(|cell| format!("{cell:>12}")).collect();
-            let cache = bytes_in_unit_of(*cache_bytes, file_bytes);
+            let cache = bytes_in_unit_of(*cache_bytes, largest_cache);
             text += &line(&format!("{cache:>12}{cells}"));
         }
         let mut cells = columns.iter().flatten();
@@ -541,16 +600,29 @@ fn unknown_experts_text(reasons: &[&Reason], slices: &str) -> String {
     format!("the recording doesn't contain all of the used {slices}: {reasons}")
 }
 
+/// Describes the working set if everything except the embedding table is on the GPU. `max_bytes` is
+/// the size of the rows that a pass looked up.
+fn only_rows_text(max_bytes: u64) -> String {
+    let rows = match max_bytes {
+        0 => "nothing from RAM".to_owned(),
+        _ => format!(
+            "nothing from RAM except rows of the embedding table, at most {} each",
+            bytes(max_bytes)
+        ),
+    };
+    format!("The passes read {rows}. All other tensors that they used are on the GPU.")
+}
+
 /// The average number of bytes that a pass reads, for each cache size. `None` if the recording is
-/// too short to tell.
-fn per_pass(reads: &[PredictedReads], file_bytes: u64) -> Vec<Option<u64>> {
+/// too short to tell. `model_bytes` is the cache size that the whole model needs.
+fn per_pass(reads: &[PredictedReads], model_bytes: u64) -> Vec<Option<u64>> {
     let mut results = Vec::new();
     for read in reads {
         let average = read.read_bytes.checked_div(read.passes.into());
         results.push(match results.last() {
             // The whole model fits. A smaller cache could also hold everything that these passes
             // used, but later passes could use other parts of the model.
-            _ if read.cache_bytes >= file_bytes => Some(0),
+            _ if read.cache_bytes >= model_bytes => Some(0),
             // A larger cache never reads more than a smaller one.
             Some(Some(0)) => Some(0),
             _ => average.filter(|_| read.passes >= MIN_PASSES),
@@ -614,16 +686,16 @@ fn window_lengths(passes: u32) -> Vec<u32> {
     shorter.chain([passes]).collect()
 }
 
-/// Returns evenly spaced cache sizes, from the median working set of a pass up to the size of the
-/// model. A smaller cache doesn't help most passes at all, because each one evicts what the next one
-/// needs first.
-fn cache_sizes(one_pass: u64, file_bytes: u64) -> Vec<u64> {
+/// Returns evenly spaced cache sizes, from the median working set of a pass up to the size that the
+/// whole model needs. A smaller cache doesn't help most passes at all, because each one evicts what
+/// the next one needs first.
+fn cache_sizes(one_pass: u64, model_bytes: u64) -> Vec<u64> {
     const MAX_ROWS: u64 = 10;
     let mut step = 1;
-    while file_bytes / step >= MAX_ROWS {
+    while model_bytes / step >= MAX_ROWS {
         step *= 2;
     }
-    let last = file_bytes.div_ceil(step);
+    let last = model_bytes.div_ceil(step);
     let first = (one_pass / step + 1).min(last);
     (first..=last).map(|number| number * step).collect()
 }

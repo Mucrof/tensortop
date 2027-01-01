@@ -538,7 +538,7 @@ fn shared_passes(pass: &Pass) -> String {
 }
 
 fn needed_ram(used: &WorkingSet, total: u64) -> Vec<Line<'static>> {
-    let [full, short] = lower_bound_prefix(used.used);
+    let [full, short] = lower_bound_prefix(used.used_without_gpu);
     match used.need_bytes {
         None => vec![labeled("need:", "unknown"), Line::default()],
         Some(need) => vec![

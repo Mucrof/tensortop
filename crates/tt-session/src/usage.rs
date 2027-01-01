@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::graph::{EXPERTS, Graph, ROWS, WHOLE, location_bits};
+use crate::graph::{ALL_LOCATIONS, EXPERTS, Graph, ROWS, WHOLE, WITHOUT_GPU, location_bits};
 use crate::history::Line;
 use crate::layout::{
     Query, TensorLayout, TensorQuery, expert_bytes, for_each_expert_range, total_ones,
@@ -15,29 +15,28 @@ use crate::{Amount, Location, PassNumber, Reason, Usage, UseCount, WorkingSet};
 pub(crate) static NOT_ENDED: Reason = Reason::NotEnded;
 static ROWS_REVEAL_TEXT: Reason = Reason::RowsRevealText;
 
-const ALL_LOCATIONS: u16 = WHOLE | ROWS | EXPERTS;
-
 impl ModelState {
-    /// Returns the bytes of a tensor that a pass definitely used, and why it may have used more.
-    /// Includes its draft passes.
+    /// Returns the bytes of a tensor that a pass definitely used from these locations, and why it may
+    /// have used more. Includes its draft passes.
     fn definitely_used<'a>(
         &'a self,
         pass: &'a PassRecord,
         query: &TensorQuery,
+        location_mask: u16,
     ) -> (u64, Option<&'a Reason>) {
-        let used = self.used_by_part(pass, query);
+        let used = self.used_by_part(pass, query, location_mask);
         let is_read = |graph: &usize| {
             let graph = self.graphs.get(*graph);
-            graph.is_some_and(|graph| graph.access(query.index) != 0)
+            graph.is_some_and(|graph| graph.access(query.index) & location_mask != 0)
         };
         if (used.0 > 0 && used.0 == query.bytes) || !pass.draft_graphs.iter().any(is_read) {
             return used;
         }
         let groups = self.group_by_graph(self.parts(pass));
-        let read = self.combined_reads(&groups, query, ALL_LOCATIONS);
+        let read = self.combined_reads(&groups, query, location_mask);
         let mut reasons = self
             .parts(pass)
-            .filter_map(|part| self.unknown_reason(part, query));
+            .filter_map(|part| self.unknown_reason(part, query, location_mask));
         let reason = read.may_be_more(query).then(|| reasons.next());
         (read.bytes(query), reason.flatten())
     }
@@ -47,11 +46,12 @@ impl ModelState {
         &self,
         pass: &'a PassRecord,
         query: &TensorQuery,
+        location_mask: u16,
     ) -> (u64, Option<&'a Reason>) {
         let Some(graph) = self.graphs.get(pass.graph) else {
             return (0, None);
         };
-        let access = graph.access(query.index);
+        let access = graph.access(query.index) & location_mask;
         if access == 0 {
             return (0, None);
         }
@@ -89,9 +89,14 @@ impl ModelState {
     }
 
     /// Returns why it isn't completely known what one part of a pass used of a tensor.
-    fn unknown_reason<'a>(&self, part: &'a PassRecord, query: &TensorQuery) -> Option<&'a Reason> {
+    fn unknown_reason<'a>(
+        &self,
+        part: &'a PassRecord,
+        query: &TensorQuery,
+        location_mask: u16,
+    ) -> Option<&'a Reason> {
         let graph = self.graphs.get(part.graph)?;
-        let access = graph.access(query.index);
+        let access = graph.access(query.index) & location_mask;
         match &part.end {
             _ if access == 0 => None,
             None => Some(&NOT_ENDED),
@@ -107,7 +112,8 @@ impl ModelState {
     pub(crate) fn usage(&self, pass: &PassRecord, query: &Query) -> Usage {
         let (mut sum, mut cause) = (0, None);
         for tensor in query.tensors(&self.layout) {
-            let (certain_bytes, uncertain_reason) = self.definitely_used(pass, &tensor);
+            let (certain_bytes, uncertain_reason) =
+                self.definitely_used(pass, &tensor, ALL_LOCATIONS);
             sum += certain_bytes;
             cause = cause.or(uncertain_reason);
         }
@@ -118,12 +124,13 @@ impl ModelState {
         }
     }
 
-    /// Adds up what each of these passes used.
-    pub(crate) fn total_usage(&self, run: &[u64], query: &Query) -> Amount {
+    /// Adds up what each of these passes used, except for what it read from GPU memory.
+    pub(crate) fn total_usage_without_gpu(&self, run: &[u64], query: &Query) -> Amount {
         let (mut total_bytes, mut may_be_more) = (0u64, false);
         for pass in self.records(run) {
             for tensor in query.tensors(&self.layout) {
-                let (certain_bytes, uncertain_reason) = self.definitely_used(pass, &tensor);
+                let (certain_bytes, uncertain_reason) =
+                    self.definitely_used(pass, &tensor, WITHOUT_GPU);
                 total_bytes = total_bytes.saturating_add(certain_bytes);
                 may_be_more |= uncertain_reason.is_some();
             }
@@ -162,7 +169,8 @@ impl ModelState {
             };
             let mut is_unknown = false;
             let is_used = tensors.in_graphs(self, pass.graphs()).iter().any(|tensor| {
-                let (certain_bytes, uncertain_reason) = self.definitely_used(pass, tensor);
+                let (certain_bytes, uncertain_reason) =
+                    self.definitely_used(pass, tensor, ALL_LOCATIONS);
                 is_unknown |= uncertain_reason.is_some();
                 certain_bytes > 0
             });
@@ -180,7 +188,7 @@ impl ModelState {
             Entry::Summary(passes) => self.may_have_used(passes, &mut tensors),
             Entry::Pass(pass) => {
                 let mut tensors = tensors.in_graphs(self, pass.graphs()).iter();
-                tensors.any(|tensor| self.definitely_used(pass, tensor).0 > 0)
+                tensors.any(|tensor| self.definitely_used(pass, tensor, ALL_LOCATIONS).0 > 0)
             }
         })?;
         Some(PassNumber(last + 1))
@@ -198,18 +206,27 @@ impl ModelState {
         let groups = self.group_by_graph(parts);
         let is_known = |line: &Line| self.first_folio_info.is_some_and(|first| first <= *line);
         let line = line.filter(is_known);
-        let (mut used_bytes, mut is_more) = (0, false);
+        let (mut used, mut used_without_gpu) = ((0, false), (0, false));
+        let add_to = |sum: &mut (u64, bool), read: &CombinedReads, tensor: &TensorQuery| {
+            sum.0 += read.bytes(tensor);
+            sum.1 |= read.may_be_more(tensor);
+        };
         let (mut unit_pages, mut need_bytes) = (Vec::new(), 0);
         for tensor in query.tensors(&self.layout) {
             let all = self.combined_reads(&groups, &tensor, ALL_LOCATIONS);
-            used_bytes += all.bytes(&tensor);
-            is_more |= all.may_be_more(&tensor);
+            add_to(&mut used, &all, &tensor);
+            let mut graphs = groups.iter().map(|group| group.graph);
+            if graphs.any(|graph| graph.access(tensor.index) & !WITHOUT_GPU != 0) {
+                let without_gpu = self.combined_reads(&groups, &tensor, WITHOUT_GPU);
+                add_to(&mut used_without_gpu, &without_gpu, &tensor);
+            } else {
+                add_to(&mut used_without_gpu, &all, &tensor);
+            }
             let Some(line) = line else { continue };
             for location in [
                 Location::File,
                 Location::Repacked,
                 Location::Copied,
-                Location::Gpu,
                 Location::Unknown,
             ] {
                 if all.access & location_bits(location) == 0 {
@@ -238,7 +255,8 @@ impl ModelState {
             }
         }
         WorkingSet {
-            used: Amount::new(used_bytes, is_more),
+            used: Amount::new(used.0, used.1),
+            used_without_gpu: Amount::new(used_without_gpu.0, used_without_gpu.1),
             need_bytes: line.map(|_| count_pages(unit_pages) * self.layout.page_bytes + need_bytes),
         }
     }

@@ -1,5 +1,7 @@
 //! A compute graph, stored so that single tensors can be looked up quickly.
 
+use std::collections::BTreeSet;
+
 use tt_model::Model;
 
 use crate::layout::ModelLayout;
@@ -16,6 +18,10 @@ pub(crate) const SCAN_ONLY: u16 = 1 << 15;
 
 /// The bits of repacked and copied tensors, for all ways of reading.
 pub(crate) const COPY: u16 = location_bits(Location::Repacked) | location_bits(Location::Copied);
+/// The bits of all locations.
+pub(crate) const ALL_LOCATIONS: u16 = WHOLE | ROWS | EXPERTS;
+/// The same without GPU memory. What a pass reads from there needs no RAM for the page cache.
+pub(crate) const WITHOUT_GPU: u16 = ALL_LOCATIONS & !location_bits(Location::Gpu);
 
 /// Returns the bits of one location, for all ways of reading.
 pub(crate) const fn location_bits(location: Location) -> u16 {
@@ -36,6 +42,8 @@ pub(crate) struct Graph {
     /// Index of each expert set with the number of experts that a token uses (0 if unknown), in the
     /// order in which the engine computes them.
     pub expert_sets: Vec<(usize, u32)>,
+    /// Indices of the expert sets that the engine doesn't only read from GPU memory.
+    pub sets_without_gpu: BTreeSet<usize>,
     /// Indices of the tensors that are read by row, in ascending order.
     pub tables: Vec<usize>,
     pub matched: GraphMatch,
@@ -80,9 +88,13 @@ impl Graph {
             let tensor = access.get_mut(index(read.tensor.0));
             *tensor.ok_or("unknown tensor")? |= bits & location_bits(read.location);
         }
+        let mut sets_without_gpu = BTreeSet::new();
         for (access, tensor) in access.iter().zip(&layout.tensors) {
             if access & EXPERTS == 0 {
                 continue;
+            }
+            if access & EXPERTS & WITHOUT_GPU != 0 {
+                sets_without_gpu.extend(tensor.set);
             }
             if access & ROWS != 0 {
                 return Err("a tensor is read both by row and by expert");
@@ -99,6 +111,7 @@ impl Graph {
         let layouts = read().filter_map(|(tensor, _): (usize, _)| layout.tensors.get(tensor));
         Ok(Graph {
             expert_sets,
+            sets_without_gpu,
             tables: read()
                 .filter(|(_, access)| **access & ROWS != 0)
                 .map(|(tensor, _)| tensor)

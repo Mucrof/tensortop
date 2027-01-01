@@ -61,8 +61,9 @@ fn bytes_are_counted_per_location() {
                 used_bytes,
                 at_least: false,
                 // From the file: a row, pages 20, 21, 23 and 24 of the experts, and page 32. Folios
-                // only matter for the file, so the copies count with their used bytes.
-                need_bytes: Some(256 + 5 * 4096 + 16384 + 2 * 6144 + 16384 + 12288 + 32768),
+                // only matter for the file, so the copies count with their used bytes. The tensor on
+                // the GPU doesn't count.
+                need_bytes: Some(256 + 5 * 4096 + 16384 + 2 * 6144 + 16384 + 32768),
                 traffic,
             },
             prompt: EMPTY_RANGE,

@@ -3,11 +3,12 @@
 //!
 //! Both follow from the parts of the model that each pass uses, and don't depend on what was in RAM
 //! at the time. A recording from a machine with enough RAM therefore shows how much a smaller one
-//! would need.
+//! would need. What the engine reads from GPU memory doesn't count.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 
-use crate::graph::{EXPERTS, Graph, ROWS, WHOLE};
+use crate::graph::{ALL_LOCATIONS, EXPERTS, Graph, ROWS, WHOLE, WITHOUT_GPU};
 use crate::layout::{ModelLayout, TensorLayout, has_expert};
 use crate::model_state::ModelState;
 use crate::numbers::index;
@@ -17,12 +18,14 @@ use crate::{PredictedReads, Reason, WindowSize};
 
 /// What each pass of a run used. Passes for which this isn't completely known are left out.
 ///
-/// The results only depend on which tensors and experts the passes used, not on where the engine
-/// had them. If it used repacked copies, they describe what would happen if it read the same
-/// tensors from the file.
+/// What the passes read from GPU memory doesn't count, because it needs no page cache. For all
+/// other tensors, it doesn't matter where the engine had them. If it used repacked copies, the
+/// results describe what would happen if it read the same tensors from the file.
 #[derive(Debug)]
 pub struct RunUsage<'a> {
     layout: &'a ModelLayout,
+    /// For each tensor, whether the engine only has it in GPU memory.
+    is_only_on_gpu: Vec<bool>,
     passes: Vec<Parts<'a>>,
     left_out: Vec<&'a Reason>,
 }
@@ -58,21 +61,27 @@ struct Table<'a> {
 }
 
 impl ModelState {
-    pub(crate) fn run_usage(&self, run: &[u64]) -> RunUsage<'_> {
+    /// `access` contains the location of each tensor after the last of these passes.
+    pub(crate) fn run_usage(&self, run: &[u64], access: &[u16]) -> RunUsage<'_> {
         let mut usage = RunUsage {
             layout: &self.layout,
+            is_only_on_gpu: Vec::new(),
             passes: Vec::new(),
             left_out: Vec::new(),
         };
+        // All locations of each tensor, because the engine can have loaded the model several times
+        // with different options.
+        let mut graphs = BTreeSet::new();
         for pass in self.records(run) {
             let (mut parts, mut unknown) = (Parts::new(), None);
             for part in self.parts(pass) {
                 let Some(graph) = self.graphs.get(part.graph) else {
                     continue;
                 };
-                let mut sets = graph.expert_sets.iter().map(|(set, _)| *set);
+                graphs.insert(part.graph);
+                let mut sets = graph.sets_without_gpu.iter();
                 unknown = unknown.or_else(|| match &part.end {
-                    Some(end) => sets.find_map(|set| end.reason(Some(set))),
+                    Some(end) => sets.find_map(|set| end.reason(Some(*set))),
                     None => Some(&NOT_ENDED),
                 });
                 parts.extend(part.end.as_ref().map(|end| (graph, end)));
@@ -82,6 +91,14 @@ impl ModelState {
                 Some(reason) => usage.left_out.push(reason),
             }
         }
+        let is_only_on_gpu = |tensor| {
+            let graphs = graphs.iter().filter_map(|graph| self.graphs.get(*graph));
+            let of_passes = graphs.map(|graph| graph.access(tensor));
+            let last = access.get(tensor).copied().unwrap_or(0);
+            let all = of_passes.fold(last, |all, access| all | access) & ALL_LOCATIONS;
+            all != 0 && all & WITHOUT_GPU == 0
+        };
+        usage.is_only_on_gpu = (0..self.layout.tensors.len()).map(is_only_on_gpu).collect();
         usage
     }
 }
@@ -95,6 +112,39 @@ impl RunUsage<'_> {
     /// For each pass that was left out, the reason.
     pub fn left_out(&self) -> &[&Reason] {
         &self.left_out
+    }
+
+    /// Size of all tensors that aren't only in GPU memory, including those that no pass used.
+    ///
+    /// If `folio_bytes` is given, the result is the total size of the folios that contain them. A
+    /// larger page cache makes no difference.
+    pub fn size_bytes(&self, folio_bytes: Option<u64>) -> u64 {
+        let mut is_cached = vec![false; self.slices()];
+        let mut first = 0;
+        for (layout, is_only_on_gpu) in self.layout.tensors.iter().zip(&self.is_only_on_gpu) {
+            let slices = first..first + slice_count(layout);
+            first = slices.end;
+            is_cached[slices].fill(layout.slice_bytes > 0 && !is_only_on_gpu);
+        }
+        let blocks = self.blocks(folio_bytes).into_iter();
+        let blocks = blocks.filter(|block| is_cached[block.slices.clone()].contains(&true));
+        blocks.map(|block| block.bytes).sum()
+    }
+
+    /// Whether the passes used nothing except rows of embedding tables. That is the case if all
+    /// other tensors are in GPU memory.
+    pub fn is_only_rows(&self) -> bool {
+        let mut is_only_rows = true;
+        for pass in &self.passes {
+            self.for_each_used_slice(pass, |_| is_only_rows = false);
+        }
+        is_only_rows
+    }
+
+    /// Whether the passes read tensors by expert, which then can be different ones in each pass.
+    pub fn has_experts(&self) -> bool {
+        let mut parts = self.passes.iter().flatten();
+        parts.any(|(graph, _)| !graph.sets_without_gpu.is_empty())
     }
 
     /// Whether all passes used the same tensors and experts. The rows of embedding tables aren't
@@ -238,7 +288,7 @@ impl RunUsage<'_> {
                 let slices = slice_count(layout);
                 let access = match layout.slice_bytes {
                     0 => 0,
-                    _ => graph.access(tensor),
+                    _ => graph.access(tensor) & WITHOUT_GPU,
                 };
                 if access & WHOLE != 0 {
                     visit(first..first + slices);
@@ -262,12 +312,13 @@ impl RunUsage<'_> {
         for (tensor, layout) in self.layout.tensors.iter().enumerate() {
             let slices = first..first + slice_count(layout);
             first = slices.end;
+            let reads_rows = |graph: &Graph| graph.access(tensor) & ROWS & WITHOUT_GPU != 0;
             let mut parts = self.passes.iter().flatten();
-            if parts.any(|(graph, _)| graph.access(tensor) & ROWS != 0) {
+            if parts.any(|(graph, _)| reads_rows(graph)) {
                 let mut bytes_before = vec![0];
                 let mut bytes = 0_u64;
                 for parts in &self.passes {
-                    for (graph, end) in parts {
+                    for (graph, end) in parts.iter().filter(|(graph, _)| reads_rows(graph)) {
                         let rows = rows_of(graph, end, tensor);
                         bytes = bytes.saturating_add(row_bytes(layout, rows));
                     }

@@ -8,16 +8,24 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use tt_fixtures::{
-    ExpectedPass, ExpectedStats, ExpectedUsage, Part, SyntheticRecording, recordings,
+    ExpectedPass, ExpectedStats, ExpectedUsage, Part, RamBytes, SyntheticRecording, recordings,
 };
+use tt_model::TensorId;
 use tt_session::recording::Reader;
-use tt_session::{ModelId, Session};
+use tt_session::{Location, ModelId, Observation, Reason, Session};
 use tt_view::report::reports;
 
 fn session_of(text: &str) -> Session {
+    session_with_changes(text, |_| {})
+}
+
+/// Plays a recording after changing its observations.
+fn session_with_changes(text: &str, mut change: impl FnMut(&mut Observation)) -> Session {
     let mut session = Session::new(64 << 20);
     for observation in Reader::new(text.as_bytes()).unwrap() {
-        session.observe(observation.unwrap()).unwrap();
+        let mut observation = observation.unwrap();
+        change(&mut observation);
+        session.observe(observation).unwrap();
     }
     session
 }
@@ -91,6 +99,30 @@ fn answers_after<'a>(
     answers.collect()
 }
 
+/// Whether the engine only has the tensor in GPU memory. `answer` is about a single tensor.
+fn is_only_on_gpu(answer: &ExpectedStats) -> bool {
+    let [file, repacked, copied, gpu, unknown] = answer.locations;
+    let others = [file, repacked, copied, unknown];
+    gpu != RamBytes::default() && others == [RamBytes::default(); 4]
+}
+
+/// Returns what a pass used, without tensors that are only on the GPU. `None` if it isn't completely
+/// known. `answer` is about the whole model.
+fn used_without_gpu(recording: &SyntheticRecording, answer: &ExpectedStats) -> Option<u64> {
+    let exactly = |usage: &ExpectedUsage| match usage {
+        ExpectedUsage::No => Some(0),
+        ExpectedUsage::Yes { bytes, at_least } => (!at_least).then_some(*bytes),
+        ExpectedUsage::Unknown(_) => None,
+    };
+    let of_pass = recording.answers.iter().filter(|other| {
+        (other.model, other.pass) == (answer.model, answer.pass)
+            && matches!(other.part, Part::Tensor(_))
+    });
+    let on_gpu = of_pass.filter(|other| is_only_on_gpu(other));
+    let on_gpu: u64 = on_gpu.map(|other| exactly(&other.usage).unwrap()).sum();
+    Some(exactly(&answer.usage)? - on_gpu)
+}
+
 /// Returns what each of these passes read from disk, without those for which that's unknown. `None`
 /// if some of them share their disk reads, or if the recording doesn't contain the answers.
 fn disk_reads(recording: &SyntheticRecording, passes: &[&ExpectedPass]) -> Option<Vec<u64>> {
@@ -155,13 +187,9 @@ fn numbers_match_the_expected_answers() {
             let words: Vec<&str> = text.trim_start_matches("At least ").split(' ').collect();
             assert_rounded(words[0], words[1], in_ram.iter().sum(), &context);
 
-            let exact = answers.iter().filter_map(|answer| match answer.usage {
-                ExpectedUsage::Yes {
-                    bytes,
-                    at_least: false,
-                } => Some(bytes),
-                _ => None,
-            });
+            let exact = answers
+                .iter()
+                .filter_map(|answer| used_without_gpu(&recording, answer));
             let mut sizes: Vec<u64> = exact.collect();
             sizes.sort_unstable();
             let row = report.lines().find(|line| line.starts_with("       1 "));
@@ -291,9 +319,9 @@ fn group_of(tensor: &str, has_output_matrix: bool) -> &'static str {
     }
 }
 
-/// The columns of the table of disk reads: how much the passes used, how much they read from disk,
-/// and how much of that they used. The second number can be an upper bound, the others can be lower
-/// bounds.
+/// The columns of the table of disk reads: how much the passes used outside the GPU, how much they
+/// read from disk, and how much of that they used. The second number can be an upper bound, the
+/// others can be lower bounds.
 type Totals = [(u64, bool); 3];
 
 /// Adds up the known answers for the tensors of each group, and returns them with the number of
@@ -320,12 +348,13 @@ fn totals_by_group(
                 (answer.model, answer.pass) == (model, pass.pass)
                     && matches!(&answer.part, Part::Tensor(tensor) if tensor == name)
             });
-            let answer = answer.and_then(|answer| Some((&answer.usage, answer.traffic?)));
-            let Some((sums, (usage, read))) = totals.as_mut().zip(answer) else {
+            let answer = answer.and_then(|answer| Some((answer, answer.traffic?)));
+            let Some((sums, (answer, read))) = totals.as_mut().zip(answer) else {
                 *totals = None;
                 continue;
             };
-            let used = match usage {
+            let used = match &answer.usage {
+                _ if is_only_on_gpu(answer) => (0, false),
                 ExpectedUsage::No => (0, false),
                 ExpectedUsage::Yes { bytes, at_least } => (*bytes, *at_least),
                 ExpectedUsage::Unknown(_) => (0, true),
@@ -458,11 +487,18 @@ fn missing_results_are_explained() {
             "14 passes are not included, because the recording doesn't contain all of the used \
              experts: they are computed on the GPU, events were lost, root is required,",
         ),
+        // The experts of some layers are computed on the GPU. They don't matter for the RAM.
         (
             "example",
             0,
-            "Unknown, because the recording doesn't contain all of the used experts: they are \
-             computed on the GPU and events were lost.",
+            "1 pass is not included, because the recording doesn't contain all of the used \
+             experts: events were lost.",
+        ),
+        (
+            "example",
+            0,
+            "The location of 16 KiB is unknown. The numbers include them as if the engine read \
+             them from the file.",
         ),
         (
             "example",
@@ -477,7 +513,8 @@ fn missing_results_are_explained() {
         (
             "locations",
             0,
-            "llama.cpp with --no-repack, --load-mode mmap and --n-gpu-layers 0.",
+            "to one in which the engine reads all tensors that aren't on the GPU from the mapped \
+             file, for example llama.cpp with --no-repack and --load-mode mmap.",
         ),
         (
             "units",
@@ -507,6 +544,87 @@ fn passes_can_differ_without_experts() {
     assert!(unwrapped(main).contains(expected), "{main}");
     let expected = "Disk reads with less RAM Unknown. This needs a recording with more than 16";
     assert!(unwrapped(draft).contains(expected), "{draft}");
+}
+
+/// Returns the report about the recording `long` as if the engine had computed the tensors whose
+/// names contain one of these texts on a GPU. Each of its passes uses two of eight experts with 4 KiB
+/// each, the output matrix with 8 KiB, and a row of the embedding table with 128 B.
+fn report_with_gpu(on_gpu: &[&str]) -> String {
+    let names = ["token_embd", "ffn_down_exps", "output"];
+    let is_on_gpu = |tensor: TensorId| on_gpu.contains(&names[usize::try_from(tensor.0).unwrap()]);
+    let session = session_with_changes(&recording("long").text, |observation| match observation {
+        Observation::Graph(graph) => {
+            let reads = graph.reads.iter_mut();
+            let on_gpu = reads.filter(|read| is_on_gpu(read.tensor));
+            on_gpu.for_each(|read| read.location = Location::Gpu);
+        }
+        // tensortop can't see which experts a GPU uses.
+        Observation::PassEnded(pass) if on_gpu.contains(&"ffn_down_exps") => {
+            pass.experts[0].experts.clear();
+            pass.experts[0].incomplete = Some(Reason::ComputedOnGpu);
+        }
+        _ => {}
+    });
+    let [report] = &reports(&session)[..] else {
+        panic!("the recording has one model");
+    };
+    report.clone()
+}
+
+#[test]
+fn tensors_on_the_gpu_are_not_included() {
+    // For example with --cpu-moe.
+    let report = report_with_gpu(&["output"]);
+    let text = unwrapped(&report);
+    for expected in [
+        " A prompt used up to 29 KiB (71 %) of the part that isn't on the GPU. ",
+        " location 40 KiB mapped from the file, 8.0 KiB on the GPU. ",
+        " Tensors that are only on the GPU (8 KiB) are not included. The percentages refer to \
+         the other 40 KiB. ",
+    ] {
+        assert!(text.contains(expected), "{report}");
+    }
+    // The file has 52 KiB, which are in a single folio. So 40 KiB of RAM are only enough with folios
+    // of 4 KiB.
+    let single_passes =
+        "\n       1      8.1    20 %      8.1     52.1     52.1     52.1     52.1\n";
+    assert!(report.contains(single_passes), "{report}");
+    let last_rows = "
+      40 KiB           0      52 KiB      52 KiB
+      48 KiB           0      52 KiB      52 KiB
+      56 KiB           0           0           0
+";
+    assert!(report.ends_with(last_rows), "{report}");
+}
+
+#[test]
+fn disk_reads_without_experts_in_ram_are_the_same_for_every_pass() {
+    let report = report_with_gpu(&["ffn_down_exps"]);
+    let expected = "Disk reads with less RAM The experts are on the GPU, and every pass used the \
+                    same 8.1 KiB.";
+    assert!(unwrapped(&report).contains(expected), "{report}");
+}
+
+#[test]
+fn only_rows_are_read_from_ram_if_everything_else_is_on_the_gpu() {
+    let report = report_with_gpu(&["ffn_down_exps", "output"]);
+    let expected = " contain data that isn't used. The passes read nothing from RAM except rows of \
+                    the embedding table, at most 128 B each. All other tensors that they used are \
+                    on the GPU.";
+    assert!(unwrapped(&report).ends_with(expected), "{report}");
+}
+
+#[test]
+fn experts_in_the_expert_cache_are_mentioned() {
+    let session = session_with_changes(&recording("long").text, |observation| {
+        if let Observation::Graph(graph) = observation {
+            graph.uses_expert_cache = true;
+        }
+    });
+    let report = &reports(&session)[0];
+    let expected = " The numbers include all used experts, as if the engine read each of them from \
+                    RAM. ";
+    assert!(unwrapped(report).contains(expected), "{report}");
 }
 
 /// If the kernel evicts a page and reads it again during the same pass, both reads count, but only

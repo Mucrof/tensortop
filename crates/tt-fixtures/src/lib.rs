@@ -395,8 +395,8 @@ pub struct ExpectedRange {
     /// `used_bytes` is a lower bound.
     pub at_least: bool,
     /// RAM needed to keep the used bytes resident: whole folios for bytes in the file, or just the
-    /// bytes if they are elsewhere or if their folios are unknown. None if no line has reported a
-    /// folio size.
+    /// bytes if they are elsewhere or if their folios are unknown. GPU memory doesn't count. None if
+    /// no line has reported a folio size.
     pub need_bytes: Option<u64>,
     /// What these passes read from disk. An interval shared by two of them counts once. None if
     /// this is unknown for one of them.

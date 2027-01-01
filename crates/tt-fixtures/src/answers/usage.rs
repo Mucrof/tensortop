@@ -179,7 +179,7 @@ pub(super) fn usage(queries: &[TensorQuery], passes: &[RecordedPass]) -> Expecte
 
 /// Size of the folios of the file that contain used bytes. For locations outside the file, and for
 /// tensors whose pages are only reported as a total, just the used bytes count. A tensor that is
-/// read from two locations counts for both.
+/// read from two locations counts for both. GPU memory doesn't count.
 pub(super) fn needed_ram(
     queries: &[TensorQuery],
     passes: &[RecordedPass],
@@ -193,7 +193,6 @@ pub(super) fn needed_ram(
         Location::File,
         Location::Repacked,
         Location::Copied,
-        Location::Gpu,
         Location::Unknown,
     ];
     let mut units_used = BTreeSet::new();

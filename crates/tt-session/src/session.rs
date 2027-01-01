@@ -1258,7 +1258,7 @@ pub struct PassRange<'a> {
 impl<'a> PassRange<'a> {
     /// What each of these passes used, for calculations about many windows and cache sizes.
     pub fn run_usage(&self) -> RunUsage<'a> {
-        self.view.state.run_usage(&self.passes)
+        self.view.state.run_usage(&self.passes, self.view.access)
     }
 
     /// Number of passes, which can be lower than requested.
@@ -1272,10 +1272,13 @@ impl<'a> PassRange<'a> {
             .count_uses(&self.passes, &self.view.query(pieces))
     }
 
-    /// Adds up what each pass used. Bytes that several passes used count several times.
-    pub fn total_usage(&self, pieces: &[Piece]) -> Amount {
+    /// Adds up what each pass used, except for what it read from GPU memory. Bytes that several
+    /// passes used count several times.
+    pub fn total_usage_without_gpu(&self, pieces: &[Piece]) -> Amount {
         let query = self.view.query(pieces);
-        self.view.state.total_usage(&self.passes, &query)
+        self.view
+            .state
+            .total_usage_without_gpu(&self.passes, &query)
     }
 
     pub fn working_set(&self, pieces: &[Piece]) -> WorkingSet {

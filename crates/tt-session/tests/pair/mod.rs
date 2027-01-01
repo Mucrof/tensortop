@@ -156,8 +156,8 @@ impl Pair {
                 "{label}"
             );
             assert_eq!(
-                fast.total_usage(pieces),
-                all.total_usage(slow, &indices, pieces),
+                fast.total_usage_without_gpu(pieces),
+                all.total_usage_without_gpu(slow, &indices, pieces),
                 "{label}"
             );
             let set = all.working_set(slow, &indices, pieces);
@@ -198,10 +198,14 @@ impl Pair {
                 all_use_the_same,
                 "{label}"
             );
+            let is_only_rows = self.model.is_only_rows(slow, &run);
+            assert_eq!(fast_run.is_only_rows(), is_only_rows, "{label}");
 
             let page = self.fast.start().unwrap().page.bytes();
             for folio_bytes in [None, Some(page), Some(4 * page), Some(64 * page)] {
                 let label = format!("{label}, folios of {folio_bytes:?}");
+                let size_bytes = self.model.size_bytes(slow, &all, folio_bytes);
+                assert_eq!(fast_run.size_bytes(folio_bytes), size_bytes, "{label}");
                 let lengths = [1, 2, 3, 7, fast_run.passes().max(8)];
                 let expected = lengths.iter().filter_map(|length| {
                     let windows = run.windows(usize::try_from(*length).unwrap());

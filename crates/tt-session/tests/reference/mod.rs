@@ -19,6 +19,20 @@ const IDLE_TIMEOUT_NS: u64 = 3_000_000_000;
 const MAX_INTERVAL_BYTES: u64 = 1 << 50;
 const MAX_COMPARED_PASSES: usize = 64;
 
+const ALL_LOCATIONS: &[Location] = &[
+    Location::File,
+    Location::Repacked,
+    Location::Copied,
+    Location::Gpu,
+    Location::Unknown,
+];
+const WITHOUT_GPU: &[Location] = &[
+    Location::File,
+    Location::Repacked,
+    Location::Copied,
+    Location::Unknown,
+];
+
 /// Byte ranges per tensor, relative to its start. They are sorted and don't overlap.
 type ByteRanges = BTreeMap<TensorId, Vec<(u64, u64)>>;
 
@@ -1345,25 +1359,27 @@ impl ReferenceSession {
 
     // What a pass used.
 
-    /// Returns how many of the queried bytes a pass and its draft passes are known to have used, and
-    /// if they may have used more, the reason why this is unknown.
+    /// Returns how many of the queried bytes a pass and its draft passes are known to have used from
+    /// these locations, and if they may have used more, the reason why this is unknown.
     fn used_by_pass(
         &self,
         model: &Model,
         index: usize,
         tensor: TensorId,
         ranges: &[(u64, u64)],
+        locations: &[Location],
     ) -> (Option<u64>, Option<Reason>) {
         let mut parts = self.parts[index].clone();
-        parts.retain(|part| !self.accesses(*part, tensor, None).is_empty());
+        parts.retain(|part| !self.accesses(*part, tensor, locations).is_empty());
         match parts[..] {
             [] => (None, None),
-            [part] => self.used_by_part(model, part, tensor, ranges),
+            [part] => self.used_by_part(model, part, tensor, ranges, locations),
             _ => {
-                let used = self.combined_usage(model, &parts, tensor, ranges, None);
+                let used = self.combined_usage(model, &parts, tensor, ranges, locations);
                 let whole = Some(total_length(ranges)) == size_of(model, tensor);
                 let mut parts = parts.iter();
-                let reason = parts.find_map(|part| self.unknown_reason(*part, tensor, whole));
+                let reason =
+                    parts.find_map(|part| self.unknown_reason(*part, tensor, whole, locations));
                 let is_more = used.may_be_more && used.bytes() < total_length(ranges);
                 (
                     Some(used.bytes()).filter(|bytes| *bytes > 0),
@@ -1374,8 +1390,14 @@ impl ReferenceSession {
     }
 
     /// Returns why it isn't completely known what one part of a pass used of a tensor.
-    fn unknown_reason(&self, index: usize, tensor: TensorId, whole: bool) -> Option<Reason> {
-        let accesses = self.accesses(index, tensor, None);
+    fn unknown_reason(
+        &self,
+        index: usize,
+        tensor: TensorId,
+        whole: bool,
+        locations: &[Location],
+    ) -> Option<Reason> {
+        let accesses = self.accesses(index, tensor, locations);
         let begin = &self.begins[index].1;
         let Some((_, end)) = self.ends.get(&begin.call) else {
             return (!accesses.is_empty()).then_some(Reason::NotEnded);
@@ -1399,10 +1421,11 @@ impl ReferenceSession {
         index: usize,
         tensor: TensorId,
         ranges: &[(u64, u64)],
+        locations: &[Location],
     ) -> (Option<u64>, Option<Reason>) {
         let begin = &self.begins[index].1;
         let access: BTreeSet<u8> = self
-            .accesses(index, tensor, None)
+            .accesses(index, tensor, locations)
             .into_iter()
             .map(access_rank)
             .collect();
@@ -1456,13 +1479,11 @@ impl ReferenceSession {
         )
     }
 
-    /// Returns the ways in which the graph of a pass reads a tensor, optionally only from one
-    /// location.
-    fn accesses(&self, index: usize, tensor: TensorId, location: Option<Location>) -> Vec<Access> {
+    /// Returns the ways in which the graph of a pass reads a tensor from these locations.
+    fn accesses(&self, index: usize, tensor: TensorId, locations: &[Location]) -> Vec<Access> {
         let graph = self.graph_of(&self.begins[index].1);
         let reads = graph.reads.iter().filter(|read| read.tensor == tensor);
-        let mut from =
-            reads.filter(|read| location.is_none_or(|location| read.location == location));
+        let mut from = reads.filter(|read| locations.contains(&read.location));
         let mut accesses = vec![Access::Whole, Access::Rows, Access::Experts];
         let named: Vec<Access> = from.by_ref().map(|read| read.access).collect();
         accesses.retain(|access| named.contains(access));
@@ -1500,12 +1521,18 @@ impl ReferenceSession {
         (&end.experts[nth], per_token)
     }
 
-    fn usage(&self, model: &Model, index: usize, queried: &ByteRanges) -> Usage {
+    fn usage(
+        &self,
+        model: &Model,
+        index: usize,
+        queried: &ByteRanges,
+        locations: &[Location],
+    ) -> Usage {
         let mut sum = 0;
         let mut cause = None;
         for (tensor, ranges) in queried {
             let (certain_bytes, uncertain_reason) =
-                self.used_by_pass(model, index, *tensor, ranges);
+                self.used_by_pass(model, index, *tensor, ranges, locations);
             sum += certain_bytes.unwrap_or(0);
             cause = cause.or(uncertain_reason);
         }
@@ -1589,7 +1616,7 @@ impl ReferenceSession {
                 let mut parts = Vec::new();
                 let mut more = false;
                 for pass in &passes {
-                    for access in self.accesses(*pass, *tensor, Some(Location::File)) {
+                    for access in self.accesses(*pass, *tensor, &[Location::File]) {
                         if !self.has_ended(*pass) {
                             more = true;
                             continue;
@@ -1613,7 +1640,7 @@ impl ReferenceSession {
                 } else if whole {
                     for pass in &passes {
                         if !self
-                            .accesses(*pass, *tensor, Some(Location::File))
+                            .accesses(*pass, *tensor, &[Location::File])
                             .contains(&Access::Rows)
                         {
                             continue;
@@ -1736,14 +1763,19 @@ impl ReferenceSession {
                 possibly_unused_cache += unknown;
             }
         }
-        let used = point
-            .pass
-            .map_or(Usage::No, |pass| self.usage(model, pass, &queried));
+        let used = point.pass.map_or(Usage::No, |pass| {
+            self.usage(model, pass, &queried, ALL_LOCATIONS)
+        });
         let mut last_use = None;
         for (nth, index) in self.passes_of(point.model).into_iter().enumerate() {
             let up_to_this = point.pass.is_some_and(|this| index <= this);
             let is_asked = up_to_this && self.is_kept(point.model, nth);
-            if is_asked && matches!(self.usage(model, index, &queried), Usage::Yes(_)) {
+            if is_asked
+                && matches!(
+                    self.usage(model, index, &queried, ALL_LOCATIONS),
+                    Usage::Yes(_)
+                )
+            {
                 last_use = Some(pass_number(nth));
             }
         }
@@ -2056,7 +2088,7 @@ impl ReferenceSession {
         let queried = self.query_ranges(model, pieces);
         let mut count = UseCount::default();
         for index in run {
-            match self.usage(model, *index, &queried) {
+            match self.usage(model, *index, &queried, ALL_LOCATIONS) {
                 Usage::Yes(_) => count.used += 1,
                 Usage::Unknown(_) => count.unknown += 1,
                 Usage::No => {}
@@ -2065,14 +2097,19 @@ impl ReferenceSession {
         count
     }
 
-    /// Adds up what each of these passes used.
-    pub fn total_usage(&self, point: StatePoint, run: &[usize], pieces: &[Piece]) -> Amount {
+    /// Adds up what each of these passes used, except for what it read from GPU memory.
+    pub fn total_usage_without_gpu(
+        &self,
+        point: StatePoint,
+        run: &[usize],
+        pieces: &[Piece],
+    ) -> Amount {
         let model = self.model(point.model).expect("the model exists");
         let queried = self.query_ranges(model, pieces);
         let mut total_bytes = 0;
         let mut may_be_more = false;
         for index in run {
-            match self.usage(model, *index, &queried) {
+            match self.usage(model, *index, &queried, WITHOUT_GPU) {
                 Usage::No => {}
                 Usage::Yes(Amount::Exactly(bytes)) => total_bytes += bytes,
                 Usage::Yes(Amount::AtLeast(bytes)) => {
@@ -2192,24 +2229,15 @@ impl ReferenceSession {
     pub fn working_set(&self, point: StatePoint, run: &[usize], pieces: &[Piece]) -> WorkingSet {
         let model = self.model(point.model).expect("the model exists");
         let memory = self.memory(point.model, point.ram_line);
-        let mut used_bytes = 0;
-        let mut more = false;
         let mut pages: BTreeSet<(u32, u64)> = BTreeSet::new();
         let mut other_bytes = 0;
         let run = &self.all_parts(run);
-        for (tensor, ranges) in self.query_ranges(model, pieces) {
-            let all = self.combined_usage(model, run, tensor, &ranges, None);
-            used_bytes += all.bytes();
-            more |= all.may_be_more && all.bytes() < total_length(&ranges);
-            for location in [
-                Location::File,
-                Location::Repacked,
-                Location::Copied,
-                Location::Gpu,
-                Location::Unknown,
-            ] {
-                let there = self.combined_usage(model, run, tensor, &ranges, Some(location));
-                if location == Location::File && !memory.totals_only.contains(&tensor) {
+        let queried = self.query_ranges(model, pieces);
+        for (tensor, ranges) in &queried {
+            let tensor = *tensor;
+            for location in WITHOUT_GPU {
+                let there = self.combined_usage(model, run, tensor, ranges, &[*location]);
+                if *location == Location::File && !memory.totals_only.contains(&tensor) {
                     pages.extend(self.folio_pages(model, &memory, tensor, &there.ranges));
                     other_bytes += there.bytes() - total_length(&there.ranges);
                 } else {
@@ -2217,16 +2245,25 @@ impl ReferenceSession {
                 }
             }
         }
-        let used = if more {
-            Amount::AtLeast(used_bytes)
-        } else {
-            Amount::Exactly(used_bytes)
+        let used = |locations: &[Location]| {
+            let (mut used_bytes, mut more) = (0, false);
+            for (tensor, ranges) in &queried {
+                let used = self.combined_usage(model, run, *tensor, ranges, locations);
+                used_bytes += used.bytes();
+                more |= used.may_be_more && used.bytes() < total_length(ranges);
+            }
+            if more {
+                Amount::AtLeast(used_bytes)
+            } else {
+                Amount::Exactly(used_bytes)
+            }
         };
         let count = u64::try_from(pages.len()).expect("fits in u64");
         let need = count * self.page() + other_bytes;
         let is_known = !memory.pages.is_empty();
         WorkingSet {
-            used,
+            used: used(ALL_LOCATIONS),
+            used_without_gpu: used(WITHOUT_GPU),
             need_bytes: is_known.then_some(need),
         }
     }
@@ -2242,9 +2279,11 @@ impl ReferenceSession {
     pub fn complete_passes(&self, run: &[usize]) -> Vec<usize> {
         let is_complete = |index: &usize| {
             let graph = self.graph_of(&self.begins[*index].1);
-            let tensors = graph.selections.iter().map(|selection| selection.tensor);
-            let is_known = |tensor| self.are_experts_known(*index, tensor).0;
-            self.has_ended(*index) && tensors.into_iter().all(is_known)
+            let mut by_expert = graph.reads.iter().filter(|read| {
+                read.access == Access::Experts && WITHOUT_GPU.contains(&read.location)
+            });
+            self.has_ended(*index)
+                && by_expert.all(|read| self.are_experts_known(*index, read.tensor).0)
         };
         let run = run.iter();
         let complete = run.filter(|index| self.parts[**index].iter().all(is_complete));
@@ -2265,27 +2304,67 @@ impl ReferenceSession {
         let run = &self.all_parts(run);
         let (mut units, mut rows_bytes) = (BTreeMap::new(), 0);
         for (tensor, ranges) in self.query_ranges(model, &all) {
-            let used = self.combined_usage(model, run, tensor, &ranges, None);
+            let used = self.combined_usage(model, run, tensor, &ranges, WITHOUT_GPU);
             rows_bytes += used.bytes() - total_length(&used.ranges);
-            let in_file = model.tensor(tensor).expect("the tensor exists").range;
-            let file = usize::try_from(in_file.file.0).expect("fits in usize");
-            let end_of_file = model.files()[file].size_bytes.next_multiple_of(self.page());
-            let slice = total_length(&ranges) / expert_count(model, tensor);
-            for (start, end) in &used.ranges {
-                if let Some(folio) = folio_bytes {
-                    let (start, end) = (in_file.start + start, in_file.start + end);
-                    for number in start / folio..end.div_ceil(folio) {
-                        let bytes = folio.min(end_of_file - number * folio);
-                        units.insert((in_file.file.0, number), bytes);
-                    }
-                } else {
-                    for expert in start / slice..end / slice {
-                        units.insert((tensor.0, expert), slice);
-                    }
+            units.extend(self.units(model, tensor, &used.ranges, folio_bytes));
+        }
+        (units, rows_bytes)
+    }
+
+    /// Returns the folios that contain these ranges of a tensor, or its experts.
+    fn units(
+        &self,
+        model: &Model,
+        tensor: TensorId,
+        ranges: &[(u64, u64)],
+        folio_bytes: Option<u64>,
+    ) -> Vec<((u32, u64), u64)> {
+        let mut units = Vec::new();
+        let in_file = model.tensor(tensor).expect("the tensor exists").range;
+        let file = usize::try_from(in_file.file.0).expect("fits in usize");
+        let end_of_file = model.files()[file].size_bytes.next_multiple_of(self.page());
+        for (start, end) in ranges.iter().filter(|(start, end)| start < end) {
+            if let Some(folio) = folio_bytes {
+                let (start, end) = (in_file.start + start, in_file.start + end);
+                for number in start / folio..end.div_ceil(folio) {
+                    let bytes = folio.min(end_of_file - number * folio);
+                    units.push(((in_file.file.0, number), bytes));
+                }
+            } else {
+                let slice = in_file.len_bytes() / expert_count(model, tensor);
+                for expert in start / slice..end / slice {
+                    units.push(((tensor.0, expert), slice));
                 }
             }
         }
-        (units, rows_bytes)
+        units
+    }
+
+    /// Returns the size of all tensors that aren't only in GPU memory, or of the folios that contain
+    /// them. The locations are those after the last pass and those of these passes.
+    pub fn size_bytes(&self, point: StatePoint, run: &[usize], folio_bytes: Option<u64>) -> u64 {
+        let model = self.model(point.model).expect("the model exists");
+        let mut units = BTreeMap::new();
+        for (tensor, info) in model.tensors() {
+            let named = self.locations(point.model, tensor, point.location_line);
+            let found = self.scan_only_location(point.model, tensor, point.location_line);
+            let mut locations = named.or(found).unwrap_or_default();
+            for index in self.all_parts(run) {
+                let reads = self.graph_of(&self.begins[index].1).reads.iter();
+                let reads = reads.filter(|read| read.tensor == tensor);
+                locations.extend(reads.map(|read| read.location));
+            }
+            if locations != BTreeSet::from([Location::Gpu]) {
+                let whole = [(0, info.range.len_bytes())];
+                units.extend(self.units(model, tensor, &whole, folio_bytes));
+            }
+        }
+        units.values().sum()
+    }
+
+    /// Returns whether these passes used nothing except rows of embedding tables.
+    pub fn is_only_rows(&self, point: StatePoint, run: &[usize]) -> bool {
+        self.used_units(point, run, None).0.is_empty()
     }
 
     /// Returns whether these passes all used the same, not counting rows of embedding tables.
@@ -2337,15 +2416,15 @@ impl ReferenceSession {
         (passes, read_bytes, hits)
     }
 
-    /// Returns which of the queried bytes these passes used, optionally only from one location. Their
-    /// draft passes have to be in the list as well.
+    /// Returns which of the queried bytes these passes used from these locations. Their draft passes
+    /// have to be in the list as well.
     fn combined_usage(
         &self,
         model: &Model,
         run: &[usize],
         tensor: TensorId,
         ranges: &[(u64, u64)],
-        location: Option<Location>,
+        locations: &[Location],
     ) -> CombinedUsage {
         let size = size_of(model, tensor).expect("the queried tensor exists");
         let experts = expert_count(model, tensor);
@@ -2358,7 +2437,7 @@ impl ReferenceSession {
         // experts whose numbers are unknown.
         let (mut min_experts, mut max_missed) = (0, 0);
         for index in run {
-            for access in self.accesses(*index, tensor, location) {
+            for access in self.accesses(*index, tensor, locations) {
                 let begin = &self.begins[*index].1;
                 let Some((_, end)) = self.ends.get(&begin.call) else {
                     open = true;

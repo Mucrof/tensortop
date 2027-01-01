@@ -171,6 +171,12 @@ Every token uses all attention matrices and the output matrix, and the kernel
 kept nearly all of them in RAM. It evicted experts instead: 22 % of the expert
 data that a token used had to be read from disk.
 
+If a part of the model is on a GPU, all of these numbers are only about the
+rest. For Granite 3.1 1B (782 MiB) with `--cpu-moe`, the report says that one
+token uses 174 MiB of the 737 MiB that aren't only on the GPU. Experts on the
+GPU don't matter for these tables, so it's no problem that tensortop can't tell
+which ones were used.
+
 How fast the engine still is has to be measured. `bench/ram_limit.py` lets
 llama.cpp generate the same text under different memory limits. These are the
 medians of five or six runs per limit on the development machine, a VM with 4

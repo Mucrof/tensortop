@@ -7,13 +7,16 @@ mod generator;
 mod pair;
 mod reference;
 
+use std::collections::BTreeMap;
+
 use generator::{Generator, Random};
 use pair::Pair;
 use reference::ReferenceSession;
+use tt_model::TensorId;
 use tt_session::recording::Reader;
 use tt_session::{
-    CallId, ComputeGraph, ContextId, GraphId, Observation, Pass, PassBegan, PassNumber, Session,
-    Time,
+    Access, CallId, ComputeGraph, ContextId, GraphId, Location, Observation, Pass, PassBegan,
+    PassKind, PassNumber, Reason, RunUsage, Session, Time,
 };
 
 #[test]
@@ -66,31 +69,92 @@ fn fast_and_slow_agree_on_random_observations() {
     }
 }
 
-/// Long runs in which the experts of every pass are known, so that the simulated caches fill up and
-/// have to evict something.
+/// Passes the observations of a long run to both. The selected tensors are on a GPU, except for the
+/// rows of embedding tables. The experts of every pass are known unless all tensors of the layer are
+/// on the GPU, so the simulated caches fill up and have to evict something.
+fn play_run(seed: u64, is_on_gpu: impl Fn(TensorId) -> bool) -> Pair {
+    let mut maker = Generator::new(seed);
+    let mut both = Pair::new(usize::MAX, seed, format!("seed {seed}"));
+    assert!(both.observe(&maker.start()));
+    let mut graphs: BTreeMap<GraphId, ComputeGraph> = BTreeMap::new();
+    let mut graph_of_call: BTreeMap<CallId, GraphId> = BTreeMap::new();
+    for _ in 0..600 {
+        let mut observation = maker.next();
+        match &mut observation {
+            Observation::Graph(graph) => {
+                let reads = graph.reads.iter_mut();
+                let on_gpu =
+                    reads.filter(|read| read.access != Access::Rows && is_on_gpu(read.tensor));
+                on_gpu.for_each(|read| read.location = Location::Gpu);
+            }
+            Observation::LocationsFound(found) => {
+                let on_gpu = found.tensors.iter_mut();
+                let on_gpu = on_gpu.filter(|(tensor, _)| is_on_gpu(*tensor));
+                on_gpu.for_each(|(_, location)| *location = Location::Gpu);
+            }
+            Observation::PassEnded(pass) => {
+                // The generator also refers to passes that don't exist.
+                let graph = graph_of_call.get(&pass.call);
+                if let Some(graph) = graph.and_then(|graph| graphs.get(graph)) {
+                    let model = both.fast.model(graph.model).unwrap();
+                    let set = |tensor| model.tensor(tensor).unwrap().expert_set;
+                    for (selection, used) in graph.selections.iter().zip(&mut pass.experts) {
+                        let is_known = graph.reads.iter().any(|read| {
+                            read.access == Access::Experts
+                                && read.location != Location::Gpu
+                                && set(read.tensor) == set(selection.tensor)
+                        });
+                        used.incomplete = (!is_known).then_some(Reason::ComputedOnGpu);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !both.observe(&observation) {
+            continue;
+        }
+        maker.apply(&observation);
+        match observation {
+            Observation::Graph(graph) => {
+                graphs.insert(graph.graph, graph);
+            }
+            Observation::PassBegan(pass) => {
+                graph_of_call.insert(pass.call, pass.graph);
+            }
+            _ => {}
+        }
+    }
+    both
+}
+
 #[test]
 fn fast_and_slow_agree_on_run_usage() {
-    let mut partial = 0;
-    for seed in 400..430 {
-        let mut maker = Generator::new(seed);
-        let mut both = Pair::new(usize::MAX, seed, format!("seed {seed}"));
-        assert!(both.observe(&maker.start()));
-        for _ in 0..600 {
-            let mut observation = maker.next();
-            if let Observation::PassEnded(pass) = &mut observation {
-                let experts = pass.experts.iter_mut();
-                experts.for_each(|used| used.incomplete = None);
-            }
-            if both.observe(&observation) {
-                maker.apply(&observation);
-            }
-        }
-        partial += both.compare_run_usage();
-    }
+    let runs = (400..430).map(|seed| play_run(seed, |_| false).compare_run_usage());
+    let partial: u32 = runs.sum();
     assert!(
         partial > 500,
         "only {partial} caches contained a part of what a pass needed"
     );
+}
+
+#[test]
+fn fast_and_slow_agree_on_run_usage_with_a_gpu() {
+    let (mut partial, mut only_rows) = (0, 0);
+    for seed in 430..450 {
+        // The first tensor is the embedding table.
+        for every in [2, 3, u32::MAX] {
+            let mut both = play_run(seed, |tensor| tensor.0 % every != 0);
+            partial += both.compare_run_usage();
+            let models = both.model.model_numbers();
+            let passes = models.map(|model| {
+                let model = both.fast.current(model).unwrap();
+                model.window(PassKind::Generating, u32::MAX).run_usage()
+            });
+            let is_only_rows = |run: &RunUsage| run.passes() > 0 && run.is_only_rows();
+            only_rows += passes.filter(is_only_rows).count();
+        }
+    }
+    assert!(partial > 200 && only_rows > 10, "{partial}, {only_rows}");
 }
 
 /// Four contexts of the same model take turns. Each one runs several passes in a row, sometimes

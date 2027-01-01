@@ -262,11 +262,14 @@ pub struct UseCount {
 pub struct WorkingSet {
     /// Rows of an embedding table are counted as if no row was looked up twice.
     pub used: Amount,
-    /// RAM needed to keep all of these bytes resident: the total size of the folios that contain
-    /// used bytes of the file, plus the used bytes at other locations. A page counts with the folio
-    /// size that was last seen for it, and never twice. For embedding tables, and for tensors whose
-    /// pages aren't listed yet, the folio sizes are unknown, so only the used bytes count. `None`
-    /// if no folio size is known at all. A lower bound if `used` is one.
+    /// The same without what the passes read from GPU memory.
+    pub used_without_gpu: Amount,
+    /// RAM needed to keep these bytes resident, not counting GPU memory: the total size of the
+    /// folios that contain used bytes of the file, plus the used bytes at other locations. A page
+    /// counts with the folio size that was last seen for it, and never twice. For embedding tables,
+    /// and for tensors whose pages aren't listed yet, the folio sizes are unknown, so only the used
+    /// bytes count. `None` if no folio size is known at all. A lower bound if `used_without_gpu` is
+    /// one.
     pub need_bytes: Option<u64>,
 }
 

@@ -19,7 +19,7 @@
  0-63  experts by number                   m      switch between models
  ▂▅█   disk reads of each pass
  used  bytes of the model that these passes used, each counted once
- need  RAM needed to cache these bytes, counted in whole page cache folios
+ need  RAM needed to cache those not on the GPU, in whole page cache folios
  ? back   q quit
 --------------------------------------------------------------------------------
  aaaaa                                     aaaaaa
@@ -43,7 +43,7 @@
  ....  ....... .. ......                   .      ...... ....... ......
  ...   .... ..... .. .... ....
  ....  ..... .. ... ..... .... ..... ...... ..... .... ....... ....
- ....  ... ...... .. ..... ..... ...... ....... .. ..... .... ..... ......
+ ....  ... ...... .. ..... ..... ... .. ... .... .. ..... .... ..... ......
  a gggg   a gggg
 --------------------------------------------------------------------------------
 a: bold
