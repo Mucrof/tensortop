@@ -61,7 +61,7 @@ static __u32 top_shift;
  * kernel/bpf/syscall.c bpf_kallsyms_lookup_name */
 static __noinline int find_tables(void)
 {
-	__u64 symbol;
+	__u64 symbol = 0; /* Linux 6.7 doesn't accept a pointer to an uninitialized variable. */
 	long error;
 
 	if (address_bits)

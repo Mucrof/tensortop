@@ -100,6 +100,13 @@ fn known_reason(log: &str, lockdown: &str) -> Option<&'static str> {
     if log.contains("failed to find valid kernel BTF") {
         return Some("it has no type information (CONFIG_DEBUG_INFO_BTF)");
     }
+    // The functions behind `bpf_for` exist since 6.4. libbpf only reports the first function that is
+    // missing, and on 6.1 that is another one.
+    // KERNEL(6.1, 6.3, 6.4): kernel/bpf/helpers.c BTF_ID_FLAGS
+    let lacks = |name| log.contains(&format!("extern (func ksym) '{name}': not found"));
+    if lacks("bpf_rcu_read_lock") || lacks("bpf_iter_num_new") {
+        return Some("it is too old (this needs Linux 6.4, or 6.10 for --accessed-bits)");
+    }
     // Syscall programs can call this function since 6.10.
     // KERNEL(6.9, 6.10): kernel/bpf/helpers.c kfunc_init
     if log.contains("calling kernel function bpf_task_from_pid is not allowed") {
@@ -467,10 +474,14 @@ mod tests {
     }
 
     #[test]
-    fn old_kernel_is_recognized_by_the_message_of_its_verifier() {
-        // From Ubuntu's 6.8.0-166.
-        let log = "calling kernel function bpf_task_from_pid is not allowed\nprocessed 72 insns";
-        let reason = known_reason(log, "[none] integrity confidentiality\n").unwrap();
-        assert!(reason.contains("too old"), "{reason}");
+    fn old_kernels_are_recognized_by_their_messages() {
+        // From Ubuntu's 6.8.0-166 and from mainline 6.1.
+        let on_6_8 = "calling kernel function bpf_task_from_pid is not allowed\nprocessed 72 insns";
+        let on_6_1 = "libbpf: extern (func ksym) 'bpf_rcu_read_lock': not found in kernel or module \
+                      BTFs\n";
+        for (log, needed) in [(on_6_8, "needs Linux 6.10"), (on_6_1, "needs Linux 6.4")] {
+            let reason = known_reason(log, "[none] integrity confidentiality\n").unwrap();
+            assert!(reason.contains(needed), "{reason}");
+        }
     }
 }
