@@ -35,7 +35,10 @@ pub use observation::{
     UsedExperts,
 };
 pub use run_usage::RunUsage;
-pub use session::{InvalidObservation, MAX_UNLOADED_MODELS, ModelView, PassRange, Session};
+pub use session::{
+    InvalidObservation, MAX_GRAPH_ENTRIES, MAX_UNLOADED_MODELS, ModelView, PassRange, Session,
+    graph_entries,
+};
 pub use stats::{
     Accessed, Amount, BytesByLocation, BytesRead, DiskActivity, Engine, EngineState, GraphMatch,
     LoadState, Pass, PassEnd, PassKind, PassNumber, PredictedReads, Residency, Stats,

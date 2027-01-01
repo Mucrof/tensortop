@@ -17,8 +17,9 @@ use tt_model::{SetId, TensorId};
 use tt_probe::PageInterval;
 use tt_session::{
     Access, CallId, ComputeGraph, ContextId, DiskInterval, ExpertSelection, FoundLocations,
-    GraphId, LoadState, Location, MAX_UNLOADED_MODELS, ModelId, Observation, PassBegan, PassEnded,
-    RamSnapshot, Read, Reason, Source, SourceState, Start, TableRows, Time, UsedExperts,
+    GraphId, LoadState, Location, MAX_GRAPH_ENTRIES, MAX_UNLOADED_MODELS, ModelId, Observation,
+    PassBegan, PassEnded, RamSnapshot, Read, Reason, Source, SourceState, Start, TableRows, Time,
+    UsedExperts, graph_entries,
 };
 
 use crate::{
@@ -224,6 +225,8 @@ pub struct Reporter<'a, T> {
     next_check_ns: u64,
     next_context: u32,
     next_model: u32,
+    next_graph: u32,
+    /// The different graphs of the models in `models`.
     graphs: Vec<ComputeGraph>,
     /// The last compute graph of each scheduler, which is identified by its address and its context.
     /// llama.cpp reuses graphs, so most passes don't have to be matched again.
@@ -284,6 +287,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             next_check_ns: 0,
             next_context: 1,
             next_model: 1,
+            next_graph: 1,
             graphs: Vec::new(),
             last_graphs: HashMap::new(),
             running: HashMap::new(),
@@ -710,7 +714,9 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         if unloaded.len() > MAX_UNLOADED_MODELS
             && let Some((_, first)) = unloaded.first_key_value()
         {
-            self.models.remove(first);
+            if let Some(dropped) = self.models.remove(first) {
+                self.graphs.retain(|graph| graph.model != dropped.id);
+            }
             if let Some(ram) = &mut self.ram {
                 ram.forget_graphs(*first);
             }
@@ -1362,7 +1368,12 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             new == *old
         });
         if !is_known {
-            new.graph = GraphId(u32::try_from(self.graphs.len()).unwrap_or(u32::MAX - 1) + 1);
+            // The session would reject it. Only a crafted engine has this many different graphs.
+            if !self.has_room_for_graph(on_disk) {
+                return None;
+            }
+            new.graph = GraphId(self.next_graph);
+            self.next_graph += 1;
             self.graphs.push(new.clone());
             (self.report)(Observation::Graph(new.clone()));
         }
@@ -1377,6 +1388,19 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             selections,
             no_experts,
         })
+    }
+
+    /// Returns whether the session accepts another graph of this model.
+    fn has_room_for_graph(&self, on_disk: usize) -> bool {
+        let entries = |on_disk: usize| {
+            let model = &self.files.models[on_disk].model;
+            graph_entries(model.table().entries.len())
+        };
+        let known = self.models.iter().map(|(on_disk, reported)| {
+            let graphs = self.graphs.iter();
+            entries(*on_disk) * graphs.filter(|graph| graph.model == reported.id).count()
+        });
+        known.sum::<usize>() + entries(on_disk) <= MAX_GRAPH_ENTRIES
     }
 
     /// Returns the locations of the model's expert tensors in main memory, as far as earlier graphs
@@ -5041,6 +5065,37 @@ mod tests {
         assert_eq!(pass.rows.len(), TENSORS);
         assert!(pass.rows.iter().all(|table| table.rows == 1));
         assert!(duration < Duration::from_secs(3), "{duration:?}");
+    }
+
+    /// A crafted engine can change its graph before every pass.
+    #[test]
+    fn number_of_different_graphs_is_limited() {
+        let dir = Directory::new("many-graphs");
+        let path = dir.0.join("a.gguf");
+        let weights = model_with_many_tensors(&path, 1);
+        let shell = Shell::new(&[]);
+        let files = Files::new(shell.process(), &[path]).unwrap();
+        let mut observations = Vec::new();
+        let report = |observation| observations.push(observation);
+        let mut reporter = Reporter::new(shell.process(), files, 1000, report);
+        reporter.handle(weights_message(weights), 1000);
+        // Only the size of the KV cache differs between the graphs.
+        for (call, bytes) in [(1, 10), (2, 20), (3, 30), (4, 10)] {
+            let graph = Graph {
+                cache_bytes: Some(bytes),
+                ..graph_reading(&[0])
+            };
+            reporter.handle(begin_message(call, 1, &graph), 1000);
+            if call == 1 {
+                // The session accepts 16,384 graphs of a small model. Leave room for one more.
+                let first = reporter.graphs[0].clone();
+                reporter.graphs.resize(16_383, first);
+            }
+        }
+        assert_eq!(reported_graphs(&observations).len(), 2);
+        assert_eq!(reported_passes(&observations).len(), 3);
+        let is_lost = |one: &&Observation| matches!(one, Observation::Lost { count: 1, .. });
+        assert_eq!(observations.iter().filter(is_lost).count(), 1);
     }
 
     #[test]

@@ -65,9 +65,17 @@ const MAX_DROPPED_AT_ONCE: usize = 64;
 /// Maximum number of passes of the main model to compare with those of a draft model. The engine only
 /// needs more of them for a batch if its physical batch size is unusually small.
 const MAX_COMPARED_PASSES: usize = 64;
-/// Maximum number of entries in all graphs together. Each graph has one entry per tensor of its
-/// model. A graph is only dropped together with its model, because any later pass can use it again.
-const MAX_GRAPH_ENTRIES: usize = 1 << 25;
+/// Maximum number of entries in the graphs of all models together. A graph is only dropped together
+/// with its model, because any later pass can use it again. It has one entry per tensor of the model,
+/// and counts as at least `MIN_GRAPH_ENTRIES`. This also limits the number of contexts, because some
+/// calculations go through all of them for every observation. With 64 contexts, a session needs 7 µs
+/// for a pass, and with 16,384 it needs up to 10 ms.
+///
+/// 16,384 graphs of models with up to 2,048 tensors are allowed. An engine has a few graphs per
+/// context, but some programs create a new context for each request. If it has the address of an
+/// earlier one, it also gets the number of that one, and its graphs don't count again.
+pub const MAX_GRAPH_ENTRIES: usize = 1 << 25;
+const MIN_GRAPH_ENTRIES: usize = 1 << 11;
 /// Limits for the models that are loaded at the same time, and for the number of tensors of all
 /// models that are kept. They prevent a corrupt recording from using up all memory. They allow 64
 /// loaded and 16 unloaded models with 3,000 tensors each, and gpt-oss-120b has 687.
@@ -380,10 +388,11 @@ impl Session {
                 false => Err("duplicate graph number".into()),
             };
         }
-        if self.graph_entries + graph.access.len() > MAX_GRAPH_ENTRIES {
+        let entries = graph_entries(graph.access.len());
+        if self.graph_entries + entries > MAX_GRAPH_ENTRIES {
             return Err("too many compute graphs".into());
         }
-        self.graph_entries += graph.access.len();
+        self.graph_entries += entries;
         let context = context_index(model, line, recorded.context);
         self.graphs.insert(
             recorded.graph,
@@ -721,8 +730,9 @@ impl Session {
         let Some((id, model)) = first.and_then(|(_, id)| self.models.remove_entry(id)) else {
             return;
         };
-        let graph_entries: usize = model.graphs.iter().map(|graph| graph.access.len()).sum();
-        self.graph_entries = self.graph_entries.saturating_sub(graph_entries);
+        let entries = model.graphs.iter();
+        let entries = entries.map(|graph| graph_entries(graph.access.len()));
+        self.graph_entries = self.graph_entries.saturating_sub(entries.sum());
         let starts = model
             .contexts
             .iter()
@@ -994,6 +1004,11 @@ impl Session {
             access: &model.access,
         })
     }
+}
+
+/// Returns how much a graph of a model with this many tensors counts towards [`MAX_GRAPH_ENTRIES`].
+pub fn graph_entries(tensors: usize) -> usize {
+    tensors.max(MIN_GRAPH_ENTRIES)
 }
 
 /// Returns the index of a context in its model. Adds the context if it's new.

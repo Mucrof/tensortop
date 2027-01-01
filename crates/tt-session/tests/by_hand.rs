@@ -1503,6 +1503,24 @@ fn model_with_too_many_experts_is_rejected() {
     }
 }
 
+/// Some calculations go through all contexts for every observation. With millions of them, a
+/// recording of a few megabytes would keep the session busy for hours.
+#[test]
+fn number_of_contexts_is_limited() {
+    let graph = |number: u32| {
+        let line = format!(
+            r#"{{"list":{number},"model":1,"scheduler":{number},"reads":[],"experts":[],"matched":0}}"#
+        );
+        from_line(&line).unwrap().unwrap()
+    };
+    let mut session = session_after(&[START, MODEL]);
+    for number in 1..=16_384 {
+        session.observe(graph(number)).unwrap();
+    }
+    let error = session.observe(graph(16_385)).unwrap_err();
+    assert_eq!(error.to_string(), "too many compute graphs");
+}
+
 /// A session keeps unloaded models, so their tensors need memory as well.
 #[test]
 fn tensors_of_unloaded_models_are_limited() {
