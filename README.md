@@ -4,7 +4,8 @@ tensortop shows which parts of a model llama.cpp uses for each token, live in
 the terminal, and whether they are in RAM or have to be read from disk. It
 attaches to a running, unmodified engine.
 
-**Status: early development.** It works with llama.cpp, Ollama and ik_llama.cpp
+**Status: early development.** It works with llama.cpp, Ollama, ik_llama.cpp and
+other programs that contain llama.cpp, such as KoboldCpp and llama-cpp-python,
 running on the CPU of an x86-64 Linux machine. There is no release yet, and GPU
 offloading has only been tested with a software driver, not with a real GPU.
 
@@ -238,10 +239,14 @@ need neither root nor an engine. `sudo` removes most environment variables, so
 specify those of the engine after it: `sudo CUDA_VISIBLE_DEVICES=0 ./tensortop
 run ...`.
 
-Ollama and the llama.cpp router start one engine per model. Attach to `ollama` or
-to the router, and tensortop switches to the engine that is working. If a server
-unloads its model while it is idle and loads it again later, the map keeps its
-history.
+Ollama, LocalAI and the llama.cpp router start one engine per model. Attach to
+this parent process, for example `ollama`, and tensortop switches to the engine
+that is working. If a server unloads its model while it is idle and loads it
+again later, the map keeps its history.
+
+If an engine has copied the model to RAM instead of mapping the file, tensortop
+looks for the path of the file on the engine's command line and in its memory. If
+it says that it didn't find the model, pass the file with `--model FILE`.
 
 Recordings only contain text if you use `--text`. Keep them private in any case:
 part of a conversation can be reconstructed from the experts it used.
@@ -268,10 +273,10 @@ it can't determine are shown as unknown. It never guesses.
 
 | Engine | Tensors used | Experts used | In RAM | From disk |
 |---|---|---|---|---|
-| llama.cpp on the CPU with `--no-repack` | yes | yes | yes | yes |
+| llama.cpp on the CPU with `--no-repack`, and KoboldCpp with `--usemmap` | yes | yes | yes | yes |
 | llama.cpp on the CPU with default options (x86) | yes | yes | yes, but about three quarters of a 4-bit model are repacked copies | yes, for the rest |
 | ik_llama.cpp on the CPU | yes | yes | yes | yes, but with `-rtr` only while loading |
-| Ollama 0.30 or newer without a GPU | yes | yes | yes, but almost everything is a copy | only while loading |
+| Ollama 0.30 or newer without a GPU, and KoboldCpp without `--usemmap` | yes | yes | yes, but almost everything is a copy | only while loading |
 | llama.cpp or Ollama with the whole model on a GPU | as listed in the compute graph | no | only that they are on the GPU | only while loading |
 | llama.cpp with a MoE model that doesn't fit on the GPU. By default it keeps the experts of some layers in RAM | yes | in these layers | for these experts | for these experts |
 | llama.cpp with `--cpu-moe` (all experts in RAM, everything else on the GPU), or with `--override-tensor` for some of the expert tensors | yes | yes | for the expert tensors in RAM | for these tensors, with `--load-mode mmap` |
@@ -282,11 +287,14 @@ releases b13710, b13876 and b13880, the packages of Homebrew, Nix, Arch Linux,
 Debian unstable and openSUSE Tumbleweed (1.2.0), conda-forge (b13842), Fedora 45
 (b9840) and Ubuntu (b8681), and builds from source with GCC and clang, including
 a statically linked one. They are also tested with ik_llama.cpp at commit
-34eb4f67 and with Ollama 0.40.26. The last row is tested with a statically
-linked llama.cpp without symbols and a small test program. The rows with a GPU
-have not been tested on a real one, only with a software driver for Vulkan, the
-same three releases of llama.cpp and small models. For Ollama and AMD's driver,
-they are based on the source code. Other GPU drivers have not been examined.
+34eb4f67, Ollama 0.40.26, KoboldCpp 1.127.1, llama-cpp-python 0.3.38,
+text-generation-webui 4.9, LocalAI 5.3.1 and the engine of Jan 0.8.8. The last
+four behave like llama.cpp with default options. The last row of the table is
+tested with a statically linked llama.cpp without symbols and a small test
+program. The rows with a GPU have not been tested on a real one, only with a
+software driver for Vulkan, the same three releases of llama.cpp and small
+models. For Ollama and AMD's driver, they are based on the source code. Other GPU
+drivers have not been examined.
 
 An engine that runs from an AppImage works too. If it is statically linked, it
 counts as an engine without symbols.
@@ -391,10 +399,10 @@ kernel uses the same bits to decide which pages to evict.
   affects llama.cpp with `--load-mode dio`, its expert cache (`--moe-cache-mib`,
   for machines with a GPU) when RAM is short, and Ollama with AMD's ROCm on
   integrated GPUs while it loads a model.
-- **The start of a load is missing with Ollama.** It starts a new process for each
-  model, and tensortop first has to find it. In a test with a model of 0.8 GB,
-  the first 20 % of the disk reads were missing. With very small models, the
-  first passes can be missing too.
+- **The start of a load is missing with Ollama and LocalAI.** They start a new
+  process for each model, and tensortop first has to find it. In a test with
+  Ollama and a model of 0.8 GB, the first 20 % of the disk reads were missing.
+  With very small models, the first passes can be missing too.
 - **No text with ik_llama.cpp.** `--text` isn't available there.
 - **Image encoders are not traced.** If a request contains an image, llama.cpp
   first encodes it with a separate model (`--mmproj`). tensortop shows where the
