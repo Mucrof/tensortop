@@ -40,6 +40,15 @@ const MAX_GAP_BYTES: usize = 1024;
 /// thousand nodes.
 const MAX_STRUCTS: usize = 1 << 17;
 const MAX_BYTES: usize = 64 << 20;
+/// Maximum number of operations that use experts or look up adapters. The layers of current models
+/// have up to six of them, and every LoRA adapter can add two for each matrix. This is enough for a
+/// hundred layers with three matrices and 13 adapters.
+/// ENGINE(llama.cpp b13710): src/llama-graph.cpp build_moe_ffn, build_lora_mm_id
+const MAX_EXPERT_OPERATIONS: usize = 1 << 13;
+/// Maximum number of experts in all layers of a graph together, because some data is stored per
+/// expert for each pass. llama.cpp supports 1024 experts per layer.
+/// ENGINE(llama.cpp b13710): src/llama-hparams.h LLAMA_MAX_EXPERTS
+const MAX_EXPERTS: u64 = 1 << 20;
 /// Maximum number of structs to remember outside of the graphs, for the model and the KV cache.
 /// This is twice the maximum number of tensors in a model file.
 const MAX_KNOWN_STRUCTS: usize = 1 << 17;
@@ -192,7 +201,6 @@ struct Sample {
     weight: WeightId,
     address: Address,
     bytes: Vec<u8>,
-    buffer_address: Address,
     /// `None` if the buffer can't be read.
     buffer: Option<Buffer>,
 }
@@ -245,8 +253,9 @@ struct KnownStructs {
     cached: HashMap<(String, u64), WeightId>,
     /// Indexed by `WeightId`.
     by_id: Vec<Weight>,
-    /// One weight per buffer. As long as these structs don't change, the same models are loaded.
-    samples: Vec<Sample>,
+    /// One weight per buffer, by the address of the buffer's struct. As long as these structs don't
+    /// change, the same models are loaded.
+    samples: BTreeMap<Address, Sample>,
     /// The buffers of all structs that aren't weights: graph inputs and the KV cache. If one of them
     /// changes, the engine has freed it, for example together with a context, and now has another
     /// buffer at this address.
@@ -400,6 +409,9 @@ impl GraphReader {
         let uses_experts = |(_, node): &&Node<'_>| {
             operations.uses_experts(node.operation()) || self.looks_up_numbers(node)
         };
+        if nodes.iter().filter(uses_experts).count() > MAX_EXPERT_OPERATIONS {
+            return Err("too many operations with experts".to_owned());
+        }
         // The scheduler assigns every operation to a device except for views, even if the result is
         // empty.
         // ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_sched_split_graph
@@ -419,6 +431,10 @@ impl GraphReader {
             let copies = self.read_unknown(block, unknown, whole, changes)?;
             let copies = self.find_originals(block, &nodes, leaves, copies, whole, changes)?;
             graph = self.reads(block, &nodes, &results, &copies, changes).0;
+        }
+        let experts = graph.selections.iter().map(|s| u64::from(s.experts));
+        if experts.sum::<u64>() > MAX_EXPERTS {
+            return Err("too many experts".to_owned());
         }
         graph.ends_on_gpu = ends_on_gpu;
         graph.cache_bytes = cache_bytes;
@@ -607,6 +623,8 @@ impl GraphReader {
         let (mut graph, mut unknown) = (Graph::default(), Vec::new());
         // The result of the router for each selection of the graph.
         let mut chosen: Vec<Address> = Vec::new();
+        // The number of rows that are read from each weight.
+        let mut all_rows: BTreeMap<WeightId, u64> = BTreeMap::new();
         // The kinds of access found so far for each weight, one bit per kind.
         let mut named = vec![0_u8; self.known_structs.by_id.len()];
         let marked = nodes.iter().any(|(_, node)| node.is_computed());
@@ -687,10 +705,8 @@ impl GraphReader {
                     Access::Rows => {
                         let all = |sizes: [u64; 4]| sizes.into_iter().fold(1, u64::saturating_mul);
                         let rows = viewed_rows.unwrap_or_else(|| other(1).map_or(0, all));
-                        match graph.rows.iter_mut().find(|r| r.0 == weight) {
-                            Some(known) => known.1 = known.1.saturating_add(rows),
-                            None => graph.rows.push((weight, rows)),
-                        }
+                        let sum = all_rows.entry(weight).or_default();
+                        *sum = sum.saturating_add(rows);
                         let (table, ids) = (&self.known_structs.by_id[weight.0], node.source(1));
                         if graph.token_ids.is_none()
                             && viewed_rows.is_none()
@@ -762,6 +778,7 @@ impl GraphReader {
                 }
             }
         }
+        graph.rows = all_rows.into_iter().collect();
         // All layers of Granite Switch use the same choice, and the probe reports it in the last
         // one.
         for (_, node) in nodes {
@@ -1142,16 +1159,13 @@ impl GraphReader {
         let number = WeightId(self.known_structs.by_id.len());
         let weight = record.weight(known.and_then(|(_, data)| data.memory_of(record.data())));
         self.known_structs.by_id.push(weight.clone());
-        let is_new = |known: &Sample| known.buffer_address != buffer;
-        if self.known_structs.samples.iter().all(is_new) {
-            self.known_structs.samples.push(Sample {
-                weight: number,
-                address: at,
-                bytes: bytes.to_vec(),
-                buffer_address: buffer,
-                buffer: known.map(|(buffer, _)| buffer.clone()),
-            });
-        }
+        let samples = &mut self.known_structs.samples;
+        samples.entry(buffer).or_insert_with(|| Sample {
+            weight: number,
+            address: at,
+            bytes: bytes.to_vec(),
+            buffer: known.map(|(buffer, _)| buffer.clone()),
+        });
         changes.added.push(weight);
         Some(number)
     }
@@ -1163,7 +1177,7 @@ impl GraphReader {
         let read_buffer = |at| Buffer::read(self.process, &self.layout, at).ok();
         let samples = &self.known_structs.samples;
         let piece = |sample: &Sample| (sample.address, sample.bytes.len());
-        let pieces: Vec<MemoryRange> = samples.iter().map(piece).collect();
+        let pieces: Vec<MemoryRange> = samples.values().map(piece).collect();
         let mut now = vec![0; pieces.iter().map(|p| p.1).sum()];
         let whole = self.process.read_pieces(&pieces, &mut now);
         let bytes = self.layout.tensor_bytes;
@@ -1177,10 +1191,12 @@ impl GraphReader {
             }
         }
         let samples = samples.iter().zip(now.chunks_exact(bytes));
-        let is_changed = |(sample, now): &(&Sample, &[u8])| {
-            sample.bytes != *now || sample.buffer != read_buffer(sample.buffer_address)
+        let is_changed = |((buffer, sample), now): &((&Address, &Sample), &[u8])| {
+            sample.bytes != *now || sample.buffer != read_buffer(**buffer)
         };
-        let removed = samples.filter(is_changed).map(|(sample, _)| sample.weight);
+        let removed = samples
+            .filter(is_changed)
+            .map(|((_, sample), _)| sample.weight);
         let removed: Vec<WeightId> = removed.collect();
         let mut others = self.known_structs.other_buffers.iter();
         if !removed.is_empty() {
@@ -1340,7 +1356,7 @@ fn check_whole(whole: &impl Fn() -> bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::{cell::Cell, time::Duration};
 
     use super::*;
     use crate::{
@@ -3045,6 +3061,83 @@ mod tests {
         }
     }
 
+    /// Some data is stored per expert for each pass, and every operation with experts is compared
+    /// with the others.
+    #[test]
+    fn graph_with_too_many_experts_is_rejected() {
+        let read = |operations: usize, experts| {
+            let mut memory = TestMemory {
+                bytes: vec![0; 8 << 20],
+                ..TestMemory::new()
+            };
+            let model = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
+            let new = |name, sizes| NewTensor {
+                name,
+                sizes,
+                ..NewTensor::default()
+            };
+            let matrices = memory.add_tensor(&NewTensor {
+                buffer: model,
+                ..new("blk.0.ffn_up_exps.weight", [1, 1, experts, 1])
+            });
+            memory.used += 80 << 10;
+            let ids = memory.add_tensor(&new("ffn_moe_topk-0", IDS));
+            let product = NewTensor {
+                operation: EXPERTS,
+                sources: &[matrices, ids, ids],
+                ..new("", [1; 4])
+            };
+            let nodes = (0..operations).map(|_| memory.add_tensor(&product));
+            let nodes: Vec<Address> = nodes.collect();
+            let graph = memory.add_graph(&nodes, &[matrices, ids]);
+            let graph = graph_reader().read(graph, || true).0?;
+            Ok::<_, String>(graph.selections.len())
+        };
+        assert_eq!(read(8192, 1 << 20), Ok(1));
+        assert!(read(8193, 1).is_err());
+        assert!(read(1, (1 << 20) + 1).is_err());
+    }
+
+    /// The thread that reads the graphs has real-time priority, so it must not be busy for long.
+    #[test]
+    fn graph_with_many_weights_is_read_in_a_short_time() {
+        const WEIGHTS: usize = 30_000;
+        // The elapsed time would depend on what else is running.
+        let cpu_time = || {
+            let times = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap();
+            Duration::from_nanos(times.split(' ').next().unwrap().parse().unwrap())
+        };
+        let mut memory = TestMemory {
+            bytes: vec![0; 800 * WEIGHTS],
+            ..TestMemory::new()
+        };
+        let weights = (0..WEIGHTS).map(|_| {
+            let buffer = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
+            memory.add_tensor(&NewTensor {
+                name: "a",
+                sizes: [1; 4],
+                buffer,
+                ..NewTensor::default()
+            })
+        });
+        let weights: Vec<Address> = weights.collect();
+        let nodes = weights.iter().map(|weight| {
+            memory.add_tensor(&NewTensor {
+                operation: LOOK_UP,
+                sizes: [1; 4],
+                sources: &[*weight, weights[0]],
+                ..NewTensor::default()
+            })
+        });
+        let nodes: Vec<Address> = nodes.collect();
+        let graph = memory.add_graph(&nodes, &weights);
+        let before = cpu_time();
+        let graph = graph_reader().read(graph, || true).0.unwrap();
+        let duration = cpu_time() - before;
+        assert_eq!(graph.rows.len(), WEIGHTS);
+        assert!(duration < Duration::from_secs(3), "{duration:?}");
+    }
+
     impl SmallGraph {
         fn write_header(&mut self, at: usize, value: u32) {
             let head = self.memory.index(self.graph);
@@ -3254,7 +3347,8 @@ mod tests {
         let graph = memory.add_graph(&[node], &[node]);
         let mut graphs = graph_reader();
         assert_eq!(graphs.read(graph, || true).1.added.len(), 2);
-        graphs.known_structs.samples[1].address = Address(0x1000);
+        let samples = &mut graphs.known_structs.samples;
+        samples.get_mut(&buffers[1]).unwrap().address = Address(0x1000);
         let changes = graphs.read(graph, || true).1;
         assert_eq!(
             (changes.removed, changes.added.len()),
