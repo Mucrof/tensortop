@@ -263,7 +263,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        memory::Address,
+        memory::{Address, Mappings},
         search::{CHUNK_BYTES, tests::searcher},
         system::FreshMemory,
     };
@@ -426,7 +426,11 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         let searcher = searcher(&cancelled);
         let mut scan = TextScan::default();
-        searcher.read_memory(&searcher.process.mappings().unwrap(), &mut scan);
+        // The memory of other tests can contain more texts than the scan looks at.
+        let start = memory.as_ptr().addr();
+        let end = start + memory.len();
+        let maps = Mappings::parse(&format!("{start:x}-{end:x} rw-p 00000000 00:00 0 \n"));
+        searcher.read_memory(&maps, &mut scan);
         assert!(scan.found.contains(TEXT));
     }
 }

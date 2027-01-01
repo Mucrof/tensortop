@@ -3559,18 +3559,23 @@ mod tests {
     fn copy_of_two_equal_models_belongs_to_the_one_loaded_last() {
         let models = ["tie-one", "tie-two"].map(|name| TestModel::new("dense", name));
         let paths = models.each_ref().map(|m| m.generated.files[0].clone());
-        let memory = Box::new(0_u8);
+        // Other tests can open models with the same tensors in this process.
+        let engine = Shell::new(&[]);
         for last in [0, 1] {
-            let files = Files::new(Process::current(), &paths).unwrap();
+            let files = Files::new(engine.process(), &paths).unwrap();
             let mut observations = Vec::new();
-            let mut reporter = Reporter::new(Process::current(), files, 1000, |observation| {
+            let mut reporter = Reporter::new(engine.process(), files, 1000, |observation| {
                 observations.push(observation)
             });
             reporter.start(start(&[Source::Tensors]), 1000);
             for state in [LoadState::Loading, LoadState::Loaded] {
                 reporter.report_load_state(last, state, 1000);
             }
-            let weight = models[last].copy("blk.0.attn_q.weight", &memory);
+            let weight = Weight {
+                data: in_the_heap(engine.process()).data,
+                buffer: Address(1),
+                ..models[last].weight("blk.0.attn_q.weight")
+            };
             reporter.handle(weights_message(vec![weight]), 2000);
             reporter.handle(begin_message(1, 1, &graph_reading(&[0])), 2000);
             let expected = reporter.models[&last].id;

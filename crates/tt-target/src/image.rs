@@ -328,10 +328,11 @@ mod tests {
         os::unix::fs::symlink,
         path::Path,
         process::{Command, Stdio},
-        time::{Duration, Instant},
+        time::Duration,
     };
 
     use super::*;
+    use crate::files::tests::cpu_time;
 
     #[test]
     fn exported_functions_are_found_in_memory() {
@@ -501,13 +502,13 @@ mod tests {
             (65535, 56, 1, 0, Some(many)),
         ] {
             let bytes = crafted_library(segments, segment_bytes, NAME);
-            let started = Instant::now();
+            let before = cpu_time();
             let (images, limit_error) = images(process, &loaded(&bytes, times));
             assert_eq!((images.len(), limit_error.as_deref()), (count, reason));
             for image in images {
                 assert_eq!(image.function(process, NAME).unwrap(), None);
             }
-            let duration = started.elapsed();
+            let duration = cpu_time() - before;
             assert!(
                 duration < Duration::from_secs(5),
                 "{segments} {times} {duration:?}"
