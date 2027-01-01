@@ -124,10 +124,18 @@ impl PageTables {
             )? {
                 0 => {}
                 code if code == -libc::ESRCH => return Ok(None),
-                _ => {
+                code => {
+                    // KERNEL(7.0, 7.4): kernel/ksyms_common.c kallsyms_show_value
+                    let reason = match code == -libc::EPERM {
+                        true => {
+                            "it hides its addresses, because kernel.kptr_restrict is 2 or \
+                             CAP_SYSLOG is missing"
+                        }
+                        false => "unsupported architecture or configuration",
+                    };
                     return Err(Error::Rejected {
                         subject: "a query of the page tables",
-                        reason: "unsupported architecture or configuration".to_owned(),
+                        reason: reason.to_owned(),
                         log: String::new(),
                     });
                 }

@@ -1138,6 +1138,20 @@ fn root_doctor_reports_missing_sources() {
     let same_reason = |line: &String| line.ends_with("  unavailable for the same reason.");
     assert!(lines[1..].iter().all(same_reason), "{lines:?}");
 
+    // Without this capability, the kernel hides its addresses from root. With the setting
+    // kernel.kptr_restrict=2, it always does.
+    let mut expected = works;
+    expected[4] = "  accessed      unavailable: the kernel rejected a query of the page tables: it \
+                   hides its addresses, because kernel.kptr_restrict is 2 or CAP_SYSLOG is missing.";
+    let without_syslog = [
+        "--inh-caps=-syslog",
+        "--bounding-set=-syslog",
+        PROGRAM,
+        "doctor",
+    ];
+    let lines = source_lines(Command::new("setpriv").args(without_syslog));
+    assert_eq!(lines, expected);
+
     // Without capabilities, as in a container.
     let without_rights = ["--inh-caps=-all", "--bounding-set=-all", PROGRAM, "doctor"];
     let lines = source_lines(Command::new("setpriv").args(without_rights));

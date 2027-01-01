@@ -348,10 +348,12 @@ none was reported as accessed. But tensortop doesn't find every access:
   2.5 GiB of RAM for the 3.9 GiB of OLMoE, 95 % of the used experts were found and
   5 % were missed. Small tensors, such as norms, are mostly unknown in this case.
 
-This needs a kernel with idle page tracking. Ubuntu, Fedora and Arch Linux have
-it, Debian and openSUSE don't, and `tensortop doctor` checks it. The option is
-off by default because it made the engine about 1.5 % slower, and because the
-kernel uses the same bits to decide which pages to evict.
+This needs a kernel with idle page tracking, and `tensortop doctor` checks it.
+Ubuntu, Fedora, AlmaLinux, NixOS and Arch Linux have it, Debian and openSUSE
+don't. CachyOS has it too, but hides the kernel addresses that tensortop needs,
+even from root. `sudo sysctl kernel.kptr_restrict=1` shows them to root until the
+next restart. The option is off by default because it made the engine about 1.5 %
+slower, and because the kernel uses the same bits to decide which pages to evict.
 
 ## Limitations
 

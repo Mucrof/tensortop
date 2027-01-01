@@ -49,25 +49,29 @@ static __u64 direct_map, vmemmap, frame_count, address_bits;
 /* Position of the index into the top table within an address: 48 with five levels, otherwise 39. */
 static __u32 top_shift;
 
-/* Writes the address of the variable to the local variable "symbol". */
+/* Returns 0 or the error. Writes the address of the variable to the local variable "symbol". */
 #define READ_KERNEL_VARIABLE(name, value)                                                          \
-	(bpf_kallsyms_lookup_name(name, sizeof(name), 0, &symbol) ||                               \
-	 bpf_probe_read_kernel(&(value), sizeof(value), (void *)symbol))
+	(bpf_kallsyms_lookup_name(name, sizeof(name), 0, &symbol) ?:                               \
+		 bpf_probe_read_kernel(&(value), sizeof(value), (void *)symbol))
 
-/* Returns 0 if everything was found.
+/* Returns 0 if everything was found, -EPERM if the kernel hides its addresses from us, and -ENOENT
+ * if this kernel isn't supported.
  * KERNEL(7.0, 7.4): arch/x86/kernel/head64.c page_offset_base, vmemmap_base, pgdir_shift,
- * mm/memblock.c max_pfn, arch/x86/mm/pgtable.c physical_mask */
+ * mm/memblock.c max_pfn, arch/x86/mm/pgtable.c physical_mask,
+ * kernel/bpf/syscall.c bpf_kallsyms_lookup_name */
 static __noinline int find_tables(void)
 {
 	__u64 symbol;
+	long error;
 
 	if (address_bits)
 		return 0;
-	if (READ_KERNEL_VARIABLE("page_offset_base", direct_map) ||
-	    READ_KERNEL_VARIABLE("vmemmap_base", vmemmap) ||
-	    READ_KERNEL_VARIABLE("max_pfn", frame_count) ||
-	    READ_KERNEL_VARIABLE("pgdir_shift", top_shift))
-		return -ENOENT;
+	error = READ_KERNEL_VARIABLE("page_offset_base", direct_map) ?:
+		READ_KERNEL_VARIABLE("vmemmap_base", vmemmap) ?:
+		READ_KERNEL_VARIABLE("max_pfn", frame_count) ?:
+		READ_KERNEL_VARIABLE("pgdir_shift", top_shift);
+	if (error)
+		return error;
 	/* Excludes the bit that marks encrypted memory. A kernel without memory encryption doesn't
 	 * have this variable. */
 	if (READ_KERNEL_VARIABLE("physical_mask", address_bits))
@@ -162,8 +166,7 @@ __noinline int read_entry(struct tt_page_entries *entries, __u32 index)
 	return 0;
 }
 
-/* Called by user space. Returns -ESRCH if the process has exited, and -ENOENT if this kernel isn't
- * supported. */
+/* Called by user space. Returns -ESRCH if the process has exited, or an error of find_tables. */
 SEC("syscall")
 int read_page_table(struct tt_page_table_request *request)
 {
@@ -174,8 +177,11 @@ int read_page_table(struct tt_page_table_request *request)
 	int i, error;
 
 	entries = bpf_map_lookup_elem(&page_entries, &key);
-	if (!entries || find_tables())
+	if (!entries)
 		return -ENOENT;
+	error = find_tables();
+	if (error)
+		return error;
 	/* The first one uses the PID namespace of the caller, the second one the initial namespace.
 	 * They only differ in a container. Linux 6.12 doesn't have the first one. */
 	if (bpf_ksym_exists(bpf_task_from_vpid))
