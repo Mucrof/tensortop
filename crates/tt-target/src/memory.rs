@@ -167,6 +167,11 @@ impl Mappings {
     }
 }
 
+/// How much of a command line is read. An engine's has a few KB, but any process can declare all of
+/// its memory to be its command line.
+/// KERNEL(7.0, 7.4): kernel/sys.c prctl_set_mm_map, fs/proc/base.c get_mm_cmdline
+const MAX_COMMAND_LINE_BYTES: u64 = 1 << 20;
+
 /// Options of the dynamic loader that are followed by a value. `ld.so --help` lists them.
 const LOADER_OPTIONS: [&str; 7] = [
     "--argv0",
@@ -301,7 +306,10 @@ impl Process {
     /// Command line, starting with the program name. If the program was started with the dynamic
     /// loader, as in `ld.so PROGRAM`, this doesn't include the loader and its options.
     pub fn arguments(self) -> Vec<String> {
-        let line = fs::read(self.file("cmdline")).unwrap_or_default();
+        let mut line = Vec::new();
+        // If this fails, the process has exited and has no command line anymore.
+        let _ = File::open(self.file("cmdline"))
+            .and_then(|file| file.take(MAX_COMMAND_LINE_BYTES).read_to_end(&mut line));
         let argument = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         let line = line.strip_suffix(b"\0").unwrap_or(&line);
         without_loader(line.split(|byte| *byte == 0).map(argument).collect())
@@ -413,6 +421,17 @@ mod tests {
         fs::remove_file(&path).unwrap();
         assert_eq!(all.unwrap().iter().count(), 3);
         assert_eq!(too_many.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn very_long_command_line_is_cut_off() {
+        // The kernel accepts 128 KiB per argument, and by default 2 MiB for all of them.
+        let argument = "x".repeat(100_000);
+        let shell = Shell::new(&[argument.as_str(); 15]);
+        let found = shell.process().arguments();
+        assert_eq!(found[..4], ["sh", "-s", "--", &argument]);
+        let bytes = u64::try_from(found.join("\0").len()).unwrap();
+        assert_eq!(bytes, MAX_COMMAND_LINE_BYTES);
     }
 
     #[test]
