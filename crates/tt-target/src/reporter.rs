@@ -1109,14 +1109,21 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             outputs,
         }));
         self.running.insert(call, RunningPass { matched, context });
-        // The model was unloaded or reloaded after this pass began, so the locations from its graph
-        // are stale.
-        if self
-            .models
-            .get(&on_disk)
-            .is_some_and(|model| at_ns < model.load_changed_ns)
-        {
+        let Some(reported) = self.models.get_mut(&on_disk) else {
+            return;
+        };
+        if at_ns < reported.load_changed_ns {
+            // The model was unloaded or reloaded after this pass began, so the locations from its
+            // graph are stale.
             self.drop_locations(on_disk);
+        } else {
+            // The session learns from the same pass that the model is loaded. A skipped pass must not
+            // change the state, because the session doesn't see it.
+            if reported.load.state() != LoadState::Loaded {
+                // No check has seen that the model was loaded, so no search is scheduled yet.
+                reported.search = Some(PendingSearch::default());
+            }
+            reported.load.set(LoadState::Loaded);
         }
     }
 
@@ -1250,15 +1257,6 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             return None;
         }
 
-        let reported = self.models.get_mut(&on_disk)?;
-        // A pass that began before the last unload doesn't show that the model is loaded.
-        if at_ns >= reported.load_changed_ns {
-            if reported.load.state() != LoadState::Loaded {
-                // No check has seen that the model was loaded, so no search is scheduled yet.
-                reported.search = Some(PendingSearch::default());
-            }
-            reported.load.set(LoadState::Loaded);
-        }
         if let Some(name) = self.other_file(&own_reads, &self.files.models[on_disk]) {
             self.disable_page_sources(Reason::OtherFile(name), at);
         }
@@ -4305,6 +4303,8 @@ mod tests {
         Closes,
         /// Runs a pass that began this many milliseconds after the first check.
         Computes(u64),
+        /// The same, but the pass is skipped, because the events of a later one came first.
+        ComputesTooLate(u64),
         Ends,
     }
 
@@ -4343,9 +4343,10 @@ mod tests {
             match step {
                 Step::Opens => shell.open(&[&path]),
                 Step::Closes => shell.open(&[]),
-                Step::Computes(at_ms) => {
+                Step::Computes(at_ms) | Step::ComputesTooLate(at_ms) => {
+                    let is_late = matches!(step, Step::ComputesTooLate(_));
                     let began = Message::Began {
-                        call,
+                        call: if is_late { 0 } else { call },
                         at_ns: at_ms * 1_000_000,
                         scheduler: Address(1),
                         context: context(1),
@@ -4359,6 +4360,7 @@ mod tests {
             now_ns.set(now_ns.get() + 50_000_000);
         }
         drop(reporter);
+        session(&observations);
         let in_ms = load_changes(&observations).into_iter();
         let in_ms = in_ms.map(|(number, what, at)| (number, what, at / 1_000_000));
         (in_ms.collect(), pause)
@@ -4561,6 +4563,77 @@ mod tests {
         let after_it = [Closes, Opens, Computes(40), Computes(120), Closes, Closes];
         let (changes, pause) = run_steps("late", 64, &after_it);
         assert_eq!((changes, pause), (expected.to_vec(), CHECK_INTERVAL));
+    }
+
+    /// The session doesn't see a skipped pass, so the model is still unloaded for it. If the reporter
+    /// marked the model as loaded, it would report the unload a second time, which the session rejects.
+    #[test]
+    fn skipped_pass_does_not_mark_its_model_as_loaded() {
+        let mut steps = vec![Step::Closes];
+        for compute in [Step::Computes(40), Step::ComputesTooLate(1_090)] {
+            steps.push(compute);
+            // The next check of the loaded models is due after a second.
+            steps.extend((0..20).map(|_| Step::Closes));
+        }
+        let (changes, _) = run_steps("skipped", 1 << 30, &steps);
+        assert_eq!(
+            changes,
+            [(1, "found", 0), (1, "gone", 0), (1, "gone", 1_000)]
+        );
+    }
+
+    /// The session rejects tensor locations of a model that wasn't reported as loaded.
+    #[test]
+    fn search_after_a_skipped_pass_waits_until_the_model_is_loaded() {
+        let dir = Directory::new("skipped_search");
+        let generated = tt_fixtures::model(&dir.0, "experts").unwrap();
+        // Other tests in this process use the same model.
+        let mut engine = Mapper::start(&generated.files[0], &[]).unwrap();
+        engine.close_file().unwrap();
+        let process = Process(i32::try_from(engine.pid()).unwrap());
+        let mut tensors = generated.tensors.iter();
+        let gate = tensors.find(|tensor| tensor.name == "blk.0.ffn_gate_exps.weight");
+        let gate = gate.unwrap();
+        let gate = Weight {
+            name: gate.name.clone(),
+            ty: gate.type_number,
+            size_bytes: gate.size_bytes,
+            ..in_the_heap(process)
+        };
+        let files = Files::new(process, &generated.files).unwrap();
+        let (search, searches) = channel();
+        let mut observations = Vec::new();
+        let reporter = Reporter::new(process, files, 0, |observation| {
+            observations.push(observation)
+        });
+        let mut reporter = reporter.with_search(search);
+        let skipped = graph_reading_by_row_and_by_expert();
+        for message in [
+            weights_message(vec![gate.clone()]),
+            begin_message(1, 1, &graph_reading(&[0])),
+            unload_message(&[0], vec![gate.clone()], 2),
+            begin_message(3, 1, &skipped),
+        ] {
+            reporter.handle(message, 1003);
+        }
+        for second in 1..4 {
+            let now_ns = second * 1_000_000_000;
+            reporter.poll(|| now_ns);
+            for _ in searches.try_iter() {
+                let found = found_in(vec![vec![gate.clone()]]);
+                reporter.handle(Message::SearchResult(found), now_ns);
+            }
+        }
+        drop(reporter);
+        session(&observations);
+        // The first check finds that the file is mapped.
+        let changes = [
+            (1, "found", 1001),
+            (1, "gone", 1002),
+            (1, "loaded", 1_000_000_000),
+        ];
+        assert_eq!(load_changes(&observations), changes);
+        assert_eq!(found_locations(&observations).len(), 1);
     }
 
     /// The start of a session in which these sources are available.
@@ -5098,12 +5171,10 @@ mod tests {
         assert!(duration < Duration::from_secs(3), "{duration:?}");
     }
 
-    #[test]
-    fn graph_that_reads_a_tensor_by_row_and_by_expert_is_skipped() {
-        let model = TestModel::new("experts", "two_ways");
-        let gate = model.weight("blk.0.ffn_gate_exps.weight");
+    /// A graph that no engine has. Passes with it are skipped.
+    fn graph_reading_by_row_and_by_expert() -> Graph {
         let accesses = [Access::Rows, Access::Experts];
-        let graph = Graph {
+        Graph {
             reads: accesses.map(|access| (WeightId(0), access)).to_vec(),
             rows: vec![(WeightId(0), 1)],
             selections: vec![Selection {
@@ -5119,7 +5190,14 @@ mod tests {
                 is_traceable: true,
             }],
             ..graph_reading(&[])
-        };
+        }
+    }
+
+    #[test]
+    fn graph_that_reads_a_tensor_by_row_and_by_expert_is_skipped() {
+        let model = TestModel::new("experts", "two_ways");
+        let gate = model.weight("blk.0.ffn_gate_exps.weight");
+        let graph = graph_reading_by_row_and_by_expert();
         let messages = vec![weights_message(vec![gate]), begin_message(1, 1, &graph)];
         let observations = observe(messages);
         assert!(reported_graphs(&observations).is_empty());
