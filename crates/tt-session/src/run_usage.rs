@@ -227,12 +227,17 @@ impl RunUsage<'_> {
     }
 
     /// Calls `visit` with ranges of slices that the pass used. A slice that several of its parts
-    /// used can be in more than one range.
+    /// used can be in more than one range. Tensors without elements are left out, because reading
+    /// them doesn't need the folio that contains their offset.
     fn for_each_used_slice(&self, parts: &Parts, mut visit: impl FnMut(Range<usize>)) {
         for (graph, end) in parts {
             let mut first = 0;
             for (tensor, layout) in self.layout.tensors.iter().enumerate() {
-                let (access, slices) = (graph.access(tensor), slice_count(layout));
+                let slices = slice_count(layout);
+                let access = match layout.slice_bytes {
+                    0 => 0,
+                    _ => graph.access(tensor),
+                };
                 if access & WHOLE != 0 {
                     visit(first..first + slices);
                 } else if access & EXPERTS != 0 {

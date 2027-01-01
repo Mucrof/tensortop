@@ -6,7 +6,7 @@ use tt_model::{Piece, SetId, TensorId};
 use tt_session::recording::from_line;
 use tt_session::{
     Accessed, Amount, BytesRead, DiskActivity, EngineState, LoadState, ModelId, ModelView, PassEnd,
-    PassKind, PassNumber, Reason, Session, Time, Usage,
+    PassKind, PassNumber, Reason, Session, Time, Usage, WindowSize,
 };
 
 const START: &str = r#"{"tensortop":1,"version":"0.1.0","page":4096,"sources":{"tensors":"working","experts":"working","ram":"working","disk":"working"}}"#;
@@ -1468,6 +1468,29 @@ fn model_with_tensors(
         r#"{{"model":{number},"at":0,"name":"","architecture":"llama","experts_used":[],"value_experts_used":[],"files":[["f",{file_bytes}]],"tensors":[{}]}}"#,
         entries.join(",")
     )
+}
+
+/// A model file can contain tensors without elements. The offset of this one is in the middle of a folio.
+#[test]
+fn empty_tensor_needs_no_folio() {
+    let tensors = [("a", 20_480), ("b", 0), ("c", 4096)];
+    let tensors = tensors.map(|(name, bytes)| (name.to_owned(), vec![bytes / 4], bytes));
+    let session = session_after(&[
+        START,
+        &model_with_tensors(1, tensors.into_iter()),
+        r#"{"list":7,"model":1,"scheduler":1,"reads":[[1,"whole","file"]],"experts":[],"matched":1}"#,
+        r#"{"begin":1,"at":0,"list":7,"tokens":1,"outputs":1}"#,
+        r#"{"pass":1,"ns":1000,"experts":[],"rows":[]}"#,
+    ]);
+    let model = session.current(THIS_PASS).unwrap();
+    let passes = model.window(PassKind::Generating, u32::MAX);
+    let sizes = passes.run_usage().working_sets(&[1], Some(16_384));
+    let expected = WindowSize {
+        passes: 1,
+        median_bytes: 0,
+        max_bytes: 0,
+    };
+    assert_eq!(sizes, [expected]);
 }
 
 /// Some queries go through all expert sets, and a report needs memory for each expert of each
