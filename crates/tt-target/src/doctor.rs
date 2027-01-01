@@ -8,6 +8,7 @@ use std::{
     hint::black_box,
     io::{self, Read},
     mem::offset_of,
+    ops::RangeInclusive,
     os::unix::{fs::MetadataExt, process::parent_id},
     path::PathBuf,
     process,
@@ -419,7 +420,8 @@ fn test_pages(
     let interval = events.reader(|_| ())?.take_interval(&pages)?;
     let interval = interval.unwrap_or_default();
     let words = interval.files.iter().flat_map(|file| &file.words);
-    let event_pages = page_numbers(words.map(|word| (word.index, word.read)));
+    let event_pages = page_ranges(words.map(|word| (word.index, word.read)));
+    let is_recorded = event_pages.iter().any(|pages| pages.contains(&PAGE));
 
     let runner = QueryRunner {
         process: own_process(),
@@ -438,12 +440,9 @@ fn test_pages(
                     .iter()
                     .flat_map(|(_, words)| words.iter().enumerate())
             };
-            let from_mincore = page_numbers(pages().map(|(at, word)| (at, word.resident)));
-            let from_page_cache = page_numbers(pages().map(|(at, word)| (at, word.present)));
-            if event_pages.contains(&PAGE)
-                && event_pages == from_mincore
-                && event_pages == from_page_cache
-            {
+            let from_mincore = page_ranges(pages().map(|(at, word)| (at, word.resident)));
+            let from_page_cache = page_ranges(pages().map(|(at, word)| (at, word.present)));
+            if is_recorded && event_pages == from_mincore && event_pages == from_page_cache {
                 test_anonymous_memory(&runner, page_bytes)
             } else {
                 Err(Error::System(format!(
@@ -455,7 +454,7 @@ fn test_pages(
         Some(RamResult::Unknown(reason @ Reason::KernelLacks(_))) => Err(reason_error(reason)),
         _ => Err(timeout("file pages")),
     };
-    let disk = if event_pages.contains(&PAGE) {
+    let disk = if is_recorded {
         Ok(())
     } else {
         Err(Error::System(format!(
@@ -479,15 +478,23 @@ fn timeout(description: &str) -> Error {
     Error::System(format!("wrong result from the query for {description}"))
 }
 
-/// Returns the page numbers of all set bits. Each word covers 64 pages.
-fn page_numbers(words: impl Iterator<Item = (usize, u64)>) -> Vec<u64> {
+/// Returns the pages whose bits are set. Each word covers 64 pages. These are ranges because an error
+/// message contains them, and the kernel can read ahead a thousand pages.
+fn page_ranges(words: impl Iterator<Item = (usize, u64)>) -> Vec<RangeInclusive<u64>> {
     let pages = words.flat_map(|(at, bits)| {
         let first = 64 * u64::try_from(at).unwrap_or(0);
         (0..64)
             .filter(move |i| bits >> i & 1 == 1)
             .map(move |i| first + i)
     });
-    pages.collect()
+    let mut ranges: Vec<RangeInclusive<u64>> = Vec::new();
+    for page in pages {
+        match ranges.last_mut() {
+            Some(last) if *last.end() + 1 == page => *last = *last.start()..=page,
+            _ => ranges.push(page..=page),
+        }
+    }
+    ranges
 }
 
 /// Tests the query for anonymous memory, where an engine keeps its copies of the weights.
@@ -585,6 +592,13 @@ mod tests {
             }
         }
         assert!(!contains_text(io::empty(), "ggml_go", 5).unwrap());
+    }
+
+    #[test]
+    fn ranges_of_pages_continue_across_words() {
+        let words = [(0, 0b1011), (1, 1 << 63), (2, 0b11)];
+        assert_eq!(page_ranges(words.into_iter()), [0..=1, 3..=3, 127..=129]);
+        assert_eq!(page_ranges([(0, 0)].into_iter()), []);
     }
 
     /// Two tests that must fail: one with a file that is never read from a disk, and one with a
