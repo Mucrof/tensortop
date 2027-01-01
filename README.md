@@ -277,14 +277,16 @@ it can't determine are shown as unknown. It never guesses.
 | llama.cpp with `--cpu-moe` (all experts in RAM, everything else on the GPU), or with `--override-tensor` for some of the expert tensors | yes | yes | for the expert tensors in RAM | for these tensors, with `--load-mode mmap` |
 | Any other program that maps a GGUF file, and llama.cpp without symbols | with [`--accessed-bits`](#engines-whose-passes-cant-be-traced) | with `--accessed-bits` | only the file, not copies of its tensors | yes, per second instead of per pass |
 
-The rows without a GPU are tested with six builds of llama.cpp (built from
-source, statically linked, the official releases b13710, b13876 and b13880, and
-the Ubuntu package), with ik_llama.cpp at commit 34eb4f67, and with Ollama
-0.40.26. The last row is tested with a statically linked llama.cpp without
-symbols and a small test program. The rows with a GPU have not been tested on a
-real one, only with a software driver for Vulkan, the same three releases of
-llama.cpp and small models. For Ollama and AMD's driver, they are based on the
-source code. Other GPU drivers have not been examined.
+The rows without a GPU are tested with these builds of llama.cpp: the official
+releases b13710, b13876 and b13880, the packages of Homebrew, Nix, Arch Linux,
+Debian unstable and openSUSE Tumbleweed (1.2.0), conda-forge (b13842), Fedora 45
+(b9840) and Ubuntu (b8681), and builds from source with GCC and clang, including
+a statically linked one. They are also tested with ik_llama.cpp at commit
+34eb4f67 and with Ollama 0.40.26. The last row is tested with a statically
+linked llama.cpp without symbols and a small test program. The rows with a GPU
+have not been tested on a real one, only with a software driver for Vulkan, the
+same three releases of llama.cpp and small models. For Ollama and AMD's driver,
+they are based on the source code. Other GPU drivers have not been examined.
 
 An engine that runs from an AppImage works too. If it is statically linked, it
 counts as an engine without symbols.
@@ -342,12 +344,14 @@ kernel uses the same bits to decide which pages to evict.
 
 - **Passes can only be traced in engines based on ggml**, the library of
   llama.cpp. tensortop finds its functions by their symbols, and a statically
-  linked engine loses them if it is stripped. For such an engine, and for any
-  other program that maps a GGUF file, the map shows which parts of the file are
-  in RAM and what is read from disk, but not what a pass uses. `--accessed-bits`
-  is a [partial replacement](#engines-whose-passes-cant-be-traced). `tensortop`
-  only lists these programs if their name contains `llama` or `ggml`, but you can
-  attach to any of them by name or PID.
+  linked engine loses them if it is stripped. It also reads the machine code of
+  some functions to check how the engine stores its data, and doesn't understand
+  the code of a debug build. For such engines, and for any other program that
+  maps a GGUF file, the map shows which parts of the file are in RAM and what is
+  read from disk, but not what a pass uses. `--accessed-bits` is a [partial
+  replacement](#engines-whose-passes-cant-be-traced). `tensortop` only lists
+  these programs if their name contains `llama` or `ggml`, but you can attach to
+  any of them by name or PID.
 - **No GPU memory accesses.** AMD's driver has no interface to monitor them. If
   the experts are in GPU memory, tensortop can't tell which ones were used. With
   `--cpu-moe`, llama.cpp keeps them in RAM, and tensortop shows which ones a pass

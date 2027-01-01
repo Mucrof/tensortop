@@ -376,9 +376,10 @@ mod tests {
         }
     }
 
-    /// An address in executable memory.
+    /// The address of a function that doesn't return a constant. Otherwise, the buffer would count as
+    /// one of a GPU.
     fn code() -> u64 {
-        (code as fn() -> u64 as *const ()).addr() as u64
+        (names as fn(&[Vec<Weight>]) -> Vec<&str> as *const ()).addr() as u64
     }
 
     fn keys(names: &[&str]) -> Vec<TensorKey> {

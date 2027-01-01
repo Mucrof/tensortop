@@ -5,7 +5,9 @@ use std::ops::RangeInclusive;
 use tt_probe::Probe;
 
 use crate::{
-    accessor::{ACCESSOR_BYTES, Accessor, array_offset, decode},
+    accessor::{
+        Accessor, accessed_field, array_offset, multiplied_fields, read_accessor, read_code,
+    },
     image::Image,
     memory::{Address, Process},
 };
@@ -233,16 +235,12 @@ pub fn detect_layout(process: Process, library: &Image) -> Result<Layout, String
 }
 
 fn compare(process: Process, library: &Image, variant: &'static Variant) -> Result<Layout, String> {
-    let code = |name: &str| {
-        let address = library.function(process, name).ok()??;
-        Some((process.read::<ACCESSOR_BYTES>(address).ok()?, address))
-    };
-    let decode_accessor =
-        |name: &str| code(name).and_then(|(code, address)| decode(&code, address));
-    let field = |name: &str| match decode_accessor(name) {
-        // No field has a larger offset. A negative displacement also ends up here, because it's
-        // decoded as a huge number.
-        Some(Accessor::Field(index)) if index < 1 << 16 => usize::try_from(index).ok(),
+    let function = |name: &str| library.function(process, name).ok()?;
+    let accessor = |name: &str| read_accessor(process, function(name)?);
+    let code = |name: &str| read_code(process, function(name)?);
+    let field = |name: &str| match accessor(name) {
+        // No field has a larger offset.
+        Some(Accessor::Field(offset)) if offset < 1 << 16 => usize::try_from(offset).ok(),
         _ => None,
     };
     let check = |name: &str, expected: usize, found: Option<usize>| match found {
@@ -255,55 +253,35 @@ fn compare(process: Process, library: &Image, variant: &'static Variant) -> Resu
         ("ggml_graph_n_nodes", variant.n_nodes),
         ("ggml_graph_nodes", variant.nodes),
         ("ggml_get_data", variant.data),
-        ("ggml_get_name", variant.name_at),
     ] {
         check(name, expected, field(name))?;
     }
-    let (view_accessor, view_instruction) = variant.view_accessor;
-    // These functions do more than read a field, so search them for one instruction that contains
-    // the offset. Listed are its fixed bytes, the position of the offset in it, and the size of the
-    // offset in bytes.
-    for (name, instruction, at, bytes, expected) in [
-        // mov 0x10(%rdi),%rax: reads ne[0].
-        (
-            "ggml_nelements",
-            &[0x48, 0x8b, 0x47][..],
-            3,
-            1,
-            tensor::SIZES,
-        ),
-        // cmpl $GGML_OP_UNARY,0x50(%rdi): asserts that this is a unary operation.
-        (
-            "ggml_get_unary_op",
-            &[0x83, 0x7f][..],
-            2,
-            1,
-            tensor::OPERATION,
-        ),
-        // orl $GGML_TENSOR_FLAG_INPUT,0x94(%rdi): sets a flag.
-        ("ggml_set_input", &[0x83, 0x8f][..], 2, 4, tensor::FLAGS),
-        (view_accessor, view_instruction, 3, 4, variant.view_of),
-    ] {
-        let found = code(name).and_then(|(code, _)| {
-            let start = code
-                .windows(instruction.len())
-                .position(|w| w == instruction)?;
-            let displacement = code.get(start + at..start + at + bytes)?;
-            Some(
-                displacement
-                    .iter()
-                    .rev()
-                    .fold(0, |sum, byte| sum << 8 | usize::from(*byte)),
-            )
-        });
-        check(name, expected, found)?;
-    }
+    let name_at = match accessor("ggml_get_name") {
+        Some(Accessor::FieldAddress(offset)) => usize::try_from(offset).ok(),
+        _ => None,
+    };
+    check("ggml_get_name", variant.name_at, name_at)?;
+    // Returns the product of the four numbers in `ne`.
+    let sizes = code("ggml_nelements").and_then(|code| multiplied_fields(&code));
+    check("ggml_nelements", tensor::SIZES, sizes)?;
+    let accessed = |name: &str, instructions: &[&[u8]], offset_bytes: usize| {
+        code(name).and_then(|code| accessed_field(&code, instructions, offset_bytes))
+    };
+    // cmpl $GGML_OP_UNARY,0x50(%rdi): asserts that this is a unary operation.
+    let operation = accessed("ggml_get_unary_op", &[&[0x83, 0x7f]], 1);
+    check("ggml_get_unary_op", tensor::OPERATION, operation)?;
+    // Sets a flag with orl $GGML_TENSOR_FLAG_INPUT,0x94(%rdi), and with orb if it's built with clang.
+    let flags = accessed("ggml_set_input", &[&[0x83, 0x8f], &[0x80, 0x8f]], 4);
+    check("ggml_set_input", tensor::FLAGS, flags)?;
+    let (view_accessor, instruction) = variant.view_accessor;
+    let view_of = accessed(view_accessor, &[instruction], 4);
+    check(view_accessor, variant.view_of, view_of)?;
 
     // This is the size of the struct plus that of the `ggml_object` in front of it. The struct is
     // larger in builds with a longer `GGML_MAX_NAME`.
     // ENGINE(llama.cpp b13710): ggml/src/ggml.c GGML_OBJECT_SIZE
     const OBJECT: usize = 32;
-    let tensor_bytes = match decode_accessor("ggml_tensor_overhead") {
+    let tensor_bytes = match accessor("ggml_tensor_overhead") {
         Some(Accessor::Constant(bytes)) => usize::try_from(bytes)
             .ok()
             .and_then(|b| b.checked_sub(OBJECT)),
@@ -325,12 +303,12 @@ fn compare(process: Process, library: &Image, variant: &'static Variant) -> Resu
     if buffer_context + 8 != buffer_size {
         return Err("unexpected layout of ggml_backend_buffer".into());
     }
-    let table = match decode_accessor("ggml_op_name") {
+    let table = match accessor("ggml_op_name") {
         Some(Accessor::Table(table)) => table,
         _ => return Err("unexpected code in ggml_op_name".into()),
     };
-    let version = |name: &str| match decode_accessor(name) {
-        Some(Accessor::Fixed(text)) => process.text(text).ok(),
+    let version = |name: &str| match accessor(name) {
+        Some(Accessor::Constant(text)) => process.text(Address(text)).ok(),
         _ => None,
     };
     let commit = version("ggml_commit")
@@ -343,7 +321,7 @@ fn compare(process: Process, library: &Image, variant: &'static Variant) -> Resu
         buffer_size,
         buffer_context,
         n_backends: field("ggml_backend_sched_get_n_backends"),
-        backends: code("ggml_backend_sched_get_backend").and_then(|(code, _)| array_offset(&code)),
+        backends: code("ggml_backend_sched_get_backend").and_then(|code| array_offset(&code)),
         operations: operations(process, table)?,
         version: version("ggml_version")
             .map(|v| format!("ggml {v}{commit}"))
