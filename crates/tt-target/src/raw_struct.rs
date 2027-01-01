@@ -89,6 +89,12 @@ impl<'a> RawTensor<'a> {
         self.fields.u32(tensor::OPERATION)
     }
 
+    /// The parameters of a `SCALE` operation: the factor, and what is added to the product.
+    /// ENGINE(llama.cpp b13710): ggml/src/ggml.c ggml_scale_impl
+    pub fn scale_and_bias(&self) -> [f32; 2] {
+        [0, 4].map(|at| f32::from_bits(self.fields.u32(tensor::PARAMETERS + at)))
+    }
+
     /// Whether the flag of operations that have to be computed is set.
     pub fn is_computed(&self) -> bool {
         let flag = self.variant.compute_flag.unwrap_or(0);

@@ -624,8 +624,8 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
         // one this is.
         let record = Address(ids.tensor);
         for (selection, experts) in run.graph.selections.iter().zip(&mut run.experts) {
-            if selection.ids.contains(&record) {
-                experts.add(selection, ids);
+            if let Some(divisor) = selection.divisor(record) {
+                experts.add(selection, ids, divisor);
             }
         }
         if run.graph.token_ids == Some(record) {
@@ -712,17 +712,21 @@ struct ExpertBits {
 }
 
 impl ExpertBits {
-    fn add(&mut self, product: &Selection, ids: &RowIds<'_>) {
+    /// Adds the experts of these tokens. Their numbers are those in `ids`, divided by `divisor`.
+    fn add(&mut self, product: &Selection, ids: &RowIds<'_>, divisor: u32) {
         if *self.lookup.get_or_insert(ids.lookup) != ids.lookup {
             return;
         }
         self.is_invalid |=
             (ids.ids_per_token, ids.tokens) != (product.used_per_token, product.tokens);
+        let is_divided = product.is_grouped && divisor == 1;
         for token in ids.by_token() {
             for (i, number) in token.clone().enumerate() {
-                let is_new = !token.clone().take(i).any(|other| other == number);
-                match u32::try_from(number) {
-                    Ok(expert) if expert < product.experts && is_new => self.set(expert),
+                // The router can choose several experts of the same group.
+                let is_valid = is_divided || !token.clone().take(i).any(|other| other == number);
+                let expert = u32::try_from(number).ok();
+                match expert.and_then(|number| number.checked_div(divisor)) {
+                    Some(expert) if expert < product.experts && is_valid => self.set(expert),
                     _ => self.is_invalid = true,
                 }
             }
@@ -753,7 +757,7 @@ impl ExpertBits {
         } else if product.tokens == 0 {
             // The engine skips operations without any tokens, so the shape is unknown.
             Some(Reason::UnknownLayout("shape of the expert IDs".to_owned()))
-        } else if used == product.experts {
+        } else if used == product.experts && !product.is_grouped {
             // Older versions of the engine use all experts in the warm-up pass after loading.
             // ENGINE(llama.cpp b8681): src/llama-graph.cpp llm_graph_context, n_expert_used
             return UsedExperts {
@@ -834,6 +838,8 @@ mod tests {
         let (ids, weight) = (Address(NUMBERS), WeightId(0));
         let selection = Selection {
             ids: vec![ids],
+            is_grouped: false,
+            undivided_ids: None,
             weight,
             used_per_token: 2,
             experts: 100,
@@ -1030,6 +1036,33 @@ mod tests {
         let events = [begin(1), ids(0, &first), back(1)];
         let unreadable = r#"1 took 0: [([3, 70], Some(UnknownLayout("unreadable expert IDs")))]"#;
         assert_eq!(messages(vec![list(3)], &events)[1], unreadable);
+    }
+
+    /// The CPU divides the numbers of the router itself, or reads numbers that a GPU has divided.
+    #[test]
+    fn grouped_experts_can_be_used_several_times_by_a_token() {
+        const UNDIVIDED: u64 = NUMBERS + 0x100;
+        let mut graph = list(2).unwrap();
+        let selection = &mut graph.selections[0];
+        selection.is_grouped = true;
+        selection.undivided_ids = Some((Address(UNDIVIDED), 2));
+        // A token uses three of three experts, but some of them twice.
+        (selection.experts, selection.used_per_token) = (3, 3);
+        let used = |tensor, ids: [i32; 6]| {
+            let ids = raw(&ids);
+            let ids = EventKind::RowLookup(RowIds::new((5, tensor), (3, 2, 0), &ids));
+            let events = [begin(1), event(1, STACK, ids), back(1)];
+            messages(vec![Some(graph.clone())], &events).remove(1)
+        };
+        let expected = "1 took 0: [([0, 2], None)]";
+        assert_eq!(used(UNDIVIDED, [0, 1, 5, 4, 5, 1]), expected);
+        assert_eq!(used(NUMBERS, [0, 0, 2, 2, 2, 0]), expected);
+        let invalid = r#"Some(UnknownLayout("invalid expert IDs"))"#;
+        // The router chooses each of its experts at most once, and has only six.
+        for ids in [[0, 0, 5, 4, 5, 1], [0, 1, 5, 4, 6, 1]] {
+            let used = used(UNDIVIDED, ids);
+            assert!(used.contains(invalid), "{used}");
+        }
     }
 
     /// The scheduler can copy the expert IDs for operations on another device.

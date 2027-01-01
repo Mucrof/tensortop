@@ -153,6 +153,8 @@ pub mod tests {
             moe_up_gate: None,
             views: [2; 4],
             same_values: [2; 2],
+            copy: 2,
+            scale: 2,
         };
         Layout {
             variant: &LLAMA_CPP,

@@ -1252,14 +1252,17 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             let set = tensor.and_then(|t| Some((t, model.tensor(t)?.expert_set?)));
             selections.push(set.map(|(tensor, set)| {
                 let known = experts.iter().position(|(other, _)| *other == set);
+                // It's unknown how many different experts a token uses if they are grouped.
+                let used_per_token = match product.is_grouped {
+                    true => 0,
+                    false => product.used_per_token,
+                };
+                let selection = ExpertSelection {
+                    tensor,
+                    used_per_token,
+                };
                 known.unwrap_or_else(|| {
-                    experts.push((
-                        set,
-                        ExpertSelection {
-                            tensor,
-                            used_per_token: product.used_per_token,
-                        },
-                    ));
+                    experts.push((set, selection));
                     experts.len() - 1
                 })
             }));
@@ -2351,6 +2354,8 @@ mod tests {
         ];
         let all = |weight, ids| Selection {
             ids: vec![Address(ids)],
+            is_grouped: false,
+            undivided_ids: None,
             weight: WeightId(weight),
             used_per_token: 3,
             experts: 8,
@@ -2496,6 +2501,8 @@ mod tests {
             ],
             selections: vec![Selection {
                 ids: vec![Address(0x10)],
+                is_grouped: false,
+                undivided_ids: None,
                 weight: WeightId(0),
                 used_per_token: 5,
                 experts: 130,
@@ -2524,6 +2531,35 @@ mod tests {
         assert_eq!(selected, [experts[0].tensor]);
     }
 
+    #[test]
+    fn number_of_grouped_experts_per_token_is_unknown() {
+        let test_model = TestModel::new("experts", "grouped");
+        let reported = [false, true].map(|is_grouped| {
+            let selection = Selection {
+                ids: vec![Address(0x10)],
+                is_grouped,
+                undivided_ids: None,
+                weight: WeightId(0),
+                used_per_token: 3,
+                experts: 8,
+                tokens: 1,
+                matrices: None,
+                uses_gpu: false,
+                is_traceable: true,
+            };
+            let graph = Graph {
+                reads: vec![(WeightId(0), Access::Experts)],
+                selections: vec![selection],
+                ..graph_reading(&[])
+            };
+            let weight = test_model.weight("blk.0.ffn_up_exps.weight");
+            let messages = vec![weights_message(vec![weight]), begin_message(1, 1, &graph)];
+            let graph = reported_graphs(&observe(messages)).remove(0);
+            graph.selections[0].used_per_token
+        });
+        assert_eq!(reported, [3, 0]);
+    }
+
     /// Another version of the engine could compute with copies of the experts that have unknown names.
     /// The tensors in the file must not look unused then.
     #[test]
@@ -2540,6 +2576,8 @@ mod tests {
         };
         let selection = |weight| Selection {
             ids: vec![Address(0x10)],
+            is_grouped: false,
+            undivided_ids: None,
             weight: WeightId(weight),
             used_per_token: 3,
             experts: 8,
@@ -3534,6 +3572,8 @@ mod tests {
         let graph = |weights: &[usize]| Graph {
             selections: vec![Selection {
                 ids: vec![Address(0x10)],
+                is_grouped: false,
+                undivided_ids: None,
                 weight: WeightId(weights[0]),
                 used_per_token: 3,
                 experts: 8,

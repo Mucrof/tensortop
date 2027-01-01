@@ -23,6 +23,8 @@ pub mod tensor {
     pub const SIZES: usize = 16;
     pub const STRIDES: usize = 48;
     pub const OPERATION: usize = 80;
+    /// `op_params`, whose content depends on the operation.
+    pub const PARAMETERS: usize = 84;
     pub const FLAGS: usize = 148;
 }
 
@@ -211,6 +213,9 @@ pub struct Operations {
     /// Operations whose result contains all values of their source in the same order: `RESHAPE`
     /// and `CONT`.
     pub same_values: [u32; 2],
+    /// `CPY`, which also converts a tensor to another type.
+    pub copy: u32,
+    pub scale: u32,
 }
 
 impl Operations {
@@ -507,6 +512,8 @@ fn operations(process: Process, table: Address) -> Result<Operations, String> {
             number("TRANSPOSE")?,
         ],
         same_values: [reshape, number("CONT")?],
+        copy: number("CPY")?,
+        scale: number("SCALE")?,
     })
 }
 

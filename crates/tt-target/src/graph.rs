@@ -47,6 +47,9 @@ const MAX_KNOWN_STRUCTS: usize = 1 << 17;
 /// step is enough.
 /// ENGINE(llama.cpp b13710): ggml/src/ggml.c ggml_new_tensor_impl
 const MAX_VIEW_DEPTH: usize = 8;
+/// Maximum number of experts in a group. To divide by this number, the engine multiplies by its
+/// reciprocal. For larger numbers, rounding errors can change the result.
+const MAX_GROUP_SIZE: u16 = 40;
 
 /// Number of a weight, in the order in which the weights were first seen.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -61,6 +64,13 @@ pub struct Selection {
     /// the adapter of each token. There can be more than one, because the scheduler copies the
     /// numbers for operations on another device. Empty if a GPU looks up the experts in the cache.
     pub ids: Vec<Address>,
+    /// Whether each of these experts belongs to a group of other experts. A token uses it once for
+    /// every expert of the group that the router has chosen, so it can use fewer different experts
+    /// than `used_per_token`.
+    pub is_grouped: bool,
+    /// The tensor with the numbers that the router has chosen, and the size of a group, if the
+    /// numbers in `ids` are the quotients of the two.
+    pub undivided_ids: Option<(Address, u32)>,
     /// The first weight that is used with this choice.
     pub weight: WeightId,
     /// Number of experts that each token uses.
@@ -81,6 +91,14 @@ pub struct Selection {
 }
 
 impl Selection {
+    /// If this tensor contains the numbers of the chosen experts, returns their divisor: the size of
+    /// a group for undivided numbers, otherwise 1.
+    pub fn divisor(&self, ids: Address) -> Option<u32> {
+        let undivided = self.undivided_ids.filter(|(tensor, _)| *tensor == ids);
+        let size = undivided.map(|(_, size)| size);
+        size.or_else(|| self.ids.contains(&ids).then_some(1))
+    }
+
     /// Returns the expert that contains this address in the tensor of `matrices`.
     pub fn expert_at(&self, at: Address) -> Option<u32> {
         let (start, bytes) = self.matrices?;
@@ -725,8 +743,13 @@ impl GraphReader {
                         }
                         let [used, tokens, ..] = other(ids_source).unwrap_or_default().map(to_u32);
                         chosen.push(ids.chosen);
+                        let undivided_ids = self.undivided_ids(block, ids.chosen);
+                        // ENGINE(llama.cpp b13710): src/llama-arch.cpp LLM_TENSOR_FFN_GATE_CHEXPS
+                        let is_grouped = undivided_ids.is_some() || stack.name.contains("_chexps.");
                         graph.selections.push(Selection {
                             ids: ids.read_from.into_iter().collect(),
+                            is_grouped,
+                            undivided_ids,
                             weight,
                             used_per_token: used,
                             experts: stack.experts,
@@ -800,6 +823,27 @@ impl GraphReader {
             at = tensor.filter(has_same_values).map_or(at, |t| t.source(0));
         }
         at
+    }
+
+    /// If these expert IDs are the result of a division, returns the tensor with the IDs before it,
+    /// and the divisor. The engine divides the IDs for the second experts of GroveMoE: it converts
+    /// them to floats, multiplies them by the reciprocal of the group size and truncates the
+    /// result. The probe only reports the IDs before the division, because the engine uses them to
+    /// look up the weights of the experts.
+    /// ENGINE(llama.cpp b13710): src/llama-graph.cpp build_moe_ffn `n_group_experts`, ggml/src/ggml.c
+    /// ggml_cast, ggml_scale
+    fn undivided_ids(&self, block: &StructBlock<'_>, ids: Address) -> Option<(Address, u32)> {
+        let operations = &self.layout.operations;
+        let result_of = |operation, at| {
+            let tensor = block.struct_at(at)?;
+            (tensor.operation() == operation).then_some(tensor)
+        };
+        let product = result_of(operations.copy, ids)?.source(0);
+        let product = result_of(operations.scale, product)?;
+        let floats = result_of(operations.copy, product.source(0))?;
+        let is_divisor = |n: &u16| product.scale_and_bias() == [1.0 / f32::from(*n), 0.0];
+        let divisor = (1..=MAX_GROUP_SIZE).find(is_divisor)?;
+        Some((floats.source(0), u32::from(divisor)))
     }
 
     /// Returns the expert tensor that this multiplication reads from the expert cache. `None` if it
@@ -1314,6 +1358,8 @@ mod tests {
     const RESHAPE: u32 = 7;
     const CONTINUOUS: u32 = 8;
     const CUSTOM: u32 = 9;
+    const COPY: u32 = 10;
+    const SCALE: u32 = 11;
     /// `GGML_TENSOR_FLAG_COMPUTE` in llama.cpp, but `GGML_TENSOR_FLAG_CROSS_SPLIT` in ik_llama.cpp.
     const FLAG: u32 = 16;
     /// The data of all tensors.
@@ -1329,7 +1375,7 @@ mod tests {
 
     fn graph_reader_for(variant: &'static Variant) -> GraphReader {
         let operations = Operations {
-            count: 10,
+            count: 12,
             none: NONE,
             get_rows: LOOK_UP,
             mul_mat_id: EXPERTS,
@@ -1337,6 +1383,8 @@ mod tests {
             moe_up_gate: Some(UP_AND_GATE),
             views: [VIEW, RESHAPE, VIEW, VIEW],
             same_values: [RESHAPE, CONTINUOUS],
+            copy: COPY,
+            scale: SCALE,
         };
         let layout = Layout {
             variant,
@@ -1353,6 +1401,7 @@ mod tests {
         name: &'a str,
         ty: u32,
         operation: u32,
+        parameters: [f32; 2],
         is_disabled: bool,
         sizes: [u64; 4],
         buffer: Address,
@@ -1424,6 +1473,9 @@ mod tests {
                 |at: usize, value: &[u8]| bytes[at..at + value.len()].copy_from_slice(value);
             set(tensor::TYPE, &new.ty.to_le_bytes());
             set(tensor::OPERATION, &new.operation.to_le_bytes());
+            for (i, parameter) in new.parameters.iter().enumerate() {
+                set(tensor::PARAMETERS + 4 * i, &parameter.to_le_bytes());
+            }
             if !new.is_disabled {
                 set(tensor::FLAGS, &FLAG.to_le_bytes());
             }
@@ -1617,6 +1669,8 @@ mod tests {
             ],
             selections: vec![Selection {
                 ids: vec![ids],
+                is_grouped: false,
+                undivided_ids: None,
                 weight: id_of("gate_exps"),
                 used_per_token: 3,
                 experts: 16,
@@ -1848,6 +1902,8 @@ mod tests {
         assert_eq!(first.reads, [(WeightId(0), Access::Experts)]);
         let selection = Selection {
             ids: vec![ids],
+            is_grouped: false,
+            undivided_ids: None,
             weight: WeightId(0),
             used_per_token: 3,
             experts: 16,
@@ -2128,6 +2184,8 @@ mod tests {
         Selection {
             is_traceable: !ids.is_empty(),
             ids,
+            is_grouped: false,
+            undivided_ids: None,
             weight: WeightId(0),
             used_per_token: 3,
             experts: 16,
@@ -2426,6 +2484,109 @@ mod tests {
         };
         assert_eq!(graph.selections, [expected]);
         assert!(!graph.has_unknown_experts);
+    }
+
+    /// Returns the selection of a second set of experts like that of GroveMoE, the tensor with the
+    /// numbers that the router has chosen, and the one with the numbers that the CPU reads.
+    fn grouped_selection(
+        name: &str,
+        scale: u32,
+        parameters: [f32; 2],
+        router_on_gpu: bool,
+    ) -> (Selection, Address, Address) {
+        let mut memory = TestMemory::new();
+        let model = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
+        let (cpu, gpu) = (memory.add_buffer(4096, 0), memory.add_gpu_buffer(4096, 0));
+        let router = if router_on_gpu { gpu } else { cpu };
+        let new = |name, sizes, buffer| NewTensor {
+            name,
+            sizes,
+            buffer,
+            ..NewTensor::default()
+        };
+        let matrix = memory.add_tensor(&new(name, MATRICES, model));
+        memory.used += 80 << 10;
+        let copied_ids = memory.add_tensor(&new("CPU# (copy)#0", IDS, cpu));
+        memory.used += 80 << 10;
+        let tokens = memory.add_tensor(&new("inp_tokens", [5, 1, 1, 1], cpu));
+        let mut nodes = Vec::new();
+        let mut add = |name, operation, parameters, source| {
+            nodes.push(memory.add_tensor(&NewTensor {
+                operation,
+                parameters,
+                sources: &[source],
+                ..new(name, IDS, router)
+            }));
+            nodes[nodes.len() - 1]
+        };
+        let chosen = add("ffn_moe_topk-3", MULTIPLY, [0.0; 2], tokens);
+        let floats = add("ffn_moe_topk-3 (copy)", COPY, [0.0; 2], chosen);
+        let product = add("node_2", scale, parameters, floats);
+        let divided = add(" (copy)", COPY, [0.0; 2], product);
+        // The divided numbers of all layers have the same name.
+        add(" (copy)", COPY, [0.0; 2], tokens);
+        let ids = if router_on_gpu { copied_ids } else { divided };
+        nodes.push(memory.add_tensor(&NewTensor {
+            operation: EXPERTS,
+            sources: &[matrix, tokens, ids],
+            ..new("", [1; 4], cpu)
+        }));
+        let graph = memory.add_graph(&nodes, &[matrix, tokens]);
+        let mut graph = graph_reader().read(graph, || true).0.unwrap();
+        assert_eq!(graph.selections.len(), 1);
+        (graph.selections.remove(0), chosen, ids)
+    }
+
+    #[test]
+    fn divided_expert_ids_are_found_before_the_division() {
+        const GROUPED: &str = "blk.3.ffn_up_chexps.weight";
+        let (selection, chosen, ids) = grouped_selection(GROUPED, SCALE, [0.5, 0.0], false);
+        let expected = Selection {
+            is_grouped: true,
+            undivided_ids: Some((chosen, 2)),
+            matrices: Some((DATA, 8 * 4 * 4)),
+            uses_gpu: false,
+            ..cached_selection(vec![ids])
+        };
+        assert_eq!(selection, expected);
+        assert_eq!(selection.divisor(chosen), Some(2));
+        assert_eq!(selection.divisor(ids), Some(1));
+        assert_eq!(selection.divisor(Address::NONE), None);
+        let found = |name, scale, factor: f32, bias| {
+            let (selection, ..) = grouped_selection(name, scale, [factor, bias], false);
+            let size = selection.undivided_ids.map(|(_, size)| size);
+            (selection.is_grouped, size)
+        };
+        let largest = 1.0 / f32::from(MAX_GROUP_SIZE);
+        assert_eq!(found(GROUPED, SCALE, largest, 0.0), (true, Some(40)));
+        assert_eq!(found(GROUPED, SCALE, 1.0 / 41.0, 0.0), (true, None));
+        assert_eq!(found(GROUPED, SCALE, 0.4, 0.0), (true, None));
+        assert_eq!(found(GROUPED, SCALE, 0.5, 1.0), (true, None));
+        assert_eq!(found(GROUPED, MULTIPLY, 0.5, 0.0), (true, None));
+        assert_eq!(found("other", SCALE, 0.5, 0.0), (true, Some(2)));
+        assert_eq!(found("other", MULTIPLY, 0.5, 0.0), (false, None));
+    }
+
+    /// The CPU then reads a copy of the quotients.
+    #[test]
+    fn grouped_experts_are_recognized_if_a_gpu_divides_the_ids() {
+        let name = "blk.3.ffn_up_chexps.weight";
+        let (selection, _, copied_ids) = grouped_selection(name, SCALE, [0.5, 0.0], true);
+        assert_eq!(selection.ids, [copied_ids]);
+        assert!(selection.is_grouped && selection.undivided_ids.is_none());
+    }
+
+    /// The engine calculates with floats, and we calculate with integers.
+    #[test]
+    fn expert_ids_are_divided_without_rounding_errors() {
+        // ENGINE(llama.cpp b13710): src/llama-hparams.h LLAMA_MAX_EXPERTS
+        const MAX_EXPERTS: u16 = 1024;
+        let is_exact = |size: u16| {
+            let factor = 1.0 / f32::from(size);
+            (0..MAX_EXPERTS).all(|id| (f32::from(id) * factor) as u16 == id / size)
+        };
+        assert!((1..=MAX_GROUP_SIZE).all(is_exact));
+        assert!(!is_exact(MAX_GROUP_SIZE + 1));
     }
 
     #[test]
@@ -2771,7 +2932,7 @@ mod tests {
             ("more nodes than capacity", |s| {
                 s.write_header(LLAMA_CPP.n_nodes, 65)
             }),
-            ("unknown operation", |s| s.write_node(tensor::OPERATION, 10)),
+            ("unknown operation", |s| s.write_node(tensor::OPERATION, 12)),
             ("no data address", |s| s.write_node(LLAMA_CPP.data, 0)),
             ("unmapped source address", |s| {
                 s.write_node(LLAMA_CPP.sources, 0x10)
