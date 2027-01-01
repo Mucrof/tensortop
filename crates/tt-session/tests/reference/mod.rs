@@ -840,18 +840,40 @@ impl ReferenceSession {
     fn kind(&self, index: usize) -> PassKind {
         let begin = &self.begins[index].1;
         let graph = self.graph_of(begin);
-        let continues_text = || {
-            graph.computes_logits && self.is_draft(graph.model) && self.draft_continues_text(index)
+        let is_generating = match self.is_draft(graph.model) {
+            true => {
+                let continues_text = || graph.computes_logits && self.draft_continues_text(index);
+                self.has_all_outputs(begin) || continues_text()
+            }
+            false => self.generates(index),
         };
-        if self.has_all_outputs(begin) || continues_text() {
-            PassKind::Generating
-        } else {
-            PassKind::Prompt
+        match is_generating {
+            true => PassKind::Generating,
+            false => PassKind::Prompt,
         }
     }
 
     fn has_all_outputs(&self, begin: &PassBegan) -> bool {
         begin.outputs >= begin.tokens && self.graph_of(begin).computes_logits
+    }
+
+    /// Whether a pass of the main model generates text. Otherwise it processes a prompt.
+    fn generates(&self, index: usize) -> bool {
+        self.has_all_outputs(&self.begins[index].1) && !self.ends_prompt(index)
+    }
+
+    /// Whether a pass only processes the last token of a prompt. Then the previous pass of the
+    /// context was full and had no outputs.
+    fn ends_prompt(&self, index: usize) -> bool {
+        let this = &self.begins[index].1;
+        let context = self.context_of(this);
+        let before = self.begins[..index].iter().map(|(_, before)| before);
+        let mut before =
+            before.filter(|before| before.tokens > 0 && self.context_of(before) == context);
+        let most_tokens = before.clone().map(|before| before.tokens).max();
+        let is_full = |last: &PassBegan| Some(last.tokens) == most_tokens;
+        let ends_full_pass = |last: &PassBegan| last.outputs == 0 && is_full(last);
+        this.tokens == 1 && before.next_back().is_some_and(ends_full_pass)
     }
 
     /// Whether a draft model processes text in this pass that the main model has just generated, or
@@ -901,8 +923,7 @@ impl ReferenceSession {
             }
         }
         if u32::try_from(repeated.len()) == Ok(this.tokens) {
-            let is_generated = |index: &usize| self.has_all_outputs(&self.begins[*index].1);
-            return repeated.iter().all(is_generated);
+            return repeated.iter().all(|index| self.generates(*index));
         }
         let outputs = main.iter().map(|(_, main)| u64::from(main.outputs)).sum();
         u64::from(this.tokens) <= outputs

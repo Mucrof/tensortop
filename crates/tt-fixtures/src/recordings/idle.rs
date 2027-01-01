@@ -17,8 +17,8 @@ pub(super) fn idle() -> Scenario {
 }
 
 /// Then a request arrives. The first pass requests no logits, so its graph doesn't contain the last
-/// norm. Later the server unloads the model and loads it again, and the tensors end up in other
-/// locations.
+/// norm. The second one processes the last token of the prompt, and the third one a generated token.
+/// Later the server unloads the model and loads it again, and the tensors end up in other locations.
 pub(super) fn asked() -> Scenario {
     let mut recording = RecordingBuilder::new();
     first_snapshot(&mut recording);
@@ -50,9 +50,11 @@ pub(super) fn asked() -> Scenario {
         ..idle_interval(1, &[prompt])
     });
     recording.graph(graph(2, true));
-    let word = recording.begin(2, 1, 1);
-    recording.end(word, vec![known_experts(&[1, 2])], vec![(0, 1)]);
-    recording.disk(idle_interval(1, &[word]));
+    for _ in 0..2 {
+        let word = recording.begin(2, 1, 1);
+        recording.end(word, vec![known_experts(&[1, 2])], vec![(0, 1)]);
+        recording.disk(idle_interval(1, &[word]));
+    }
     (0..3).for_each(|_| recording.wait());
     recording.unloaded(1);
     recording.wait();

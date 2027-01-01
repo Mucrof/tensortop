@@ -81,6 +81,11 @@ pub(crate) struct ContextState {
     /// Number of its passes that aren't draft passes of another one. Compute calls without input
     /// tokens don't count.
     pub separate_passes: u64,
+    /// The most tokens in one of its passes.
+    pub max_tokens: u32,
+    /// Whether its last pass with input tokens was full and requested no logits. Then the prompt
+    /// continues in the next pass.
+    pub is_within_prompt: bool,
     pub passes: Passes,
 }
 
@@ -187,6 +192,8 @@ impl ContextState {
             consecutive_passes: (None, 0),
             was_main: false,
             separate_passes: 0,
+            max_tokens: 0,
+            is_within_prompt: false,
             passes: Passes::default(),
         }
     }

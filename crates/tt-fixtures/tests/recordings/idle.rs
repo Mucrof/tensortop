@@ -1,9 +1,9 @@
 //! An engine whose tensors were located by a memory scan before its first pass. In "asked" it then
-//! computes two passes, goes to sleep, and loads its model again.
+//! computes three passes, goes to sleep, and loads its model again.
 
 use tt_fixtures::{Part, RamBytes};
 
-use crate::{NO_BYTES, at_end, at_pass, in_ram, tensor, unknown};
+use crate::{NO_BYTES, at_end, at_pass, in_ram, recording, tensor, unknown};
 
 const TABLE: &str = "token_embd.weight";
 const FIRST_NORM: &str = "blk.0.attn_norm.weight";
@@ -61,12 +61,20 @@ fn graph_overrides_locations_from_memory_scan() {
     }
 }
 
+/// The prompt has three tokens, and the second pass only processes the last one.
+#[test]
+fn last_token_of_the_prompt_isnt_generated() {
+    let passes = recording("asked").passes.iter();
+    let generates: Vec<bool> = passes.map(|pass| pass.generates).collect();
+    assert_eq!(generates, [false, false, true]);
+}
+
 /// After the reload, a memory scan reports locations twice. The second report has another location
 /// for the attention matrix and doesn't contain the last norm. No snapshot has covered the new
 /// copies yet.
 #[test]
 fn reload_discards_previously_known_locations() {
-    let stats_of = |name: &str| at_end("asked", 1, 2, &tensor(name));
+    let stats_of = |name: &str| at_end("asked", 1, 3, &tensor(name));
     let file = |bytes| [in_ram(bytes, 0), NO_BYTES, NO_BYTES, NO_BYTES, NO_BYTES];
     assert_eq!(
         (

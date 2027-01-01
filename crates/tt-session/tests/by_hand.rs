@@ -826,6 +826,45 @@ fn drafts_for_several_requests_are_generated_text() {
     ]);
 }
 
+/// A prompt of 33 tokens, of which each pass can process 16. The draft model is a prediction head in
+/// a separate file. It requests no logits for the prompt, and then drafts one token per pass.
+#[test]
+fn last_token_of_a_prompt_can_be_in_its_own_pass() {
+    use PassKind::{Generating, Prompt};
+    check_kinds(&[
+        (7, 16, 0, Prompt),
+        (7, 16, 0, Prompt),
+        (7, 1, 1, Prompt),
+        (8, 16, 0, Prompt),
+        (8, 16, 0, Prompt),
+        (8, 1, 0, Prompt),
+        (8, 1, 1, Generating),
+        (7, 2, 2, Generating),
+        (8, 2, 0, Generating),
+        (8, 1, 1, Generating),
+        (7, 1, 1, Generating),
+        // The next prompt has 16 tokens, so the pass after it is a draft.
+        (7, 16, 1, Prompt),
+        (8, 16, 0, Prompt),
+        (8, 1, 1, Generating),
+    ]);
+}
+
+/// With parallel requests, the next pass after a part of a prompt can contain the generated tokens of
+/// another request. It isn't the end of the prompt if it has several tokens, or if the part before it
+/// wasn't a full pass.
+#[test]
+fn generated_tokens_can_follow_a_part_of_a_prompt() {
+    use PassKind::{Generating, Prompt};
+    check_kinds(&[
+        (7, 16, 0, Prompt),
+        (7, 2, 2, Generating),
+        (7, 9, 0, Prompt),
+        (7, 1, 1, Generating),
+        (7, 5, 1, Prompt),
+    ]);
+}
+
 /// Some models have no token for the end of a text, so the pass that warms them up has a single
 /// token, like a pass that generates text.
 #[test]

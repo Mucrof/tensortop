@@ -23,7 +23,7 @@ pub enum PassKind {
     /// Every token requests logits, as in text generation. Or a draft model processes the tokens that
     /// the main model has just generated or checked, for which it requests a single output.
     Generating,
-    /// Processes a prompt.
+    /// Processes a prompt. This includes a pass with only the last token of a longer prompt.
     Prompt,
 }
 

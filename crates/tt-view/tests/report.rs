@@ -228,19 +228,22 @@ fn disk_reads_match_the_expected_answers() {
 /// The disk reads of a pass are unknown if it began before tensortop was attached, for example.
 #[test]
 fn unknown_or_uncertain_disk_reads_of_prompts_are_mentioned() {
-    let without_reads_of = |call: u64, label: &str| {
+    let without_reads_of = |calls: &[u64], label: &str| {
         let text = recording(label).text;
-        let disk = format!("{{\"disk\":[{call}]");
-        let lines = text.lines().filter(|line| !line.starts_with(&disk));
+        let is_disk_line = |line: &str| {
+            let of_call = |call: &u64| line.starts_with(&format!("{{\"disk\":[{call}]"));
+            calls.iter().any(of_call)
+        };
+        let lines = text.lines().filter(|line| !is_disk_line(line));
         let text: String = lines.map(|line| format!("{line}\n")).collect();
         unwrapped(&reports_of(&text)[0])
     };
     // Call 2 is one of four prompts, which read 92 KiB together. It read 12 KiB.
-    let report = without_reads_of(2, "passes");
+    let report = without_reads_of(&[2], "passes");
     let expected = " The prompts read at least 80 KiB in total.";
     assert!(report.contains(expected), "{report}");
-    // This recording only has one prompt.
-    let report = without_reads_of(1, "asked");
+    // This recording only has one prompt, in two passes.
+    let report = without_reads_of(&[1, 2], "asked");
     let expected = " Nothing for generated tokens. It's unknown how much the prompts read.";
     assert!(report.contains(expected), "{report}");
     // Another process may have read a part of it.

@@ -48,19 +48,37 @@ pub(super) fn all(lines: &[Event]) -> Vec<RecordedPass<'_>> {
             end,
             generates: false,
         };
-        pass.generates = pass.has_all_outputs() || continues_text(lines, &passes, &pass);
+        pass.generates = match is_draft(lines, graph.model) {
+            true => pass.has_all_outputs() || continues_text(&passes, &pass),
+            false => pass.has_all_outputs() && !ends_prompt(&passes, &pass),
+        };
         passes.push(pass);
     }
     passes
 }
 
+fn is_draft(lines: &[Event], number: u32) -> bool {
+    lines.iter().any(
+        |event| matches!(event, Event::Model(model) if model.number == number && model.is_draft),
+    )
+}
+
+/// Whether a pass only processes the last token of a prompt. Then the previous pass on the same
+/// context was full and requested no logits. `before` contains all earlier passes.
+fn ends_prompt(before: &[RecordedPass], pass: &RecordedPass) -> bool {
+    let context = |pass: &RecordedPass| (pass.graph.model, pass.graph.context);
+    let before = before.iter().filter(|other| other.begin.tokens > 0);
+    let mut before = before.filter(|other| context(other) == context(pass));
+    let most_tokens = before.clone().map(|other| other.begin.tokens).max();
+    let is_full = |last: &RecordedPass| Some(last.begin.tokens) == most_tokens;
+    let previous = before.next_back();
+    pass.begin.tokens == 1 && previous.is_some_and(|last| last.begin.outputs == 0 && is_full(last))
+}
+
 /// Whether a pass of a draft model processes tokens that the main model has just generated, or drafts
 /// for several requests. `before` contains all earlier passes.
-fn continues_text(lines: &[Event], before: &[RecordedPass], pass: &RecordedPass) -> bool {
+fn continues_text(before: &[RecordedPass], pass: &RecordedPass) -> bool {
     let number = pass.graph.model;
-    let is_draft = lines.iter().any(
-        |event| matches!(event, Event::Model(model) if model.number == number && model.is_draft),
-    );
     let before = before.iter().filter(|other| other.begin.tokens > 0);
     let mut before: Vec<_> = before.collect();
     let after_last = |found: Option<usize>| found.map_or(0, |last| last + 1);
@@ -83,11 +101,10 @@ fn continues_text(lines: &[Event], before: &[RecordedPass], pass: &RecordedPass)
         }
     }
     let outputs: u32 = main.iter().map(|main| main.begin.outputs).sum();
-    let continues = match repeated {
-        Some(main) => main.has_all_outputs(),
+    match repeated {
+        Some(main) => main.generates,
         None => pass.begin.tokens <= outputs,
-    };
-    is_draft && continues
+    }
 }
 
 /// Returns the main context of a model after these lines. Only its passes count.

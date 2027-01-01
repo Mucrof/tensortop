@@ -120,8 +120,8 @@ struct GraphRef {
 struct PassRun {
     /// `None` before the first pass.
     model: Option<ModelId>,
-    /// For each pass, the number of tokens that no draft model has repeated yet, and whether all of
-    /// its tokens requested logits.
+    /// For each pass, the number of tokens that no draft model has repeated yet, and whether the
+    /// pass generated text.
     passes: VecDeque<(u32, bool)>,
     /// Number of tokens that requested logits, in all passes.
     outputs: u64,
@@ -494,9 +494,16 @@ impl Session {
         // the next pass. So it's a part of that pass, but doesn't count as a draft pass, and its
         // context doesn't become the main one.
         let has_tokens = event.tokens > 0;
-        let generates = computes_logits && event.outputs >= event.tokens;
+        let has_all_outputs = computes_logits && event.outputs >= event.tokens;
+        // If a single token of a long prompt is left for the last pass, it requests logits, like a
+        // generated token. With parallel requests, a generated token can also follow a part of a
+        // prompt, but that part is rarely a full pass.
+        let ends_prompt = context.is_within_prompt && event.tokens == 1;
+        let generates = has_all_outputs && !ends_prompt;
         let mut continues_text = false;
         if has_tokens {
+            context.max_tokens = context.max_tokens.max(event.tokens);
+            context.is_within_prompt = event.outputs == 0 && event.tokens == context.max_tokens;
             let [run, before] = &mut self.last_runs;
             if run.model != Some(at.model) {
                 *before = mem::take(run);
@@ -510,7 +517,9 @@ impl Session {
             false => PassKind::Prompt,
         };
         let kind = kind_if(generates);
-        let draft_kind = kind_if(generates || computes_logits && continues_text);
+        // Some draft models request no logits for the whole prompt. Their next pass is a draft.
+        // ENGINE(llama.cpp b13710): common/speculative.cpp common_speculative_impl_draft_mtp::process
+        let draft_kind = kind_if(has_all_outputs || computes_logits && continues_text);
         self.passes_begun += u64::from(has_tokens);
         context.separate_passes += u64::from(has_tokens);
         context.pass_counter = Some(self.passes_begun);
