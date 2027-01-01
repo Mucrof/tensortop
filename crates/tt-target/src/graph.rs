@@ -46,8 +46,9 @@ const MAX_BYTES: usize = 64 << 20;
 /// ENGINE(llama.cpp b13710): src/llama-graph.cpp build_moe_ffn, build_lora_mm_id
 const MAX_EXPERT_OPERATIONS: usize = 1 << 13;
 /// Maximum number of experts in all layers of a graph together, because some data is stored per
-/// expert for each pass. llama.cpp supports 1024 experts per layer.
-/// ENGINE(llama.cpp b13710): src/llama-hparams.h LLAMA_MAX_EXPERTS
+/// expert for each pass. This is enough for 512 layers that use two sets of 1024 experts each, and
+/// llama.cpp supports neither more layers nor larger sets.
+/// ENGINE(llama.cpp b13710): src/llama-hparams.h LLAMA_MAX_LAYERS, LLAMA_MAX_EXPERTS
 const MAX_EXPERTS: u64 = 1 << 20;
 /// Maximum number of structs to remember outside of the graphs, for the model and the KV cache.
 /// This is twice the maximum number of tensors in a model file.

@@ -69,8 +69,8 @@ const MAX_COMPARED_PASSES: usize = 64;
 /// model. A graph is only dropped together with its model, because any later pass can use it again.
 const MAX_GRAPH_ENTRIES: usize = 1 << 25;
 /// Limits for the models that are loaded at the same time, and for the number of tensors of all
-/// models that are kept. Real engines stay far below them. They keep a corrupt recording from using
-/// up all memory.
+/// models that are kept. They prevent a corrupt recording from using up all memory. They allow 64
+/// loaded and 16 unloaded models with 3,000 tensors each, and gpt-oss-120b has 687.
 const MAX_LOADED_MODELS: usize = 64;
 const MAX_TENSORS: usize = 1 << 18;
 /// Number of unloaded models to keep. If one of them is loaded again, it keeps its number and its
