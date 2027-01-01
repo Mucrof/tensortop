@@ -1277,12 +1277,17 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             has_unknown_experts |= tensors.is_empty();
             let tensor = tensors.first().map(|(tensor, _)| *tensor);
             let set = tensor.and_then(|t| Some((t, model.tensor(t)?.expert_set?)));
+            // It's unknown how many different experts a token uses if they are grouped.
+            let used_per_token = match product.is_grouped {
+                true => 0,
+                false => product.used_per_token,
+            };
+            // A crafted engine can have more experts than the file. The session would reject them.
+            let set = set.filter(|(_, set)| {
+                let in_file = model.expert_set(*set).map_or(0, |set| set.experts);
+                product.experts.max(used_per_token) <= in_file
+            });
             selections.push(set.map(|(tensor, set)| {
-                // It's unknown how many different experts a token uses if they are grouped.
-                let used_per_token = match product.is_grouped {
-                    true => 0,
-                    false => product.used_per_token,
-                };
                 *sets.entry(set).or_insert_with(|| {
                     experts.push(ExpertSelection {
                         tensor,
@@ -5116,6 +5121,50 @@ mod tests {
         let last = observations.last();
         assert!(matches!(last, Some(Observation::Lost { count: 1, .. })));
         session(&observations);
+    }
+
+    #[test]
+    fn tensor_with_more_experts_than_in_the_file_is_reported_as_read_completely() {
+        let model = TestModel::new("experts", "shape");
+        let gate = model.weight("blk.0.ffn_gate_exps.weight");
+        for (used_per_token, experts) in [(3, 9), (9, 8)] {
+            let graph = Graph {
+                reads: vec![(WeightId(0), Access::Experts)],
+                selections: vec![Selection {
+                    ids: vec![Address(0x10)],
+                    is_grouped: false,
+                    undivided_ids: None,
+                    weight: WeightId(0),
+                    used_per_token,
+                    experts,
+                    tokens: 1,
+                    matrices: None,
+                    uses_gpu: false,
+                    is_traceable: true,
+                }],
+                ..graph_reading(&[])
+            };
+            let used = UsedExperts {
+                experts: vec![experts - 1],
+                incomplete: None,
+            };
+            let observations = observe(vec![
+                weights_message(vec![gate.clone()]),
+                begin_message(1, 1, &graph),
+                Message::Ended {
+                    call: 1,
+                    duration_ns: Some(1),
+                    experts: vec![used],
+                    tokens: None,
+                },
+            ]);
+            let [graph] = &reported_graphs(&observations)[..] else {
+                panic!("{observations:?}");
+            };
+            assert_eq!(graph.reads[0].access, Access::Whole);
+            assert!(graph.selections.is_empty());
+            session(&observations);
+        }
     }
 
     #[test]
