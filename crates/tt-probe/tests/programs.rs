@@ -522,6 +522,36 @@ fn root_number_of_experts_per_token_determines_the_events() {
     assert_eq!(counts.unwrap(), known);
 }
 
+/// A sampler or a draft model can look up the most likely tokens in the logits. These have one value
+/// per row, like router probabilities, but there are more tokens than experts.
+#[test]
+#[ignore = "needs root"]
+fn root_row_numbers_of_logits_are_not_sent() {
+    let tokens = [1000, 2000, 3000];
+    let ids = Tensor::new([3, 1], 12, tokens.as_ptr() as u64);
+    let logits = [4096, 4097].map(|rows| Tensor::new([1, rows], 4, 0));
+    let sent = logits.map(|logits| {
+        let sent = RefCell::new(Vec::new());
+        let counts = with_programs(LAYOUT, TokenIds::Ignore, BUFFER_BYTES, |programs| {
+            let events = programs.events().unwrap();
+            let reader = events.reader(|event| {
+                if let EventKind::RowLookup(row_ids) = event.kind {
+                    sent.borrow_mut().extend(row_ids.by_token().flatten());
+                }
+            });
+            let rows = look_up_rows as *const () as u64;
+            let attached = attach(programs, Probe::RowLookup, rows);
+            let look_up = Tensor::new([1, 3], 4, 0).with_sources([&logits, &ids]);
+            pass(&[(FIRST, &look_up)]);
+            reader.unwrap().read().unwrap();
+            drop(attached);
+            programs.counts()
+        });
+        (sent.into_inner(), counts.unwrap().other_lookups)
+    });
+    assert_eq!(sent, [(tokens.to_vec(), 0), (vec![], 1)]);
+}
+
 /// Token IDs are one row index per token. They are only sent with text enabled.
 #[test]
 #[ignore = "needs root"]

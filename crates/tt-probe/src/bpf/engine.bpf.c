@@ -29,6 +29,11 @@ struct {
  * begins with experts, at most two views come before it. */
 #define MAX_CHECKED_NODES 16
 
+/* A table with more rows than this can't contain the router probabilities of experts. The limit is
+ * higher than the engine's, in case a later version allows more experts.
+ * ENGINE(llama.cpp b13710): src/llama-hparams.h LLAMA_MAX_EXPERTS, which is 1024 */
+#define MAX_EXPERTS 4096
+
 /* User space reads these counters through mmap, because the kernel skips tracepoint programs on a
  * CPU that is executing a map syscall. */
 __u64 calls = 0;       /* compute calls since the probes were attached */
@@ -283,9 +288,14 @@ struct lookup {
 		__u64 table; /* the ggml_tensor whose rows are read, until it has been checked */
 		__u64 shape; /* the ggml_tensor with the shape of the row indices, usually `ids` */
 	};
-	__u64 ids;    /* the ggml_tensor with the row indices */
-	__u64 data;   /* address of the row indices, or 0 to read it from `ids` */
-	__u64 stride; /* distance between the indices of two tokens in bytes */
+	__u64 ids; /* the ggml_tensor with the row indices */
+	union {
+		__u64 table_sizes[2]; /* values per row and number of rows, until they have been checked */
+		struct {
+			__u64 data;   /* address of the row indices, or 0 to read it from `ids` */
+			__u64 stride; /* distance between the indices of two tokens in bytes */
+		};
+	};
 	__u32 ids_per_token;
 	__u32 n_tokens;
 	__u32 index;            /* number within the compute call, starting at 1 */
@@ -467,14 +477,17 @@ int on_get_rows(struct pt_regs *ctx)
 		return 0;
 	count_lookup(&lookup);
 	/* Router probabilities have one value per row, which identifies the GET_ROWS of the
-	 * experts. All others stop here, including the one that reads the token embeddings, so
-	 * token IDs are never read unless text is enabled.
-	 * ENGINE(llama.cpp b13710): src/llama-graph.cpp build_moe_ffn, "[1, n_expert, n_tokens]" */
+	 * experts. The logits can have this shape as well. If a sampler or a draft model looks up
+	 * some of them, the rows are token IDs. Unless the vocabulary is tiny, it has more tokens
+	 * than there can be experts, so these lookups stop here. So does the one that reads the
+	 * token embeddings, because token IDs are only read if text is enabled.
+	 * ENGINE(llama.cpp b13710): src/llama-graph.cpp build_moe_ffn, "[1, n_expert, n_tokens]",
+	 * src/llama-sampler.cpp llama_sampler_top_k_backend_apply, src/models/dflash2.cpp */
 	experts = !bpf_probe_read_user(&lookup.table, sizeof(lookup.table) + sizeof(lookup.ids),
 				       result + src_offset) &&
-		  !bpf_probe_read_user(&lookup.data, sizeof(lookup.data),
+		  !bpf_probe_read_user(lookup.table_sizes, sizeof(lookup.table_sizes),
 				       (void *)lookup.table + ne_offset) &&
-		  lookup.data == 1;
+		  lookup.table_sizes[0] == 1 && lookup.table_sizes[1] <= MAX_EXPERTS;
 	if (!experts) {
 		__sync_fetch_and_add(&other_lookups, 1);
 		if (!with_text)
