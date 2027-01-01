@@ -233,7 +233,7 @@ pub struct ComputeGraph {
     pub computes_logits: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Read {
     pub tensor: TensorId,
     pub access: Access,

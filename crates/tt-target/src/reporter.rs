@@ -70,8 +70,8 @@ struct MatchedGraph {
     id: GraphId,
     /// Index of the model in `Files::models`.
     model_index: usize,
-    /// The tensors that the graph reads by row, with their numbers in the model file.
-    tables: Vec<(WeightId, TensorId)>,
+    /// The tensors that the graph reads by row.
+    rows: Vec<TableRows>,
     /// For each expert selection of the graph, its index in `ComputeGraph::selections`. `None` if
     /// the tensor isn't part of a known expert set.
     selections: Vec<Option<usize>>,
@@ -199,7 +199,6 @@ impl NamedWeights {
 
 /// A pass that was reported to the session and hasn't ended.
 struct RunningPass {
-    graph: Arc<Graph>,
     matched: MatchedGraph,
     context: ContextKey,
 }
@@ -1091,12 +1090,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             tokens,
             outputs,
         }));
-        let running = RunningPass {
-            graph,
-            matched,
-            context,
-        };
-        self.running.insert(call, running);
+        self.running.insert(call, RunningPass { matched, context });
         // The model was unloaded or reloaded after this pass began, so the locations from its graph
         // are stale.
         if self
@@ -1194,22 +1188,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
                     .or_else(|| experts.incomplete.clone());
             }
         }
-        let mut rows: Vec<TableRows> = Vec::new();
-        for (weight, tensor) in &run.matched.tables {
-            let looked_up = run
-                .graph
-                .rows
-                .iter()
-                .filter(|r| r.0 == *weight)
-                .fold(0, |sum: u64, r| sum.saturating_add(r.1));
-            match rows.iter_mut().find(|r| r.tensor == *tensor) {
-                Some(known) => known.rows = known.rows.saturating_add(looked_up),
-                None => rows.push(TableRows {
-                    tensor: *tensor,
-                    rows: looked_up,
-                }),
-            }
-        }
+        let rows = run.matched.rows.clone();
         let call = CallId(call);
         let text = self.pass_text(&run, tokens);
         self.report(Observation::PassEnded(PassEnded {
@@ -1270,7 +1249,9 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
 
         let found = &self.files.models[on_disk];
         let model = &found.model;
-        let mut experts: Vec<(SetId, ExpertSelection)> = Vec::new();
+        let mut experts: Vec<ExpertSelection> = Vec::new();
+        // The index of each expert set in `experts`.
+        let mut sets: HashMap<SetId, usize> = HashMap::new();
         let mut selections = Vec::new();
         let mut has_unknown_experts = graph.has_unknown_experts;
         for product in &graph.selections {
@@ -1279,18 +1260,16 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             let tensor = tensors.first().map(|(tensor, _)| *tensor);
             let set = tensor.and_then(|t| Some((t, model.tensor(t)?.expert_set?)));
             selections.push(set.map(|(tensor, set)| {
-                let known = experts.iter().position(|(other, _)| *other == set);
                 // It's unknown how many different experts a token uses if they are grouped.
                 let used_per_token = match product.is_grouped {
                     true => 0,
                     false => product.used_per_token,
                 };
-                let selection = ExpertSelection {
-                    tensor,
-                    used_per_token,
-                };
-                known.unwrap_or_else(|| {
-                    experts.push((set, selection));
+                *sets.entry(set).or_insert_with(|| {
+                    experts.push(ExpertSelection {
+                        tensor,
+                        used_per_token,
+                    });
                     experts.len() - 1
                 })
             }));
@@ -1299,13 +1278,13 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         if has_unknown_experts {
             // The unknown tensors can contain the experts of any other set.
             for (set, all) in (0..).map(SetId).zip(model.expert_sets()) {
-                let is_known = experts.iter().any(|(known, _)| *known == set);
+                let is_known = sets.contains_key(&set);
                 if let Some(tensor) = all.tensors.first().filter(|_| !is_known) {
-                    let selection = ExpertSelection {
+                    sets.insert(set, experts.len());
+                    experts.push(ExpertSelection {
                         tensor: *tensor,
                         used_per_token: 0,
-                    };
-                    experts.push((set, selection));
+                    });
                     let reason = "expert tensors that are not in the model file".to_owned();
                     no_experts.push(UsedExperts {
                         experts: Vec::new(),
@@ -1314,23 +1293,26 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
                 }
             }
         }
-        let (mut reads, mut tables, mut matched) = (Vec::new(), Vec::new(), Vec::new());
+        // A crafted graph can have so many reads that comparing each with all others takes seconds.
+        let (mut reads, mut known_reads) = (Vec::new(), HashSet::new());
+        let looked_up: HashMap<WeightId, u64> = graph.rows.iter().copied().collect();
+        let mut rows: BTreeMap<TensorId, u64> = BTreeMap::new();
+        let mut matched: HashSet<TensorId> = HashSet::new();
         for (id, access) in &own_reads {
             let (weight, location) = self.weights.original(*id, on_disk)?;
             // There are none for the few tensors that llama.cpp creates itself.
             for (tensor, weight) in tensors_in(weight, model) {
-                let is_own_set = |(set, _): &(SetId, ExpertSelection)| {
-                    model
-                        .tensor(tensor)
-                        .is_some_and(|t| t.expert_set == Some(*set))
-                };
+                let set = model.tensor(tensor).and_then(|tensor| tensor.expert_set);
                 let access = match access {
                     // Which slice belongs to which expert is unknown, so report the whole tensor.
-                    Access::Experts if !experts.iter().any(is_own_set) => Access::Whole,
+                    Access::Experts if !set.is_some_and(|set| sets.contains_key(&set)) => {
+                        Access::Whole
+                    }
                     access => *access,
                 };
                 if access == Access::Rows {
-                    tables.push((*id, tensor));
+                    let sum = rows.entry(tensor).or_default();
+                    *sum = sum.saturating_add(looked_up.get(id).copied().unwrap_or(0));
                 }
                 let location = self.location_of(&weight, *location, found);
                 let read = Read {
@@ -1338,19 +1320,20 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
                     access,
                     location,
                 };
-                if !reads.contains(&read) {
+                if known_reads.insert(read) {
                     reads.push(read);
                 }
-                if matches_file(&weight, model, tensor) && !matched.contains(&tensor) {
-                    matched.push(tensor);
+                if matches_file(&weight, model, tensor) {
+                    matched.insert(tensor);
                 }
             }
         }
         let mut lacks_originals = false;
         if has_unknown_experts {
             let locations = self.original_locations(on_disk);
+            let known: HashSet<TensorId> = reads.iter().map(|read| read.tensor).collect();
             for tensor in model.expert_sets().iter().flat_map(|set| &set.tensors) {
-                if !reads.iter().any(|read| read.tensor == *tensor) {
+                if !known.contains(tensor) {
                     let location = locations.get(tensor).copied();
                     lacks_originals |= location.is_none();
                     reads.push(Read {
@@ -1361,8 +1344,6 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
                 }
             }
         }
-        let experts: Vec<ExpertSelection> =
-            experts.into_iter().map(|(_, product)| product).collect();
         let mut new = ComputeGraph {
             graph: GraphId(0),
             model: model_id,
@@ -1389,7 +1370,10 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         Some(MatchedGraph {
             id: new.graph,
             model_index: on_disk,
-            tables,
+            rows: rows
+                .into_iter()
+                .map(|(tensor, rows)| TableRows { tensor, rows })
+                .collect(),
             selections,
             no_experts,
         })
@@ -1532,23 +1516,22 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
     ///
     /// Tensors in the expert cache always belong to the model of the graph.
     fn find_model(&self, graph: &Graph) -> Option<(usize, Vec<(WeightId, Access)>)> {
-        let mut owners: HashMap<Address, Vec<usize>> = HashMap::new();
         let buffer_of = |id| self.weights.get(id).and_then(buffer_of_model);
-        for buffer in graph.reads.iter().filter_map(|(id, _)| buffer_of(*id)) {
-            let new = || self.models_of_buffer(buffer);
-            owners.entry(buffer).or_insert_with(new);
-        }
+        let buffers = graph.reads.iter().filter_map(|(id, _)| buffer_of(*id));
+        let owners = self.models_of_buffers(buffers);
         let owners_of = |id: WeightId| buffer_of(id).map_or(&[][..], |buffer| &owners[&buffer]);
+        let mut own_reads = vec![0_usize; self.files.models.len()];
+        for model in graph.reads.iter().flat_map(|(id, _)| owners_of(*id)) {
+            own_reads[*model] += 1;
+        }
         let match_quality = |index: usize| {
-            let is_own = |(id, _): &&(WeightId, Access)| owners_of(*id).contains(&index);
-            let own = graph.reads.iter().filter(is_own).count();
             let reported = self.models.get(&index);
             let is_present = reported.is_none_or(|model| model.load.state() != LoadState::Unloaded);
             let tensors = self.files.models[index].model.tensors().count();
             // Two files can have the same tensors, for example after an update. The engine uses the
             // one that it loaded last.
             let load_change = reported.map_or(0, |model| model.load_change);
-            (own, is_present, Reverse(tensors), load_change)
+            (own_reads[index], is_present, Reverse(tensors), load_change)
         };
         let scores: Vec<_> = (0..self.files.models.len()).map(match_quality).collect();
         let best_match = scores.iter().max().filter(|(own, ..)| *own > 0)?;
@@ -1563,20 +1546,35 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         Some((model, graph.reads.iter().filter(is_own).copied().collect()))
     }
 
-    /// Returns the models that the weights in this buffer can belong to: those with the most tensors
-    /// mapped from their files, then those with the most matches by name, type and size. A draft
-    /// model can have the same tensor names as the main model. There is more than one if the known
-    /// weights match several models equally well.
-    fn models_of_buffer(&self, buffer: Address) -> Vec<usize> {
-        let weights = self.weights.all.iter().map(|(weight, _)| weight);
-        let weights = weights.filter(|weight| buffer_of_model(weight) == Some(buffer));
-        let models = self.files.models.iter();
-        let scores: Vec<_> = models
-            .map(|on_disk| self.match_counts(weights.clone(), on_disk))
-            .collect();
-        let best_match = scores.iter().max().filter(|counts| **counts != (0, 0));
-        let is_best = |index: &usize| Some(&scores[*index]) == best_match;
-        (0..scores.len()).filter(is_best).collect()
+    /// Returns the models that the weights in each of these buffers can belong to: those with the
+    /// most tensors mapped from their files, then those with the most matches by name, type and size.
+    /// A draft model can have the same tensor names as the main model. There is more than one if the
+    /// known weights match several models equally well.
+    fn models_of_buffers(
+        &self,
+        buffers: impl Iterator<Item = Address>,
+    ) -> HashMap<Address, Vec<usize>> {
+        let mut weights: HashMap<Address, Vec<&Weight>> =
+            buffers.map(|buffer| (buffer, Vec::new())).collect();
+        for (weight, _) in &self.weights.all {
+            let buffer = buffer_of_model(weight);
+            if let Some(weights) = buffer.and_then(|buffer| weights.get_mut(&buffer)) {
+                weights.push(weight);
+            }
+        }
+        let models_of = |weights: Vec<&Weight>| {
+            let models = self.files.models.iter();
+            let scores: Vec<_> = models
+                .map(|on_disk| self.match_counts(weights.iter().copied(), on_disk))
+                .collect();
+            let best_match = scores.iter().max().filter(|counts| **counts != (0, 0));
+            let is_best = |index: &usize| Some(&scores[*index]) == best_match;
+            (0..scores.len()).filter(is_best).collect()
+        };
+        let weights = weights.into_iter();
+        weights
+            .map(|(buffer, weights)| (buffer, models_of(weights)))
+            .collect()
     }
 
     /// Returns how many of the tensors are mapped from the model's files, and how many match a
@@ -1669,18 +1667,17 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
     /// model's files.
     fn other_file(&self, reads: &[(WeightId, Access)], on_disk: &ModelOnDisk) -> Option<String> {
         self.ram.as_ref()?;
-        let mut checked: Vec<Address> = Vec::new();
+        let mut checked: HashSet<Address> = HashSet::new();
         reads.iter().find_map(|(id, _)| {
             let weight = self.weights.get(*id)?;
             let (_, mapping) = mapping_of(weight, &self.maps)?;
             on_disk.model.find(&weight.name)?;
             if mapping.is_memory()
-                || checked.contains(&mapping.start)
                 || on_disk.file_at(mapping).is_some()
+                || !checked.insert(mapping.start)
             {
                 return None;
             }
-            checked.push(mapping.start);
             self.files.name_at(mapping)
         })
     }
@@ -1817,7 +1814,7 @@ mod tests {
     use super::*;
     use crate::{
         accessed::{CheckedWindow, PageAccess},
-        files::tests::{Directory, Shell},
+        files::tests::{Directory, Shell, cpu_time},
         graph::Selection,
         page_cache::QueriedPages,
         query::{RamQuery, RamResult},
@@ -2401,9 +2398,14 @@ mod tests {
     }
 
     fn observe_with(files: Files, messages: Vec<Message>) -> Vec<Observation> {
+        observe_in(Process::current(), files, messages)
+    }
+
+    /// The same for another process. Other tests can open model files in this one.
+    fn observe_in(process: Process, files: Files, messages: Vec<Message>) -> Vec<Observation> {
         let mut observations = Vec::new();
         let report = |observation| observations.push(observation);
-        let mut reporter = Reporter::new(Process::current(), files, 1000, report);
+        let mut reporter = Reporter::new(process, files, 1000, report);
         for message in messages {
             reporter.handle(message, 1000);
         }
@@ -3681,6 +3683,26 @@ mod tests {
         let file = File::options().write(true).open(path).unwrap();
         file.set_len(first + all).unwrap();
         first
+    }
+
+    /// Writes a model file with this many tensors. Returns the weights of an engine that has loaded
+    /// each of them into a separate buffer.
+    fn model_with_many_tensors(path: &Path, count: usize) -> Vec<Weight> {
+        let names: Vec<String> = (0..count).map(|number| format!("t{number}")).collect();
+        let tensors: Vec<(&str, u64)> = names.iter().map(|name| (name.as_str(), 32)).collect();
+        sparse_model_with(path, &tensors);
+        let weight = |(name, buffer): (String, u64)| Weight {
+            name,
+            ty: 0,
+            size_bytes: 32,
+            data: Address::NONE,
+            memory: None,
+            is_repacked: false,
+            rows: 8,
+            experts: 1,
+            buffer: Address(buffer),
+        };
+        names.into_iter().zip(1..).map(weight).collect()
     }
 
     /// The tensor of a 64-byte sparse model, located in the heap of this process.
@@ -4983,6 +5005,42 @@ mod tests {
             reporter.handle(begin_message(call, 1, &graph_reading(&[0])), 1000);
         }
         assert!(reporter.passes.is_empty());
+    }
+
+    /// Only a crafted graph has this many tensors. Comparing each of them with all others would take
+    /// more than ten seconds.
+    #[test]
+    fn graph_with_many_tensors_is_matched_in_a_short_time() {
+        const TENSORS: usize = 30_000;
+        let dir = Directory::new("many-tensors");
+        let path = dir.0.join("a.gguf");
+        let weights = model_with_many_tensors(&path, TENSORS);
+        let shell = Shell::new(&[]);
+        let files = Files::new(shell.process(), &[path]).unwrap();
+        let ids = (0..TENSORS).map(WeightId);
+        let graph = Graph {
+            reads: ids.clone().map(|id| (id, Access::Rows)).collect(),
+            rows: ids.map(|id| (id, 1)).collect(),
+            ..graph_reading(&[])
+        };
+        let ended = Message::Ended {
+            call: 1,
+            duration_ns: Some(1),
+            experts: Vec::new(),
+            tokens: None,
+        };
+        let messages = vec![weights_message(weights), begin_message(1, 1, &graph), ended];
+
+        let before = cpu_time();
+        let observations = observe_in(shell.process(), files, messages);
+        let duration = cpu_time() - before;
+        assert_eq!(reported_graphs(&observations)[0].reads.len(), TENSORS);
+        let Some(Observation::PassEnded(pass)) = observations.last() else {
+            panic!("the pass has not ended");
+        };
+        assert_eq!(pass.rows.len(), TENSORS);
+        assert!(pass.rows.iter().all(|table| table.rows == 1));
+        assert!(duration < Duration::from_secs(3), "{duration:?}");
     }
 
     #[test]

@@ -1129,6 +1129,7 @@ pub mod tests {
         os::unix::fs::OpenOptionsExt,
         process::{Child, ChildStdout, Command, Stdio},
         slice,
+        time::Duration,
     };
 
     use super::*;
@@ -1244,6 +1245,13 @@ pub mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// Returns how much CPU time this thread has used. Limits for the duration of a calculation refer
+    /// to it, because the elapsed time depends on what else is running.
+    pub fn cpu_time() -> Duration {
+        let times = fs::read_to_string("/proc/thread-self/schedstat").unwrap();
+        Duration::from_nanos(times.split(' ').next().unwrap().parse().unwrap())
     }
 
     const USUAL: [&str; 3] = [

@@ -1362,6 +1362,7 @@ mod tests {
     use super::*;
     use crate::{
         buffer::tests::{CONTEXT, SIZE, USAGE, VULKAN, layout},
+        files::tests::cpu_time,
         ggml::{IK_LLAMA_CPP, LLAMA_CPP, Operations, tensor},
     };
 
@@ -3103,11 +3104,6 @@ mod tests {
     #[test]
     fn graph_with_many_weights_is_read_in_a_short_time() {
         const WEIGHTS: usize = 30_000;
-        // The elapsed time would depend on what else is running.
-        let cpu_time = || {
-            let times = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap();
-            Duration::from_nanos(times.split(' ').next().unwrap().parse().unwrap())
-        };
         let mut memory = TestMemory {
             bytes: vec![0; 800 * WEIGHTS],
             ..TestMemory::new()
