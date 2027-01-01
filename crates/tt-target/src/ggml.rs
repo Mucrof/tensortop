@@ -29,6 +29,9 @@ pub mod tensor {
 /// ENGINE(llama.cpp b13710): ggml/include/ggml-backend.h enum ggml_backend_buffer_usage
 pub const USAGE_WEIGHTS: u32 = 1;
 
+/// ENGINE(llama.cpp b13710): ggml/include/ggml.h enum ggml_type
+pub const TYPE_I32: u32 = 26;
+
 /// The properties of ggml that differ between llama.cpp and its forks.
 #[derive(PartialEq, Eq, Debug)]
 pub struct Variant {

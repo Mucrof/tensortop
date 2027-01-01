@@ -57,13 +57,13 @@ pub enum EventKind<'a> {
     Expert { matrix: u64, inputs: u32 },
 }
 
-/// Row indices of a `GET_ROWS` for some of its tokens, or the IDs of their experts. An operation with
-/// many tokens is split into several events.
+/// Row indices of a `GET_ROWS` for some of its tokens, or the IDs of their experts or LoRA adapters. An
+/// operation with many tokens is split into several events.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RowIds<'a> {
     /// Number within the compute call, starting at 1.
     pub lookup: u32,
-    /// Address of the `ggml_tensor` with the row indices.
+    /// Address of the `ggml_tensor` with these numbers.
     pub tensor: u64,
     /// Indices per token, and tokens in the whole operation. There is one index per selected
     /// expert, or exactly one if this isn't about experts.

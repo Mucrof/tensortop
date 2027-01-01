@@ -14,8 +14,8 @@ use tt_model::{ExpertSet, Model, Piece, SetId};
 use tt_session::{EngineState, ModelId, Observation, Pass, Session, Usage, UsedExperts};
 
 use crate::{
-    build_library, engine, experts_in_layer, model, model_dir, pages::session, start_with_library,
-    trace,
+    DELAY, build_library, engine, experts_in_layer, model, model_dir, pages::session,
+    start_with_library, trace,
 };
 
 /// Number of tokens that the engine drafts before each pass of the main model.
@@ -318,15 +318,11 @@ fn compare_with_expected_passes(models: &Models, server: &Server, on_gpu: bool) 
     }
 }
 
-/// The engine builds a new graph for every second pass. With such small models, a pass would be over
-/// before tensortop has read it.
-const DELAY: (&str, &str) = ("DELAY_MS", "5");
-
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_passes_of_a_draft_model_are_reported() {
     let models = Models::with_draft_model("draft-model");
-    let server = start_with_library(&models.main, &models.options(), DELAY);
+    let server = start_with_library(&models.main.file, &models.options(), DELAY);
     compare_with_expected_passes(&models, &server, false);
 }
 
@@ -334,7 +330,7 @@ fn root_passes_of_a_draft_model_are_reported() {
 #[ignore = "needs root and the engine"]
 fn root_passes_of_an_eagle3_draft_model_are_reported() {
     let models = Models::with_eagle3("draft-eagle3");
-    let server = start_with_library(&models.main, &models.options(), DELAY);
+    let server = start_with_library(&models.main.file, &models.options(), DELAY);
     compare_with_expected_passes(&models, &server, false);
 }
 
@@ -342,7 +338,7 @@ fn root_passes_of_an_eagle3_draft_model_are_reported() {
 #[ignore = "needs root and the engine"]
 fn root_passes_of_a_dflash_draft_model_are_reported() {
     let models = Models::with_dflash("draft-dflash");
-    let server = start_with_library(&models.main, &models.options(), DELAY);
+    let server = start_with_library(&models.main.file, &models.options(), DELAY);
     compare_with_expected_passes(&models, &server, false);
 }
 
@@ -350,7 +346,7 @@ fn root_passes_of_a_dflash_draft_model_are_reported() {
 #[ignore = "needs root and the engine"]
 fn root_passes_of_a_prediction_head_are_reported() {
     let models = Models::with_head("draft-head");
-    let server = start_with_library(&models.main, &models.options(), DELAY);
+    let server = start_with_library(&models.main.file, &models.options(), DELAY);
     compare_with_expected_passes(&models, &server, false);
 }
 
@@ -369,7 +365,7 @@ fn root_gpu_passes_of_a_draft_model_are_reported() {
 fn compare_with_encoder_on_gpu(models: &Models) {
     let mut options = models.options();
     options.push("--cpu-moe");
-    let library = build_library(&models.main);
+    let library = build_library(&models.main.file);
     let variables = [("LD_PRELOAD", library.to_str().unwrap()), DELAY];
     let server = Server::start_on_gpu(&models.main.file, &options, &variables).unwrap();
     compare_with_expected_passes(models, &server, true);

@@ -42,8 +42,9 @@ struct tt_event {
 /*
  * Row indices of a GET_ROWS for some of its tokens: either the IDs of the experts selected for each
  * token, or the token IDs themselves, with one number per token. If a GPU has selected the experts,
- * their IDs are sent without a GET_ROWS. The struct is followed by ids_per_token numbers for each
- * token that was read.
+ * their IDs are sent without a GET_ROWS. For the LoRA adapters of Granite Switch, the numbers are the
+ * content of the table instead: the adapter of each token. The struct is followed by ids_per_token
+ * numbers for each token that was read.
  */
 struct tt_row_lookup {
 	struct tt_event event;

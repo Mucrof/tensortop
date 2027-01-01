@@ -598,7 +598,7 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
                 experts: Vec::new(),
                 incomplete: Some(reason.clone()),
             },
-            None => bits.used_experts(product, run.has_lost_experts),
+            None => bits.used_experts(product, &run.graph, run.has_lost_experts),
         };
         let experts = selections.map(used_experts).collect();
         let is_queued = run.is_queued.unwrap_or(run.graph.ends_on_gpu);
@@ -745,7 +745,7 @@ impl ExpertBits {
     }
 
     /// Returns the experts that are known. `has_lost` is set if some experts of the call were lost.
-    fn used_experts(&self, product: &Selection, has_lost: bool) -> UsedExperts {
+    fn used_experts(&self, product: &Selection, graph: &Graph, has_lost: bool) -> UsedExperts {
         let (used, max_used) = (product.used_per_token, RowIds::MAX_EXPERTS_PER_TOKEN);
         let expected_inputs = used.saturating_mul(product.tokens);
         let missing_reason = if self.is_invalid {
@@ -774,7 +774,11 @@ impl ExpertBits {
         } else if !has_lost && self.lookup.is_some() {
             Some(Reason::UnknownLayout("unreadable expert IDs".to_owned()))
         } else if !has_lost {
-            Some(Reason::EngineLacks("lookup of the expert IDs".to_owned()))
+            let missing = match graph.skips_adapter_lookup {
+                true => "adapter lookup in passes without logits",
+                false => "lookup of the expert IDs",
+            };
+            Some(Reason::EngineLacks(missing.to_owned()))
         } else if self.inputs > 0 {
             // An event contains at most one input per token.
             let missing_inputs = expected_inputs - self.inputs;
@@ -1071,6 +1075,11 @@ mod tests {
                 assert_eq!(used, expected(reason), "{uses_gpu} {is_traceable}");
             }
         }
+        let mut graph = list(300).unwrap();
+        graph.skips_adapter_lookup = true;
+        let without_logits = messages(vec![Some(graph)], &[begin(1), back(1)]);
+        let reason = r#"EngineLacks("adapter lookup in passes without logits")"#;
+        assert_eq!(without_logits[1], expected(reason));
         let without_shape = used(0, &|selection| selection.tokens = 0);
         let reason = r#"UnknownLayout("shape of the expert IDs")"#;
         assert_eq!(without_shape, expected(reason));

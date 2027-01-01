@@ -34,6 +34,10 @@ struct {
  * ENGINE(llama.cpp b13710): src/llama-hparams.h LLAMA_MAX_EXPERTS, which is 1024 */
 #define MAX_EXPERTS 4096
 
+/* The file format uses the same number, so it doesn't change.
+ * ENGINE(llama.cpp b13710): ggml/include/ggml.h enum ggml_type */
+#define GGML_TYPE_I32 26
+
 /* User space reads these counters through mmap, because the kernel skips tracepoint programs on a
  * CPU that is executing a map syscall. */
 __u64 calls = 0;       /* compute calls since the probes were attached */
@@ -296,7 +300,10 @@ struct lookup {
 			__u64 stride; /* distance between the indices of two tokens in bytes */
 		};
 	};
-	__u32 ids_per_token;
+	union {
+		__u32 field; /* a field of a ggml_tensor, while the table is checked */
+		__u32 ids_per_token;
+	};
 	__u32 n_tokens;
 	__u32 index;            /* number within the compute call, starting at 1 */
 	__u16 lost_events;      /* how many of its events were dropped */
@@ -457,6 +464,27 @@ static __always_inline void send_lookup(struct lookup *lookup, bool experts)
 }
 
 /*
+ * Returns whether this table contains the LoRA adapter of each token. Granite Switch selects the
+ * adapters before the first layer. In the last one, it looks up those of the tokens that request
+ * logits. So the table consists of integers that an operation has computed, and the rows are an input.
+ * A sampler can look up token IDs in the same way, but an operation has computed its rows, too.
+ * ENGINE(llama.cpp b13710): src/models/granite-switch.cpp, src/llama-sampler.cpp
+ */
+static __always_inline bool contains_adapters(struct lookup *lookup)
+{
+	/* The type is the first field.
+	 * ENGINE(llama.cpp b13710): ggml/include/ggml.h struct ggml_tensor */
+	return !bpf_probe_read_user(&lookup->field, sizeof(lookup->field), (void *)lookup->table) &&
+	       lookup->field == GGML_TYPE_I32 &&
+	       !bpf_probe_read_user(&lookup->field, sizeof(lookup->field),
+				    (void *)lookup->table + op_offset) &&
+	       lookup->field != op_none &&
+	       !bpf_probe_read_user(&lookup->field, sizeof(lookup->field),
+				    (void *)lookup->ids + op_offset) &&
+	       lookup->field == op_none;
+}
+
+/*
  * ENGINE(llama.cpp b13710): ggml/src/ggml-cpu/ops.cpp ggml_compute_forward_get_rows(params, dst)
  *
  * After selecting the experts of each token, the engine reads their router probabilities with a
@@ -487,7 +515,13 @@ int on_get_rows(struct pt_regs *ctx)
 				       result + src_offset) &&
 		  !bpf_probe_read_user(lookup.table_sizes, sizeof(lookup.table_sizes),
 				       (void *)lookup.table + ne_offset) &&
-		  lookup.table_sizes[0] == 1 && lookup.table_sizes[1] <= MAX_EXPERTS;
+		  lookup.table_sizes[0] == 1;
+	if (experts) {
+		if (contains_adapters(&lookup))
+			lookup.ids = lookup.table;
+		else
+			experts = lookup.table_sizes[1] <= MAX_EXPERTS;
+	}
 	if (!experts) {
 		__sync_fetch_and_add(&other_lookups, 1);
 		if (!with_text)

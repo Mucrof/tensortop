@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used, reason = "panicking is fine in tests")]
 
+mod adapters;
 mod drafts;
 mod files;
 mod gpu;
@@ -216,17 +217,21 @@ fn model_dir(name: &str) -> PathBuf {
     dir
 }
 
+/// Delays each pass of an engine that builds a new graph for most of them. With such small models, a
+/// pass would otherwise be over before tensortop has read its graph.
+const DELAY: (&str, &str) = ("DELAY_MS", "5");
+
 /// Starts the engine with a preloaded library that does something in the middle of every pass,
 /// depending on this environment variable.
-fn start_with_library(routed: &Routed, options: &[&str], variable: (&str, &str)) -> Server {
-    let library = build_library(routed);
+fn start_with_library(model: &Path, options: &[&str], variable: (&str, &str)) -> Server {
+    let library = build_library(model);
     let variables = [("LD_PRELOAD", library.to_str().unwrap()), variable];
-    Server::start(&routed.file, options, &variables).unwrap()
+    Server::start(model, options, &variables).unwrap()
 }
 
-/// Builds the library in the directory of this model.
-fn build_library(routed: &Routed) -> PathBuf {
-    let library = routed.file.with_file_name("in_a_pass.so");
+/// Builds the library in the directory of this model file.
+fn build_library(model: &Path) -> PathBuf {
+    let library = model.with_file_name("in_a_pass.so");
     let built = Command::new("c++")
         .args(["-shared", "-fPIC", "-o"])
         .arg(&library)
@@ -593,7 +598,7 @@ fn root_engine_exit_during_attach_is_reported() {
 fn root_engine_survives_an_exception_while_traced() {
     let routed = model("error");
     // Pass 40 is after its two warm-up passes and the request before `work`.
-    let server = start_with_library(&routed, &[], ("THROW_AT", "40"));
+    let server = start_with_library(&routed.file, &[], ("THROW_AT", "40"));
     let mut answers = Vec::new();
     let traces = trace(&server, vec![engine(&server)], || {
         answers = (0..5)

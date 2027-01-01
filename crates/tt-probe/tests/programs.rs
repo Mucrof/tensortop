@@ -30,6 +30,11 @@ const LAYOUT: EngineLayout = EngineLayout {
     backends: 12,
 };
 const BUFFER_BYTES: u32 = 1 << 20;
+/// Numbers of two types in ggml.
+const F32: u32 = 0;
+const I32: u32 = 26;
+/// Number of an operation that no probe looks for.
+const MULTIPLY: u32 = 5;
 
 /// A `ggml_tensor` of 128 bytes with the layout above.
 #[repr(C)]
@@ -56,6 +61,11 @@ impl Tensor {
 
     fn with_operation(mut self, operation: u32) -> Tensor {
         self.0[14] = operation.into();
+        self
+    }
+
+    fn with_type(mut self, ty: u32) -> Tensor {
+        self.0[0] = ty.into();
         self
     }
 
@@ -306,7 +316,7 @@ fn root_experts_chosen_by_a_gpu_are_reported() {
         ids(2, LAYOUT.none),
         ids(300, LAYOUT.none),
     );
-    let computed = ids(2, 5);
+    let computed = ids(2, MULTIPLY);
     let [one, two, many, computed] =
         [&one, &two, &many, &computed].map(|ids| Tensor::new([1, 1], 4, 0).with_experts(ids));
     let other = Tensor::new([1, 1], 4, 0);
@@ -520,6 +530,66 @@ fn root_number_of_experts_per_token_determines_the_events() {
         ..EventCounts::default()
     };
     assert_eq!(counts.unwrap(), known);
+}
+
+/// Granite Switch looks up the LoRA adapters of some tokens in a table that contains those of all
+/// tokens. Other lookups of an integer per row differ in where the table and the row numbers come
+/// from.
+#[test]
+#[ignore = "needs root"]
+fn root_adapters_of_all_tokens_are_reported() {
+    const INPUT: u32 = LAYOUT.none;
+    let adapters: Vec<i32> = (0..300).map(|token| token / 100).collect();
+    let row_numbers = [299, 7];
+    let table = |(ty, operation)| {
+        let table = Tensor::new([1, 300], 4, adapters.as_ptr() as u64);
+        table.with_type(ty).with_operation(operation)
+    };
+    let rows = |operation| {
+        let rows = Tensor::new([2, 1], 8, row_numbers.as_ptr() as u64);
+        rows.with_operation(operation)
+    };
+    let cases = [
+        (table((I32, MULTIPLY)), rows(INPUT), true),
+        // The engine's expert cache has a table with the slot of each expert.
+        (table((I32, INPUT)), rows(INPUT), false),
+        // The candidates of a sampler, which are token IDs.
+        (table((I32, MULTIPLY)), rows(MULTIPLY), false),
+        // Router probabilities, if an option replaces the router's choice.
+        (table((F32, MULTIPLY)), rows(INPUT), false),
+    ];
+    let received = RefCell::new(Vec::new());
+    let result = with_programs(LAYOUT, TokenIds::Ignore, BUFFER_BYTES, |programs| {
+        let events = programs.events().unwrap();
+        let reader = events.reader(|event| {
+            if let EventKind::RowLookup(e) = event.kind {
+                let ids: Vec<i32> = e.by_token().flatten().collect();
+                let shape = (e.ids_per_token, e.tokens, e.first_token);
+                received.borrow_mut().push((e.tensor, shape, ids));
+            }
+        });
+        let lookups = look_up_rows as *const () as u64;
+        let attached = attach(programs, Probe::RowLookup, lookups);
+        for (table, rows, _) in &cases {
+            let look_up = Tensor::new([1, 2], 4, 0).with_sources([table, rows]);
+            pass(&[(FIRST, &look_up)]);
+        }
+        reader.unwrap().read().unwrap();
+        drop(attached);
+    });
+    result.unwrap();
+    let mut expected = Vec::new();
+    for (table, rows, has_adapters) in &cases {
+        if *has_adapters {
+            let parts = [(0, &adapters[..256]), (256, &adapters[256..])];
+            let parts =
+                parts.map(|(first, part)| (table.address(), (1, 300, first), part.to_vec()));
+            expected.extend(parts);
+        } else {
+            expected.push((rows.address(), (2, 1, 0), row_numbers.to_vec()));
+        }
+    }
+    assert_eq!(received.into_inner(), expected);
 }
 
 /// A sampler or a draft model can look up the most likely tokens in the logits. These have one value

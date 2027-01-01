@@ -25,7 +25,7 @@ use tt_session::Access;
 use crate::{
     buffer::{Buffer, BufferData, Memory},
     expert_cache,
-    ggml::{Layout, USAGE_WEIGHTS, Variant},
+    ggml::{Layout, TYPE_I32, USAGE_WEIGHTS, Variant},
     memory::{Address, MemoryRange, Process},
     raw_struct::{RawStruct, RawTensor, Weight, to_u32},
 };
@@ -53,13 +53,13 @@ const MAX_VIEW_DEPTH: usize = 8;
 pub struct WeightId(pub usize);
 
 /// The stacked expert tensors of a graph that are used with the same choice of experts, usually
-/// those of one layer.
+/// those of one layer. The LoRA adapters of Granite Switch are chosen in the same way.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Selection {
     /// Addresses of the tensors from which the engine reads the numbers of the chosen experts. This
-    /// is `ids` in `ggml_mul_mat_id`, or the input of a lookup in the expert cache. There can be
-    /// more than one, because the scheduler copies the numbers for operations on another device.
-    /// Empty if a GPU looks up the experts in the cache.
+    /// is `ids` in `ggml_mul_mat_id`, the input of a lookup in the expert cache, or the table with
+    /// the adapter of each token. There can be more than one, because the scheduler copies the
+    /// numbers for operations on another device. Empty if a GPU looks up the experts in the cache.
     pub ids: Vec<Address>,
     /// The first weight that is used with this choice.
     pub weight: WeightId,
@@ -73,6 +73,7 @@ pub struct Selection {
     /// and the size of each in bytes.
     pub matrices: Option<(Address, u64)>,
     /// Whether a GPU multiplies at least some of these experts, or another device that isn't the CPU.
+    /// For adapters, also whether it computes the only operation that reveals the choice.
     pub uses_gpu: bool,
     /// Whether a probe can see which experts were chosen. That is the case if the CPU multiplies some
     /// of them, or if the engine has to upload them from main memory.
@@ -121,6 +122,9 @@ pub struct Graph {
     /// Whether an operation reads experts from a tensor that is neither a weight nor a known copy of
     /// one. It could contain the experts of any layer.
     pub has_unknown_experts: bool,
+    /// Whether the engine skips the operation that reveals the adapters of Granite Switch, because
+    /// no token requests logits.
+    pub skips_adapter_lookup: bool,
 }
 
 /// What was learned while reading a graph.
@@ -190,7 +194,7 @@ enum Goal {
 struct CopiedTensor {
     /// `None` if the original isn't a weight.
     weight: Option<WeightId>,
-    /// The original if it's the result of an operation.
+    /// The original if it's the result of an operation, or another tensor with the same content.
     result: Option<Address>,
     sizes: [u64; 4],
 }
@@ -369,10 +373,13 @@ impl GraphReader {
         };
         let nodes: Vec<Node<'_>> = nodes.iter().map(record).collect::<Result<_, _>>()?;
         // The result of an operation is in the memory of the device that computes it. We only need
-        // to know this for the operations with experts and for the last one. Reading the buffers of
-        // all nodes would take too long, because the engine may be about to overwrite the graph.
+        // to know this for the operations with experts or adapters and for the last one. Reading the
+        // buffers of all nodes would take too long, because the engine may be about to overwrite the
+        // graph.
         let operations = self.layout.operations;
-        let uses_experts = |(_, node): &&Node<'_>| operations.uses_experts(node.operation());
+        let uses_experts = |(_, node): &&Node<'_>| {
+            operations.uses_experts(node.operation()) || self.looks_up_numbers(node)
+        };
         // The scheduler assigns every operation to a device except for views, even if the result is
         // empty.
         // ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_sched_split_graph
@@ -566,7 +573,8 @@ impl GraphReader {
     }
 
     /// Returns what these nodes read, and the addresses of structs outside of the graph that are
-    /// still unknown. `results` contains the buffers of all operations that use experts.
+    /// still unknown. `results` contains the buffers of all operations that use experts or look up
+    /// adapters.
     fn reads(
         &mut self,
         block: &StructBlock<'_>,
@@ -718,7 +726,67 @@ impl GraphReader {
                 }
             }
         }
+        // All layers of Granite Switch use the same choice, and the probe reports it in the last
+        // one.
+        for (_, node) in nodes {
+            if !self.looks_up_numbers(node) {
+                continue;
+            }
+            // The loop above skips this operation if its result is empty.
+            let table = node.source(0);
+            if !copies.contains_key(&table) && self.is_unknown(block, table) {
+                unknown.push(table);
+            }
+            let Some(adapters) = self.looked_up_adapters(block, copies, node) else {
+                continue;
+            };
+            let selections = chosen.iter().zip(&mut graph.selections);
+            for (_, selection) in selections.filter(|(chosen, _)| **chosen == adapters) {
+                selection.ids.push(table);
+                selection.uses_gpu |= is_on_gpu(node, results);
+                graph.skips_adapter_lookup = node.sizes().contains(&0);
+            }
+        }
         (graph, unknown)
+    }
+
+    /// Returns whether this operation reads one integer per row, as the lookup of the LoRA adapters
+    /// does. The result has the same type and the same number of values per row as the table.
+    fn looks_up_numbers(&self, node: &RawTensor<'_>) -> bool {
+        let is_lookup = node.operation() == self.layout.operations.get_rows;
+        is_lookup && node.ty() == TYPE_I32 && node.sizes()[0] == 1
+    }
+
+    /// If this operation looks up the LoRA adapters of the tokens that request logits, returns the
+    /// tensor with the adapters of all tokens. The probe recognizes the operation by the same
+    /// properties and reports its whole table.
+    /// ENGINE(llama.cpp b13710): src/models/granite-switch.cpp
+    fn looked_up_adapters(
+        &self,
+        block: &StructBlock<'_>,
+        copies: &Copies,
+        node: &RawTensor<'_>,
+    ) -> Option<Address> {
+        if !self.looks_up_numbers(node) {
+            return None;
+        }
+        let (table, rows) = (node.source(0), node.source(1));
+        let original = copies.get(&table).and_then(|copy| copy.result);
+        let adapters = self.same_values(block, original.unwrap_or(table));
+        (self.is_result(block, adapters) && !self.is_result(block, rows)).then_some(adapters)
+    }
+
+    /// Returns the tensor that this one is a copy of with another shape, or the same tensor if there
+    /// is none.
+    fn same_values(&self, block: &StructBlock<'_>, mut at: Address) -> Address {
+        // The engine uses at most two of these operations after each other.
+        for _ in 0..2 {
+            let tensor = block.struct_at(at);
+            let has_same_values =
+                |t: &RawTensor<'_>| self.layout.operations.same_values.contains(&t.operation());
+            at = tensor.filter(has_same_values).map_or(at, |t| t.source(0));
+        }
+        at
     }
 
     /// Returns the expert tensor that this multiplication reads from the expert cache. `None` if it
@@ -776,6 +844,12 @@ impl GraphReader {
     ) -> ExpertIds {
         let operations = &self.layout.operations;
         let (input, read_from) = match block.slot_lookup(ids) {
+            // In the last layer of Granite Switch, the feed-forward matrices only use the adapters of
+            // the tokens that request logits. We count those of all tokens, because the probe
+            // doesn't report which ones these are.
+            Some(lookup) if self.looked_up_adapters(block, copies, &lookup).is_some() => {
+                (lookup.source(0), None)
+            }
             // The engine downloads the input of this lookup to upload the missing experts. With
             // `--moe-cache-cpu-share`, the CPU computes some of them instead. It looks up their
             // numbers in the same way, but they aren't all that were chosen.
@@ -788,13 +862,8 @@ impl GraphReader {
             _ => (ids, Some(ids)),
         };
         let original = copies.get(&input).and_then(|copy| copy.result);
-        let mut chosen = original.unwrap_or(input);
         // For a lookup, the numbers were converted to a contiguous tensor with one dimension.
-        for _ in 0..2 {
-            let tensor = block.struct_at(chosen);
-            let tensor = tensor.filter(|t| operations.same_values.contains(&t.operation()));
-            chosen = tensor.map_or(chosen, |tensor| tensor.source(0));
-        }
+        let chosen = self.same_values(block, original.unwrap_or(input));
         ExpertIds { chosen, read_from }
     }
 
@@ -807,6 +876,11 @@ impl GraphReader {
             let is_input = buffer.is_none() || is_other;
             tensor.operation() == self.layout.operations.none && !is_input
         })
+    }
+
+    /// Returns whether this struct has to be read to find out whether it's a weight.
+    fn is_unknown(&self, block: &StructBlock<'_>, at: Address) -> bool {
+        !self.known_structs.structs.contains_key(&at) && self.may_be_weight(block, at)
     }
 
     /// Finds the originals of the scheduler's copies. The operations no longer refer to them, but
@@ -824,9 +898,7 @@ impl GraphReader {
         if copies.is_empty() {
             return Ok(Copies::default());
         }
-        let is_unknown = |at: &Address| {
-            !self.known_structs.structs.contains_key(at) && self.may_be_weight(block, *at)
-        };
+        let is_unknown = |at: &Address| self.is_unknown(block, *at);
         let unknown: Vec<Address> = leaves.iter().copied().filter(is_unknown).collect();
         if !unknown.is_empty() {
             self.read_unknown(block, unknown, whole, changes)?;
@@ -870,13 +942,13 @@ impl GraphReader {
             let name = name_of(bytes);
             let found = name.map_or(&[][..], |name| &results[name]);
             let weight = name.and_then(|name| by_name.get(name)).copied();
+            // A name that occurs twice doesn't show which of the two was copied. That only matters if
+            // their content is different.
+            let mut contents = found.iter().map(|at| self.same_values(block, *at));
+            let first = contents.next();
             let copy = CopiedTensor {
                 weight: weight.or_else(|| found.iter().find_map(viewed_weight)),
-                // A name that occurs twice doesn't show which of the two was copied.
-                result: match found {
-                    [only] => Some(*only),
-                    _ => None,
-                },
+                result: first.filter(|first| contents.all(|other| other == *first)),
                 sizes: RawTensor::new(bytes, self.layout.variant).sizes(),
             };
             (*at, copy)
@@ -1264,6 +1336,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct NewTensor<'a> {
         name: &'a str,
+        ty: u32,
         operation: u32,
         is_disabled: bool,
         sizes: [u64; 4],
@@ -1334,6 +1407,7 @@ mod tests {
             let mut bytes = vec![0; *variant.tensor_bytes.start()];
             let mut set =
                 |at: usize, value: &[u8]| bytes[at..at + value.len()].copy_from_slice(value);
+            set(tensor::TYPE, &new.ty.to_le_bytes());
             set(tensor::OPERATION, &new.operation.to_le_bytes());
             if !new.is_disabled {
                 set(tensor::FLAGS, &FLAG.to_le_bytes());
@@ -1544,6 +1618,7 @@ mod tests {
             cache_bytes: Some(4096),
             uses_expert_cache: false,
             has_unknown_experts: false,
+            skips_adapter_lookup: false,
         };
         assert_eq!(read.as_ref(), Ok(&expected));
         assert_eq!(
@@ -2137,6 +2212,103 @@ mod tests {
             ..cached_selection(vec![new.vector])
         };
         assert_eq!(graph.selections, [expected]);
+    }
+
+    /// A part of the graph of Granite Switch: two layers whose matrices have several LoRA adapters,
+    /// and this many tokens that request logits. The last layer can be on a GPU. Returns the graph,
+    /// and the tensors from which the two layers and the lookup read the adapters.
+    fn graph_with_adapters(
+        memory: &mut TestMemory,
+        outputs: u64,
+        on_gpu: bool,
+    ) -> (Address, [Address; 3]) {
+        const NUMBERS: [u64; 4] = [1, 5, 1, 1];
+        let model = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
+        let gpu = memory.add_gpu_buffer(1 << 20, 0);
+        let device = if on_gpu { gpu } else { Address::NONE };
+        let new = |name, sizes| NewTensor {
+            name,
+            sizes,
+            ty: TYPE_I32,
+            ..NewTensor::default()
+        };
+        let weights = [
+            "blk.0.ffn_up.lora_a",
+            "blk.1.attn_q.lora_a",
+            "blk.1.ffn_up.lora_a",
+        ];
+        let weights = weights.map(|name| {
+            memory.add_tensor(&NewTensor {
+                buffer: model,
+                ..new(name, [8, 4, 3, 1])
+            })
+        });
+        memory.used += 60 << 10;
+        // The scheduler copies the numbers once for each operation that reads them.
+        let copies = [(); 2].map(|()| {
+            memory.add_tensor(&NewTensor {
+                buffer: gpu,
+                ..new("Vulkan0#adapter_ids (reshaped)#0", NUMBERS)
+            })
+        });
+        memory.used += 60 << 10;
+        let rows = memory.add_tensor(&new("out_ids", [outputs, 1, 1, 1]));
+        let mut nodes = Vec::new();
+        let mut add = |operation, sources: &[Address], tensor: NewTensor<'_>| {
+            let is_view = operation == RESHAPE;
+            let node = memory.add_tensor(&NewTensor {
+                operation,
+                view_of: if is_view { sources[0] } else { Address::NONE },
+                sources,
+                ..tensor
+            });
+            nodes.push(node);
+            node
+        };
+        let in_last_layer = |sizes| NewTensor {
+            buffer: device,
+            ..new("", sizes)
+        };
+        let adapters = add(MULTIPLY, &[rows], new("adapter_ids", [5, 1, 1, 1]));
+        let mut numbers = [(); 3].map(|()| {
+            let reshaped = new("adapter_ids (reshaped)", NUMBERS);
+            add(RESHAPE, &[adapters], reshaped)
+        });
+        if on_gpu {
+            [numbers[1], numbers[2]] = copies;
+        }
+        let [first, second, table] = numbers;
+        add(EXPERTS, &[weights[0], rows, first], new("", [1; 4]));
+        add(EXPERTS, &[weights[1], rows, second], in_last_layer([1; 4]));
+        let results = [1, outputs, 1, 1];
+        let found = add(LOOK_UP, &[table, rows], in_last_layer(results));
+        let found = add(RESHAPE, &[found], in_last_layer(results));
+        add(EXPERTS, &[weights[2], rows, found], in_last_layer(results));
+        let leaves = [&weights[..], &[rows]].concat();
+        (memory.add_graph(&nodes, &leaves), numbers)
+    }
+
+    #[test]
+    fn adapters_of_all_layers_are_reported_by_the_last_one() {
+        // All tokens of a prompt, its last token, and a part of a long prompt.
+        let cpu = [(5, false), (1, false), (0, false)];
+        for (outputs, on_gpu) in cpu.into_iter().chain([(1, true), (0, true)]) {
+            let mut memory = TestMemory::new();
+            let (graph, tensors) = graph_with_adapters(&mut memory, outputs, on_gpu);
+            let [first, second, table] = tensors;
+            let graph = graph_reader().read(graph, || true).0.unwrap();
+            let selections = graph.selections.iter().map(|s| (s.weight, &*s.ids));
+            let expected = [
+                (WeightId(0), &[first, table][..]),
+                (WeightId(1), &[second, table]),
+            ];
+            assert_eq!(selections.collect::<Vec<_>>(), expected);
+            let shape = |s: &Selection| (s.used_per_token, s.tokens, s.experts);
+            assert!(graph.selections.iter().all(|s| shape(s) == (1, 5, 3)));
+            assert_eq!(graph.skips_adapter_lookup, outputs == 0);
+            // The CPU computes the first layer, but it can't see the choice.
+            assert!(graph.selections.iter().all(|s| s.uses_gpu == on_gpu));
+        }
     }
 
     /// The scheduler can choose another device for the biases of the experts than for the matrices.

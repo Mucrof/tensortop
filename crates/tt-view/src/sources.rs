@@ -151,8 +151,8 @@ fn source_text(source: Source, frame: &FrameData, stats: Option<&Stats>) -> Stri
                         format!("{text} It's unknown which ones are in its expert cache.")
                     }
                     Some(shown) if has_adapters(shown.model) => {
-                        "The model has no experts, but LoRA adapters. It's unknown which of them \
-                         a pass uses."
+                        "The model has no experts, but LoRA adapters. Which of them a pass uses is \
+                         read from the engine while it computes the last layer."
                             .to_owned()
                     }
                     _ => text.to_owned(),
