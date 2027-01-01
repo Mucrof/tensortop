@@ -81,14 +81,11 @@ pub fn engine(process: Process, library: &str, version: Option<String>) -> Engin
         .file_name()
         .unwrap_or_default()
         .to_string_lossy();
-    let name = if library.contains("koboldcpp") {
-        "koboldcpp"
-    } else {
-        "llama.cpp"
-    };
+    let forks = ["koboldcpp", "llamafile"];
+    let name = forks.into_iter().find(|name| library.contains(name));
     let options = options(&process.arguments());
     EngineInfo {
-        name: name.to_owned(),
+        name: name.unwrap_or("llama.cpp").to_owned(),
         version: version.unwrap_or_default(),
         options,
     }

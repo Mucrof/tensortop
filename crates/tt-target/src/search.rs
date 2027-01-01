@@ -630,7 +630,7 @@ pub mod tests {
         let dir = Directory::new("gpu-code");
         let path = dir.0.join("code");
         fs::write(&path, VULKAN).unwrap();
-        let get_base = map_code(&File::open(&path).unwrap(), None).unwrap();
+        let get_base = map_code(&File::open(&path).unwrap(), 0, None).unwrap();
         let mut memory = Memory::new(2);
         let (buffer, private) = (memory.address(0), memory.address(PAGE - 8));
         memory.buffer(0, (private, 128));

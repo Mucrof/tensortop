@@ -132,8 +132,10 @@ pub fn function_entry(
 /// it, because the start of the next one can't be determined then.
 pub fn first_push(code: &[u8]) -> Option<(usize, EntryStack)> {
     let offset_of = |rest: &[u8]| code.len() - rest.len();
-    // endbr64
-    let start = code.strip_prefix(&[0xf3, 0x0f, 0x1e, 0xfa]).unwrap_or(code);
+    // endbr64, or xchg %ax,%ax, a NOP that -fpatchable-function-entry adds
+    let nops: [&[u8]; 2] = [&[0xf3, 0x0f, 0x1e, 0xfa], &[0x66, 0x90]];
+    let start = nops.iter().find_map(|nop| code.strip_prefix(*nop));
+    let start = start.unwrap_or(code);
     if let [0x50..=0x57, ..] | [0x41, 0x50..=0x57, ..] = start {
         return Some((offset_of(start), EntryStack::Rsp));
     }
@@ -217,10 +219,10 @@ mod tests {
             File::open(path).unwrap()
         });
         let process = Process::current();
-        let address = map_code(&first, None).unwrap();
+        let address = map_code(&first, 0, None).unwrap();
         let maps = process.mappings().unwrap();
         let location = function_entry(process, &maps, address).unwrap();
-        map_code(&second, Some(address)).unwrap();
+        map_code(&second, 0, Some(address)).unwrap();
         let later = function_entry(process, &maps, address);
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(fs::read(fd_path(&location.file)).unwrap(), [0x90; 4096]);
@@ -248,7 +250,7 @@ mod tests {
             file
         });
         let process = Process::current();
-        let address = map_code(&first, None).unwrap();
+        let address = map_code(&first, 0, None).unwrap();
         let maps = process.mappings().unwrap();
         let check = || {
             respect_file_permissions().unwrap();
@@ -261,7 +263,7 @@ mod tests {
             let after_call = address.plus(16);
             let after = return_address(process, &maps, after_call).unwrap();
             assert_eq!(after.offset, 16);
-            map_code(&second, Some(address)).unwrap();
+            map_code(&second, 0, Some(address)).unwrap();
             let error = return_address(process, &maps, after_call).unwrap_err();
             let expected = format!("the library at {} was unloaded", address.plus(8));
             assert_eq!(error, expected);
@@ -275,6 +277,7 @@ mod tests {
     #[test]
     fn first_push_is_only_found_after_known_instructions() {
         const ENDBR64: &[u8] = &[0xf3, 0x0f, 0x1e, 0xfa];
+        const PATCHABLE: &[u8] = &[0x66, 0x90];
         const SAVE_STACK: &[u8] = &[0x4c, 0x8d, 0x54, 0x24, 0x08];
         const ALIGN_TO_32: &[u8] = &[0x48, 0x83, 0xe4, 0xe0];
         const ALIGN_TO_128: &[u8] = &[0x48, 0x83, 0xe4, 0x80];
@@ -293,6 +296,8 @@ mod tests {
             ([ENDBR64, FRAME].concat(), Some((4, rsp))),
             ([ENDBR64, PUSH_R15].concat(), Some((4, rsp))),
             (FRAME.to_vec(), Some((0, rsp))),
+            // A llamafile
+            ([PATCHABLE, FRAME].concat(), Some((2, rsp))),
             ([ENDBR64, RESERVE, FRAME].concat(), None),
             ([ENDBR64, &realigned].concat(), Some((17, r10))),
             (realigned.clone(), Some((13, r10))),

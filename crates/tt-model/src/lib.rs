@@ -24,6 +24,7 @@ mod tensor_type;
 mod title;
 mod types;
 mod vocabulary;
+pub mod zip;
 
 pub use error::Error;
 pub use kind::{AttentionPart, ReadPattern, TensorKind, is_token_table};

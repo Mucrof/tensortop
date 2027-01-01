@@ -15,7 +15,7 @@ use crate::{
     counters::anonymous_bytes,
     files::{Files, mapping_link},
     ggml::{self, Layout},
-    image::{Image, add_symtab_functions, images},
+    image::{Image, add_llamafile, add_symtab_functions, images},
     info,
     memory::{Address, Mapping, Mappings, Process, file_name},
     model_search::find_models,
@@ -117,15 +117,23 @@ pub fn has_engine_program(process: Process) -> bool {
     has_engine_name(&program.to_string_lossy())
 }
 
-/// Returns the program and its libraries. The functions of a statically linked engine are included.
-/// The second value is the reason why an engine may have been missed, as a sentence about the
-/// process.
+/// Returns the program and its libraries. The functions of a statically linked engine and those of a
+/// llamafile are included. The second value is the reason why an engine may have been missed, as a
+/// sentence about the process.
 pub fn find_images(process: Process, maps: &Mappings) -> (Vec<Image>, Option<String>) {
     let (mut images, mut limit_error) = images(process, maps);
     if engine_images(process, &images).is_empty() {
         // Only the file contains the functions that a program doesn't export. In an AppImage, root
         // can't read it. Other programs in one don't have such a name, and may start an engine.
-        if let Err(error) = add_symtab_functions(process, &mut images, &FUNCTION_PREFIXES)
+        let result = add_symtab_functions(process, &mut images, &FUNCTION_PREFIXES);
+        // For a llamafile, the first result is about its loader.
+        let result = result.and(add_llamafile(
+            process,
+            maps,
+            &mut images,
+            &FUNCTION_PREFIXES,
+        ));
+        if let Err(error) = result
             && has_engine_program(process)
         {
             limit_error = Some(format!("the symbols of its program can't be read: {error}"));

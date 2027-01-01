@@ -1,6 +1,7 @@
 //! Test data with known contents: GGUF model files, and synthetic recordings together with the
 //! answers that a session has to give for them. [`Server`] starts a real llama-server for tests, and
-//! [`Mapper`] a program without ggml that maps a model file.
+//! [`Mapper`] a program without ggml that maps a model file. [`archive`] builds a file like a
+//! llamafile, which contains a program and a ZIP archive.
 //!
 //! This crate doesn't depend on the crates it tests. Otherwise the same bug could be in the code
 //! and in the test data, and no test would notice it.
@@ -10,6 +11,7 @@
 use std::{fs::File, io, path::PathBuf};
 
 mod answers;
+mod archive;
 mod event;
 mod gguf;
 mod malformed;
@@ -20,6 +22,7 @@ mod recordings;
 mod routed;
 mod server;
 
+pub use archive::{ArchivedFile, archive, symbol_table};
 pub use malformed::{malformed_files, valid_file};
 pub use mapper::Mapper;
 pub use models::{model, models};

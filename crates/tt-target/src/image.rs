@@ -3,12 +3,19 @@
 //! Exported symbols are read from the memory of the process, because the file may have been deleted
 //! or be inside a container. A statically linked engine doesn't export its functions. Their names
 //! are only in `.symtab`, which isn't loaded into memory, so that table is read from the program's
-//! file.
+//! file. A llamafile has its own symbol table in the file.
 
-use std::{fs, fs::File, io, os::unix::fs::FileExt, path::PathBuf};
+use std::{
+    collections::HashSet,
+    fs::{self, File},
+    io,
+    os::unix::fs::FileExt,
+    path::PathBuf,
+};
 
 use crate::{
     files::mapping_link,
+    llamafile,
     memory::{Address, Mapping, Mappings, Process},
     system::{open_file, open_path, reopen},
 };
@@ -25,7 +32,8 @@ pub struct Image {
     bias: u64,
     /// `None` if there is no dynamic symbol table, as in a static executable.
     exported: Option<DynamicSymbols>,
-    /// Functions from `.symtab`. Empty until [`add_symtab_functions`] is called.
+    /// Functions from `.symtab`, which [`add_symtab_functions`] reads, or from the symbol table of a
+    /// llamafile.
     symtab: Vec<(String, Address)>,
 }
 
@@ -57,6 +65,11 @@ const MAX_CHAIN: usize = 256;
 /// Maximum number of symbols with a matching hash to check. There can be more than one, for example
 /// if a library has several versions of a function.
 const MAX_HASH_MATCHES: usize = 8;
+/// The symbol tables of an engine have a few MB, its names are shorter than 256 bytes, and a few
+/// thousand of them match. Much larger values can only come from a broken or crafted file.
+pub const MAX_SYMBOLS_BYTES: u64 = 1 << 26;
+const MAX_NAME_BYTES: usize = 256;
+pub const MAX_FUNCTIONS: usize = 1 << 16;
 
 /// Returns the program and the libraries that a process has loaded. The second value says why
 /// something that may be a library was skipped, as a sentence about the process.
@@ -125,6 +138,45 @@ pub fn add_symtab_functions(
         let found = functions(&file, prefixes)?;
         let in_memory = |(name, address)| (name, Address(address).plus(bias));
         program.symtab = found.into_iter().map(in_memory).collect();
+    }
+    Ok(())
+}
+
+/// Adds the program if it is a llamafile, with the functions whose names start with one of
+/// `prefixes`. [`images`] skips it, because the start of such a file isn't mapped.
+pub fn add_llamafile(
+    process: Process,
+    maps: &Mappings,
+    images: &mut Vec<Image>,
+    prefixes: &[&str],
+) -> io::Result<()> {
+    // Other programs and libraries are mapped from their start, so their files aren't opened.
+    let from_start = maps.iter().filter(|mapping| mapping.offset_bytes == 0);
+    let from_start: HashSet<_> = from_start.map(|mapping| &mapping.file).collect();
+    let is_candidate = |mapping: &&Mapping| {
+        mapping.executable && mapping.file.is_some() && !from_start.contains(&mapping.file)
+    };
+    // The address of the program is fixed, and below that of everything else.
+    let Some(code) = maps.iter().find(is_candidate) else {
+        return Ok(());
+    };
+    let mut image = Image {
+        path: code.path.clone(),
+        link: process.file(&mapping_link(code)),
+        is_program: true,
+        bias: 0,
+        exported: None,
+        symtab: Vec::new(),
+    };
+    let found = llamafile::symbols(&image.open_file(process)?, prefixes)?;
+    let is_function = |(_, address): &(String, Address)| {
+        let mapping = maps.at(*address);
+        mapping.is_some_and(|mapping| mapping.executable && mapping.file == code.file)
+    };
+    let found = found.into_iter().map(|(name, at)| (name, Address(at)));
+    image.symtab = found.filter(is_function).collect();
+    if !image.symtab.is_empty() {
+        images.push(image);
     }
     Ok(())
 }
@@ -224,13 +276,8 @@ impl Image {
 /// Returns the functions in `.symtab` whose names start with one of `prefixes`, with their
 /// addresses in the file. The list is empty if the file was stripped.
 pub fn functions(file: &File, prefixes: &[&str]) -> io::Result<Vec<(String, u64)>> {
-    // An engine's symbol tables have a few MB, its names are shorter than 256 bytes, and a few
-    // thousand of them match. Much larger values can only come from a broken or crafted file.
-    const MAX_BYTES: u64 = 1 << 26;
-    const MAX_NAME_BYTES: usize = 256;
-    const MAX_FUNCTIONS: usize = 1 << 16;
     let read = |at: u64, bytes: u64| {
-        if bytes > MAX_BYTES {
+        if bytes > MAX_SYMBOLS_BYTES {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let mut read = vec![0; usize::try_from(bytes).unwrap_or(0)];
@@ -253,14 +300,8 @@ pub fn functions(file: &File, prefixes: &[&str]) -> io::Result<Vec<(String, u64)
     let symbols = read(at, bytes)?;
     let function = |symbol: &[u8; 24]| {
         let start = usize::try_from(number(symbol, 0, 4)).ok()?;
-        let name = names.get(start..)?;
-        let has_prefix = |prefix: &&str| name.starts_with(prefix.as_bytes());
-        if !is_function(symbol) || !prefixes.iter().any(has_prefix) {
-            return None;
-        }
-        let name = &name[..name.len().min(MAX_NAME_BYTES)];
-        let name = str::from_utf8(name.split(|byte| *byte == 0).next()?).ok()?;
-        Some((name.to_owned(), number(symbol, 8, 8)))
+        let name = matching_name(&names, start, prefixes).filter(|_| is_function(symbol))?;
+        Some((name, number(symbol, 8, 8)))
     };
     Ok(symbols
         .as_chunks::<24>()
@@ -271,6 +312,18 @@ pub fn functions(file: &File, prefixes: &[&str]) -> io::Result<Vec<(String, u64)
         .collect())
 }
 
+/// Returns the NUL-terminated name at this offset, if it starts with one of `prefixes`.
+pub fn matching_name(names: &[u8], start: usize, prefixes: &[&str]) -> Option<String> {
+    let name = names.get(start..)?;
+    let has_prefix = |prefix: &&str| name.starts_with(prefix.as_bytes());
+    if !prefixes.iter().any(has_prefix) {
+        return None;
+    }
+    let name = &name[..name.len().min(MAX_NAME_BYTES)];
+    let name = str::from_utf8(name.split(|byte| *byte == 0).next()?).ok()?;
+    Some(name.to_owned())
+}
+
 /// Whether an entry of a symbol table is a function that is defined in this file.
 fn is_function(symbol: &[u8]) -> bool {
     const FUNCTION: u64 = 2;
@@ -278,7 +331,7 @@ fn is_function(symbol: &[u8]) -> bool {
 }
 
 /// Reads a little-endian integer of `count` bytes. Returns 0 if it's out of bounds.
-fn number(bytes: &[u8], at: usize, count: usize) -> u64 {
+pub fn number(bytes: &[u8], at: usize, count: usize) -> u64 {
     let bytes = bytes.get(at..at + count).unwrap_or_default();
     let push = |number: u64, byte: &u8| number << 8 | u64::from(*byte);
     bytes.iter().rev().fold(0, push)

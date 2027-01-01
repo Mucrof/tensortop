@@ -56,6 +56,8 @@ fn decode(code: &[u8], address: Address) -> Option<Accessor> {
         at += match code.get(at..)? {
             // endbr64
             [0xf3, 0x0f, 0x1e, 0xfa, ..] => 4,
+            // xchg %ax,%ax, a NOP that -fpatchable-function-entry adds
+            [0x66, 0x90, ..] => 2,
             // push %rbp and pop %rbp
             [0x55 | 0x5d, ..] => 1,
             // push %rax and pop %rcx, which clang uses to align the stack
@@ -230,11 +232,11 @@ pub fn array_offset(code: &[u8]) -> Option<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     /// Returns machine code from its hexadecimal digits. Each group is an instruction.
-    fn code(digits: &str) -> Vec<u8> {
+    pub fn code(digits: &str) -> Vec<u8> {
         let digits = digits.replace(' ', "");
         let bytes = (0..digits.len()).step_by(2);
         let byte = |at| u8::from_str_radix(&digits[at..at + 2], 16).unwrap();
@@ -295,6 +297,11 @@ mod tests {
                 Accessor::Table(Address(0x40_3000)),
             ),
             (
+                "GCC in a llamafile",
+                "6690 89ff 488b04fd20ff4b01 c3",
+                Accessor::Table(Address(0x14b_ff20)),
+            ),
+            (
                 "clang",
                 "89f8 488d0df0ffffff 488b04c1 c3",
                 Accessor::Table(Address(0xff9)),
@@ -313,6 +320,11 @@ mod tests {
                 "GCC",
                 "f30f1efa 4885ff 7408 488b8780000000 c3",
                 Accessor::Field(128),
+            ),
+            (
+                "GCC in a llamafile",
+                "6690 4885ff 7405 488b4770 c3",
+                Accessor::Field(112),
             ),
             (
                 "GCC 16 in the package of NixOS",

@@ -1,5 +1,5 @@
-//! Looks up the functions of an engine in a damaged library. Any user can run a process with such a
-//! library, and tensortop looks for engines in all processes.
+//! Looks up the functions of an engine in a damaged library or llamafile. Any user can run a process
+//! with such a file, and tensortop looks for engines in all processes.
 //!
 //! If the engine has copied its model, tensortop also searches the memory for paths of model files. So
 //! the same bytes are searched as if they were the heap of the engine.
@@ -17,6 +17,7 @@ use crate::{
     allocations::split,
     ggml::detect_layout,
     image::{functions, images},
+    llamafile,
     memory::{Mapping, Mappings},
     model_search::{paths_in, texts},
     probe_location::{ends_with_call, first_push},
@@ -117,7 +118,10 @@ pub fn read_library(data: &[u8]) {
         }
     }
 
-    for (name, _) in functions(file_with(data), &[PREFIX]).unwrap_or_default() {
+    let file = file_with(data);
+    let mut found = functions(file, &[PREFIX]).unwrap_or_default();
+    found.extend(llamafile::symbols(file, &[PREFIX]).unwrap_or_default());
+    for (name, _) in found {
         assert!(name.starts_with(PREFIX) && name.len() <= 256, "{name:?}");
     }
 

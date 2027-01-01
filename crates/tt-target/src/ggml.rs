@@ -307,13 +307,33 @@ fn compare(process: Process, library: &Image, variant: &'static Variant) -> Resu
         Some(found) => Err(format!("{name} reads offset {found} instead of {expected}")),
         None => Err(format!("{name} is missing or has unexpected code")),
     };
+    let accessed = |name: &str, instructions: &[&[u8]], offset_bytes: usize| {
+        code(name).and_then(|code| accessed_field(&code, instructions, offset_bytes))
+    };
+    // A llamafile only contains the functions that it uses. These fields can also be found without
+    // their accessors.
+    let without_accessor = |name: &str| match name {
+        // `n_nodes` is the next field after `size`, which has 4 bytes.
+        "ggml_graph_size" => field("ggml_graph_n_nodes")?.checked_sub(4),
+        // mov 0x10(%rdi),%rax: reads the address of the array before one of its elements.
+        "ggml_graph_nodes" => accessed("ggml_graph_node", &[&[0x48, 0x8b, 0x47]], 1),
+        // mov 0xf8(%rbx),%rax: a build with assertions checks the type of the tensor first.
+        "ggml_get_data" => field("ggml_get_data_f32")
+            .or_else(|| accessed("ggml_get_data_f32", &[&[0x48, 0x8b, 0x83]], 4)),
+        // mov %esi,0x68(%rdi): writes the new value.
+        "ggml_backend_buffer_get_usage" => {
+            accessed("ggml_backend_buffer_set_usage", &[&[0x89, 0x77]], 1)
+        }
+        _ => None,
+    };
     for (name, expected) in [
         ("ggml_graph_size", variant.graph_size),
         ("ggml_graph_n_nodes", variant.n_nodes),
         ("ggml_graph_nodes", variant.nodes),
         ("ggml_get_data", variant.data),
     ] {
-        check(name, expected, field(name))?;
+        let found = field(name).or_else(|| without_accessor(name));
+        check(name, expected, found)?;
     }
     let name_at = match accessor("ggml_get_name") {
         Some(Accessor::FieldAddress(offset)) => usize::try_from(offset).ok(),
@@ -323,9 +343,6 @@ fn compare(process: Process, library: &Image, variant: &'static Variant) -> Resu
     // Returns the product of the four numbers in `ne`.
     let sizes = code("ggml_nelements").and_then(|code| multiplied_fields(&code));
     check("ggml_nelements", tensor::SIZES, sizes)?;
-    let accessed = |name: &str, instructions: &[&[u8]], offset_bytes: usize| {
-        code(name).and_then(|code| accessed_field(&code, instructions, offset_bytes))
-    };
     // cmpl $GGML_OP_UNARY,0x50(%rdi): asserts that this is a unary operation.
     let operation = accessed("ggml_get_unary_op", &[&[0x83, 0x7f]], 1);
     check("ggml_get_unary_op", tensor::OPERATION, operation)?;
@@ -354,7 +371,10 @@ fn compare(process: Process, library: &Image, variant: &'static Variant) -> Resu
 
     // The layout of `ggml_backend_buffer` varies between versions, so these offsets are taken from
     // the accessors instead of being compared.
-    let buffer = |name: &str| field(name).ok_or_else(|| format!("unexpected code in {name}"));
+    let buffer = |name: &str| {
+        let found = field(name).or_else(|| without_accessor(name));
+        found.ok_or_else(|| format!("unexpected code in {name}"))
+    };
     let buffer_size = buffer("ggml_backend_buffer_get_size")?;
     // `context` has no accessor. It is the only field between the buffer type and the size.
     // ENGINE(llama.cpp b13710, ik_llama.cpp 34eb4f67): ggml/src/ggml-backend-impl.h struct

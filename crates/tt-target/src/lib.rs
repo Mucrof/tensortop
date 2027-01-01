@@ -26,6 +26,7 @@ mod graph;
 mod image;
 mod info;
 mod launch;
+mod llamafile;
 mod load_state;
 mod memory;
 mod merged;

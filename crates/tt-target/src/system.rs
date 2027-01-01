@@ -246,17 +246,17 @@ pub fn make_read_only(at: Address, bytes: usize) -> io::Result<()> {
     checked(unsafe { libc::mprotect(start, bytes, libc::PROT_READ) }).map(drop)
 }
 
-/// Maps the first page of a file as code of the test process, which never executes it. Replaces the
-/// mapping at `at`, which must have been created by this function.
+/// Maps the page at this offset of a file as code of the test process, which never executes it.
+/// Replaces the mapping at `at`, which must have been created by this function.
 #[cfg(test)]
-pub fn map_code(file: &File, at: Option<Address>) -> io::Result<Address> {
+pub fn map_code(file: &File, offset: i64, at: Option<Address>) -> io::Result<Address> {
     let start =
         usize::try_from(at.map_or(0, |at| at.0)).map_err(|_| io::ErrorKind::InvalidInput)?;
     let flags = libc::MAP_PRIVATE | if at.is_some() { libc::MAP_FIXED } else { 0 };
     let protection = libc::PROT_READ | libc::PROT_EXEC;
-    let start = std::ptr::without_provenance_mut(start);
+    let (start, fd) = (std::ptr::without_provenance_mut(start), file.as_raw_fd());
     // SAFETY: this only replaces a mapping of this function, which has no references.
-    let mapped = unsafe { libc::mmap(start, 4096, protection, flags, file.as_raw_fd(), 0) };
+    let mapped = unsafe { libc::mmap(start, 4096, protection, flags, fd, offset) };
     match mapped == libc::MAP_FAILED {
         true => Err(io::Error::last_os_error()),
         false => Ok(Address(mapped.addr() as u64)),
