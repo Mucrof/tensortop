@@ -358,8 +358,10 @@ mod tests {
             found.map(|(name, _)| name.clone()).next()
         };
         assert_eq!(images.iter().find_map(name_of_it), None);
-        // Mangled Rust names start with an underscore.
-        add_symtab_functions(process, &mut images, &["missing_", "_"]).unwrap();
+        // Only functions directly in a module, with Rust's current and older name mangling. Nearly
+        // all functions of this program start with "_", and they are more than the limit.
+        let prefixes = ["missing_", "_RNvNtCs", "_ZN9tt_target"];
+        add_symtab_functions(process, &mut images, &prefixes).unwrap();
         let (program, name) = images
             .iter()
             .find_map(|image| Some((image, name_of_it(image)?)))
