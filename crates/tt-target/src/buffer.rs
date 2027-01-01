@@ -14,7 +14,8 @@
 use std::{io, ops::Range};
 
 use crate::{
-    ggml::{Accessor, Layout, read_accessor},
+    accessor::{Accessor, read_accessor},
+    ggml::Layout,
     memory::{Address, Process},
     raw_struct::RawStruct,
 };
