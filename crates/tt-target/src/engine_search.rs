@@ -208,13 +208,17 @@ impl EngineSearch {
             if !is_new && used(entry) == Some(0) {
                 return None;
             }
-            let engine = Engine::open(entry.pid, &self.models, self.selector.is_some()).ok()?;
+            let opened = Engine::open(entry.pid, &self.models, self.selector.is_some());
+            let mut engine = opened.ok()?;
             let has_passes = engine.passes_error().is_none();
             if traced.is_some() && !has_passes {
                 return None;
             }
             let computes = used(entry).zip(since);
             let computes = computes.is_some_and(|(ticks, since)| is_busy(ticks, since));
+            if computes {
+                engine.search_model();
+            }
             let is_it = is_new && engine.models().next().is_some()
                 || engine.is_loading_model()
                 || computes && engine.has_model();

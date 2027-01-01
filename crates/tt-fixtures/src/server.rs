@@ -141,11 +141,18 @@ impl Server {
     }
 
     /// Like [`Server::start`], but passes the model in an environment variable instead of on the
-    /// command line. Its path can then only be found while the server has the file open or mapped.
-    pub fn start_unnamed(model: &Path, options: &[&str]) -> Result<Server> {
+    /// command line. If the server has copied the model, its path is then only in its memory.
+    pub fn start_unnamed(
+        model: &Path,
+        options: &[&str],
+        variables: &[(&str, &str)],
+    ) -> Result<Server> {
         // ENGINE(llama.cpp b13710): common/arg.cpp LLAMA_ARG_MODEL
-        let options = translated(options)?;
-        Server::run(|server| server.env("LLAMA_ARG_MODEL", model).args(options))
+        let (options, variables) = (translated(options)?, variables.iter().copied());
+        Server::run(|server| {
+            let server = server.env("LLAMA_ARG_MODEL", model).envs(variables);
+            server.args(options)
+        })
     }
 
     /// Starts a server with this name in `argv[0]`, so a test can tell it apart from other engines.

@@ -38,7 +38,7 @@ pub fn list(engines: &[RunningEngine]) -> Vec<String> {
         let program = escape(&engine.program);
         let mut first_part = format!("  {:>pids$}  {program:programs$}", engine.pid);
         if engine.models.is_empty() {
-            lines.push(format!("{first_part}  no model"));
+            lines.push(format!("{first_part}  no model found"));
         }
         for (name, size) in &engine.models {
             let size = bytes(*size);
@@ -160,7 +160,7 @@ Running engines:
   1417200  llama\u{1b}[2J  3.92 GiB  OLMoE-1B-7B-0924-Q4_K_M.gguf
            can't attach: its ggml version is not supported: the compute graph
            has no \u{1b}[31mtensors.
-  1417300  llama-server    no model
+  1417300  llama-server    no model found
   1417400  other             18 MiB  stories15M-q4_0.gguf
            passes can't be traced: it has no symbols of ggml, llama.cpp's
            library.

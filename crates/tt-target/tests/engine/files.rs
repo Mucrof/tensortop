@@ -9,12 +9,13 @@ use std::{
     os::unix::fs::{MetadataExt, chroot, symlink},
     path::{Path, PathBuf},
     process::Command,
-    thread,
+    slice, thread,
     time::Duration,
 };
 
 use tt_fixtures::{Server, routed};
 use tt_session::{ModelId, Observation};
+use tt_target::{Engine, find_engines};
 
 use crate::{
     engine, model,
@@ -87,6 +88,73 @@ fn cut(model: &Path, prefix: &str, outputs: [&Path; 2]) {
         file.resize(file.len().next_multiple_of(align), 0);
         fs::write(path, [file, data].concat()).unwrap();
     }
+}
+
+/// Changes the type of a tensor in the header of a model file.
+fn set_type(file: &mut [u8], tensor: &str, ty: u32) {
+    let mut parts = file.windows(tensor.len());
+    let name = parts.position(|part| part == tensor.as_bytes());
+    let end = name.unwrap() + tensor.len();
+    let dimensions = u32::from_le_bytes(file[end..end + 4].try_into().unwrap());
+    let at = end + 4 + 8 * usize::try_from(dimensions).unwrap();
+    file[at..at + 4].copy_from_slice(&ty.to_le_bytes());
+}
+
+/// The engine has copied the model, and its file isn't on the command line. Its memory contains the
+/// paths of other models as well.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_copied_model_is_identified_by_its_tensors() {
+    const F16: u32 = 1;
+    let routed = model("identified");
+    let other = |name| routed.file.with_file_name(name);
+    let [finetune, quantization, copy] =
+        ["finetune.gguf", "quantization.gguf", "copy.gguf"].map(other);
+    let _ = fs::remove_file(&copy);
+    let mut bytes = fs::read(&routed.file).unwrap();
+    // All tensors except one are the same.
+    set_type(&mut bytes, "token_embd.weight", F16);
+    fs::write(&quantization, &bytes).unwrap();
+    // The same tensors with other data.
+    let mut bytes = fs::read(&routed.file).unwrap();
+    let known = tt_model::open(&routed.file).unwrap();
+    let starts = known.table().entries.iter().map(|entry| entry.offset_bytes);
+    let data = usize::try_from(starts.min().unwrap()).unwrap();
+    bytes[data..].iter_mut().for_each(|byte| *byte = !*byte);
+    fs::write(&finetune, &bytes).unwrap();
+
+    let others = [&finetune, &quantization, &copy].map(|path| path.to_str().unwrap());
+    let others: Vec<_> = ["FIRST", "SECOND", "THIRD"]
+        .into_iter()
+        .zip(others)
+        .collect();
+    let options = ["--load-mode", "none"];
+    let server = Server::start_unnamed(&routed.file, &options, &others).unwrap();
+    let find = || {
+        let mut found = find_engines(Some(&server.pid().to_string()), &[]);
+        found.remove(0).engine.unwrap()
+    };
+    let paths = |engine: &Engine| -> Vec<PathBuf> {
+        engine.models().map(|(path, _)| path.to_owned()).collect()
+    };
+    let engine = find();
+    assert_eq!(paths(&engine), slice::from_ref(&routed.file));
+    let mut traces = trace(&server, vec![engine], || {
+        assert!(server.complete(&[1, 2, 3], 5).unwrap());
+    });
+    let passes = traces.remove(0);
+    let passes = passes.passes();
+    let ended = passes.iter().filter(|(_, _, end)| end.is_some()).count();
+    assert!(ended >= 5, "{ended} passes");
+
+    // Now there are two files that the engine could have loaded.
+    fs::copy(&routed.file, &copy).unwrap();
+    assert_eq!(paths(&find()), Vec::<PathBuf>::new());
+
+    // Now there is none.
+    fs::remove_file(&copy).unwrap();
+    fs::remove_file(&routed.file).unwrap();
+    assert_eq!(paths(&find()), Vec::<PathBuf>::new());
 }
 
 /// `--shard` adds the tensors of a second file to the model.

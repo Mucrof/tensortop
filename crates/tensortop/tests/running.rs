@@ -10,7 +10,7 @@ mod recording;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread;
@@ -934,14 +934,21 @@ fn evict_from_page_cache(file: &Path) {
     });
 }
 
-/// With `--load-mode none` the engine has copied the model and closed the file. Until the first
-/// pass it looks like an engine without a model.
+/// Starts a server that has copied its model, and then moves the file. Until the first pass it looks
+/// like an engine without a model. Returns the new path as well.
+fn engine_with_a_moved_model(dir: &Path) -> (PathBuf, Server) {
+    let model = routed(dir, 6).unwrap();
+    let server = Server::start_unnamed(&model.file, &["--load-mode", "none"], &[]).unwrap();
+    let moved = dir.join("moved.gguf");
+    fs::rename(&model.file, &moved).unwrap();
+    (moved, server)
+}
+
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_model_file_can_be_passed_if_not_detected() {
     let dir = test_dir("unnamed");
-    let model = routed(&dir, 6).unwrap();
-    let server = Server::start_unnamed(&model.file, &["--load-mode", "none"]).unwrap();
+    let (moved, server) = engine_with_a_moved_model(&dir);
     let pid = server.pid().to_string();
     let missing = "The model file was not found. Pass its path with --model.\n";
 
@@ -959,7 +966,7 @@ fn root_model_file_can_be_passed_if_not_detected() {
     let none = "No model was found in the engine. If it has one, pass its path with --model.";
     assert!(output_text.starts_with(none), "{output_text}");
 
-    let named = ["--model", model.file.to_str().unwrap()];
+    let named = ["--model", moved.to_str().unwrap()];
     let recording = Recording::start(&dir, &[&["--passes", "60", &pid], &named[..]].concat());
     let (status, output_text) = server.busy_during(|| recording.wait_for_exit());
     assert_eq!(
@@ -998,9 +1005,8 @@ fn engine_line(list: &str, pid: u32, description: &str) -> Option<usize> {
 #[ignore = "needs root and the engine"]
 fn root_multiple_engines_are_listed() {
     let dir = test_dir("several");
-    let model = routed(&dir, 6).unwrap();
-    // Has the lowest PID, but must be listed last because it has no model.
-    let unnamed = Server::start_unnamed(&model.file, &["--load-mode", "none"]).unwrap();
+    // Has the lowest PID, but must be listed last because its model is unknown.
+    let (_, unnamed) = engine_with_a_moved_model(&test_dir("several-moved"));
     let (_, one) = engine(&dir);
     let (_, two) = engine(&dir);
     let lock = lock_engine_search().unwrap();
@@ -1014,7 +1020,7 @@ fn root_multiple_engines_are_listed() {
     let output_text = String::from_utf8(output.stderr).unwrap();
     let list = engine_list(&mut Command::new(PROGRAM));
     for list in [&output_text, &list] {
-        let last = engine_line(list, unnamed.pid(), "no model");
+        let last = engine_line(list, unnamed.pid(), "no model found");
         for server in [&one, &two] {
             let index = engine_line(list, server.pid(), "3.0 MiB routed-6.gguf");
             assert!(index.is_some() && index < last, "{list}");
@@ -1041,11 +1047,11 @@ fn engine_of_the_same_user_is_listed_without_root() {
     assert!(!is_root, "run this test as a normal user");
     let dir = test_dir("own");
     let (model, server) = engine(&dir);
-    let unnamed = Server::start_unnamed(&model.file, &["--load-mode", "none"]).unwrap();
+    let unnamed = Server::start_unnamed(&model.file, &["--load-mode", "none"], &[]).unwrap();
     let pid = server.pid().to_string();
     let list = engine_list(&mut Command::new(PROGRAM));
     assert!(lists_engine(&list, server.pid()), "{list}");
-    let has_none = engine_line(&list, unnamed.pid(), "no model");
+    let has_none = engine_line(&list, unnamed.pid(), "no model found");
     assert!(has_none.is_some(), "{list}");
     assert!(
         list.contains("to include the engines of other users"),

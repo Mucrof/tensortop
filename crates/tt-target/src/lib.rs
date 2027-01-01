@@ -26,6 +26,7 @@ mod launch;
 mod load_state;
 mod memory;
 mod merged;
+mod model_search;
 mod page_cache;
 mod probe_location;
 mod query;

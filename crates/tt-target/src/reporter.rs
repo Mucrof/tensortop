@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use tt_model::{Model, SetId, TensorId};
+use tt_model::{SetId, TensorId};
 use tt_probe::PageInterval;
 use tt_session::{
     Access, CallId, ComputeGraph, ContextId, DiskInterval, ExpertSelection, FoundLocations,
@@ -32,7 +32,7 @@ use crate::{
     graph::{Graph, WeightChanges, WeightId},
     load_state::{Check, LoadTracker},
     memory::{Address, Mapping, Mappings, Process},
-    merged::{merged_by_ollama, tensors_in},
+    merged::{matches_file, merged_by_ollama, tensors_in},
     ram::RamTracker,
     raw_struct::Weight,
     search::{SearchRequest, TensorKey},
@@ -1689,14 +1689,6 @@ fn decode_utf8(bytes: &[u8]) -> (String, &[u8]) {
     (text, &[])
 }
 
-/// Whether the tensor in the file has the same type and size. A file can also contain tensors that
-/// were repacked before they were saved.
-fn matches_file(weight: &Weight, model: &Model, tensor: TensorId) -> bool {
-    model.tensor(tensor).is_some_and(|t| {
-        type_before_repacking(t.ty.0) == weight.ty && t.range.len_bytes() == weight.size_bytes
-    })
-}
-
 /// Whether this is a copy in anonymous memory.
 fn is_copy(location: Location) -> bool {
     matches!(location, Location::Repacked | Location::Copied)
@@ -1750,7 +1742,7 @@ mod tests {
     };
 
     use tt_fixtures::{GeneratedModel, GeneratedTensor, Mapper};
-    use tt_model::{PageSize, Piece, TensorTable};
+    use tt_model::{Model, PageSize, Piece, TensorTable};
     use tt_probe::{FileEvents, PageWord, Scheduler};
     use tt_session::{PassNumber, Session, TableTraffic, Usage};
 

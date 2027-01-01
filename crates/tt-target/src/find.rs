@@ -72,10 +72,16 @@ pub fn select_processes(which: Option<&str>) -> Vec<ProcessEntry> {
 /// processes if `which` is `None`. A router, for example, starts a child process for each model.
 /// The engines with the most to show come first.
 pub fn find_engines(which: Option<&str>, models: &[PathBuf]) -> Vec<FoundProcess> {
-    let poll = |e: ProcessEntry| FoundProcess {
-        pid: e.pid,
-        program: e.program(),
-        engine: Engine::open(e.pid, models, which.is_some()),
+    let poll = |e: ProcessEntry| {
+        let mut engine = Engine::open(e.pid, models, which.is_some());
+        if let Ok(engine) = &mut engine {
+            engine.search_model();
+        }
+        FoundProcess {
+            pid: e.pid,
+            program: e.program(),
+            engine,
+        }
     };
     let mut processes: Vec<FoundProcess> = select_processes(which).into_iter().map(poll).collect();
     let rank = |found: &FoundProcess| match &found.engine {

@@ -12,8 +12,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::File,
-    mem,
-    ops::Range,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -26,15 +24,16 @@ use crate::{
     system,
 };
 
-/// Maximum amount of engine memory to scan. The heap is scanned first, and llama.cpp's tensor
-/// structs are near its start, so the limit only matters if a tensor can't be found.
+/// Maximum amount of engine memory to scan, which takes about 0.2 seconds. The heap is scanned
+/// first, and llama.cpp's tensor structs are near its start, so the limit only matters if something
+/// can't be found.
 const MAX_SCAN_BYTES: u64 = 256 << 20;
 /// Maximum size of the `pagemap` entries to read. That covers 128 GiB of address space, for which
 /// the kernel needs about a second. Larger mappings contain tensor data, or only reserve address
 /// space.
 const MAX_PAGEMAP_BYTES: u64 = 256 << 20;
 /// Amount of memory to read at once.
-const CHUNK_BYTES: usize = 4 << 20;
+pub const CHUNK_BYTES: usize = 4 << 20;
 /// ggml allocates tensor structs at multiples of this.
 /// ENGINE(llama.cpp b13710): ggml/include/ggml.h GGML_MEM_ALIGN
 const STRUCT_ALIGNMENT: usize = 16;
@@ -69,12 +68,56 @@ pub struct Searcher<'a> {
     pub cancelled: &'a AtomicBool,
 }
 
+/// Collects something from the engine's memory, which it gets in chunks.
+pub trait Scan {
+    /// Size of what it looks for. Consecutive chunks overlap by this many bytes, so that nothing on
+    /// their boundary is missed.
+    fn overlap_bytes(&self) -> usize;
+
+    fn add_chunk(&mut self, chunk: &[u8]);
+
+    /// Whether the rest of the memory doesn't matter. This is checked after every mapping.
+    fn is_complete(&self) -> bool {
+        false
+    }
+}
+
 impl Searcher<'_> {
+    /// Passes the engine's anonymous memory to `scan`, up to a limit.
+    pub fn read_memory(&self, maps: &Mappings, scan: &mut impl Scan) {
+        let Ok(pagemap) = File::open(self.process.file("pagemap")) else {
+            return;
+        };
+        let mut budget_bytes = MAX_SCAN_BYTES;
+        let mut buffer = vec![0; CHUNK_BYTES + scan.overlap_bytes()];
+        for mapping in searchable(maps, self.page_bytes) {
+            // Only read resident pages. Reading the others would swap them back in.
+            let full_range = (mapping.start, mapping.end.0 - mapping.start.0);
+            let resident = resident_ranges(&pagemap, full_range, self.page_bytes, self.cancelled);
+            for (start, end) in resident.unwrap_or_default() {
+                for at in (start..end).step_by(CHUNK_BYTES) {
+                    if budget_bytes == 0 || self.cancelled.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let count = usize::try_from(end - at).unwrap_or(usize::MAX);
+                    let count = count.min(buffer.len());
+                    let chunk = &mut buffer[..count];
+                    let read = system::read_up_to(self.process.0, mapping.start.0 + at, chunk);
+                    let chunk = &chunk[..read.unwrap_or(0)];
+                    budget_bytes = budget_bytes.saturating_sub(chunk.len() as u64);
+                    scan.add_chunk(chunk);
+                }
+            }
+            if scan.is_complete() {
+                return;
+            }
+        }
+    }
+
     /// Returns the tensors that were found, grouped by buffer. A tensor that the engine keeps in
     /// two buffers is in both groups. Returns `None` if the search was cancelled.
     pub fn search(&self, request: SearchRequest) -> Option<Vec<Vec<Weight>>> {
-        let pagemap = File::open(self.process.file("pagemap"));
-        let (Ok(maps), Ok(pagemap)) = (self.process.mappings(), pagemap) else {
+        let Ok(maps) = self.process.mappings() else {
             return Some(Vec::new());
         };
         let missing: HashSet<TensorKey> = request.required.into_iter().collect();
@@ -84,35 +127,27 @@ impl Searcher<'_> {
         if !self.layout.variant.keeps_merged_parts {
             wanted.extend(request.merged);
         }
-        let types: BTreeSet<u32> = wanted.iter().map(|key| key.ty).collect();
-        let mut scan = Scan {
+        let found = self.find_tensors(&maps, Some(Wanted::new(wanted, missing)));
+        let cancelled = self.cancelled.load(Ordering::Relaxed);
+        (!cancelled).then_some(found)
+    }
+
+    /// Returns the tensors of all loaded models, grouped by buffer. If the engine has merged some of
+    /// them, only the merged tensor is included.
+    pub fn all_tensors(&self, maps: &Mappings) -> Vec<Vec<Weight>> {
+        self.find_tensors(maps, None)
+    }
+
+    fn find_tensors(&self, maps: &Mappings, wanted: Option<Wanted>) -> Vec<Vec<Weight>> {
+        let mut scan = TensorScan {
             searcher: self,
-            maps: &maps,
+            maps,
             wanted,
-            types: types.into_iter().collect(),
-            missing,
             buffers: HashMap::new(),
             found: BTreeMap::new(),
-            budget_bytes: MAX_SCAN_BYTES,
-            scratch: vec![0; CHUNK_BYTES + self.layout.tensor_bytes],
         };
-        for mapping in searchable(&maps, self.page_bytes) {
-            // Only read resident pages. Reading the others would swap them back in.
-            let size = mapping.end.0 - mapping.start.0;
-            let full_range = (mapping.start, size);
-            let resident = resident_ranges(&pagemap, full_range, self.page_bytes, self.cancelled);
-            for (start, end) in resident.unwrap_or_default() {
-                scan.read(mapping.start.0 + start..mapping.start.0 + end);
-            }
-            // Finish the current mapping even if nothing is missing. A second model can contain a
-            // tensor with the same name, type and size.
-            if scan.missing.is_empty() || scan.should_stop() {
-                break;
-            }
-        }
-        let cancelled = self.cancelled.load(Ordering::Relaxed);
-        let found = scan.found.into_values();
-        (!cancelled).then(|| found.map(without_overlaps).collect())
+        self.read_memory(maps, &mut scan);
+        scan.found.into_values().map(without_overlaps).collect()
     }
 }
 
@@ -162,67 +197,80 @@ fn searchable(maps: &Mappings, page_bytes: u64) -> Vec<&Mapping> {
     found
 }
 
-struct Scan<'a> {
-    searcher: &'a Searcher<'a>,
-    maps: &'a Mappings,
-    wanted: HashSet<TensorKey>,
-    /// The distinct types in `wanted`, for a cheap first check.
+/// The tensors to search for.
+struct Wanted {
+    tensors: HashSet<TensorKey>,
+    /// The distinct types in `tensors`, for a cheap first check.
     types: Vec<u32>,
     /// Required tensors that have not been found yet.
     missing: HashSet<TensorKey>,
+}
+
+impl Wanted {
+    fn new(tensors: HashSet<TensorKey>, missing: HashSet<TensorKey>) -> Wanted {
+        let types: BTreeSet<u32> = tensors.iter().map(|key| key.ty).collect();
+        Wanted {
+            tensors,
+            types: types.into_iter().collect(),
+            missing,
+        }
+    }
+}
+
+/// Collects the structs of weights.
+struct TensorScan<'a> {
+    searcher: &'a Searcher<'a>,
+    maps: &'a Mappings,
+    /// `None` to collect all weights.
+    wanted: Option<Wanted>,
     /// The buffers seen so far, or `None` for one that is not a live weight buffer.
     buffers: HashMap<Address, Option<BufferData>>,
     /// The tensors found in each buffer. A set, because the engine can have several copies of the
     /// same struct.
     found: BTreeMap<Address, BTreeSet<Weight>>,
-    budget_bytes: u64,
-    scratch: Vec<u8>,
 }
 
-impl Scan<'_> {
-    fn should_stop(&self) -> bool {
-        self.budget_bytes == 0 || self.searcher.cancelled.load(Ordering::Relaxed)
+impl Scan for TensorScan<'_> {
+    fn overlap_bytes(&self) -> usize {
+        self.searcher.layout.tensor_bytes
     }
 
-    /// Scans a range of resident memory for tensor structs.
-    fn read(&mut self, range: Range<u64>) {
+    fn add_chunk(&mut self, chunk: &[u8]) {
         let layout = &self.searcher.layout;
         let (struct_bytes, variant) = (layout.tensor_bytes, layout.variant);
-        let mut scratch = mem::take(&mut self.scratch);
-        for start in range.clone().step_by(CHUNK_BYTES) {
-            if self.should_stop() {
-                break;
-            }
-            // Chunks overlap by one struct, so that one on the boundary is not missed.
-            let count = usize::try_from(range.end - start).unwrap_or(usize::MAX);
-            let buffer = &mut scratch[..count.min(CHUNK_BYTES + struct_bytes)];
-            let read = system::read_up_to(self.searcher.process.0, start, buffer);
-            let bytes = &buffer[..read.unwrap_or(0)];
-            self.budget_bytes = self.budget_bytes.saturating_sub(bytes.len() as u64);
-            let offsets = (0..CHUNK_BYTES).step_by(STRUCT_ALIGNMENT);
-            let structs = offsets.map_while(|at| bytes.get(at..at + struct_bytes));
-            for tensor in structs.map(|bytes| RawTensor::new(bytes, variant)) {
-                if self.may_be_weight(&tensor) {
-                    self.check(&tensor);
-                }
+        let offsets = (0..CHUNK_BYTES).step_by(STRUCT_ALIGNMENT);
+        let structs = offsets.map_while(|at| chunk.get(at..at + struct_bytes));
+        for tensor in structs.map(|bytes| RawTensor::new(bytes, variant)) {
+            if self.may_be_weight(&tensor) {
+                self.check(&tensor);
             }
         }
-        self.scratch = scratch;
     }
 
+    /// The current mapping is always finished. A second model can contain a tensor with the same
+    /// name, type and size.
+    fn is_complete(&self) -> bool {
+        let wanted = self.wanted.as_ref();
+        wanted.is_some_and(|wanted| wanted.missing.is_empty())
+    }
+}
+
+impl TensorScan<'_> {
     /// Cheap check that rejects nearly everything that is not a weight.
     fn may_be_weight(&self, tensor: &RawTensor<'_>) -> bool {
         let operations = &self.searcher.layout.operations;
+        let wanted = self.wanted.as_ref();
         let has_expected_operation = if tensor.view_of().is_none() {
             tensor.operation() == operations.none
         } else {
             // If ik_llama.cpp merges tensors, it loads each of them into a view of the merged one.
-            operations.views.contains(&tensor.operation())
+            // Both together would count as an overlap.
+            wanted.is_some() && operations.views.contains(&tensor.operation())
         };
         has_expected_operation
             && !tensor.buffer().is_none()
             && !tensor.data().is_none()
-            && self.types.contains(&tensor.ty())
+            && wanted.is_none_or(|wanted| wanted.types.contains(&tensor.ty()))
     }
 
     /// Returns whether the struct at this address describes a repacked tensor.
@@ -234,7 +282,7 @@ impl Scan<'_> {
         read.is_ok() && RawTensor::new(&bytes, layout.variant).is_repacked()
     }
 
-    /// Adds the tensor to `found` if it is one of the wanted ones and its buffer is live.
+    /// Adds the tensor to `found` if it is wanted and its buffer is live.
     fn check(&mut self, tensor: &RawTensor<'_>) {
         let mut weight = tensor.weight(None);
         let key = TensorKey {
@@ -242,7 +290,8 @@ impl Scan<'_> {
             ty: weight.ty,
             size_bytes: weight.size_bytes,
         };
-        if !self.wanted.contains(&key) {
+        let wanted = self.wanted.as_ref();
+        if wanted.is_some_and(|wanted| !wanted.tensors.contains(&key)) {
             return;
         }
         let at = tensor.buffer();
@@ -265,7 +314,9 @@ impl Scan<'_> {
         if !tensor.view_of().is_none() {
             weight.is_repacked = self.is_repacked(tensor.view_of());
         }
-        self.missing.remove(&key);
+        if let Some(wanted) = &mut self.wanted {
+            wanted.missing.remove(&key);
+        }
         self.found.entry(at).or_default().insert(weight);
     }
 
@@ -290,7 +341,7 @@ impl Scan<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::{
         fmt::Write,
         fs,
@@ -324,7 +375,7 @@ mod tests {
     /// freed, so they can't run at the same time.
     static SERIAL: Mutex<()> = Mutex::new(());
 
-    fn searcher(cancelled: &AtomicBool) -> Searcher<'_> {
+    pub fn searcher(cancelled: &AtomicBool) -> Searcher<'_> {
         Searcher {
             process: Process::current(),
             layout: layout(),

@@ -43,6 +43,14 @@ pub fn tensors_in<'a>(weight: &'a Weight, model: &Model) -> Vec<(TensorId, Cow<'
     same_name.into_iter().collect()
 }
 
+/// Whether the tensor in the file has the same type and size. A file can also contain tensors that
+/// were repacked before they were saved.
+pub fn matches_file(weight: &Weight, model: &Model, tensor: TensorId) -> bool {
+    model.tensor(tensor).is_some_and(|t| {
+        type_before_repacking(t.ty.0) == weight.ty && t.range.len_bytes() == weight.size_bytes
+    })
+}
+
 /// Splits a merged tensor. Returns `None` if it isn't one, or if the sizes of the parts don't match.
 fn split<'a>(weight: &Weight, model: &Model) -> Option<Vec<(TensorId, Cow<'a, Weight>)>> {
     MERGED.iter().find_map(|(merged, parts)| {

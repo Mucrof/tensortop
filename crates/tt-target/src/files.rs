@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use tt_model::{FileIndex, Model, TableEntry, Vocabulary};
+use tt_model::{FileIndex, Model, TableEntry, TensorId, Vocabulary};
 use tt_probe::MappedFile;
 
 use crate::{
@@ -226,6 +226,22 @@ impl ModelOnDisk {
         let vocabulary = parsed.map_err(|reason| format!("{}: {reason}", self.path.display()))?;
         self.vocabulary = Some(vocabulary);
         Ok(())
+    }
+
+    /// Reads a part of a tensor from the file. The offset is relative to the start of the tensor.
+    pub fn read_tensor(
+        &self,
+        tensor: TensorId,
+        offset_bytes: u64,
+        buffer: &mut [u8],
+    ) -> io::Result<()> {
+        let range = self.model.tensor(tensor).map(|tensor| &tensor.range);
+        let range = range.ok_or(io::ErrorKind::NotFound)?;
+        let part = usize::try_from(range.file.0).ok();
+        let part = part.and_then(|index| self.parts.get(index));
+        let file = part.and_then(|part| part.file.as_ref());
+        let file = file.ok_or(io::ErrorKind::NotFound)?;
+        file.read_exact_at(buffer, range.start.saturating_add(offset_bytes))
     }
 
     /// Adds the tensors of an extra file to the model. Returns the file if they conflict.
@@ -509,6 +525,21 @@ impl Files {
         }
         files.build_models();
         Ok(files)
+    }
+
+    /// Returns the models at these paths, as the engine sees them. Other files are ignored.
+    pub fn read_models<'a>(
+        process: Process,
+        paths: impl Iterator<Item = &'a Path>,
+    ) -> Vec<ModelOnDisk> {
+        let Ok(mut files) = Files::new(process, &[]) else {
+            return Vec::new();
+        };
+        for path in paths {
+            files.check_argument(path);
+        }
+        files.build_models();
+        files.models
     }
 
     /// Reads the vocabularies of all models, and from now on of every new one. Fails if there are

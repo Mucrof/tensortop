@@ -106,7 +106,7 @@ fn root_reloaded_model_keeps_its_number() {
 fn root_engine_without_a_model_is_traced_until_it_loads_one() {
     let routed = model("unnamed");
     let options = ["--no-repack", "--sleep-idle-seconds", "1"];
-    let server = Server::start_unnamed(&routed.file, &options).unwrap();
+    let server = Server::start_unnamed(&routed.file, &options, &[]).unwrap();
     server.wait_until_asleep().unwrap();
     let engine = engine(&server);
     assert_eq!(engine.models().count(), 0);

@@ -5,6 +5,7 @@ use std::{
     fs::{self, File},
     io,
     path::PathBuf,
+    sync::atomic::AtomicBool,
 };
 
 use tt_session::Start;
@@ -17,7 +18,9 @@ use crate::{
     image::{Image, add_symtab_functions, images},
     info,
     memory::{Address, Mapping, Mappings, Process, file_name},
+    model_search::find_models,
     probe_location::{self, ProbeLocation},
+    search::Searcher,
     system,
 };
 
@@ -207,6 +210,22 @@ impl Engine {
             traces_experts: true,
             checks_accessed_bits: false,
         })
+    }
+
+    /// Searches the engine's memory for its model, if no model was found in another way. This can
+    /// take half a second. A model that is loaded later is found while the engine has the file open.
+    pub fn search_model(&mut self) {
+        let (Ok(ggml), Some(page_bytes)) = (&self.ggml, system::page_bytes()) else {
+            return;
+        };
+        if self.files.models.is_empty() {
+            self.files.models = find_models(&Searcher {
+                process: self.process,
+                layout: ggml.layout.clone(),
+                page_bytes,
+                cancelled: &AtomicBool::new(false),
+            });
+        }
     }
 
     /// Returns the model files of an engine whose passes can't be traced. Fails with the given

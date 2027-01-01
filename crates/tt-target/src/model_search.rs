@@ -1,0 +1,323 @@
+//! Identifies the model of an engine by the content of its memory.
+//!
+//! An engine that has copied its model has the file neither mapped nor open. If the file was chosen
+//! in a window or is named in a configuration file, for example, it isn't on the command line either.
+//! Its path is usually still in the engine's memory, but so are the paths of files that the engine
+//! doesn't use. For this reason, a file only counts if the engine has loaded the tensors in it.
+
+use std::{
+    borrow::Cow, cmp::Reverse, collections::BTreeSet, ffi::OsStr, io::BufRead, iter,
+    os::unix::ffi::OsStrExt, path::Path,
+};
+
+use tt_model::TensorId;
+
+use crate::{
+    buffer::Memory,
+    files::{Files, ModelOnDisk},
+    memory::Process,
+    merged::{matches_file, tensors_in},
+    raw_struct::Weight,
+    search::{Scan, Searcher},
+};
+
+/// The names of the files have this extension.
+const EXTENSION: &[u8] = b"gguf";
+/// Maximum length of a path.
+/// KERNEL(7.0, 7.4): include/uapi/linux/limits.h PATH_MAX
+const MAX_PATH_BYTES: usize = 4096;
+/// Maximum number of different texts that are checked for a path. A program can contain a whole
+/// catalog of models.
+const MAX_TEXTS: usize = 1000;
+/// How many tensors of a buffer are compared with the file, and how many bytes of each.
+const COMPARED_TENSORS: usize = 8;
+const COMPARED_BYTES: u64 = 4096;
+
+/// Returns the models that the engine has loaded and whose paths are in its memory.
+pub fn find_models(searcher: &Searcher) -> Vec<ModelOnDisk> {
+    let process = searcher.process;
+    let maps = process.mappings().unwrap_or_default();
+    let buffers = searcher.all_tensors(&maps);
+    // A router, for example, knows the paths of many models but loads none of them. Don't read the
+    // files then.
+    if buffers.is_empty() {
+        return Vec::new();
+    }
+    let mut texts = TextScan::default();
+    searcher.read_memory(&maps, &mut texts);
+    let paths = texts.found.iter().flat_map(|text| paths_in(text));
+    let mut models = Files::read_models(process, paths);
+    let matches = models
+        .iter()
+        .map(|on_disk| Match::new(process, &buffers, on_disk));
+    let matches: Vec<Match> = matches.collect();
+    let mut is_loaded = matches.iter().map(|one| one.is_loaded(&matches));
+    models.retain(|_| is_loaded.next() == Some(true));
+    models
+}
+
+/// How well a file matches the tensors in the engine's memory.
+struct Match {
+    /// The engine's buffers that contain tensors of this file, by index.
+    buffers: BTreeSet<usize>,
+    /// Number of the file's tensors in these buffers.
+    found: usize,
+    /// Number of the other tensors in the file that the engine normally loads.
+    missing: usize,
+    /// Whether the engine has loaded one of the missing tensors with another type, size or content.
+    /// Two quantizations of a model can have most of their tensors in common.
+    has_other_version: bool,
+}
+
+impl Match {
+    fn new(process: Process, buffers: &[Vec<Weight>], on_disk: &ModelOnDisk) -> Match {
+        let model = &on_disk.model;
+        let (mut of_file, mut found) = (BTreeSet::new(), BTreeSet::new());
+        let mut others = BTreeSet::new();
+        for (index, weights) in buffers.iter().enumerate() {
+            let tensors = weights.iter().flat_map(|weight| tensors_in(weight, model));
+            let tensors: Vec<(TensorId, Cow<'_, Weight>)> = tensors.collect();
+            let ids = tensors.iter().map(|(tensor, _)| *tensor);
+            if differs_from_file(process, &tensors, on_disk) {
+                others.extend(ids);
+            } else if !tensors.is_empty() {
+                of_file.insert(index);
+                found.extend(ids);
+            }
+        }
+        let expected = model.tensors().filter(|(_, tensor)| !tensor.skipped);
+        let missing = expected.filter(|(tensor, _)| !found.contains(tensor));
+        let missing: Vec<TensorId> = missing.map(|(tensor, _)| tensor).collect();
+        Match {
+            buffers: of_file,
+            found: found.len(),
+            missing: missing.len(),
+            has_other_version: missing.iter().any(|tensor| others.contains(tensor)),
+        }
+    }
+
+    /// Whether the engine has loaded this file and none of the others. Every model has its own
+    /// buffers, so if several files match the same buffer, only the best of them counts.
+    fn is_loaded(&self, all: &[Match]) -> bool {
+        let rank = |one: &Match| (one.found, Reverse(one.missing));
+        let is_as_good = |other: &&Match| {
+            other.is_possible()
+                && !other.buffers.is_disjoint(&self.buffers)
+                && rank(other) >= rank(self)
+        };
+        // This includes the file itself. If there is another one, it's unknown which of them the
+        // engine has loaded.
+        self.is_possible() && all.iter().filter(is_as_good).count() == 1
+    }
+
+    /// A few tensors can be missing, for example if they are swapped out or the engine ignores them.
+    fn is_possible(&self) -> bool {
+        !self.has_other_version && self.missing * 10 < self.found
+    }
+}
+
+/// Whether one of these tensors has another type, size or content in the engine than in the file.
+/// Two finetunes of a model only differ in the content.
+fn differs_from_file(
+    process: Process,
+    tensors: &[(TensorId, Cow<'_, Weight>)],
+    on_disk: &ModelOnDisk,
+) -> bool {
+    // The others can't be read, or their data has another layout than in the file.
+    let is_comparable = |(_, weight): &&(TensorId, Cow<'_, Weight>)| {
+        let is_merged = matches!(weight, Cow::Owned(_));
+        weight.memory == Some(Memory::Cpu) && !weight.is_repacked && !is_merged
+    };
+    let comparable: Vec<_> = tensors.iter().filter(is_comparable).collect();
+    let distance = comparable.len().div_ceil(COMPARED_TENSORS).max(1);
+    let mut compared = comparable.into_iter().step_by(distance);
+    let mut all = tensors.iter();
+    all.any(|(tensor, weight)| !matches_file(weight, &on_disk.model, *tensor))
+        || compared.any(|(tensor, weight)| has_other_data(process, weight, on_disk, *tensor))
+}
+
+/// Whether the engine has other data in a tensor than the file. Only the middle of the tensor is
+/// compared. Returns false if it can't be read.
+fn has_other_data(
+    process: Process,
+    weight: &Weight,
+    on_disk: &ModelOnDisk,
+    tensor: TensorId,
+) -> bool {
+    let count = weight.size_bytes.min(COMPARED_BYTES);
+    let offset = (weight.size_bytes - count) / 2;
+    let count = usize::try_from(count).unwrap_or(0);
+    let (mut in_engine, mut in_file) = (vec![0; count], vec![0; count]);
+    let piece = (weight.data.plus(offset), count);
+    process.read_pieces(&[piece], &mut in_engine).is_ok()
+        && on_disk.read_tensor(tensor, offset, &mut in_file).is_ok()
+        && in_engine != in_file
+}
+
+/// Collects all texts in the engine's memory that end like the name of a model file.
+#[derive(Default)]
+struct TextScan {
+    /// Sorted, so that the result doesn't change if there are too many files to read all of them.
+    found: BTreeSet<Vec<u8>>,
+}
+
+impl Scan for TextScan {
+    fn overlap_bytes(&self) -> usize {
+        MAX_PATH_BYTES
+    }
+
+    fn add_chunk(&mut self, chunk: &[u8]) {
+        for text in texts(chunk) {
+            if self.found.len() < MAX_TEXTS && !self.found.contains(text) {
+                self.found.insert(text.to_owned());
+            }
+        }
+    }
+}
+
+/// Returns the texts that end like the name of a model file. Every control character ends the
+/// previous text, such as the zero after a string or a line break.
+fn texts(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = bytes;
+    // `skip_until` uses `memchr`, which is much faster than a comparison at every byte.
+    let after_dots = iter::from_fn(move || {
+        let skipped = rest.skip_until(b'.').ok()?;
+        (skipped > 0).then_some(bytes.len() - rest.len())
+    });
+    let before_end = after_dots.filter(|at| bytes[*at..].starts_with(EXTENSION));
+    before_end.map(|at| {
+        let end = at + EXTENSION.len();
+        let text = &bytes[end.saturating_sub(MAX_PATH_BYTES)..end];
+        let before = text.iter().rposition(u8::is_ascii_control);
+        &text[before.map_or(0, |at| at + 1)..]
+    })
+}
+
+/// Returns the paths that a text can end with: the whole text, or the rest from any slash on. In a
+/// log message or in JSON, for example, there is something else before the path.
+fn paths_in(text: &[u8]) -> impl Iterator<Item = &Path> {
+    let slashes = (1..text.len()).filter(|at| text[*at] == b'/');
+    let starts = iter::once(0).chain(slashes);
+    starts.map(|start| Path::new(OsStr::from_bytes(&text[start..])))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{env, fs, sync::atomic::AtomicBool};
+
+    use super::*;
+    use crate::{
+        memory::Address,
+        search::{CHUNK_BYTES, tests::searcher},
+        system::FreshMemory,
+    };
+
+    /// A file that matches one buffer.
+    fn matching(buffer: usize, found: usize, missing: usize) -> Match {
+        Match {
+            buffers: BTreeSet::from([buffer]),
+            found,
+            missing,
+            has_other_version: false,
+        }
+    }
+
+    #[test]
+    fn only_the_best_match_for_a_buffer_is_loaded() {
+        let other_version = Match {
+            has_other_version: true,
+            ..matching(0, 100, 1)
+        };
+        let cases: [(&[Match], &[bool]); 6] = [
+            // Two models in the same engine.
+            (&[matching(0, 100, 0), matching(1, 20, 0)], &[true, true]),
+            (&[matching(0, 100, 0), matching(0, 100, 0)], &[false, false]),
+            // The second file has one more tensor, which the engine hasn't loaded.
+            (&[matching(0, 100, 0), matching(0, 100, 1)], &[true, false]),
+            (&[matching(0, 100, 1), matching(0, 1, 0)], &[true, false]),
+            (&[matching(0, 100, 10), other_version], &[false, false]),
+            (&[matching(0, 0, 0)], &[false]),
+        ];
+        for (index, (matches, expected)) in cases.into_iter().enumerate() {
+            let loaded = matches.iter().map(|one| one.is_loaded(matches));
+            assert_eq!(loaded.collect::<Vec<_>>(), expected, "case {index}");
+        }
+    }
+
+    /// With a GPU, the embedding table can be the only tensor that stays in RAM, and it can be the
+    /// only difference between two quantizations.
+    #[test]
+    fn file_with_another_version_of_a_tensor_is_rejected() {
+        let process = Process::current();
+        let dir = env::current_exe().unwrap().with_file_name("model-search");
+        fs::create_dir_all(&dir).unwrap();
+        let file = tt_fixtures::routed(&dir, 6).unwrap().file;
+        let on_disk = &Files::read_models(process, iter::once(file.as_path()))[0];
+        let weights = on_disk.model.tensors().map(|(_, tensor)| Weight {
+            name: tensor.name.clone(),
+            ty: tensor.ty.0,
+            size_bytes: tensor.range.len_bytes(),
+            data: Address::NONE,
+            memory: Some(Memory::GpuOffset),
+            is_repacked: false,
+            rows: 1,
+            experts: 1,
+            buffer: Address::NONE,
+        });
+        let (table, others): (Vec<_>, Vec<_>) =
+            weights.partition(|weight| weight.name == "token_embd.weight");
+        let is_possible = |table: Option<Weight>| {
+            let buffers = [table.into_iter().collect(), others.clone()];
+            Match::new(process, &buffers, on_disk).is_possible()
+        };
+        let table = table.into_iter().next().unwrap();
+        assert!(is_possible(Some(table.clone())));
+        let ty = table.ty + 1;
+        assert!(!is_possible(Some(Weight { ty, ..table })));
+        // The engine can also ignore a tensor.
+        assert!(is_possible(None));
+    }
+
+    #[test]
+    fn paths_are_recognized_in_other_text() {
+        let long = [&[b'x'; 5000][..], b" /models/a.gguf"].concat();
+        let cases: [(&[u8], &[&str]); 7] = [
+            (b"\0/models/a.gguf\0/b", &["/models/a.gguf"]),
+            (b"\x07models/a.gguf", &["models/a.gguf"]),
+            (b"LLAMA_ARG_MODEL=/models/a.gguf\0", &["/models/a.gguf"]),
+            (
+                b"{\"model\":\"/my models/a.gguf\",\"draft\":\"/models/b.gguf\"}",
+                &["/my models/a.gguf", "/models/b.gguf"],
+            ),
+            (
+                b"loading\n/models/\xc3\xa4.gguf\n",
+                &["/models/\u{e4}.gguf"],
+            ),
+            (b"/models/a.ggml\0a.ggu", &[]),
+            (&long, &["/models/a.gguf"]),
+        ];
+        for (memory, expected) in cases {
+            let found: Vec<&Path> = texts(memory).flat_map(paths_in).collect();
+            let text = String::from_utf8_lossy(memory);
+            for path in expected {
+                assert!(found.contains(&Path::new(path)), "{text}: {found:?}");
+            }
+            assert_eq!(found.is_empty(), expected.is_empty(), "{text}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn path_on_a_chunk_boundary_is_found() {
+        // This constant is in read-only memory, which isn't searched.
+        const TEXT: &[u8] = b"/models/on-a-boundary.gguf";
+        let mut memory = FreshMemory::new(2 * CHUNK_BYTES);
+        // Only resident pages are read, and the first chunk starts at the first one.
+        memory[..=CHUNK_BYTES].fill(1);
+        memory[CHUNK_BYTES - TEXT.len() / 2..][..TEXT.len()].copy_from_slice(TEXT);
+        let cancelled = AtomicBool::new(false);
+        let searcher = searcher(&cancelled);
+        let mut scan = TextScan::default();
+        searcher.read_memory(&searcher.process.mappings().unwrap(), &mut scan);
+        assert!(scan.found.contains(TEXT));
+    }
+}
