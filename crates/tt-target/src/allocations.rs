@@ -9,37 +9,73 @@ use crate::memory::{Address, Mapping, Process};
 /// Maximum size of the heap that glibc creates for a thread. Its address is a multiple of this.
 /// GLIBC(2.31, 2.43): malloc/arena.c HEAP_MAX_SIZE
 const HEAP_BYTES: u64 = 64 << 20;
-/// A mapping isn't split into more parts than this. The rest of it is returned as one part.
-const MAX_PARTS: usize = 1000;
+/// A mapping isn't split into more parts than this. The rest of it is returned as one part. By
+/// default, llama.cpp's server saves up to 8 GiB of earlier prompts, each in a separate block.
+/// ENGINE(llama.cpp b13710): common/common.h common_params::cache_ram_mib
+const MAX_PARTS: usize = 10_000;
 
-/// Returns the address and the size of each part. Neighboring parts that weren't allocated by glibc
-/// are returned as one.
-pub fn split(process: Process, mapping: &Mapping, page_bytes: u64) -> Vec<(Address, u64)> {
+/// A part of a mapping.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Part {
+    pub start: Address,
+    pub bytes: u64,
+    /// If this is a heap, the address of the one that glibc has created before it for the same
+    /// threads, or [`Address::NONE`] for the first one. `None` for everything else.
+    pub previous_heap: Option<Address>,
+}
+
+/// Returns the parts of a mapping. Neighboring parts that weren't allocated by glibc are returned as
+/// one.
+pub fn split(process: Process, mapping: &Mapping, page_bytes: u64) -> Vec<Part> {
+    if mapping.path == "[heap]" {
+        return split_main_heap(mapping, page_bytes);
+    }
+    let unknown_part = |from: u64, to: u64| Part {
+        start: Address(from),
+        bytes: to - from,
+        previous_heap: None,
+    };
     let mut parts = Vec::new();
     let end = mapping.end.0;
     let (mut at, mut unknown) = (mapping.start.0, mapping.start.0);
     while at < end && parts.len() < MAX_PARTS {
-        let Some(bytes) = allocated_bytes(process, Address(at), page_bytes) else {
+        let Some(mut found) = allocation(process, Address(at), page_bytes) else {
             at = (at + 1).next_multiple_of(HEAP_BYTES);
             continue;
         };
         if unknown < at {
-            parts.push((Address(unknown), at - unknown));
+            parts.push(unknown_part(unknown, at));
         }
-        let bytes = bytes.min(end - at);
-        parts.push((Address(at), bytes));
-        at += bytes;
+        found.bytes = found.bytes.min(end - at);
+        parts.push(found);
+        at += found.bytes;
         unknown = at;
     }
     if unknown < end {
-        parts.push((Address(unknown), end - unknown));
+        parts.push(unknown_part(unknown, end));
     }
     parts
 }
 
-/// Returns how much memory glibc has mapped at this address, for a single large block or as the
-/// heap of a thread. Returns `None` if it's neither of them.
-fn allocated_bytes(process: Process, at: Address, page_bytes: u64) -> Option<u64> {
+/// The heap of the main thread has no header and grows without a limit. This divides it into parts
+/// that look like the heaps of another thread. They overlap by a page, so that nothing on their
+/// boundary is missed.
+fn split_main_heap(mapping: &Mapping, page_bytes: u64) -> Vec<Part> {
+    let starts = (mapping.start.0..mapping.end.0).step_by(HEAP_BYTES as usize);
+    let part = |start: u64| Part {
+        start: Address(start),
+        bytes: (mapping.end.0 - start).min(HEAP_BYTES + page_bytes),
+        previous_heap: Some(match start == mapping.start.0 {
+            true => Address::NONE,
+            false => Address(start - HEAP_BYTES),
+        }),
+    };
+    starts.map(part).collect()
+}
+
+/// Returns what glibc has mapped at this address: a single large block or the heap of a thread.
+/// Returns `None` if it's neither of them.
+fn allocation(process: Process, at: Address, page_bytes: u64) -> Option<Part> {
     let word = |index: u64| process.u64(at.plus(index * 8)).ok();
     let is_valid = |bytes: u64| bytes > 0 && bytes.is_multiple_of(page_bytes);
 
@@ -53,7 +89,11 @@ fn allocated_bytes(process: Process, at: Address, page_bytes: u64) -> Option<u64
     if offset <= 1 && size & FLAGS == IS_MMAPPED {
         let bytes = size & !FLAGS;
         let possible = [bytes, bytes.saturating_add(16)];
-        return possible.into_iter().find(|bytes| is_valid(*bytes));
+        return Some(Part {
+            start: at,
+            bytes: possible.into_iter().find(|bytes| is_valid(*bytes))?,
+            previous_heap: None,
+        });
     }
 
     // The heap of a thread begins with the address of its arena, the address of the previous heap
@@ -66,7 +106,11 @@ fn allocated_bytes(process: Process, at: Address, page_bytes: u64) -> Option<u64
         && used <= accessible
         && accessible <= HEAP_BYTES
         && is_valid(accessible);
-    is_heap.then_some(accessible)
+    is_heap.then_some(Part {
+        start: at,
+        bytes: accessible,
+        previous_heap: Some(Address(previous)),
+    })
 }
 
 #[cfg(test)]
@@ -78,8 +122,8 @@ mod tests {
 
     const PAGE: u64 = 4096;
 
-    fn allocated(at: u64) -> Option<u64> {
-        allocated_bytes(Process::current(), Address(at), PAGE)
+    fn allocated(at: u64) -> Option<Part> {
+        allocation(Process::current(), Address(at), PAGE)
     }
 
     fn address_of<T>(memory: &[T]) -> u64 {
@@ -94,28 +138,37 @@ mod tests {
         const LARGE: u64 = 32 << 20;
         let block = vec![1_u8; usize::try_from(LARGE).unwrap()];
         let start = address_of(&block) / PAGE * PAGE;
-        assert_eq!(allocated(start), Some(LARGE + PAGE));
+        let expected = Part {
+            start: Address(start),
+            bytes: LARGE + PAGE,
+            previous_heap: None,
+        };
+        assert_eq!(allocated(start), Some(expected));
         assert_eq!(allocated(start + PAGE), None);
 
         // The main thread is the only one that uses the main heap.
         let small = thread::spawn(|| vec![1_u8; 100]).join().unwrap();
         let start = address_of(&small) / HEAP_BYTES * HEAP_BYTES;
-        let bytes = allocated(start).unwrap();
-        assert!((start..start + bytes).contains(&address_of(&small)));
+        let heap = allocated(start).unwrap();
+        assert!((start..start + heap.bytes).contains(&address_of(&small)));
+        assert_eq!(heap.previous_heap, Some(Address::NONE));
     }
 
-    fn split_memory(memory: &[u8]) -> Vec<(Address, u64)> {
-        let start = address_of(memory);
+    fn split_mapping(start: u64, bytes: u64, path: &str) -> Vec<Part> {
         let mapping = Mapping {
             start: Address(start),
-            end: Address(start + memory.len() as u64),
+            end: Address(start + bytes),
             writable: true,
             executable: false,
             offset_bytes: 0,
             file: None,
-            path: String::new(),
+            path: path.to_owned(),
         };
         split(Process::current(), &mapping, PAGE)
+    }
+
+    fn split_memory(memory: &[u8]) -> Vec<Part> {
+        split_mapping(address_of(memory), memory.len() as u64, "")
     }
 
     #[test]
@@ -126,12 +179,12 @@ mod tests {
             let at = usize::try_from(at - start).unwrap();
             memory[at..at + 32].copy_from_slice(words.map(u64::to_le_bytes).as_flattened());
         };
-        // Two blocks of different versions of glibc, something else, the heap of a thread and
+        // Two blocks of different versions of glibc, something else, the second heap of a thread and
         // something else.
         let heap = (start + HEAP_BYTES).next_multiple_of(HEAP_BYTES);
         write(start, [0, (70 * PAGE) | 2, 1, 1]);
         write(start + 70 * PAGE, [0, (3 * PAGE - 16) | 2, 1, 1]);
-        write(heap, [heap + 48, 0, 5 * PAGE, 6 * PAGE]);
+        write(heap, [heap + 48, HEAP_BYTES, 5 * PAGE, 6 * PAGE]);
         let starts = [
             start,
             start + 70 * PAGE,
@@ -140,8 +193,29 @@ mod tests {
             heap + 6 * PAGE,
             start + 4 * HEAP_BYTES,
         ];
-        let expected = starts.windows(2).map(|w| (Address(w[0]), w[1] - w[0]));
+        let expected = starts.windows(2).map(|w| Part {
+            start: Address(w[0]),
+            bytes: w[1] - w[0],
+            previous_heap: (w[0] == heap).then_some(Address(HEAP_BYTES)),
+        });
         assert_eq!(split_memory(&memory), expected.collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn main_heap_is_divided_like_the_heaps_of_a_thread() {
+        const START: u64 = 0x5555_0000_1000;
+        let parts = split_mapping(START, 2 * HEAP_BYTES + 3 * PAGE, "[heap]");
+        let parts = parts.iter().map(|part| {
+            let previous = part.previous_heap.unwrap();
+            (part.start.0, part.bytes, previous.0)
+        });
+        let (second, third) = (START + HEAP_BYTES, START + 2 * HEAP_BYTES);
+        let expected = [
+            (START, HEAP_BYTES + PAGE, 0),
+            (second, HEAP_BYTES + PAGE, START),
+            (third, 3 * PAGE, second),
+        ];
+        assert_eq!(parts.collect::<Vec<_>>(), expected);
     }
 
     #[test]
@@ -153,6 +227,6 @@ mod tests {
         }
         let parts = split_memory(&memory);
         assert_eq!(parts.len(), MAX_PARTS + 1);
-        assert_eq!(parts[MAX_PARTS].1, 10 * PAGE);
+        assert_eq!(parts[MAX_PARTS].bytes, 10 * PAGE);
     }
 }

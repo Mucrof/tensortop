@@ -12,11 +12,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::File,
+    iter,
     sync::atomic::{AtomicBool, Ordering},
 };
 
 use crate::{
-    allocations::split,
+    allocations::{Part, split},
     buffer::{Buffer, BufferData, Memory},
     ggml::{Layout, USAGE_WEIGHTS},
     memory::{Address, Mapping, Mappings, Process},
@@ -25,10 +26,14 @@ use crate::{
     system,
 };
 
-/// Maximum amount of engine memory to scan, which takes about 0.2 seconds. The heap is scanned
-/// first, and llama.cpp's tensor structs are near its start, so the limit only matters if something
-/// can't be found.
+/// Maximum amount of engine memory to scan, which takes about 0.2 seconds. The parts that are most
+/// likely to contain the tensor structs come first, so the limit only matters if something can't be
+/// found.
 const MAX_SCAN_BYTES: u64 = 256 << 20;
+/// llama.cpp allocates a block for the structs of all tensors, with 368 bytes for each. So a larger
+/// block contains something else, unless the model has more than 2,800 tensors.
+/// ENGINE(llama.cpp b13710): src/llama-model-loader.cpp llama_model_loader::create_tensor
+const MAX_STRUCTS_BYTES: u64 = 1 << 20;
 /// Maximum size of the `pagemap` entries to read. That covers 128 GiB of address space, for which
 /// the kernel needs about a second. Larger mappings contain tensor data, or only reserve address
 /// space.
@@ -115,11 +120,19 @@ impl Searcher<'_> {
         }
     }
 
-    /// Returns the writable anonymous memory: the heap first, then the others from small to large.
-    /// The largest parts contain tensor data and are the least likely to contain structs. Mappings
-    /// are left out if their `pagemap` entries exceed the limit.
+    /// Returns the writable anonymous memory in the order of the scan. Mappings are left out if their
+    /// `pagemap` entries exceed the limit.
+    ///
+    /// glibc puts small blocks into the heap of the thread that allocates them. A thread fills
+    /// several heaps of 64 MiB one after the other, and llama.cpp allocates the structs when it loads
+    /// the model, after the vocabulary, which can take more than one heap. Later the heaps grow with
+    /// the prompts that the server saves. So the heaps are scanned in the order in which they were
+    /// created, and the small blocks after the first heap of each thread. All other parts follow from
+    /// small to large, because the largest ones contain tensor data.
     fn searchable(&self, maps: &Mappings) -> Vec<(Address, u64)> {
         const ENTRY_BYTES: u64 = 8;
+        /// A crafted chain of heaps can be endless.
+        const MAX_HEAPS: usize = 16;
         let size = |mapping: &Mapping| mapping.end.0 - mapping.start.0;
         let is_heap = |mapping: &Mapping| mapping.path == "[heap]";
         let mut mappings: Vec<&Mapping> = maps
@@ -136,14 +149,28 @@ impl Searcher<'_> {
             }
             fits
         });
-        let parts = mappings.into_iter().flat_map(|mapping| {
-            let parts = split(self.process, mapping, self.page_bytes).into_iter();
-            parts.map(move |(start, bytes)| (!is_heap(mapping), bytes, start))
-        });
-        let mut parts: Vec<(bool, u64, Address)> = parts.collect();
-        parts.sort_unstable();
+        let parts = mappings
+            .into_iter()
+            .flat_map(|mapping| split(self.process, mapping, self.page_bytes));
+        let mut parts: Vec<Part> = parts.collect();
+        let previous = parts
+            .iter()
+            .filter_map(|part| Some((part.start, part.previous_heap?)));
+        let previous: HashMap<Address, Address> = previous.collect();
+        let order = |part: &Part| {
+            // 1 for the first heap of a thread, and 0 if this isn't a heap.
+            let chain = iter::successors(part.previous_heap, |at| previous.get(at).copied());
+            let rank = match chain.take(MAX_HEAPS).count() {
+                0 if part.bytes < MAX_STRUCTS_BYTES => 1,
+                0 => usize::MAX,
+                1 => 0,
+                number => number,
+            };
+            (rank, part.bytes, part.start)
+        };
+        parts.sort_by_cached_key(order);
         let parts = parts.into_iter();
-        parts.map(|(_, bytes, start)| (start, bytes)).collect()
+        parts.map(|part| (part.start, part.bytes)).collect()
     }
 
     /// Returns the tensors that were found, grouped by buffer. A tensor that the engine keeps in
@@ -730,6 +757,55 @@ pub mod tests {
         assert_eq!(names(&search(&["near"], &["far"])), ["near"]);
         assert_eq!(names(&search(&["near", "far"], &[])), ["near", "far"]);
         assert_eq!(names(&search(&["far"], &["near"])), ["near", "far"]);
+    }
+
+    /// A server has saved many prompts, in blocks of 2 MiB and in the heaps.
+    #[test]
+    fn heaps_are_scanned_in_the_order_of_their_creation() {
+        const HEAP: u64 = 64 << 20;
+        const IS_MMAPPED: u64 = 2;
+        let mut memory = FreshMemory::new(usize::try_from(5 * HEAP).unwrap());
+        let start = memory.as_ptr().addr() as u64;
+        let end = start + 5 * HEAP;
+        let first = start.next_multiple_of(HEAP);
+        // The kernel usually places a new heap below the earlier ones.
+        let (second, third) = (first + 2 * HEAP, first + HEAP);
+        let blocks = first + 3 * HEAP;
+        let (saved, small) = (2 << 20, PAGE as u64);
+        let headers = [
+            (first, [first + 48, 0, HEAP, HEAP]),
+            (second, [first + 48, first, HEAP, HEAP]),
+            (third, [first + 48, second, HEAP, HEAP]),
+            (blocks, [0, saved | IS_MMAPPED, 1, 1]),
+            (blocks + saved, [0, small | IS_MMAPPED, 1, 1]),
+        ];
+        for (at, words) in headers {
+            let at = usize::try_from(at - start).unwrap();
+            memory[at..at + 32].copy_from_slice(words.map(u64::to_le_bytes).as_flattened());
+        }
+        // The heap of the main thread is never read here.
+        const MAIN: u64 = 0x1000;
+        let maps = Mappings::parse(&format!(
+            "{MAIN:x}-{:x} rw-p 00000000 00:00 0                          [heap]\n\
+             {first:x}-{end:x} rw-p 00000000 00:00 0 \n",
+            MAIN + HEAP + 4096
+        ));
+        let cancelled = AtomicBool::new(false);
+        let parts = searcher(&cancelled).searchable(&maps);
+        let starts: Vec<u64> = parts.iter().map(|(start, _)| start.0).collect();
+        let rest = blocks + saved + small;
+        let expected = [
+            first,
+            MAIN,
+            blocks + saved,
+            MAIN + HEAP,
+            second,
+            third,
+            blocks,
+            rest,
+        ];
+        let expected = expected.into_iter().filter(|at| *at < end);
+        assert_eq!(starts, expected.collect::<Vec<_>>());
     }
 
     #[test]
