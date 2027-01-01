@@ -954,9 +954,14 @@ fn root_model_file_can_be_passed_if_not_detected() {
 
     let recording = Recording::start(&dir, &["--passes", "5", &pid]);
     let (status, output_text) = server.busy_during(|| recording.wait_for_exit());
-    let none = "No model is loaded yet. It will be recorded as soon as it is.\n";
-    let expected = format!("{none}Recorded 0 passes to recording.\n{missing}");
-    assert_eq!((output_text, status.code()), (expected, Some(1)));
+    // The passes of an unknown model count as lost events. How many there are until the recording
+    // ends depends on the time.
+    let begin = "No model is loaded yet. It will be recorded as soon as it is.\n\
+                 Recorded 0 passes to recording. ";
+    let end = format!(" lost, so the recording is incomplete.\n{missing}");
+    assert!(output_text.starts_with(begin), "{output_text}");
+    assert!(output_text.ends_with(&end), "{output_text}");
+    assert_eq!(status.code(), Some(1));
     fs::remove_file(dir.join("recording")).unwrap();
 
     let mut show = Command::new(PROGRAM);

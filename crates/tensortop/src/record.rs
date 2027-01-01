@@ -95,6 +95,7 @@ pub fn record(
 
     let mut passes = PassLimit::new(most_passes);
     let (mut write_error, mut unavailable) = (None, None);
+    let mut lost_events: u64 = 0;
     let text_warning = if args.options.text {
         "The file will contain the text of the conversation"
     } else {
@@ -157,6 +158,7 @@ pub fn record(
                     state: SourceState::Unavailable(reason),
                     ..
                 } => message::print_message(&no_accesses_message(reason)),
+                Observation::Lost { count, .. } => lost_events = lost_events.saturating_add(*count),
                 _ => {}
             }
             if passes.includes(&observation) {
@@ -181,14 +183,7 @@ pub fn record(
         return Err(error).with_context(|| format!("Cannot write {}", message::file_name(out)));
     }
     result?;
-    let pass_count = match passes.ended {
-        1 => "1 pass".to_owned(),
-        count => format!("{count} passes"),
-    };
-    message::print_message(&format!(
-        "Recorded {pass_count} to {}.",
-        message::file_name(out)
-    ));
+    message::print_message(&summary(out, passes.ended, lost_events));
     // Scripts that request a number of passes must be able to rely on it.
     if let Some(max) = most_passes
         && !passes.is_reached()
@@ -201,6 +196,20 @@ pub fn record(
         }
     }
     Ok(ExitReason::Quit)
+}
+
+/// Returns the last message, which says whether the recording is complete.
+fn summary(out: &Path, pass_count: u64, lost_events: u64) -> String {
+    let passes = match pass_count {
+        1 => "1 pass".to_owned(),
+        count => format!("{count} passes"),
+    };
+    let lost = match lost_events {
+        0 => String::new(),
+        1 => " 1 event was lost, so the recording is incomplete.".to_owned(),
+        count => format!(" {count} events were lost, so the recording is incomplete."),
+    };
+    format!("Recorded {passes} to {}.{lost}", message::file_name(out))
 }
 
 /// Returns why the tensors that a pass uses are unknown, or `None` if they are known.
@@ -318,6 +327,16 @@ mod tests {
         recording.write(&line).unwrap();
         recording.finish().unwrap();
         fs::remove_file(&path).expect("a recording with content is kept");
+    }
+
+    #[test]
+    fn summary_mentions_lost_events() {
+        let complete = summary(Path::new("file"), 2, 0);
+        assert_eq!(complete, "Recorded 2 passes to file.");
+        let incomplete = summary(Path::new("file"), 1, 40);
+        let expected =
+            "Recorded 1 pass to file. 40 events were lost, so the recording is incomplete.";
+        assert_eq!(incomplete, expected);
     }
 
     #[test]
