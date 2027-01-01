@@ -49,6 +49,14 @@ pub(crate) struct ModelLayout {
 const MAX_BYTES: u64 = 1 << 50;
 const MAX_PAGES: u32 = 1 << 31;
 const MAX_EXPERTS: u32 = 1 << 20;
+/// Maximum number of expert sets. Some lookups go through all of them. llama.cpp supports 512
+/// layers, and a layer has up to four sets.
+// ENGINE(llama.cpp b13710): src/llama-hparams.h LLAMA_MAX_LAYERS
+const MAX_EXPERT_SETS: usize = 1 << 12;
+/// Maximum number of experts in all tensors together. A report needs about 100 bytes for each of
+/// them. This is enough for 512 layers that have four tensors with 1024 experts each.
+// ENGINE(llama.cpp b13710): src/llama-hparams.h LLAMA_MAX_EXPERTS
+const MAX_SLICES: u64 = 1 << 21;
 
 impl ModelLayout {
     /// `None` if the model is too large.
@@ -76,7 +84,7 @@ impl ModelLayout {
             });
             words = end;
         }
-        if experts > MAX_EXPERTS {
+        if experts > MAX_EXPERTS || sets.len() > MAX_EXPERT_SETS {
             return None;
         }
         let layout = |(_, tensor): (_, &tt_model::Tensor)| {
@@ -115,6 +123,10 @@ impl ModelLayout {
             .tensors()
             .map(layout)
             .collect::<Option<Vec<TensorLayout>>>()?;
+        let slices: u64 = tensors.iter().map(|tensor| tensor.experts).sum();
+        if slices > MAX_SLICES {
+            return None;
+        }
         Some(ModelLayout {
             page_bytes,
             tensors,

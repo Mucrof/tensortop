@@ -1414,3 +1414,52 @@ fn only_last_16_unloaded_models_are_kept() {
     play(&mut session, &with_number(MODEL, 165));
     is_refused(&mut session, &with_number(MODEL, 166));
 }
+
+/// Returns the line for a model with these tensors: their names, shapes and sizes in bytes.
+fn model_with_tensors(
+    number: u32,
+    tensors: impl Iterator<Item = (String, Vec<u32>, u32)>,
+) -> String {
+    let (mut entries, mut file_bytes) = (Vec::new(), 0);
+    for (name, shape, bytes) in tensors {
+        entries.push(format!(r#"["{name}",0,{shape:?},0,{file_bytes},{bytes}]"#));
+        file_bytes += bytes;
+    }
+    format!(
+        r#"{{"model":{number},"at":0,"name":"","architecture":"llama","experts_used":[],"value_experts_used":[],"files":[["f",{file_bytes}]],"tensors":[{}]}}"#,
+        entries.join(",")
+    )
+}
+
+/// Some queries go through all expert sets, and a report needs memory for each expert of each
+/// tensor.
+#[test]
+fn model_with_too_many_experts_is_rejected() {
+    const MANY: u32 = 1 << 20;
+    for (layers, names, experts, is_accepted) in [
+        (4096, &["ffn_up_exps"][..], 2, true),
+        (4097, &["ffn_up_exps"], 2, false),
+        (1, &["ffn_up_exps", "ffn_down_exps"], MANY, true),
+        (
+            1,
+            &["ffn_up_exps", "ffn_down_exps", "ffn_norm"],
+            MANY,
+            false,
+        ),
+    ] {
+        let tensors = (0..layers).flat_map(|layer| {
+            let name = move |name| format!("blk.{layer}.{name}.weight");
+            let tensor = move |base| (name(base), vec![4, 4, experts], experts);
+            names.iter().map(tensor)
+        });
+        let model = from_line(&model_with_tensors(1, tensors)).unwrap();
+        let mut session = session_after(&[START]);
+        let result = session.observe(model.unwrap());
+        let result = result.map_err(|error| error.to_string());
+        let expected = match is_accepted {
+            true => Ok(()),
+            false => Err("the model is too large".to_owned()),
+        };
+        assert_eq!(result, expected, "{layers} layers with {names:?}");
+    }
+}
