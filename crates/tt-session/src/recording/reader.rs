@@ -4,14 +4,18 @@ use std::io::{self, BufRead, BufReader, Chain, Cursor, Read};
 
 use zstd::stream::read::Decoder;
 
-use super::json::Json;
+use super::json::{Json, MAX_LIST_BYTES};
 use super::{LineError, from_line};
-use crate::Observation;
+use crate::{Observation, PageRun};
 
 /// Maximum length of a line. The longest lines in practice list all pages of a model that are in
 /// RAM, with about 20 bytes per page run. This is enough for three million runs, or 50 GiB of
 /// scattered 16 KiB folios. A longer line can only be an attempt to use up memory.
 const MAX_LINE_BYTES: usize = 64 << 20;
+const _: () = assert!(
+    MAX_LIST_BYTES / size_of::<PageRun>() > MAX_LINE_BYTES / "[0,0,1,0],".len(),
+    "a line can contain more page runs than a list"
+);
 
 /// Maximum amount of uncompressed text in a recording. An engine with 25 passes per second takes
 /// days to reach it. A compressed file of 1 MB can expand to 30 GB, so without a limit, a malicious

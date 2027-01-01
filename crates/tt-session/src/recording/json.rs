@@ -12,6 +12,10 @@ use super::LineError;
 /// Maximum nesting depth of lists and objects. Recordings only need a few levels. Without a limit,
 /// a malicious file could overflow the stack.
 const MAX_DEPTH: u32 = 32;
+/// Maximum amount of memory for the entries of a list. This is enough for a line full of page runs,
+/// which are the longest lists in practice. The text of other entries can be much shorter than what
+/// they need in memory. For example, `[]` stands for an empty list of experts, which has 56 bytes.
+pub(super) const MAX_LIST_BYTES: usize = 160 << 20;
 
 /// Position in the text of a line. Reading a value moves it past that value.
 #[derive(Clone, Copy)]
@@ -61,6 +65,9 @@ impl<'a> Json<'a> {
             return Ok(list);
         }
         loop {
+            if size_of_val(&*list) >= MAX_LIST_BYTES {
+                return Err(self.error("too many entries in a list"));
+            }
             list.push(entry(self)?);
             if !self.consume_if(b',') {
                 self.expect(b']')?;

@@ -227,6 +227,15 @@ fn from_line_accepts_only_valid_lines() {
     }
 }
 
+/// This list takes 15 MB in a recording, but 280 MB in memory.
+#[test]
+fn list_that_needs_too_much_memory_is_rejected() {
+    let experts = vec!["[]"; 5_000_000].join(",");
+    let line = format!(r#"{{"pass":1,"ns":1,"rows":[],"experts":[{experts}]}}"#);
+    let error = from_line(&line).unwrap_err().to_string();
+    assert!(error.starts_with("too many entries in a list"), "{error}");
+}
+
 #[test]
 fn invalid_page_size_is_rejected() {
     let head = |page: u64| {
