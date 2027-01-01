@@ -110,7 +110,9 @@ tensortop shows which ones these are, and what it costs when they are missing.
 Granite Switch is a dense model that contains several LoRA adapters and uses at
 most one of them for each token. tensortop shows the used adapters in the same
 way as experts. In the passes of a long prompt before the last one they are
-unknown, and also if a GPU computes the last layer.
+unknown, and also if a GPU computes the last layer. llama.cpp replaces the
+control token that selects an adapter with a normal token, and `--text` shows
+that one, for example `<` instead of `<|guardian-core|>`.
 
 ## How much RAM a model needs
 
