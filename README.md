@@ -428,9 +428,11 @@ kernel uses the same bits to decide which pages to evict.
 
 ## Requirements and overhead
 
-tensortop needs Linux on x86-64. It is tested with the kernels of Debian 13
-(6.12), Ubuntu 26.04 (7.0), Fedora 43 and Arch (7.3) and CachyOS (7.4), and with
-models on ext4, XFS and Btrfs. For ZFS, see the [limitations](#limitations).
+tensortop needs Linux on x86-64. It is tested with the kernels of Ubuntu 24.04
+(6.8) and 26.04 (7.0), Debian 13, AlmaLinux 10 and openSUSE Leap 16 (6.12), NixOS
+26.11 (6.18), Fedora 43 and Arch (7.3), and CachyOS and openSUSE Tumbleweed (7.4),
+and with models on ext4, XFS and Btrfs. For ZFS, see the
+[limitations](#limitations).
 
 It needs root because it loads eBPF programs and reads the memory of another
 process. It also works with Secure Boot, but not if the kernel was started with
