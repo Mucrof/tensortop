@@ -12,7 +12,7 @@ use std::{
 };
 
 use tt_fixtures::Server;
-use tt_session::Observation;
+use tt_session::{Observation, PassEnded};
 use tt_target::{Engine, EngineSearch, IdleReason, StopSignal, find_engines};
 
 use crate::{StopOnDrop, model};
@@ -96,6 +96,10 @@ fn root_experts_are_reported_if_traced_from_engine_start() {
     let routed = model("from_its_start");
     let name = format!("llama-server-new-{}", process::id());
     let (stop, passes) = (StopSignal::new().unwrap(), Mutex::new(Vec::new()));
+    let has_experts = |pass: &PassEnded| {
+        let is_complete = pass.experts.iter().all(|used| used.incomplete.is_none());
+        is_complete && !pass.experts.is_empty()
+    };
     let trace_pages = || {
         let begin = Instant::now();
         let (pid, engine) = loop {
@@ -120,11 +124,14 @@ fn root_experts_are_reported_if_traced_from_engine_start() {
         let _end = StopOnDrop(&stop);
         let tracing = scope.spawn(trace_pages);
         let server = Server::start_called(&name, &["-m", routed.file.to_str().unwrap()]).unwrap();
-        // Wait for the next check for new libraries. The first of these passes are over before
-        // their compute graph is read.
-        thread::sleep(Duration::from_millis(1200));
-        assert!(server.complete(&[1, 2, 3], 20).unwrap());
-        thread::sleep(Duration::from_millis(200));
+        // The next check for new libraries attaches the probe. There is one every second, and on a
+        // busy machine it takes longer.
+        let begin = Instant::now();
+        while !passes.lock().unwrap().last().is_some_and(has_experts) {
+            assert!(begin.elapsed() < Duration::from_secs(20), "no experts");
+            assert!(server.complete(&[1, 2, 3], 20).unwrap());
+            thread::sleep(Duration::from_millis(200));
+        }
         passes.lock().unwrap().clear();
         assert!(server.complete(&[1, 2, 3], 5).unwrap());
         thread::sleep(Duration::from_millis(200));
@@ -134,11 +141,7 @@ fn root_experts_are_reported_if_traced_from_engine_start() {
     let passes = passes.into_inner().unwrap();
     assert!(passes.len() >= 5, "{passes:?}");
     for pass in passes {
-        let experts = &pass.experts;
-        assert!(
-            !experts.is_empty() && experts.iter().all(|used| used.incomplete.is_none()),
-            "{pass:?}"
-        );
+        assert!(has_experts(&pass), "{pass:?}");
     }
 }
 

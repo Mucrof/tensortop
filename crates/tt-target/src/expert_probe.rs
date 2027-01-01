@@ -57,9 +57,10 @@ pub struct ExpertProbes<'a> {
     /// Contains the eBPF programs, and the names of the functions that they belong to.
     variant: &'static Variant,
     status: &'a ExpertStatus,
-    /// The code that was mapped at the last search for the functions. Empty if the search has to be
-    /// repeated in any case.
+    /// The code that was mapped at the last search for the functions.
     searched_code: Vec<Mapping>,
+    /// Whether the last search has to be repeated, even if the same code is mapped.
+    repeat: bool,
     /// Empty if one of them can't be attached.
     probes: Vec<ExpertProbe>,
 }
@@ -83,6 +84,7 @@ impl ExpertProbes<'_> {
             variant,
             status,
             searched_code: Vec::new(),
+            repeat: false,
             probes: Vec::new(),
         }
     }
@@ -95,10 +97,11 @@ impl ExpertProbes<'_> {
         attach: impl Fn(Probe, &ProbeLocation) -> Result<AttachedProbe, Reason>,
     ) -> bool {
         let code = maps.code();
-        if code == self.searched_code {
+        let is_same = code == self.searched_code;
+        if is_same && !self.repeat {
             return false;
         }
-        self.searched_code = code;
+        (self.searched_code, self.repeat) = (code, false);
         let (images, _) = find_images(self.process, maps);
         let mut old = mem::take(&mut self.probes);
         let mut attached = |(program, name): &(Probe, &'static str)| {
@@ -133,11 +136,10 @@ impl ExpertProbes<'_> {
             if now.is_empty() {
                 return false;
             }
-            // The engine has unloaded a library since `maps` was read. It can load the same one
-            // again at the same address, so the next search must not be skipped.
-            if now.code() != self.searched_code {
-                self.searched_code.clear();
-            }
+            // The engine may have unloaded a library since `maps` was read, and may already have
+            // loaded it again at the same address. So the first search that fails isn't final, even
+            // if nothing seems to have changed.
+            self.repeat = !is_same || now.code() != self.searched_code;
         }
         let is_new = self.status.set(probes.as_ref().err().cloned());
         self.probes = probes.unwrap_or_default().into_iter().flatten().collect();
@@ -173,10 +175,20 @@ fn find<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use tt_fixtures::Server;
 
     use super::*;
     use crate::ggml::LLAMA_CPP;
+
+    /// Starts an engine without a model.
+    fn start(name: &str) -> (Server, Process) {
+        let name = format!("llama-server-{name}-{}", std::process::id());
+        let server = Server::start_called(&name, &[]).unwrap();
+        let process = Process(server.pid().cast_signed());
+        (server, process)
+    }
 
     /// Returns the mappings as if the CPU library were at another address.
     fn with_moved_library(process: Process) -> Mappings {
@@ -202,9 +214,7 @@ mod tests {
     #[test]
     #[ignore = "needs root and the engine"]
     fn root_failed_search_is_repeated_if_the_library_was_unloaded_meanwhile() {
-        let name = format!("llama-server-moved-{}", std::process::id());
-        let server = Server::start_called(&name, &[]).unwrap();
-        let process = Process(server.pid().cast_signed());
+        let (_server, process) = start("moved");
         let (outdated, current) = (with_moved_library(process), process.mappings().unwrap());
         let status = ExpertStatus::new(None);
         let function = LLAMA_CPP.expert_probes[0].1;
@@ -217,5 +227,24 @@ mod tests {
         let not_found = Reason::EngineLacks(function.to_owned());
         assert_eq!(reason(&outdated), Some(not_found));
         assert_eq!(reason(&current), Some(was_found.clone()));
+    }
+
+    /// The second load can already be over when the first search ends, and it often uses the same
+    /// address.
+    #[test]
+    #[ignore = "needs root and the engine"]
+    fn root_failed_search_is_repeated_once_if_the_code_is_the_same() {
+        let (_server, process) = start("same");
+        let maps = process.mappings().unwrap();
+        let status = ExpertStatus::new(None);
+        let mut probes = ExpertProbes::new(process, &LLAMA_CPP, &status);
+        let searches = Cell::new(0);
+        for expected in [1, 2, 2] {
+            probes.update(&maps, |_, _| {
+                searches.set(searches.get() + 1);
+                Err(Reason::KernelRejected("unloaded".to_owned()))
+            });
+            assert_eq!(searches.get(), expected);
+        }
     }
 }
