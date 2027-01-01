@@ -51,8 +51,10 @@ struct Folios {
 struct Table<'a> {
     layout: &'a TensorLayout,
     slices: Range<usize>,
-    /// For each pass and the end of the run, how many rows the earlier passes looked up.
-    rows_before: Vec<u64>,
+    /// For each pass and the end of the run, the size of the rows that the earlier passes looked up.
+    /// A pass counts at most the entire table, because a damaged recording can contain any number of
+    /// rows.
+    bytes_before: Vec<u64>,
 }
 
 impl ModelState {
@@ -262,19 +264,19 @@ impl RunUsage<'_> {
             first = slices.end;
             let mut parts = self.passes.iter().flatten();
             if parts.any(|(graph, _)| graph.access(tensor) & ROWS != 0) {
-                let mut rows_before = vec![0];
-                let mut rows = 0_u64;
+                let mut bytes_before = vec![0];
+                let mut bytes = 0_u64;
                 for parts in &self.passes {
                     for (graph, end) in parts {
-                        // A damaged recording can contain any number.
-                        rows = rows.saturating_add(rows_of(graph, end, tensor));
+                        let rows = rows_of(graph, end, tensor);
+                        bytes = bytes.saturating_add(row_bytes(layout, rows));
                     }
-                    rows_before.push(rows);
+                    bytes_before.push(bytes);
                 }
                 tables.push(Table {
                     layout,
                     slices,
-                    rows_before,
+                    bytes_before,
                 });
             }
         }
@@ -343,11 +345,12 @@ impl Table<'_> {
     /// Size of the rows that the latest passes looked up, as if no row was looked up twice. If they
     /// also read slices of the same tensor, that part has already been counted and is subtracted.
     fn additional_bytes(&self, passes: Range<usize>, last_uses: &[usize]) -> u64 {
-        let rows = self.rows_before[passes.end] - self.rows_before[passes.start];
+        let bytes = self.bytes_before[passes.end] - self.bytes_before[passes.start];
         let last_uses = last_uses[self.slices.clone()].iter();
         let slices = last_uses.filter(|last_use| **last_use > passes.start);
         let counted_bytes = slices.map(|_| self.layout.slice_bytes).sum();
-        row_bytes(self.layout, rows).saturating_sub(counted_bytes)
+        let bytes = bytes.min(self.layout.size_bytes);
+        bytes.saturating_sub(counted_bytes)
     }
 }
 

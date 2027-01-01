@@ -1493,6 +1493,29 @@ fn empty_tensor_needs_no_folio() {
     assert_eq!(sizes, [expected]);
 }
 
+/// A damaged recording can contain any number of rows for a pass.
+#[test]
+fn huge_number_of_rows_does_not_affect_later_passes() {
+    let graph = r#"{"list":7,"model":1,"scheduler":1,"reads":[[0,"rows","file"]],"experts":[],"matched":1}"#;
+    let mut session = session_after(&[START, MODEL, graph]);
+    for (call, rows) in [(1, u64::MAX), (2, 1), (3, 1)] {
+        let begin = format!(r#"{{"begin":{call},"at":{call},"list":7,"tokens":1,"outputs":1}}"#);
+        let end = format!(r#"{{"pass":{call},"ns":0,"experts":[],"rows":[[0,{rows}]]}}"#);
+        play(&mut session, &begin);
+        play(&mut session, &end);
+    }
+    let model = session.current(THIS_PASS).unwrap();
+    let passes = model.window(PassKind::Generating, u32::MAX);
+    let sizes = passes.run_usage().working_sets(&[1], None);
+    // The embedding table has 128 rows with 256 bytes each.
+    let expected = WindowSize {
+        passes: 1,
+        median_bytes: 256,
+        max_bytes: 32_768,
+    };
+    assert_eq!(sizes, [expected]);
+}
+
 /// Some queries go through all expert sets, and a report needs memory for each expert of each
 /// tensor.
 #[test]
