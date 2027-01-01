@@ -80,6 +80,8 @@ pub enum MapPosition {
     FeedForward(u32),
     /// Stacked expert tensor, with one matrix per expert.
     Experts,
+    /// Stacked LoRA adapters, with one matrix per adapter slot.
+    Adapters,
     /// Embedding table, shown as ranges of rows.
     Table,
     /// Output matrix.

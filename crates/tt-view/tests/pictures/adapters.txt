@@ -1,0 +1,15 @@
+     n attn ffn 0 2    in RAM    from disk  location
+   0 █ ██   ███ ·█·    100 %     0          89 MiB file, 65 MiB repacked
+   1 █ ██   ███ ·█·    100 %     0          89 MiB file, 65 MiB repacked
+   2 █ ██   ███ ·█·    100 %     0          89 MiB file, 65 MiB repacked
+   3 █ ██   ███ ·█·    100 %     0          89 MiB file, 65 MiB repacked
+--------------------------------------------------------------------------------
+     a aaaa aaa a a    aa aaa    aaaa aaaa  aaaaaaaa
+   . b bc   cbc bbb    ... .     .          .. ... bbbb. .. ... cccccccc
+   . b bc   cbc bbb    ... .     .          .. ... bbbb. .. ... cccccccc
+   . b bc   cbc bbb    ... .     .          .. ... bbbb. .. ... cccccccc
+   . b bc   cbc bbb    ... .     .          .. ... bbbb. .. ... cccccccc
+--------------------------------------------------------------------------------
+a: faint
+b: LightBlue
+c: LightMagenta

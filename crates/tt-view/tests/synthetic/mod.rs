@@ -398,8 +398,11 @@ impl Scene {
 
     /// Picks the experts of a pass. Some experts are used far more often than others, and about a
     /// third of those from the previous pass are used again. How often a rare one is picked varies
-    /// over time, as it does with real text.
+    /// over time, as it does with real text. Of several adapters, all layers use the same one.
     fn choose(&mut self, set: usize, like: PassParams) -> BTreeSet<u32> {
+        if self.model.expert_sets()[set].is_adapters {
+            return BTreeSet::from([1]);
+        }
         let all = u64::try_from(self.experts[set].len()).unwrap();
         let wanted = self.model.expert_sets()[set].used_per_token;
         let wanted = usize::try_from(wanted.unwrap_or(2)).unwrap();

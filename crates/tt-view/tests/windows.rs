@@ -157,6 +157,31 @@ fn number_of_layers_with_experts_is_worded_correctly() {
     assert!(single > 0);
 }
 
+/// Each layer of Granite Switch has LoRA adapters, of which a token uses one.
+#[test]
+fn pages_about_a_file_describe_stacked_adapters() {
+    let models = generated("adapters");
+    let mut models = models.iter();
+    let found = models.find(|(generated, _)| generated.label == "stacked-adapters");
+    let (_, model) = found.unwrap();
+    let mut screen = FileScreen::new(ColorSupport::None);
+    let mut drawn_after = |keys: &[Key]| {
+        for key in keys {
+            screen.handle_key(*key, model);
+        }
+        rows(&screen.draw_frame(model, 80, 40)).join("\n")
+    };
+    let map = drawn_after(&[]);
+    assert!(map.contains("1 of 3 adapter slots in each layer"), "{map}");
+    let help = drawn_after(&[Key::Character('?')]);
+    assert!(help.contains("LoRA adapter slots, 0 is for none"), "{help}");
+    drawn_after(&[Key::Character('?'), Key::Enter]);
+    // The last tensor of the layer contains adapters.
+    let tensor = drawn_after(&[&[Key::Down; 20][..], &[Key::Enter]].concat());
+    assert!(tensor.contains("ffn_down.lora_b"), "{tensor}");
+    assert!(tensor.contains("slots       3, 1 KiB each"), "{tensor}");
+}
+
 /// Returns a model with one layer, followed by MTP layers and a projector for images. A pass only
 /// uses the first layer. Each tensor has 4 KiB.
 fn with_skipped_tensors(mtp_layers: u32, projector_tensors: u32) -> Model {

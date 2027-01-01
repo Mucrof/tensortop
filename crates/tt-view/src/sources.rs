@@ -11,6 +11,7 @@ use crate::footer::{Hint, common_hints, draw_footer};
 use crate::format::{bytes, bytes_in_unit_of, count, enumerate, escape};
 use crate::frame_data::{FrameData, ShownModel, all_tensors};
 use crate::header::draw_title;
+use crate::layout::has_adapters;
 use crate::map_text::{bytes_read_from_file, located_bytes};
 use crate::state::{common_messages, passes_are_unavailable, read_ahead_text, reason_text};
 
@@ -145,10 +146,16 @@ fn source_text(source: Source, frame: &FrameData, stats: Option<&Stats>) -> Stri
             Some(reason) => reason,
             None => {
                 let text = "Read from the engine while it computes each layer.";
-                let shown = frame.model.as_ref();
-                match shown.is_some_and(|shown| shown.uses_expert_cache) {
-                    true => format!("{text} It's unknown which ones are in its expert cache."),
-                    false => text.to_owned(),
+                match &frame.model {
+                    Some(shown) if shown.uses_expert_cache => {
+                        format!("{text} It's unknown which ones are in its expert cache.")
+                    }
+                    Some(shown) if has_adapters(shown.model) => {
+                        "The model has no experts, but LoRA adapters. It's unknown which of them \
+                         a pass uses."
+                            .to_owned()
+                    }
+                    _ => text.to_owned(),
                 }
             }
         },

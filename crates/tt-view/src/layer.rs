@@ -127,7 +127,7 @@ pub(crate) fn draw_page(
     messages.extend(
         layout
             .columns
-            .experts_per_cell_note()
+            .experts_per_cell_note(model)
             .filter(|_| has_experts),
     );
     let footer = Footer {

@@ -14,6 +14,9 @@ pub enum TensorKind {
     SharedExperts,
     /// Stacked expert tensor with one matrix per expert, or its biases or scales.
     Experts,
+    /// Stacked LoRA adapters that are a part of the model, with one matrix per adapter slot. Each
+    /// token uses one slot.
+    Adapters,
     /// Selects the experts, such as `ffn_gate_inp`.
     Router,
     /// Weight or bias of a normalization, such as `attn_norm`.
@@ -41,7 +44,8 @@ pub enum AttentionPart {
 pub enum ReadPattern {
     /// All of it.
     Whole,
-    /// The slices of the selected experts. `experts` is the number of slices in the tensor.
+    /// The slices of the selected experts or adapters. `experts` is the number of slices in the
+    /// tensor.
     ByExpert { experts: u32 },
     /// The rows that are looked up. `rows` is the number of rows in the tensor.
     ByRow { rows: u64 },
@@ -59,6 +63,8 @@ pub(crate) enum ExpertFamily {
     Grouped,
     /// Experts for the value matrix of the attention (`attn_v_exps`).
     AttentionValue,
+    /// LoRA adapters that are a part of the model.
+    Adapters,
 }
 
 /// Parsed tensor name: `blk.3.attn_q.weight` has layer 3, base `attn_q` and suffix `weight`.
@@ -162,6 +168,18 @@ pub(crate) fn family(base: &str) -> Option<ExpertFamily> {
     }
 }
 
+/// Returns whether this tensor contains the LoRA adapters of a model that has several of them. The
+/// engine selects one for each token, depending on the control tokens before it. Slot 0 contains
+/// zeros and is for tokens without an adapter. In a separate adapter file, the names are different
+/// (`blk.0.attn_q.weight.lora_a`).
+// ENGINE(llama.cpp b13710): src/models/granite-switch.cpp load_arch_tensors
+fn is_adapter_stack(base: &str, architecture: &str) -> bool {
+    let matrix = [".lora_a", ".lora_b"]
+        .iter()
+        .find_map(|end| base.strip_suffix(end));
+    architecture == "graniteswitch" && matrix.is_some_and(|matrix| !matrix.contains('.'))
+}
+
 pub(crate) fn never_loaded(base: &str) -> bool {
     NEVER_LOADED.contains(&base)
 }
@@ -215,6 +233,7 @@ pub(crate) fn kind(name: TensorName, shape: &[u64], architecture: &str) -> Tenso
     match name.base {
         // A single number is a scale for all experts together, not one per expert.
         base if family(base).is_some() && shape != [1] => TensorKind::Experts,
+        base if is_adapter_stack(base, architecture) => TensorKind::Adapters,
         base if TABLES.contains(&base) && weight => TensorKind::Table,
         base if ROUTERS.contains(&base) => TensorKind::Router,
         base if base.contains("norm") => TensorKind::Norm,
@@ -351,5 +370,15 @@ mod tests {
             let found = kind(TensorName::parse(name), shape, "llama");
             assert_eq!(found, expected, "{name}");
         }
+    }
+
+    #[test]
+    fn only_granite_switch_contains_stacked_adapters() {
+        let found = |name, architecture| kind(TensorName::parse(name), &[64, 8, 3], architecture);
+        let stacked = "blk.0.attn_q.lora_a";
+        assert_eq!(found(stacked, "graniteswitch"), TensorKind::Adapters);
+        assert_eq!(found(stacked, "granite"), TensorKind::Other);
+        let separate = "blk.0.attn_q.weight.lora_a";
+        assert_eq!(found(separate, "graniteswitch"), TensorKind::Other);
     }
 }

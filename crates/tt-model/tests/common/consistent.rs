@@ -64,7 +64,7 @@ fn check_parts(model: &Model, id: TensorId, tensor: &Tensor) {
         ),
     };
     assert_eq!(
-        tensor.kind == TensorKind::Experts,
+        matches!(tensor.kind, TensorKind::Experts | TensorKind::Adapters),
         tensor.expert_set.is_some()
     );
     // Only check the first and the last few, because a malicious file can have billions of rows.

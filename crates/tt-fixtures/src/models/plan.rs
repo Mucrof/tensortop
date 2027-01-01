@@ -215,16 +215,20 @@ impl Layer {
     /// Adds a stacked expert tensor. The last dimension of its shape is the number of experts, and
     /// every token uses `used` of them.
     pub(super) fn experts(&mut self, used: u32, name: &str, kind: Type, shape: &[u64]) {
-        let experts = shape
-            .last()
-            .and_then(|&count| u32::try_from(count).ok())
-            .unwrap_or(0);
-        self.add(
-            name,
-            kind,
-            shape,
-            MapPosition::Experts,
-            ExpectedRead::ByExpert { experts, used },
-        );
+        let read = by_expert(shape, used);
+        self.add(name, kind, shape, MapPosition::Experts, read);
     }
+
+    /// Adds stacked adapters. The last dimension of their shape is the number of slots, and every
+    /// token uses one of them.
+    pub(super) fn adapters(&mut self, name: &str, kind: Type, shape: &[u64]) {
+        let read = by_expert(shape, 1);
+        self.add(name, kind, shape, MapPosition::Adapters, read);
+    }
+}
+
+fn by_expert(shape: &[u64], used: u32) -> ExpectedRead {
+    let count = shape.last().copied().unwrap_or(0);
+    let experts = u32::try_from(count).unwrap_or(0);
+    ExpectedRead::ByExpert { experts, used }
 }

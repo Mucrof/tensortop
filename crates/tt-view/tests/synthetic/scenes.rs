@@ -14,12 +14,13 @@ const MIB: u64 = 1 << 20;
 
 /// All scenes in this file. Unused in the example, which refers to each of them by name.
 #[allow(dead_code)]
-pub const ALL: [fn() -> Scene; 34] = [
+pub const ALL: [fn() -> Scene; 35] = [
     low_memory,
     text,
     lost_text,
     repacked,
     dense,
+    adapters,
     on_the_gpu,
     experts_on_the_cpu,
     deepseek,
@@ -101,6 +102,24 @@ pub fn dense() -> Scene {
         12,
         PassParams {
             duration_ns: 110_000_000,
+            ..ONE_TOKEN
+        },
+    )
+}
+
+/// A model without experts that contains several LoRA adapters. The engine has read all of them, but
+/// only uses one.
+pub fn adapters() -> Scene {
+    let model = models::granite_switch();
+    let converted: Vec<_> = model.repacked_at_load().collect();
+    let mut scene = Scene::new(model, 8 * GIB)
+        .with_warm_cache()
+        .with_location(Location::Repacked, &converted);
+    scene.start.engine.as_mut().unwrap().options.clear();
+    scene.run(
+        12,
+        PassParams {
+            duration_ns: 160_000_000,
             ..ONE_TOKEN
         },
     )

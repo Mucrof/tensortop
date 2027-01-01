@@ -142,6 +142,11 @@ const DRAWINGS: &[Drawing] = &[
         Content::Running(scenes::dense, map),
     ),
     small(
+        "adapters",
+        "Granite Switch 4.1 8B, a dense model that contains several LoRA adapters.",
+        Content::Running(scenes::adapters, map),
+    ),
+    small(
         "all-on-gpu",
         "gpt-oss-120b on a machine with 64 GiB of GPU memory. The locations are known, the expert usage isn't.",
         Content::Running(scenes::on_the_gpu, map),

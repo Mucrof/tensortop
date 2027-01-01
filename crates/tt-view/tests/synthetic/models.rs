@@ -119,6 +119,49 @@ pub fn dense() -> Model {
     tensors.model("Llama 3.1 8B Instruct Q4_K_M", "llama", &[])
 }
 
+/// 40 layers without experts, with two LoRA adapters for each matrix.
+pub fn granite_switch() -> Model {
+    let (width, hidden, rank, slots) = (4096, 12800, 64, 3);
+    let mut entries = Tensors::new();
+    entries.add("token_embd", Q6_K, &[width, 100_355]);
+    for layer in 0..40 {
+        let mut add = |name: &str, ty, shape: &[u64]| {
+            entries.add(&format!("blk.{layer}.{name}"), ty, shape);
+        };
+        add("attn_norm", F32, &[width]);
+        add("attn_qkv", more_bits(layer, 40), &[width, 6144]);
+        add("attn_output", Q4_K, &[width, width]);
+        add("ffn_norm", F32, &[width]);
+        add("ffn_gate", Q4_K, &[width, hidden]);
+        add("ffn_down", more_bits(layer, 40), &[hidden, width]);
+        add("ffn_up", Q4_K, &[width, hidden]);
+        for (matrix, input, output) in [
+            ("attn_q", width, width),
+            ("attn_k", width, 1024),
+            ("attn_v", width, 1024),
+            ("attn_output", width, width),
+            ("ffn_gate", width, hidden),
+            ("ffn_up", width, hidden),
+            ("ffn_down", hidden, width),
+        ] {
+            add(&format!("{matrix}.lora_a"), F16, &[input, rank, slots]);
+            add(&format!("{matrix}.lora_b"), F16, &[rank, output, slots]);
+        }
+    }
+    entries.add("output_norm", F32, &[width]);
+    for entry in &mut entries.entries {
+        // These are the only tensors without the suffix.
+        if let Some(name) = entry
+            .name
+            .strip_suffix(".weight")
+            .filter(|n| n.contains(".lora_"))
+        {
+            entry.name = name.to_owned();
+        }
+    }
+    entries.model("Granite Switch 4.1 8B Q4_K_M", "graniteswitch", &[])
+}
+
 /// The encoder for images of a model with vision, which is in a separate file.
 pub fn image_encoder() -> Model {
     let (width, layers) = (1152, 27);

@@ -12,7 +12,7 @@ mod plan;
 mod strange;
 mod write;
 
-use dense::{dense, every_metadata_type, tied_embeddings};
+use dense::{dense, every_metadata_type, stacked_adapters, tied_embeddings};
 use experts::{expert_biases, experts, experts_per_layer, many_experts, two_expert_sets};
 use latent::{shared_experts, skipped_layer};
 use plan::ModelPlan;
@@ -49,6 +49,7 @@ fn plans() -> Vec<ModelPlan> {
         expert_biases("expert-biases"),
         two_expert_sets(),
         experts_per_layer(),
+        stacked_adapters(),
         // The first file ends between the embedding table and the output matrix, the second one
         // inside a layer.
         ModelPlan {

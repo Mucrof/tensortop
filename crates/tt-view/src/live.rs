@@ -318,11 +318,10 @@ fn draw_map_page(
         window: shows_window,
     };
     map_text.draw_tables(canvas);
-    let dense = layout.columns.blocks.is_empty();
     // With two layers per row, there's no room for text about each layer.
-    if dense && !settings.half_rows {
+    if let Some(column) = layout.columns.text.filter(|_| !settings.half_rows) {
         let unnamed = UnknownLocation::new(frame, shown, &total);
-        map_text.draw_layers(canvas, unnamed, colors);
+        map_text.draw_layers(canvas, column, unnamed, colors);
     }
     let letters = match colors {
         ColorSupport::None => map_text.draw_letters(canvas),
@@ -339,8 +338,9 @@ fn draw_map_page(
     let text = text.unwrap_or_default();
     let mut messages = page_messages(frame, Some(findings));
     messages.extend(text.message);
-    messages.extend(model_messages(frame, shown, &total, dense));
-    messages.extend(layout.columns.experts_per_cell_note());
+    let is_dense = layout.columns.blocks.is_empty();
+    messages.extend(model_messages(frame, shown, &total, is_dense));
+    messages.extend(layout.columns.experts_per_cell_note(shown.model));
     let footer = Footer {
         text: text.lines,
         legend: legend::lines(

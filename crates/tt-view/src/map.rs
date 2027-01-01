@@ -57,7 +57,12 @@ impl Map<'_> {
         if let Some(shared) = at.shared {
             canvas.text(shared, self.row, SHARED, DIM);
         }
-        if at.blocks.is_empty() && at.feed_forward_cells > 0 {
+        // The numbers of the experts can be in the same columns.
+        let is_free = at
+            .blocks
+            .first()
+            .is_none_or(|block| block.column > at.experts);
+        if is_free && at.feed_forward_cells > 0 {
             canvas.text(at.experts, self.row, FEED_FORWARD, DIM);
         }
         for block in &at.blocks {

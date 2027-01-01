@@ -21,9 +21,14 @@ pub struct Layer {
 
 /// Stacked tensors of one layer that are indexed by the same expert IDs. A layer can have several
 /// sets with different numbers of experts.
+///
+/// The LoRA adapters of Granite Switch are stored and selected in the same way, so those of a layer
+/// are a set too. Its experts are the adapter slots.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ExpertSet {
     pub layer: Option<u32>,
+    /// Whether this set contains adapters instead of experts.
+    pub is_adapters: bool,
     /// Number of experts. It comes from the tensor shapes, because the number in the metadata may
     /// be that of another set.
     pub experts: u32,
@@ -67,7 +72,7 @@ pub enum Piece {
 pub struct OneTokenReads {
     /// Tensors that every pass reads completely.
     pub whole_bytes: u64,
-    /// Slices of the selected experts.
+    /// Slices of the selected experts and adapters.
     pub expert_bytes: u64,
     /// One row of each tensor that is read by row.
     pub row_bytes: u64,
@@ -236,7 +241,11 @@ impl Model {
         for tensor in self.tensors.iter().filter(|tensor| !tensor.skipped) {
             let bytes = tensor.range.len_bytes();
             match tensor.read_pattern {
-                ReadPattern::Whole if tensor.kind == TensorKind::Experts => sum.incomplete = true,
+                ReadPattern::Whole
+                    if matches!(tensor.kind, TensorKind::Experts | TensorKind::Adapters) =>
+                {
+                    sum.incomplete = true;
+                }
                 ReadPattern::Whole | ReadPattern::ByRowAndWhole { .. } => sum.whole_bytes += bytes,
                 ReadPattern::ByRow { rows } => sum.row_bytes += bytes / rows,
                 ReadPattern::ByExpert { experts } => {
@@ -280,7 +289,11 @@ fn group_experts(tensors: &mut [Tensor], table: &TensorTable) -> Vec<ExpertSet> 
         let ReadPattern::ByExpert { experts } = tensor.read_pattern else {
             continue;
         };
-        let Some(family) = family(TensorName::parse(tensor.engine_name()).base) else {
+        let family = match tensor.kind {
+            TensorKind::Adapters => Some(ExpertFamily::Adapters),
+            _ => family(TensorName::parse(tensor.engine_name()).base),
+        };
+        let Some(family) = family else {
             continue;
         };
         let index = *known
@@ -299,9 +312,11 @@ fn group_experts(tensors: &mut [Tensor], table: &TensorTable) -> Vec<ExpertSet> 
             }
             // Two selected experts can share a chunk expert, so the number in use varies.
             ExpertFamily::Grouped => None,
+            ExpertFamily::Adapters => Some(1),
         };
         sets.push(ExpertSet {
             layer: tensor.layer,
+            is_adapters: family == ExpertFamily::Adapters,
             experts,
             used_per_token: specified.map(|used| used.min(experts)),
             tensors: vec![id],

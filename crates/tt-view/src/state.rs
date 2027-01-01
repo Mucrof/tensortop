@@ -11,6 +11,7 @@ use crate::Origin;
 use crate::canvas::display_width;
 use crate::format::{self, bytes, count, escape, plural};
 use crate::frame_data::{FrameData, ShownModel, all_tensors};
+use crate::layout::has_adapters;
 use crate::live::MIN_SIZE;
 
 /// Returns the label at the right end of the title line. Every engine state has its own, so that an
@@ -498,7 +499,14 @@ fn exit_message(frame: &FrameData) -> String {
 }
 
 fn expert_messages(frame: &FrameData, reason: &Reason) -> Vec<String> {
+    let has_adapters = frame
+        .model
+        .as_ref()
+        .is_some_and(|shown| has_adapters(shown.model));
     match reason {
+        Reason::ComputedOnGpu if has_adapters => {
+            vec!["The GPU computes the adapters, so their usage is unknown.".to_owned()]
+        }
         Reason::ComputedOnGpu if frame.model.as_ref().is_some_and(gpu_uses_expert_cache) => vec![
             "The GPU looks up the experts in its cache, so their usage is unknown.".to_owned(),
             "Set LLAMA_MOE_CACHE_IN_GRAPH=0 to see it. This changes the speed.".to_owned(),
@@ -510,6 +518,7 @@ fn expert_messages(frame: &FrameData, reason: &Reason) -> Vec<String> {
         // Already covered by the message about the pass, or by the text next to the embedding
         // table.
         Reason::NotEnded | Reason::RowsRevealText => Vec::new(),
+        _ if has_adapters => vec![with_reason(frame, "Adapter usage is unknown", reason)],
         _ => vec![with_reason(frame, "Expert usage is unknown", reason)],
     }
 }

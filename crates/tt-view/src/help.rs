@@ -11,6 +11,7 @@ use crate::file;
 use crate::footer::{Hint, common_hints, draw_hints};
 use crate::frame_data::{FrameData, UsageSource};
 use crate::header::draw_title;
+use crate::layout::has_adapters;
 use crate::palette::{LOCATION_COLORS, symbol_color};
 use crate::state::passes_are_unavailable;
 use crate::symbols::{WINDOW, possible_symbols};
@@ -31,6 +32,8 @@ const MAP_COLUMNS: [(&str, &str); 6] = [
     ("ffn", "dense feed-forward network"),
     ("0-63", "experts by number"),
 ];
+/// Replaces the line about the experts if the model has LoRA adapters instead.
+const ADAPTER_COLUMNS: (&str, &str) = ("0-9", "LoRA adapter slots, 0 is for none");
 
 /// Keys for moving through the model.
 const NAVIGATION_KEYS: [(&str, &str); 2] = [
@@ -42,6 +45,7 @@ const NAVIGATION_KEYS: [(&str, &str); 2] = [
 /// left out.
 pub(crate) fn draw(canvas: &mut Canvas, frame: &FrameData, colors: ColorSupport) {
     draw_title(canvas, frame, WIDTH);
+    let columns = map_columns(frame.model.as_ref().map(|shown| shown.model));
     let source = match &frame.model {
         Some(shown) if passes_are_unavailable(frame) => shown.usage_source(),
         _ => UsageSource::Pass,
@@ -60,7 +64,7 @@ pub(crate) fn draw(canvas: &mut Canvas, frame: &FrameData, colors: ColorSupport)
     });
     let symbols: Vec<_> = symbols.collect();
     let left = draw_section(canvas, 1, 1, "Cells", &symbols);
-    let left = draw_section(canvas, 1, left + 1, "Columns", &plain(&MAP_COLUMNS));
+    let left = draw_section(canvas, 1, left + 1, "Columns", &plain(&columns));
 
     let right = if colors == ColorSupport::None {
         let letters = [
@@ -128,6 +132,7 @@ pub(crate) fn draw(canvas: &mut Canvas, frame: &FrameData, colors: ColorSupport)
 /// Draws the help for a model file.
 pub(crate) fn draw_for_file(canvas: &mut Canvas, model: &Model) {
     file::draw_title(canvas, model, WIDTH);
+    let columns = map_columns(Some(model));
     let plain = |lines: &[(&str, &str)]| -> Vec<(String, Style, String)> {
         let lines = lines.iter();
         lines
@@ -150,9 +155,17 @@ pub(crate) fn draw_for_file(canvas: &mut Canvas, model: &Model) {
         "dim: a token reads part of it, or nothing".to_owned(),
     ));
     let left = draw_section(canvas, 1, 1, "Cells", &cells);
-    draw_section(canvas, 1, left + 1, "Columns", &plain(&MAP_COLUMNS));
+    draw_section(canvas, 1, left + 1, "Columns", &plain(&columns));
     draw_section(canvas, RIGHT_COLUMN, 1, "Keys", &plain(&NAVIGATION_KEYS));
     draw_close_hint(canvas);
+}
+
+fn map_columns(model: Option<&Model>) -> [(&'static str, &'static str); 6] {
+    let mut columns = MAP_COLUMNS;
+    if model.is_some_and(has_adapters) {
+        columns[5] = ADAPTER_COLUMNS;
+    }
+    columns
 }
 
 fn draw_close_hint(canvas: &mut Canvas) {

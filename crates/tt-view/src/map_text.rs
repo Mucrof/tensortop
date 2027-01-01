@@ -150,16 +150,16 @@ impl MapText<'_> {
     }
 
     /// Writes how much of each layer is in RAM, how much was read from disk, and where the engine
-    /// reads it. This is for models without experts: they use all layers for every token, so the
-    /// cells alone don't show much.
+    /// reads it, starting at `column`. This is for models without experts: they use all layers for
+    /// every token, so the cells alone don't show much.
     pub(crate) fn draw_layers(
         &self,
         canvas: &mut Canvas,
+        column: u16,
         unnamed: UnknownLocation,
         colors: ColorSupport,
     ) {
-        let at = self.map.layout.columns.text;
-        let [in_ram_at, disk_at, reads_at] = [at, at + 10, at + 21];
+        let [in_ram_at, disk_at, reads_at] = [column, column + 10, column + 21];
         let above = self.map.row;
         canvas.text(in_ram_at, above, "in RAM", DIM);
         canvas.text(disk_at, above, "from disk", DIM);

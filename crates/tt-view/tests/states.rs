@@ -758,6 +758,29 @@ fn expert_cache_is_explained() {
     assert_eq!(messages(&scene)[..2], computed_on_gpu);
 }
 
+/// Granite Switch has LoRA adapters, which are selected like experts.
+#[test]
+fn adapters_are_not_called_experts() {
+    let mut scene = scenes::adapters();
+    assert_eq!(messages(&scene), Vec::<String>::new());
+    let text = sources_text(&scene);
+    let adapters = "The model has no experts, but LoRA adapters.";
+    assert!(text.contains(adapters), "{text}");
+    for (reason, message) in [
+        (
+            Reason::ComputedOnGpu,
+            "The GPU computes the adapters, so their usage is unknown.",
+        ),
+        (
+            Reason::Disabled,
+            "Adapter usage is unknown: disabled by --no-experts.",
+        ),
+    ] {
+        scene.experts_hidden = Some(reason);
+        assert_eq!(messages(&scene), [message]);
+    }
+}
+
 /// Returns the words of the sources page.
 fn sources_text(scene: &Scene) -> String {
     let mut settings = ViewSettings::default();

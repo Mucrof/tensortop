@@ -1,7 +1,7 @@
 //! Layout of the strip that shows the pages of a tensor: which bytes each cell stands for, and its
 //! position.
 
-use tt_model::{ByteRange, PageSize, ReadPattern, Tensor};
+use tt_model::{ByteRange, PageSize, ReadPattern, Tensor, TensorKind};
 
 use crate::canvas::{display_width, to_column};
 use crate::format::{bytes, count};
@@ -20,6 +20,7 @@ pub(crate) struct Strip {
     /// The column after the expert numbers at the start of the rows.
     pub numbers_end: u16,
     pub rows: u16,
+    slice_name: &'static str,
     /// Message that explains what a cell stands for.
     pub cell_description: String,
 }
@@ -49,6 +50,10 @@ impl Strip {
             ReadPattern::ByExpert { experts } => u64::from(experts),
             _ => 1,
         };
+        let slice_name = match tensor.kind {
+            TensorKind::Adapters => "adapter slot",
+            _ => "expert",
+        };
         let numbers_end = match experts {
             1 => 0,
             _ => 1 + display_width(&(experts - 1).to_string()),
@@ -66,6 +71,7 @@ impl Strip {
             experts: Vec::new(),
             numbers_end,
             rows: 1,
+            slice_name,
             cell_description: String::new(),
         };
         let pages_least = (tensor.range.len_bytes() / experts).div_ceil(page.bytes());
@@ -107,7 +113,8 @@ impl Strip {
             self.lines.push((line + 1 + to_u16(cells), row));
         }
         self.cell_description = format!(
-            "Lines separate the experts. Each cell is {}.",
+            "Lines separate the {}s. Each cell is {}.",
+            self.slice_name,
             pages_text(&pages, page)
         );
     }
@@ -136,7 +143,8 @@ impl Strip {
                 self.add_cell(column, row, total / experts * first, total / experts * last);
                 each.push(last - first);
             }
-            self.cell_description = format!("Each cell is {}.", count_range(&each, "expert"));
+            self.cell_description =
+                format!("Each cell is {}.", count_range(&each, self.slice_name));
         } else {
             for (cell, (start, end, pages)) in
                 (0..).zip(distribute_pages(&tensor.range, 0, total, page, max))

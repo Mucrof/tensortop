@@ -185,6 +185,7 @@ fn views_match_the_stored_pictures() {
             1..=6,
         ),
         ("no-experts", map(&scenes::dense(), of16, unchanged), 4..=8),
+        ("adapters", map(&scenes::adapters(), of16, unchanged), 4..=8),
         ("file-only", file_only.clone(), 0..=4),
         ("file-only-below-the-map", file_only, 10..=23),
         ("accessed", map(&accessed, of16, unchanged), 0..=5),

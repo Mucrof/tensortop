@@ -5,7 +5,7 @@ use std::slice;
 
 use ratatui::style::Style;
 use ratatui::text::Line;
-use tt_model::{Model, PageSize, Piece, ReadPattern, Tensor, TensorId};
+use tt_model::{Model, PageSize, Piece, ReadPattern, Tensor, TensorId, TensorKind};
 use tt_session::{Accessed, Amount, BytesByLocation, Stats, Usage};
 
 use crate::canvas::{BOLD, Canvas, DIM, Segment, truncate};
@@ -178,7 +178,11 @@ pub(crate) fn draw_for_file(canvas: &mut Canvas, model: &Model, settings: &mut V
         let mut entries = file_values(model, tensor);
         if let ReadPattern::ByExpert { experts } = tensor.read_pattern {
             let each = bytes(tensor.range.len_bytes() / u64::from(experts));
-            entries.push(("experts", Line::from(format!("{experts}, {each} each"))));
+            let name = match tensor.kind {
+                TensorKind::Adapters => "slots",
+                _ => "experts",
+            };
+            entries.push((name, Line::from(format!("{experts}, {each} each"))));
         }
         for (name, other) in ["previous", "next"]
             .into_iter()

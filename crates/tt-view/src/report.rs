@@ -17,6 +17,7 @@ use crate::format::{
     unit_name_of,
 };
 use crate::frame_data::all_tensors;
+use crate::layout::slices_name;
 use crate::map_text::in_ram;
 use crate::sources::{engine_facts, locations, recorded_text};
 use crate::state::{model_name, read_ahead_text, reason_text, unavailable_reason};
@@ -32,10 +33,11 @@ const TEXT_COLUMN: u16 = 13;
 const FOLIO_SIZES: [u64; 2] = [256 << 10, 2 << 20];
 
 /// Groups of tensors in the table of disk reads, in the order in which a pass uses them.
-const GROUPS: [&str; 7] = [
+const GROUPS: [&str; 8] = [
     "embedding table",
     "attention",
     "feed-forward",
+    "adapters",
     "shared experts",
     "experts",
     "output",
@@ -354,13 +356,14 @@ impl<'a> Report<'a> {
     /// `sizes` contains the working sets in used bytes, and then for each of [`FOLIO_SIZES`].
     fn working_set(&self, usage: &RunUsage, sizes: &[Vec<WindowSize>; 3]) -> String {
         let mut text = heading("Working set");
+        let slices = slices_name(self.model.model());
         let is_cut_off = |reason: &&Reason| **reason == Reason::NotEnded;
         let (cut_off, incomplete): (Vec<&Reason>, Vec<&Reason>) =
             usage.left_out().iter().copied().partition(is_cut_off);
         if usage.passes() == 0 {
             let reason = match incomplete.as_slice() {
                 [] => "the end of the pass was not recorded".to_owned(),
-                reasons => unknown_experts_text(reasons),
+                reasons => unknown_experts_text(reasons, slices),
             };
             return text + &paragraph(&format!("Unknown, because {reason}."));
         }
@@ -378,7 +381,7 @@ impl<'a> Report<'a> {
         }
         if !incomplete.is_empty() {
             let passes = plural(length(&incomplete), "pass is", "passes are");
-            let reason = unknown_experts_text(&incomplete);
+            let reason = unknown_experts_text(&incomplete, slices);
             text += &paragraph(&format!("{passes} not included, because {reason}."));
         }
 
@@ -498,6 +501,7 @@ fn group_of(tensor: &Tensor) -> &'static str {
         TensorKind::FeedForward => "feed-forward",
         TensorKind::SharedExperts => "shared experts",
         TensorKind::Experts => "experts",
+        TensorKind::Adapters => "adapters",
         TensorKind::Output => "output",
         TensorKind::Router | TensorKind::Norm | TensorKind::Other => "other",
     }
@@ -509,8 +513,9 @@ fn part_of(bytes: u64, total: u64) -> String {
     format!("{} ({percent})", bytes_in_unit_of(bytes, total))
 }
 
-/// Why it's unknown which experts some passes used, worded as the end of a sentence.
-fn unknown_experts_text(reasons: &[&Reason]) -> String {
+/// Why it's unknown which experts some passes used, worded as the end of a sentence. `slices` is what
+/// the experts are called.
+fn unknown_experts_text(reasons: &[&Reason], slices: &str) -> String {
     let mut texts = Vec::new();
     for reason in reasons {
         let text = match reason {
@@ -523,7 +528,7 @@ fn unknown_experts_text(reasons: &[&Reason]) -> String {
         }
     }
     let reasons = enumerate(&texts);
-    format!("the recording doesn't contain all of the used experts: {reasons}")
+    format!("the recording doesn't contain all of the used {slices}: {reasons}")
 }
 
 /// The average number of bytes that a pass reads, for each cache size. `None` if the recording is

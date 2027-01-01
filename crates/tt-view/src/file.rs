@@ -10,7 +10,7 @@ use tt_model::{Layer, Model, Piece, ReadPattern, TensorType};
 use crate::canvas::{BOLD, Canvas, DIM, PLAIN, Segment, truncate, wrap};
 use crate::footer::{Footer, Hint, common_hints, layer_hints};
 use crate::format::{self, bytes, enumerate};
-use crate::layout::{Cell, Layout};
+use crate::layout::{Cell, Layout, slices_name};
 use crate::live::{Page, ViewSettings, is_large_enough};
 use crate::map::{Map, table_name};
 use crate::state::model_name;
@@ -145,16 +145,15 @@ impl<'a> FileMap<'a> {
             let bar = self.bar(cell_bytes(self.model, cell));
             Some((bar, if whole { BOLD } else { DIM }))
         });
-        if layout.columns.blocks.is_empty() {
-            self.draw_layer_text(canvas, &map);
+        if let Some(column) = layout.columns.text {
+            self.draw_layer_text(canvas, &map, column);
         }
         map.end()
     }
 
-    /// Writes the size and the tensor types of each layer next to its cells. Only a model without
-    /// experts has room for that.
-    fn draw_layer_text(&self, canvas: &mut Canvas, map: &Map) {
-        let size = map.layout.columns.text;
+    /// Writes the size and the tensor types of each layer next to its cells. `size` is the column
+    /// where the text starts.
+    fn draw_layer_text(&self, canvas: &mut Canvas, map: &Map, size: u16) {
         let column = size + 11;
         canvas.text(size, map.row, "size", DIM);
         canvas.text(column, map.row, "stored as", DIM);
@@ -209,7 +208,7 @@ impl<'a> FileMap<'a> {
     fn messages(&self, layout: &Layout) -> Vec<String> {
         let mut messages = Vec::new();
         messages.extend(skipped_text(self.model));
-        messages.extend(layout.columns.experts_per_cell_note());
+        messages.extend(layout.columns.experts_per_cell_note(self.model));
         messages
     }
 }
@@ -278,7 +277,7 @@ fn one_token_text(model: &Model) -> String {
     text + "and " + rest
 }
 
-/// Describes how many experts one token uses. `None` if the engine doesn't load any.
+/// Describes how many experts or adapters one token uses. `None` if the engine doesn't load any.
 fn experts_text(model: &Model) -> Option<String> {
     // Maps the expert sets of a layer, as (used per token, total), to the number of such layers.
     let mut kinds: BTreeMap<Vec<(Option<u32>, u32)>, usize> = BTreeMap::new();
@@ -304,9 +303,9 @@ fn experts_text(model: &Model) -> Option<String> {
         0 => return None,
         1 => {
             let sets: Vec<String> = kinds.keys().flatten().map(describe_set).collect();
-            format!("{} experts", enumerate(&sets))
+            format!("{} {}", enumerate(&sets), slices_name(model))
         }
-        _ => "some of the experts".to_owned(),
+        _ => format!("some of the {}", slices_name(model)),
     };
     Some(match with_experts {
         some if some == layers => format!("{which} in each layer"),

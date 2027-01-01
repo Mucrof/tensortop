@@ -125,6 +125,7 @@ fn layers_and_kinds_match_the_generator() {
             MapPosition::Shared => read.kind == TensorKind::SharedExperts,
             MapPosition::FeedForward(_) => read.kind == TensorKind::FeedForward,
             MapPosition::Experts => read.kind == TensorKind::Experts,
+            MapPosition::Adapters => read.kind == TensorKind::Adapters,
             MapPosition::Table => read.kind == TensorKind::Table,
             MapPosition::Output => read.kind == TensorKind::Output,
         };
@@ -150,6 +151,8 @@ fn access_patterns_and_skipped_tensors_match_the_generator() {
                 let set = set.unwrap_or_else(|| panic!("{context} has no expert set"));
                 assert_eq!(set.experts, experts, "{context}");
                 assert_eq!(set.used_per_token, Some(used), "{context}");
+                let is_adapters = written.position == MapPosition::Adapters;
+                assert_eq!(set.is_adapters, is_adapters, "{context}");
                 ReadPattern::ByExpert { experts }
             }
             ExpectedRead::ByRow { rows } => ReadPattern::ByRow { rows },

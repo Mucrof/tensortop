@@ -1,7 +1,8 @@
 //! Layout of the map: what each cell stands for, and its position.
 //!
 //! Each layer has one line: a cell for all small tensors, one for each attention matrix, one for
-//! the shared experts, and then the experts. The tensors outside the layers are in the lines below.
+//! the shared experts, and then the experts. A dense layer has its feed-forward matrices there, and
+//! then its adapter slots if there are any. The tensors outside the layers are in the lines below.
 //! Every byte of every tensor belongs to exactly one cell. The layout depends on the kind of a
 //! tensor, how it's read, its layer and its expert set, but never on its name.
 
@@ -66,6 +67,7 @@ pub(crate) enum CellKind {
     Attention,
     SharedExperts,
     FeedForward,
+    /// Experts or adapter slots.
     Experts,
     Output,
     /// A range of rows of an embedding table.
@@ -91,15 +93,16 @@ pub(crate) struct Columns {
     pub feed_forward_cells: u16,
     /// Number of experts that share a cell.
     pub experts_per_cell: u32,
-    /// One for each expert set, in the layer that has the most.
+    /// One for each expert set, in the layer that has the most. If the sets contain adapters, the
+    /// cells are to the right of the feed-forward matrices.
     pub blocks: Vec<Block>,
     /// Column of the output matrix.
     pub output: u16,
     /// Column of an embedding table's name, and of the first cell for its rows.
     pub table: u16,
     pub rows: u16,
-    /// Column of the text about a layer, which is only shown if the model has no experts.
-    pub text: u16,
+    /// Column of the text about a layer. `None` if the experts need the room.
+    pub text: Option<u16>,
     /// The column after the last cell of the map.
     pub end: u16,
 }
@@ -140,6 +143,8 @@ const MAX_ROW_CELLS: u16 = 48;
 /// shown with the small tensors.
 const MAX_TABLES: usize = 3;
 
+/// Minimum number of columns for the text about a layer.
+const MIN_TEXT_WIDTH: u16 = 40;
 /// Minimum number of rows between the map and the key hints, for the legend or a message.
 const MIN_TEXT_ROWS: u16 = 1;
 /// Minimum number of rows below a map that doesn't show all layers. They are reserved even if there
@@ -272,13 +277,22 @@ impl Columns {
         };
         let shared = any_shared.then_some(after_attention);
         let experts = after_attention + if any_shared { 2 } else { 0 };
-        let (experts_per_cell, blocks) = distribute(&experts_most, experts, width);
-        let table = experts.max(output + 2);
         let feed_forward_cells = to_column(feed_forward_most).min(MAX_MATRICES);
+        let has_adapters = has_adapters(model);
+        // The heading above the feed-forward matrices has three letters.
+        let first_block = match has_adapters {
+            true => experts + feed_forward_cells.max(3) + 1,
+            false => experts,
+        };
+        let (experts_per_cell, blocks) = distribute(&experts_most, first_block, width);
+        let table = experts.max(output + 2);
         let rows = table + TABLE_NAME_WIDTH;
         let experts_end = blocks.last().map_or(experts + feed_forward_cells, |block| {
             block.column.saturating_add(block.cells)
         });
+        let text = experts_end.max(experts + 3) + 4;
+        let has_room = text.saturating_add(MIN_TEXT_WIDTH) <= width;
+        let text = (has_room && (blocks.is_empty() || has_adapters)).then_some(text);
         Columns {
             number_end,
             small,
@@ -293,7 +307,7 @@ impl Columns {
             output,
             table,
             rows,
-            text: experts + feed_forward_cells.max(3) + 4,
+            text,
             end: experts_end.max(rows + MAX_ROW_CELLS),
         }
     }
@@ -307,9 +321,10 @@ impl Columns {
     }
 
     /// Returns a message if every cell stands for several experts.
-    pub(crate) fn experts_per_cell_note(&self) -> Option<String> {
-        (self.experts_per_cell > 1 && !self.blocks.is_empty())
-            .then(|| format!("Each cell represents {} experts.", self.experts_per_cell))
+    pub(crate) fn experts_per_cell_note(&self, model: &Model) -> Option<String> {
+        let (each, slices) = (self.experts_per_cell, slices_name(model));
+        (each > 1 && !self.blocks.is_empty())
+            .then(|| format!("Each cell represents {each} {slices}."))
     }
 }
 
@@ -340,16 +355,32 @@ fn distribute(largest: &[u32], column: u16, width: u16) -> (u32, Vec<Block>) {
     (per_cell, blocks)
 }
 
+/// Whether the expert sets of this model contain LoRA adapters. If it also has experts, only those
+/// have cells of their own, and the adapters are shown with the small tensors.
+pub(crate) fn has_adapters(model: &Model) -> bool {
+    let sets = model.expert_sets();
+    !sets.is_empty() && sets.iter().all(|set| set.is_adapters)
+}
+
+/// Returns what the slices of this model's stacked tensors are called on the screen.
+pub(crate) fn slices_name(model: &Model) -> &'static str {
+    match has_adapters(model) {
+        true => "adapter slots",
+        false => "experts",
+    }
+}
+
 /// Returns the expert sets of a layer that have cells of their own.
 fn shown_sets<'a>(
     model: &'a Model,
     layer: &'a Layer,
 ) -> impl Iterator<Item = (SetId, &'a ExpertSet)> + 'a {
+    let has_adapters = has_adapters(model);
     layer
         .expert_sets
         .iter()
         .filter_map(|id| Some((*id, model.expert_set(*id)?)))
-        .filter(|(_, set)| set.experts <= MAX_EXPERTS)
+        .filter(move |(_, set)| set.is_adapters == has_adapters && set.experts <= MAX_EXPERTS)
         .take(MAX_SETS)
 }
 
@@ -359,6 +390,7 @@ fn kinds_of<'a>(
     layer: &'a Layer,
 ) -> impl Iterator<Item = (CellKind, TensorId)> + 'a {
     let sets: Vec<SetId> = shown_sets(model, layer).map(|(id, _)| id).collect();
+    let has_experts = !sets.is_empty() && !has_adapters(model);
     layer.tensors.iter().filter_map(move |id| {
         let tensor = model.tensor(*id)?;
         let part = match tensor.kind {
@@ -366,7 +398,7 @@ fn kinds_of<'a>(
             TensorKind::Attention(_) => CellKind::Attention,
             TensorKind::SharedExperts => CellKind::SharedExperts,
             // Only without experts, because both use the same columns.
-            TensorKind::FeedForward if sets.is_empty() => CellKind::FeedForward,
+            TensorKind::FeedForward if !has_experts => CellKind::FeedForward,
             _ => CellKind::Small,
         };
         Some((part, *id))
@@ -584,7 +616,7 @@ mod tests {
             MapPosition::Attention(_) => CellKind::Attention,
             MapPosition::Shared => CellKind::SharedExperts,
             MapPosition::FeedForward(_) => CellKind::FeedForward,
-            MapPosition::Experts => CellKind::Experts,
+            MapPosition::Experts | MapPosition::Adapters => CellKind::Experts,
             MapPosition::Table => CellKind::Rows,
             MapPosition::Output => CellKind::Output,
         }
@@ -686,6 +718,20 @@ mod tests {
         };
         assert_eq!(columns(&layout.lines[0]), [0, 1, 2, 3]);
         assert_eq!(columns(&layout.lines[1]), [0, 1, 3]);
+    }
+
+    /// A layer has both, and there is enough room for the text about it. Experts, in contrast, use
+    /// the columns of the feed-forward matrices and the text.
+    #[test]
+    fn adapter_slots_are_to_the_right_of_the_feed_forward_matrices() {
+        let columns = full_layout(model("stacked-adapters"), 80).columns;
+        let block = columns.blocks[0];
+        assert_eq!((columns.feed_forward_cells, block.cells), (3, 3));
+        assert_eq!(block.column, columns.experts + 4);
+        assert_eq!(columns.text, Some(block.column + 7));
+        let columns = full_layout(model("experts"), 80).columns;
+        assert_eq!(columns.blocks[0].column, columns.experts);
+        assert_eq!(columns.text, None);
     }
 
     #[test]

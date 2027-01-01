@@ -15,9 +15,9 @@ pub struct Tensor {
     pub range: ByteRange,
     pub layer: Option<u32>,
     pub kind: TensorKind,
-    /// Also `Whole` for a stacked expert tensor if its slices can't be located.
+    /// Also `Whole` for a stacked tensor if its slices can't be located.
     pub read_pattern: ReadPattern,
-    /// The expert set of a stacked expert tensor.
+    /// The set of a stacked expert tensor or of stacked adapters.
     pub expert_set: Option<SetId>,
     /// Set if a pass doesn't use the tensor with default options, because it belongs to an MTP layer
     /// or to an encoder for images or audio, or because no operation uses it.
@@ -41,7 +41,7 @@ impl Tensor {
         let kind = kind(name, &shape, architecture);
         let size = range.len_bytes();
         let read_pattern = match kind {
-            TensorKind::Experts => expert_count(name.suffix, &shape, size)
+            TensorKind::Experts | TensorKind::Adapters => expert_count(name.suffix, &shape, size)
                 .map(|experts| ReadPattern::ByExpert { experts }),
             TensorKind::Table => row_count(&shape, size).map(|rows| {
                 if is_tied_output {
