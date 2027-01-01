@@ -130,7 +130,7 @@ pub fn function_entry(
 /// Returns the offset of the first `push` of a register at the start of a function, and where the
 /// original stack pointer is at this point. Returns `None` if there is an unknown instruction before
 /// it, because the start of the next one can't be determined then.
-fn first_push(code: &[u8]) -> Option<(usize, EntryStack)> {
+pub fn first_push(code: &[u8]) -> Option<(usize, EntryStack)> {
     let offset_of = |rest: &[u8]| code.len() - rest.len();
     // endbr64
     let start = code.strip_prefix(&[0xf3, 0x0f, 0x1e, 0xfa]).unwrap_or(code);
@@ -176,7 +176,7 @@ pub fn return_address(
 }
 
 /// Whether these bytes end with a call instruction.
-fn ends_with_call(code: &[u8]) -> bool {
+pub fn ends_with_call(code: &[u8]) -> bool {
     let last_bytes = |bytes: usize| code.len().checked_sub(bytes).map(|at| &code[at..]);
     if let Some([0xe8, ..]) = last_bytes(5) {
         return true;

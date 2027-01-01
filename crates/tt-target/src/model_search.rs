@@ -221,7 +221,7 @@ impl Scan for TextScan {
 ///
 /// .NET stores strings in UTF-16, and the UTF-8 copy for llama.cpp is freed when the model is
 /// loaded.
-fn texts(bytes: &[u8]) -> impl Iterator<Item = Cow<'_, [u8]>> {
+pub fn texts(bytes: &[u8]) -> impl Iterator<Item = Cow<'_, [u8]>> {
     let mut rest = bytes;
     // `skip_until` uses `memchr`, which is much faster than a comparison at every byte.
     let after_dots = iter::from_fn(move || {
@@ -250,7 +250,7 @@ fn texts(bytes: &[u8]) -> impl Iterator<Item = Cow<'_, [u8]>> {
 
 /// Returns the paths that a text can end with: the whole text, or the rest from one of the last
 /// slashes on. In a log message or in JSON, for example, there is something else before the path.
-fn paths_in(text: &[u8]) -> impl Iterator<Item = &Path> {
+pub fn paths_in(text: &[u8]) -> impl Iterator<Item = &Path> {
     let slashes = (1..text.len()).rev().filter(|at| text[*at] == b'/');
     let starts: Vec<usize> = slashes.take(MAX_SLASHES).chain([0]).collect();
     let paths = starts.into_iter().rev().map(|start| &text[start..]);

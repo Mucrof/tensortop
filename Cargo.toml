@@ -29,6 +29,8 @@ zstd = "0.14"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
+# `cargo fuzz` sets this.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"

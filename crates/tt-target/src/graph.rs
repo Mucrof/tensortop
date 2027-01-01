@@ -339,6 +339,13 @@ impl GraphReader {
         }
     }
 
+    /// Forgets all graphs. This is faster than a new reader, which allocates a large buffer.
+    #[cfg(fuzzing)]
+    pub fn reset(&mut self, layout: Layout) {
+        self.layout = layout;
+        self.known_structs = KnownStructs::default();
+    }
+
     /// Reads the compute graph at this address. `whole` returns whether the engine has left the
     /// graph alone until now. It is called after everything was copied that the engine overwrites
     /// with the next graph. The rest isn't time-critical, because the structs of the model don't

@@ -19,6 +19,8 @@ mod expert_cache;
 mod expert_probe;
 mod files;
 mod find;
+#[cfg(fuzzing)]
+pub mod fuzzing;
 mod ggml;
 mod graph;
 mod image;

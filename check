@@ -8,6 +8,7 @@
 #
 # The engine tests expect the programs of llama.cpp in the directory TENSORTOP_ENGINE_DIR. Those with a
 # GPU expect a build with Vulkan in TENSORTOP_GPU_ENGINE_DIR. The software driver of Mesa is enough.
+# The lints of the fuzz targets compile libFuzzer, which needs a C++ compiler.
 # The complete output is stored in target/check.
 set -u -o pipefail
 
@@ -55,7 +56,8 @@ check() {
 }
 
 format() {
-    if cargo fmt --all --check -- -l | sed "s,^$PWD/,,"; then
+    if { cargo fmt --all --check -- -l && cargo fmt --manifest-path fuzz/Cargo.toml --check -- -l; } |
+        sed "s,^$PWD/,,"; then
         echo "all files are formatted"
     else
         echo 'These files are not formatted. Run "cargo fmt".'
@@ -68,6 +70,18 @@ lints() {
         echo "no clippy warnings"
     else
         echo "clippy reports problems, or the code does not compile."
+        return 1
+    fi
+}
+
+# The fuzz targets are a separate workspace, so no other check notices if a change breaks them. They
+# need more code than other builds, which `cargo fuzz` selects with this flag.
+fuzz_targets() {
+    if RUSTFLAGS="--cfg fuzzing -D warnings" cargo clippy --manifest-path fuzz/Cargo.toml --locked \
+        --target-dir "$target/fuzz" --quiet --message-format short -- -D warnings; then
+        echo "no clippy warnings"
+    else
+        echo "clippy reports problems in fuzz, or the targets do not compile."
         return 1
     fi
 }
@@ -208,6 +222,8 @@ jobs=$!
 check drawing drawing &
 jobs+=" $!"
 check words words &
+jobs+=" $!"
+check "fuzz targets" fuzz_targets &
 jobs+=" $!"
 builds &
 jobs+=" $!"

@@ -263,6 +263,21 @@ pub fn map_code(file: &File, at: Option<Address>) -> io::Result<Address> {
     }
 }
 
+/// Maps anonymous memory at this address, which must be unused.
+#[cfg(fuzzing)]
+pub fn map_anonymous(at: Address, bytes: usize) -> io::Result<()> {
+    let at = usize::try_from(at.0).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let start = std::ptr::without_provenance_mut(at);
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE;
+    let mode = libc::PROT_READ | libc::PROT_WRITE;
+    // SAFETY: with these flags, the call fails if it would replace another mapping.
+    let mapped = unsafe { libc::mmap(start, bytes, mode, flags, -1, 0) };
+    match mapped == libc::MAP_FAILED {
+        true => Err(io::Error::last_os_error()),
+        false => Ok(()),
+    }
+}
+
 /// Waits for an RCU grace period. When it returns, all eBPF programs that were running have
 /// finished, and pages whose eviction event had already been raised are gone from the page cache.
 /// KERNEL(7.0, 7.4): kernel/sched/membarrier.c MEMBARRIER_CMD_GLOBAL calls synchronize_rcu

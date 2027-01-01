@@ -1,0 +1,77 @@
+# Fuzz targets for everything that tensortop reads although another program wrote it: files and the
+# memory of the engine. Install cargo-fuzz and start a target in the root of the repository:
+#
+#     cargo fuzz run --sanitizer none recording -- -max_total_time=600 -timeout=20
+#
+# The readers have no unsafe code, and without a sanitizer, fuzzing is much faster and works with a
+# stable compiler. The corpus can be empty, because the targets start with the recordings of
+# `tt-fixtures` or create their first input. Only `model` needs files, see its description.
+#
+# Inputs that make a target fail are saved in `artifacts`. Add a regression test for each of them.
+
+[package]
+name = "tensortop-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tt-fixtures.path = "../crates/tt-fixtures"
+tt-model.path = "../crates/tt-model"
+tt-session.path = "../crates/tt-session"
+tt-target.path = "../crates/tt-target"
+tt-view.path = "../crates/tt-view"
+
+[[bin]]
+name = "model"
+path = "fuzz_targets/model.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "recording"
+path = "fuzz_targets/recording.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "reference"
+path = "fuzz_targets/reference.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "screen"
+path = "fuzz_targets/screen.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "library"
+path = "fuzz_targets/library.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "engine"
+path = "fuzz_targets/engine.rs"
+test = false
+doc = false
+bench = false
+
+# This crate isn't a part of the main workspace, because `cargo fuzz` compiles all crates with
+# different flags, and only the targets need a C++ compiler.
+[workspace]
+
+# For `./check`, which only lints the targets. With debug info, its build directory is 50 % larger.
+[profile.dev]
+debug = false

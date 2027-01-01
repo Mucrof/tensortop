@@ -223,7 +223,7 @@ impl Image {
 
 /// Returns the functions in `.symtab` whose names start with one of `prefixes`, with their
 /// addresses in the file. The list is empty if the file was stripped.
-fn functions(file: &File, prefixes: &[&str]) -> io::Result<Vec<(String, u64)>> {
+pub fn functions(file: &File, prefixes: &[&str]) -> io::Result<Vec<(String, u64)>> {
     // An engine's symbol tables have a few MB, its names are shorter than 256 bytes, and a few
     // thousand of them match. Much larger values can only come from a broken or crafted file.
     const MAX_BYTES: u64 = 1 << 26;
