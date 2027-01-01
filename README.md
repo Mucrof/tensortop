@@ -447,6 +447,10 @@ tensortop needs Linux on x86-64. It is tested with the kernels of Ubuntu 24.04
 and with models on ext4, XFS and Btrfs. For ZFS, see the
 [limitations](#limitations).
 
+RAM usage and disk reads need at least Linux 6.4. On Linux 6.1, the kernel of
+Debian 12, only the tensors, experts and text of each pass are available. On
+kernels older than 6.8, we only ran a part of the tests.
+
 It needs root because it loads eBPF programs and reads the memory of another
 process. It also works with Secure Boot, but not if the kernel was started with
 `lockdown=confidentiality`, which forbids eBPF programs to read kernel memory.
