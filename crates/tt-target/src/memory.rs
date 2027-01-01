@@ -185,10 +185,14 @@ const LOADER_OPTIONS: [&str; 7] = [
 
 /// Whether a program with this name is the dynamic loader. The name can be truncated.
 ///
+/// Until glibc 2.33, the name that programs use, such as `ld-linux-x86-64.so.2`, is a symlink to a
+/// file like `ld-2.31.so`. `/proc/PID/exe` leads to that file.
+/// GLIBC(2.31, 2.33): Makeconfig rtld-version-installed-name
+///
 /// A llamafile isn't an ELF file, so it has another loader, which is started in the same way. It's
 /// either installed as `ape`, or the llamafile unpacks it as `.ape-1.10`, for example.
 fn is_dynamic_loader(name: &str) -> bool {
-    let mut others = ["ld-linux", "ld-musl", ".ape-"].iter();
+    let mut others = ["ld-linux", "ld-musl", "ld-2.", ".ape-"].iter();
     ["ld.so", "ape"].contains(&name) || others.any(|start| name.starts_with(start))
 }
 
