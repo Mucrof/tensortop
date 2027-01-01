@@ -23,6 +23,9 @@ use crate::{
 
 /// The names of the files have this extension.
 const EXTENSION: &[u8] = b"gguf";
+/// The same after the dot of a UTF-16 string, where the second byte of each of these characters is
+/// zero.
+const EXTENSION_IN_UTF_16: &[u8] = b"\0g\0g\0u\0f\0";
 /// Maximum length of a path.
 /// KERNEL(7.0, 7.4): include/uapi/linux/limits.h PATH_MAX
 const MAX_PATH_BYTES: usize = 4096;
@@ -168,8 +171,8 @@ impl Scan for TextScan {
 
     fn add_chunk(&mut self, chunk: &[u8]) {
         for text in texts(chunk) {
-            if self.found.len() < MAX_TEXTS && !self.found.contains(text) {
-                self.found.insert(text.to_owned());
+            if self.found.len() < MAX_TEXTS && !self.found.contains(&*text) {
+                self.found.insert(text.into_owned());
             }
         }
     }
@@ -177,19 +180,33 @@ impl Scan for TextScan {
 
 /// Returns the texts that end like the name of a model file. Every control character ends the
 /// previous text, such as the zero after a string or a line break.
-fn texts(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+///
+/// .NET stores strings in UTF-16, and the UTF-8 copy for llama.cpp is freed when the model is
+/// loaded.
+fn texts(bytes: &[u8]) -> impl Iterator<Item = Cow<'_, [u8]>> {
     let mut rest = bytes;
     // `skip_until` uses `memchr`, which is much faster than a comparison at every byte.
     let after_dots = iter::from_fn(move || {
         let skipped = rest.skip_until(b'.').ok()?;
         (skipped > 0).then_some(bytes.len() - rest.len())
     });
-    let before_end = after_dots.filter(|at| bytes[*at..].starts_with(EXTENSION));
-    before_end.map(|at| {
-        let end = at + EXTENSION.len();
-        let text = &bytes[end.saturating_sub(MAX_PATH_BYTES)..end];
-        let before = text.iter().rposition(u8::is_ascii_control);
-        &text[before.map_or(0, |at| at + 1)..]
+    after_dots.filter_map(|at| {
+        let up_to = |end: usize| &bytes[end.saturating_sub(MAX_PATH_BYTES)..end];
+        if bytes[at..].starts_with(EXTENSION) {
+            let text = up_to(at + EXTENSION.len());
+            let before = text.iter().rposition(u8::is_ascii_control);
+            Some(Cow::Borrowed(&text[before.map_or(0, |at| at + 1)..]))
+        } else if bytes[at..].starts_with(EXTENSION_IN_UTF_16) {
+            let units = up_to(at + EXTENSION_IN_UTF_16.len()).as_rchunks().1;
+            let units: Vec<u16> = units.iter().map(|unit| u16::from_le_bytes(*unit)).collect();
+            let is_control =
+                |unit: &u16| u8::try_from(*unit).is_ok_and(|one| one.is_ascii_control());
+            let before = units.iter().rposition(is_control);
+            let text = String::from_utf16_lossy(&units[before.map_or(0, |at| at + 1)..]);
+            Some(Cow::Owned(text.into_bytes()))
+        } else {
+            None
+        }
     })
 }
 
@@ -297,13 +314,27 @@ mod tests {
             (&long, &["/models/a.gguf"]),
         ];
         for (memory, expected) in cases {
-            let found: Vec<&Path> = texts(memory).flat_map(paths_in).collect();
+            let texts: Vec<_> = texts(memory).collect();
+            let found: Vec<&Path> = texts.iter().flat_map(|text| paths_in(text)).collect();
             let text = String::from_utf8_lossy(memory);
             for path in expected {
                 assert!(found.contains(&Path::new(path)), "{text}: {found:?}");
             }
             assert_eq!(found.is_empty(), expected.is_empty(), "{text}: {found:?}");
         }
+    }
+
+    #[test]
+    fn utf_16_path_is_found() {
+        let path = "models/\u{e4}\u{4e2d}\u{1f600}.gguf";
+        let units: Vec<u16> = path.encode_utf16().collect();
+        let length = u32::try_from(units.len()).unwrap();
+        // A string object of .NET: the address of its type, its length and the characters.
+        let mut object = 0x7502_8c06_dd58_u64.to_le_bytes().to_vec();
+        object.extend(length.to_le_bytes());
+        object.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
+        object.extend([0; 2]);
+        assert_eq!(texts(&object).collect::<Vec<_>>(), [path.as_bytes()]);
     }
 
     #[test]
