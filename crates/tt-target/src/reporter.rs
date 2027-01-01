@@ -6,6 +6,7 @@
 
 use std::{
     borrow::Cow,
+    cmp::Reverse,
     collections::{BTreeMap, HashMap, HashSet},
     mem,
     sync::{Arc, mpsc::Sender},
@@ -1505,8 +1506,11 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
     /// ENGINE(llama.cpp b13710): `ctx_other` in src/models/gemma4-assistant.cpp, eagle3.cpp and
     /// dflash.cpp
     ///
-    /// If a model file was replaced and loaded again, the old and the new version can match equally
-    /// well. Models that haven't been unloaded are preferred for that reason.
+    /// Several models can match equally well if their files aren't mapped. If a model file was
+    /// replaced and loaded again, these are its old and its new version, so models that haven't been
+    /// unloaded are preferred. A draft model can also consist of the first layers of the main model.
+    /// Then the smaller model is the right one, because a graph of the main model also reads tensors
+    /// that the draft model doesn't have.
     ///
     /// Tensors in the expert cache always belong to the model of the graph.
     fn find_model(&self, graph: &Graph) -> Option<(usize, Vec<(WeightId, Access)>)> {
@@ -1522,10 +1526,11 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             let own = graph.reads.iter().filter(is_own).count();
             let reported = self.models.get(&index);
             let is_present = reported.is_none_or(|model| model.load.state() != LoadState::Unloaded);
+            let tensors = self.files.models[index].model.tensors().count();
             // Two files can have the same tensors, for example after an update. The engine uses the
             // one that it loaded last.
             let load_change = reported.map_or(0, |model| model.load_change);
-            (own, is_present, load_change)
+            (own, is_present, Reverse(tensors), load_change)
         };
         let scores: Vec<_> = (0..self.files.models.len()).map(match_quality).collect();
         let best_match = scores.iter().max().filter(|(own, ..)| *own > 0)?;
@@ -3299,6 +3304,42 @@ mod tests {
             let graphs = reported_graphs(&observations);
             let used: Vec<ModelId> = graphs.iter().map(|graph| graph.model).collect();
             assert_eq!(used, [expected]);
+        }
+    }
+
+    /// The draft model consists of the first layer of the main model, and neither file is mapped.
+    #[test]
+    fn draft_model_can_be_a_part_of_the_main_model() {
+        let dir = Directory::new("first-layer");
+        let paths = ["main.gguf", "draft.gguf"].map(|name| dir.0.join(name));
+        let layers = ["blk.0.attn_q.weight", "blk.1.attn_q.weight"];
+        sparse_model_with(&paths[0], &layers.map(|name| (name, 64)));
+        sparse_model_with(&paths[1], &[(layers[0], 64)]);
+        let weight = |name: &str, buffer: u64| Weight {
+            name: name.to_owned(),
+            buffer: Address(buffer),
+            ..in_the_heap(Process::current())
+        };
+        let main = layers.map(|name| weight(name, 1));
+        let weights = [&main[..], &[weight(layers[0], 2)]].concat();
+        for last in [0, 1] {
+            let files = Files::new(Process::current(), &paths).unwrap();
+            let mut observations = Vec::new();
+            let mut reporter = Reporter::new(Process::current(), files, 1000, |observation| {
+                observations.push(observation)
+            });
+            reporter.start(start(&[Source::Tensors]), 1000);
+            for state in [LoadState::Loading, LoadState::Loaded] {
+                reporter.report_load_state(last, state, 1000);
+            }
+            reporter.handle(weights_message(weights.clone()), 2000);
+            reporter.handle(begin_message(1, 1, &graph_reading(&[0, 1])), 2000);
+            reporter.handle(begin_message(2, 2, &graph_reading(&[2])), 2000);
+            let expected = [0, 1].map(|model| reporter.models[&model].id);
+            drop(reporter);
+            let graphs = reported_graphs(&observations);
+            let used: Vec<ModelId> = graphs.iter().map(|graph| graph.model).collect();
+            assert_eq!(used, expected);
         }
     }
 
