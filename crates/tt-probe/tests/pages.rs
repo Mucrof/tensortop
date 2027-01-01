@@ -748,7 +748,10 @@ fn root_direct_reads_are_recorded() {
         assert_eq!(read_direct(&direct, 0, PAGE, PAGE).unwrap(), 4096);
     };
     let result = trace_steps(&file, own_pid(), &[&after_a_failed_read]).remove(0);
-    assert_eq!((result.disk_bytes, result.direct_bytes), (PAGE, PAGE));
+    // The counter of some kernels contains the failed read, because they check the address later.
+    // KERNEL(6.18): block/blk-core.c submit_bio, block/blk-merge.c bio_split_io_at
+    assert!([PAGE, 2 * PAGE].contains(&result.disk_bytes));
+    assert_eq!(result.direct_bytes, PAGE);
     assert_eq!(result.events.direct_bytes, PAGE);
 }
 
