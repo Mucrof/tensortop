@@ -306,8 +306,8 @@ models. For Ollama and AMD's driver, they are based on the source code. Other GP
 drivers have not been examined.
 
 An engine in a container works too, if tensortop runs outside of it. We tested
-this with the engines from the container images of RamaLama and Docker Model
-Runner in separate namespaces, but not with Docker or Podman. An engine that
+this with the engine of RamaLama in a container of Podman, and with the one of
+Docker Model Runner in separate namespaces, but not with Docker. An engine that
 runs from an AppImage also works. If it is statically linked, it counts as an
 engine without symbols.
 
