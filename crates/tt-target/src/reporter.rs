@@ -69,6 +69,7 @@ pub trait PageTracer {
 #[derive(Clone)]
 struct MatchedGraph {
     id: GraphId,
+    context: ContextId,
     /// Index of the model in `Files::models`.
     model_index: usize,
     /// The tensors that the graph reads by row.
@@ -232,6 +233,8 @@ pub struct Reporter<'a, T> {
     /// llama.cpp reuses graphs, so most passes don't have to be matched again.
     last_graphs: HashMap<(Address, ContextKey), (Arc<Graph>, Option<MatchedGraph>)>,
     running: HashMap<u64, RunningPass>,
+    /// Number and start time of the last call of each context.
+    last_calls: HashMap<ContextId, (u64, Time)>,
     /// Set once a tensor was found at the wrong file offset. The engine's structs probably have a
     /// different layout than we expect, so all further passes are ignored.
     has_misplaced_tensor: bool,
@@ -291,6 +294,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             graphs: Vec::new(),
             last_graphs: HashMap::new(),
             running: HashMap::new(),
+            last_calls: HashMap::new(),
             has_misplaced_tensor: false,
             is_file_missing: false,
             ram: None,
@@ -1067,7 +1071,14 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
                 matched
             }
         };
-        let Some(matched) = matched else {
+        // The session rejects a pass that began before the previous one of its context. This only happens
+        // if two threads use a context at the same time, because their events can be in the wrong order.
+        // llama.cpp doesn't allow that.
+        let is_next = |matched: &MatchedGraph| {
+            let last = self.last_calls.get(&matched.context);
+            last.is_none_or(|(last, start)| *last < call && *start <= at)
+        };
+        let Some(matched) = matched.filter(is_next) else {
             self.remember_pass(call, at_ns, None);
             self.report(Observation::Lost {
                 source: Source::Tensors,
@@ -1076,6 +1087,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             });
             return;
         };
+        self.last_calls.insert(matched.context, (call, at));
         let on_disk = matched.model_index;
         self.remember_pass(call, at_ns, Some(on_disk));
         let tokens = graph.tokens.unwrap_or(0);
@@ -1388,6 +1400,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         self.record_locations(on_disk, new.graph, &own_reads, lacks_originals, now_ns);
         Some(MatchedGraph {
             id: new.graph,
+            context: new.context,
             model_index: on_disk,
             rows: rows
                 .into_iter()
@@ -5102,6 +5115,25 @@ mod tests {
         assert!(reported_graphs(&observations).is_empty());
         let last = observations.last();
         assert!(matches!(last, Some(Observation::Lost { count: 1, .. })));
+        session(&observations);
+    }
+
+    #[test]
+    fn call_that_began_before_the_last_one_of_its_context_is_skipped() {
+        let model = TestModel::new("dense", "order");
+        let graph = graph_reading(&[0]);
+        let mut messages = vec![weights_message(vec![model.weight("blk.0.attn_q.weight")])];
+        // The third call belongs to another context.
+        let calls = [(2, 1), (1, 1), (4, 1), (3, 2), (5, 1)];
+        messages.extend(calls.map(|(call, context)| begin_message(call, context, &graph)));
+        let observations = observe(messages);
+        let passes = observations.iter().filter_map(|one| match one {
+            Observation::PassBegan(pass) => Some(pass.call.0),
+            _ => None,
+        });
+        assert_eq!(passes.collect::<Vec<_>>(), [2, 4, 3, 5]);
+        let is_lost = |one: &&Observation| matches!(one, Observation::Lost { count: 1, .. });
+        assert_eq!(observations.iter().filter(is_lost).count(), 1);
         session(&observations);
     }
 
