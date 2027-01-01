@@ -1350,6 +1350,14 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
                 }
             }
         }
+        // No engine reads a tensor both by row and by expert. The session would reject the graph.
+        let is_table = |read: &Read| rows.contains_key(&read.tensor);
+        if reads
+            .iter()
+            .any(|read| read.access == Access::Experts && is_table(read))
+        {
+            return None;
+        }
         let mut new = ComputeGraph {
             graph: GraphId(0),
             model: model_id,
@@ -5065,6 +5073,36 @@ mod tests {
         assert_eq!(pass.rows.len(), TENSORS);
         assert!(pass.rows.iter().all(|table| table.rows == 1));
         assert!(duration < Duration::from_secs(3), "{duration:?}");
+    }
+
+    #[test]
+    fn graph_that_reads_a_tensor_by_row_and_by_expert_is_skipped() {
+        let model = TestModel::new("experts", "two_ways");
+        let gate = model.weight("blk.0.ffn_gate_exps.weight");
+        let accesses = [Access::Rows, Access::Experts];
+        let graph = Graph {
+            reads: accesses.map(|access| (WeightId(0), access)).to_vec(),
+            rows: vec![(WeightId(0), 1)],
+            selections: vec![Selection {
+                ids: vec![Address(0x10)],
+                is_grouped: false,
+                undivided_ids: None,
+                weight: WeightId(0),
+                used_per_token: 3,
+                experts: 8,
+                tokens: 1,
+                matrices: None,
+                uses_gpu: false,
+                is_traceable: true,
+            }],
+            ..graph_reading(&[])
+        };
+        let messages = vec![weights_message(vec![gate]), begin_message(1, 1, &graph)];
+        let observations = observe(messages);
+        assert!(reported_graphs(&observations).is_empty());
+        let last = observations.last();
+        assert!(matches!(last, Some(Observation::Lost { count: 1, .. })));
+        session(&observations);
     }
 
     /// A crafted engine can change its graph before every pass.
