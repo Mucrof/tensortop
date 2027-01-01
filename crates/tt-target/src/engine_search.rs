@@ -79,6 +79,11 @@ pub struct EngineSearch {
     called_since: Instant,
     /// When the last scan ended, and how long it took.
     last_scan: Option<(Instant, Duration)>,
+    /// An engine that was new at this time or was started later still counts as new at the next scan.
+    /// This is the start of the last scan. But a scan skips all other engines while the current one
+    /// is computing. Then it's the time when the CPU times were recorded, because the current one may
+    /// have become idle right after that.
+    unchecked_since: Instant,
     /// Whether any of the selected processes was running at the last scan.
     any_running: bool,
     /// The traced process if its passes can't be traced, with the code that it had mapped at the
@@ -103,6 +108,7 @@ impl EngineSearch {
             last_call: now,
             called_since: now,
             last_scan: None,
+            unchecked_since: now,
             any_running: true,
             untraceable: None,
             is_code_searched: false,
@@ -194,9 +200,7 @@ impl EngineSearch {
         let since = self.cpu_times.as_ref().map(|(time, _)| now - *time);
         // An engine that was started long before a pause ended isn't about to be used anymore. But
         // the first scan after the pause can be late as well, because the last one was slow.
-        let last_scan = self.last_scan.map(|(end, duration)| end - duration);
-        let without_scan =
-            now - last_scan.map_or(self.called_since, |last| last.max(self.called_since));
+        let without_scan = now - self.unchecked_since.max(self.called_since);
         let current = traced.and_then(|(pid, _)| all.iter().find(|entry| entry.pid == pid));
         let order = |entry: &ProcessEntry| (entry.stat.started_ticks, entry.pid);
         let is_it = |entry: &ProcessEntry| {
@@ -235,6 +239,11 @@ impl EngineSearch {
         });
         let found = others.filter_map(is_it).max_by_key(|(order, _)| *order);
 
+        if !works {
+            self.unchecked_since = now;
+        } else if let Some((recorded, _)) = &self.cpu_times {
+            self.unchecked_since = *recorded;
+        }
         if since.is_none_or(|since| since >= SCAN_INTERVAL) {
             let used = all.iter().map(|entry| (entry.pid, entry.stat.used_ticks));
             self.cpu_times = Some((now, used.collect()));
@@ -353,34 +362,47 @@ mod tests {
         assert!(next.none_running());
     }
 
+    /// Starts an engine with a tiny model. The file is deleted as soon as the engine has loaded it.
+    fn start_engine(name: &str) -> Server {
+        let dir = std::env::temp_dir().join(format!("tensortop-{name}"));
+        fs::create_dir_all(&dir).unwrap();
+        let model = routed(&dir, 2).unwrap();
+        let options = ["-m", model.file.to_str().unwrap()];
+        let server = Server::start_called(name, &options).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        server
+    }
+
+    fn find(
+        next: &mut EngineSearch,
+        traced: Option<(u32, IdleReason)>,
+        timeout: Duration,
+    ) -> Option<u32> {
+        let begin = Instant::now();
+        while begin.elapsed() < timeout {
+            match next.poll(traced) {
+                Ok((pid, _)) => return Some(pid),
+                Err(pause) => thread::sleep(pause),
+            }
+        }
+        None
+    }
+
     /// The last scan took so long that the next one is only due three seconds after the engine is
     /// started. By then the engine is idle and older than two seconds. `pause` is the time since
     /// the last call, during which another engine was in use.
     fn find_after_slow_scan(name: &str, pause: Duration) {
-        let own = std::process::id();
-        let dir = std::env::temp_dir().join(format!("tensortop-{name}-{own}"));
-        fs::create_dir_all(&dir).unwrap();
-        let model = routed(&dir, 2).unwrap();
-        let options = ["-m", model.file.to_str().unwrap()];
-        let name = format!("llama-server-{name}-{own}");
+        let name = format!("llama-server-{name}-{}", std::process::id());
         let mut next = EngineSearch::new(Some(&name), &[]);
         assert!(next.poll(None).is_err());
         let last_call = Instant::now() - pause;
         let duration = (pause + Duration::from_secs(3)) / MAX_CPU_SHARE;
         (next.last_call, next.last_scan) = (last_call, Some((last_call, duration)));
         let (server, found) = thread::scope(|scope| {
-            let server = scope.spawn(|| Server::start_called(&name, &options).unwrap());
-            let deadline = Instant::now() + Duration::from_secs(6);
-            let mut found = None;
-            while found.is_none() && Instant::now() < deadline {
-                match next.poll(None) {
-                    Ok((pid, _)) => found = Some(pid),
-                    Err(pause) => thread::sleep(pause),
-                }
-            }
+            let server = scope.spawn(|| start_engine(&name));
+            let found = find(&mut next, None, Duration::from_secs(6));
             (server.join().unwrap(), found)
         });
-        fs::remove_dir_all(&dir).unwrap();
         assert_eq!(found, Some(server.pid()));
     }
 
@@ -394,6 +416,28 @@ mod tests {
     #[ignore = "needs root and the engine"]
     fn root_engine_is_found_after_a_slow_scan_and_a_pause() {
         find_after_slow_scan("slow-scan-pause", Duration::from_millis(1100));
+    }
+
+    /// The first scan skips the other engine, because the current one has used CPU time since the
+    /// CPU times were recorded. At the next scan, the other one only counts as new if it was started
+    /// after that record.
+    #[test]
+    #[ignore = "needs root and the engine"]
+    fn root_new_engine_is_found_after_the_current_one_was_busy() {
+        let name = format!("llama-server-was-busy-{}", std::process::id());
+        let current = start_engine(&name);
+        let before = Instant::now();
+        let other = start_engine(&name);
+        thread::sleep(NEW_TIME);
+        let after = Instant::now();
+        for (recorded, expected, seconds) in [(before, Some(other.pid()), 30), (after, None, 3)] {
+            let mut next = EngineSearch::new(Some(&name), &[]);
+            (next.called_since, next.unchecked_since) = (before, before);
+            next.cpu_times = Some((recorded, HashMap::from([(current.pid(), 0)])));
+            let idle = Some((current.pid(), IdleReason::Idle));
+            let found = find(&mut next, idle, Duration::from_secs(seconds));
+            assert_eq!(found, expected);
+        }
     }
 
     #[test]
