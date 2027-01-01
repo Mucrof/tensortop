@@ -2739,7 +2739,7 @@ mod tests {
             graph.outputs
         };
         let (logits, embeddings) = ("result_output", "result_embd_pooled");
-        for variant in [&LLAMA_CPP, &IK_LLAMA_CPP] {
+        for variant in [&LLAMA_CPP, &IK_LLAMA_CPP[0]] {
             let outputs = |results: &[_]| outputs_of(variant, results);
             // The engine can select the next token in the same graph.
             assert_eq!(outputs(&["result_norm", logits, ""]), Some(5));
@@ -2750,13 +2750,13 @@ mod tests {
         }
         // The embeddings of all tokens, or text of a model with a prediction head in ik_llama.cpp
         assert_eq!(outputs_of(&LLAMA_CPP, &[embeddings, logits]), None);
-        assert_eq!(outputs_of(&IK_LLAMA_CPP, &[embeddings, logits]), Some(5));
+        assert_eq!(outputs_of(&IK_LLAMA_CPP[0], &[embeddings, logits]), Some(5));
     }
 
     /// The embeddings of an image: directly as an input, or scaled as in Granite.
     #[test]
     fn tokens_without_ids_are_counted_by_their_embeddings() {
-        for (variant, expected) in [(&IK_LLAMA_CPP, Some(5)), (&LLAMA_CPP, None)] {
+        for (variant, expected) in [(&IK_LLAMA_CPP[0], Some(5)), (&LLAMA_CPP, None)] {
             for names in [["inp_embd", "norm"], ["leaf_2", "inp_embd"]] {
                 let mut memory = TestMemory::with_variant(variant);
                 let [input, result] = names.map(|name| NewTensor {
@@ -2835,7 +2835,7 @@ mod tests {
     /// uses the bit of the compute flag for something else.
     #[test]
     fn graph_of_ik_llama_cpp_is_read() {
-        let mut memory = TestMemory::with_variant(&IK_LLAMA_CPP);
+        let mut memory = TestMemory::with_variant(&IK_LLAMA_CPP[0]);
         let model = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
         let weights = [
             ("up_exps", [8, 4, 16, 1]),
@@ -2884,7 +2884,7 @@ mod tests {
         let logits = add_result(&mut memory, "result_output");
         let nodes = [&nodes[..], &[logits]].concat();
         let graph = memory.add_graph(&nodes, &[tokens, ids, outputs]);
-        let (graph, changes) = graph_reader_for(&IK_LLAMA_CPP).read(graph, || true);
+        let (graph, changes) = graph_reader_for(&IK_LLAMA_CPP[0]).read(graph, || true);
         let (graph, name) = (graph.unwrap(), |id: &WeightId| &*changes.added[id.0].name);
         assert_eq!((graph.tokens, graph.outputs), (Some(5), Some(2)));
         let reads: Vec<_> = graph

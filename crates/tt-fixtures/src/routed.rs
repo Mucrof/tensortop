@@ -472,6 +472,8 @@ fn bytes(layers: u32, architecture: Architecture, tensors: &[Tensor]) -> io::Res
         ("context_length", Value::u32(4096)),
         ("embedding_length", number(WIDTH)),
         ("block_count", Value::u32(layers + head_layers)),
+        // Not used, because all layers have experts, but older versions of ik_llama.cpp need it.
+        ("feed_forward_length", number(WIDTH)),
         ("attention.head_count", Value::u32(HEADS)),
         ("attention.layer_norm_rms_epsilon", Value::f32(1e-5)),
         ("expert_count", Value::u32(EXPERTS)),

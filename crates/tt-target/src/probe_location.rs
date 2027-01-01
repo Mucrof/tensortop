@@ -40,7 +40,7 @@ impl ProbeLocation {
 const BREAKPOINT: u8 = 0xcc;
 /// Number of bytes to compare. This is enough for the longest start of a function that
 /// [`first_push`] knows.
-const CODE_BYTES: usize = 24;
+const CODE_BYTES: usize = 25;
 
 /// Reads the code at this address, and checks that it's the same in the library's file and in
 /// memory. Other tools can have set a probe at the offsets that `probed` returns for this code. Also
@@ -145,8 +145,12 @@ fn first_push(code: &[u8]) -> Option<(usize, EntryStack)> {
     let [0x48, 0x83, 0xe4, 0x80 | 0xc0 | 0xe0 | 0xf0, rest @ ..] = rest else {
         return None;
     };
-    // vpxor %xmm0,%xmm0,%xmm0. GCC moves this instruction of `iqk_mul_mat_moe` between the others.
+    // GCC moves these two instructions of `iqk_mul_mat_moe` between the others. They don't change any
+    // argument. Only versions before 0488a1f9 have the second one.
+    // vpxor %xmm0,%xmm0,%xmm0
     let rest = rest.strip_prefix(&[0xc5, 0xf9, 0xef, 0xc0]).unwrap_or(rest);
+    // mov %r8d,%r11d
+    let rest = rest.strip_prefix(&[0x45, 0x89, 0xc3]).unwrap_or(rest);
     // push -0x8(%r10), a copy of the return address
     let rest = rest.strip_prefix(&[0x41, 0xff, 0x72, 0xf8])?;
     // push %rbp
@@ -275,6 +279,7 @@ mod tests {
         const ALIGN_TO_32: &[u8] = &[0x48, 0x83, 0xe4, 0xe0];
         const ALIGN_TO_128: &[u8] = &[0x48, 0x83, 0xe4, 0x80];
         const CLEAR_XMM0: &[u8] = &[0xc5, 0xf9, 0xef, 0xc0];
+        const COPY_R8_TO_R11: &[u8] = &[0x45, 0x89, 0xc3];
         const COPY_RETURN_ADDRESS: &[u8] = &[0x41, 0xff, 0x72, 0xf8];
         // push %rbp; mov %rsp,%rbp
         const FRAME: &[u8] = &[0x55, 0x48, 0x89, 0xe5];
@@ -301,6 +306,18 @@ mod tests {
                 ]
                 .concat(),
                 Some((21, r10)),
+            ),
+            (
+                [
+                    ENDBR64,
+                    SAVE_STACK,
+                    ALIGN_TO_32,
+                    CLEAR_XMM0,
+                    COPY_R8_TO_R11,
+                    &realigned[9..],
+                ]
+                .concat(),
+                Some((CODE_BYTES - 1, r10)),
             ),
             // The function can still use the arguments after it has aligned the stack, but an
             // unknown instruction could have changed them.

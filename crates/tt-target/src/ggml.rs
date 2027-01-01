@@ -72,11 +72,17 @@ pub struct Variant {
     /// Offsets of `free_buffer` and `get_base` in `ggml_backend_buffer`. The first one is null if
     /// the memory belongs to something else, for example a file mapping.
     pub buffer_functions: [usize; 2],
-    /// Reads the field `view_src`: a function, and the part of the instruction before the offset.
-    pub view_accessor: (&'static str, &'static [u8]),
+    /// Functions that read the field `view_src`, and the part of the instruction before the offset.
+    /// The first one that the library exports is used.
+    pub view_accessors: &'static [(&'static str, &'static [u8])],
     /// Shown as the version if the library doesn't report one.
     pub name: Option<&'static str>,
 }
+
+/// This function asserts that `view_src` isn't null. In all builds that we examined, it begins with
+/// `mov view_src(%rdi),%rax` after other checks.
+/// ENGINE(llama.cpp b6000, b13710, ik_llama.cpp 34eb4f67): ggml/src/ggml-backend.cpp
+const VIEW_INIT: (&str, &[u8]) = ("ggml_backend_view_init", &[0x48, 0x8b, 0x87]);
 
 /// ENGINE(llama.cpp b13710): ggml/include/ggml.h struct ggml_tensor, enum ggml_tensor_flag,
 /// ggml/src/ggml-impl.h struct ggml_cgraph, ggml/src/ggml-backend-impl.h struct
@@ -115,45 +121,62 @@ pub static LLAMA_CPP: Variant = Variant {
         "_ZN15llama_moe_cache13flush_uploadsEP12ggml_backend",
     )],
     buffer_functions: [0, 8],
-    // cmpq $0,0xe8(%rdi): checks whether view_src is null.
-    view_accessor: ("ggml_is_view", &[0x48, 0x83, 0xbf]),
+    view_accessors: &[
+        // cmpq $0,0xe8(%rdi): checks whether view_src is null. Exported since b8074.
+        ("ggml_is_view", &[0x48, 0x83, 0xbf]),
+        VIEW_INIT,
+    ],
     name: None,
 };
 
+/// ik_llama.cpp, from new to old versions. It has changed these structs several times, and its users
+/// build it from different commits. Each commit below is the first one with this layout. Before
+/// 869557c8, the engine had no accessor functions for the graph, so the layout can't be checked.
+pub static IK_LLAMA_CPP: [Variant; 5] = [
+    ik_llama_cpp(16, 16), // e3119813
+    ik_llama_cpp(16, 8),  // 6831fa6d
+    ik_llama_cpp(16, 0),  // f74a6fb8
+    ik_llama_cpp(12, 0),  // c07a0523
+    ik_llama_cpp(10, 0),  // 869557c8
+];
+
 /// ENGINE(ik_llama.cpp 34eb4f67): ggml/include/ggml.h struct ggml_tensor, struct ggml_cgraph,
 /// ggml/src/ggml-backend-impl.h struct ggml_backend_buffer_i, ggml/src/iqk/iqk_mul_mat.h
-/// This fork has kept the field `grad`, and an operation can have more sources. The value 16 is
-/// another flag. A build with GGML_NUMA_SHARD has more fields after `extra` and is rejected because
-/// of its size.
-pub static IK_LLAMA_CPP: Variant = Variant {
-    sources: 160,
-    max_sources: 16,
-    view_of: 288,
-    data: 304,
-    name_at: 312,
-    extra_from_end: 8,
-    tensor_bytes: 384..=384,
-    graph_size: 16,
-    n_nodes: 20,
-    n_leafs: 24,
-    nodes: 32,
-    leafs: 48,
-    compute_flag: None,
-    output_ids: b"inp_out_ids",
-    // ENGINE(ik_llama.cpp 34eb4f67): src/llama-build-context.cpp llm_build_inp_embd
-    embeddings: Some(b"inp_embd"),
-    // ENGINE(ik_llama.cpp 34eb4f67): src/llama-build-context.cpp append_pooling
-    embeds_generated_text: true,
-    keeps_merged_parts: true,
-    // This one reports all experts that the CPU computes, even if a GPU has selected them.
-    expert_probes: &[(Probe::ExpertMatrix, "iqk_mul_mat_moe")],
-    optional_expert_probes: &[],
-    // The struct begins with `get_name`.
-    buffer_functions: [8, 16],
-    // mov 0x120(%rdi),%rax: asserts that view_src isn't null. ggml_is_view isn't exported.
-    view_accessor: ("ggml_backend_view_init", &[0x48, 0x8b, 0x87]),
-    name: Some("ik_llama.cpp"),
-};
+/// This fork has kept the field `grad`, an operation can have more sources, and newer versions have
+/// additional fields at the start of the graph. The value 16 is another flag. A build with
+/// GGML_NUMA_SHARD has more fields after `extra` and is rejected because of its size.
+const fn ik_llama_cpp(max_sources: usize, graph_size: usize) -> Variant {
+    let sources = 160;
+    let view_of = sources + 8 * max_sources;
+    Variant {
+        sources,
+        max_sources,
+        view_of,
+        data: view_of + 16,
+        name_at: view_of + 24,
+        extra_from_end: 8,
+        tensor_bytes: view_of + 96..=view_of + 96,
+        graph_size,
+        n_nodes: graph_size + 4,
+        n_leafs: graph_size + 8,
+        nodes: graph_size + 16,
+        leafs: graph_size + 32,
+        compute_flag: None,
+        output_ids: b"inp_out_ids",
+        // ENGINE(ik_llama.cpp 34eb4f67): src/llama-build-context.cpp llm_build_inp_embd
+        embeddings: Some(b"inp_embd"),
+        // ENGINE(ik_llama.cpp 34eb4f67): src/llama-build-context.cpp append_pooling
+        embeds_generated_text: true,
+        keeps_merged_parts: true,
+        // This one reports all experts that the CPU computes, even if a GPU has selected them.
+        expert_probes: &[(Probe::ExpertMatrix, "iqk_mul_mat_moe")],
+        optional_expert_probes: &[],
+        // The struct begins with `get_name`.
+        buffer_functions: [8, 16],
+        view_accessors: &[VIEW_INIT],
+        name: Some("ik_llama.cpp"),
+    }
+}
 
 /// Returns the type that a tensor had before ik_llama.cpp repacked it, and other types unchanged.
 /// That engine repacks tensors in place and changes their type, so the type in its memory can
@@ -230,8 +253,16 @@ impl Operations {
 /// Finds the variant above whose offsets match the accessor functions in `library`. If there is
 /// none, the error describes the first difference to llama.cpp.
 pub fn detect_layout(process: Process, library: &Image) -> Result<Layout, String> {
-    compare(process, library, &LLAMA_CPP)
-        .or_else(|error| compare(process, library, &IK_LLAMA_CPP).map_err(|_| error))
+    compare(process, library, &LLAMA_CPP).or_else(|error| {
+        // llama.cpp before b4111 has the same structs as the oldest of these versions, except for
+        // the buffer functions. Only the fork contains this function.
+        let (_, function) = IK_LLAMA_CPP[0].expert_probes[0];
+        let is_fork = matches!(library.function(process, function), Ok(Some(_)));
+        let mut variants = IK_LLAMA_CPP.iter().filter(|_| is_fork);
+        variants
+            .find_map(|variant| compare(process, library, variant).ok())
+            .ok_or(error)
+    })
 }
 
 fn compare(process: Process, library: &Image, variant: &'static Variant) -> Result<Layout, String> {
@@ -273,7 +304,10 @@ fn compare(process: Process, library: &Image, variant: &'static Variant) -> Resu
     // Sets a flag with orl $GGML_TENSOR_FLAG_INPUT,0x94(%rdi), and with orb if it's built with clang.
     let flags = accessed("ggml_set_input", &[&[0x83, 0x8f], &[0x80, 0x8f]], 4);
     check("ggml_set_input", tensor::FLAGS, flags)?;
-    let (view_accessor, instruction) = variant.view_accessor;
+    let mut view_accessors = variant.view_accessors.iter();
+    let exported = view_accessors.find(|(name, _)| function(name).is_some());
+    let (view_accessor, instruction) =
+        exported.ok_or("no function shows the offset of view_src")?;
     let view_of = accessed(view_accessor, &[instruction], 4);
     check(view_accessor, variant.view_of, view_of)?;
 
@@ -375,4 +409,35 @@ fn operations(process: Process, table: Address) -> Result<Operations, String> {
         copy: number("CPY")?,
         scale: number("SCALE")?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The expected numbers were calculated by a compiler from the headers of these versions.
+    #[test]
+    fn layouts_of_ik_llama_cpp_match_its_headers() {
+        let offsets = IK_LLAMA_CPP.each_ref().map(|variant| {
+            [
+                variant.view_of,
+                variant.data,
+                variant.name_at,
+                *variant.tensor_bytes.start(),
+                variant.graph_size,
+                variant.n_nodes,
+                variant.n_leafs,
+                variant.nodes,
+                variant.leafs,
+            ]
+        });
+        let expected = [
+            [288, 304, 312, 384, 16, 20, 24, 32, 48],
+            [288, 304, 312, 384, 8, 12, 16, 24, 40],
+            [288, 304, 312, 384, 0, 4, 8, 16, 32],
+            [256, 272, 280, 352, 0, 4, 8, 16, 32],
+            [240, 256, 264, 336, 0, 4, 8, 16, 32],
+        ];
+        assert_eq!(offsets, expected);
+    }
 }
