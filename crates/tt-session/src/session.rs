@@ -119,8 +119,8 @@ struct GraphRef {
 struct PassRun {
     /// `None` before the first pass.
     model: Option<ModelId>,
-    /// Number of tokens of each pass, and whether all of them requested logits. Without the passes
-    /// that a draft model has already repeated.
+    /// For each pass, the number of tokens that no draft model has repeated yet, and whether all of
+    /// its tokens requested logits.
     passes: VecDeque<(u32, bool)>,
     /// Number of tokens that requested logits, in all passes.
     outputs: u64,
@@ -138,19 +138,40 @@ impl PassRun {
     /// Returns whether the next pass of a draft model belongs to the generation of text, although
     /// not all of its tokens request logits.
     ///
-    /// llama.cpp splits a batch into several passes if it contains different numbers of tokens for
-    /// each request. The draft model repeats them in the same order, some of them with fewer tokens.
-    /// If the main model has just generated or checked these tokens, they aren't a prompt.
-    fn is_continued_by(&mut self, tokens: u32) -> bool {
-        let is_repeated = |(repeated, _): &(u32, bool)| *repeated >= tokens;
-        let Some(repeated) = self.passes.iter().position(is_repeated) else {
-            // The graph of an EAGLE3 model doesn't contain the number of outputs. A draft for several
-            // requests has one token for each of them, and the main model has requested logits for
-            // all of these requests.
-            return u64::from(tokens) <= self.outputs;
-        };
-        let repeated = self.passes.drain(..=repeated).next_back();
-        repeated.is_some_and(|(_, generates)| generates)
+    /// A draft model repeats each batch of the main model. If its context has another physical batch
+    /// size, llama.cpp splits the batch into other passes, but keeps the order of the requests. So
+    /// this counts the tokens. They aren't a prompt if the main model has just generated or checked
+    /// all of them.
+    /// ENGINE(llama.cpp b13710): common/speculative.cpp
+    /// common_speculative_impl_draft_simple::process
+    fn is_continued_by(&mut self, tokens: u32, outputs: u32) -> bool {
+        // EAGLE3 leaves out the last token of each request. So nothing is left of a repeated pass,
+        // and the next one can be too small. Its graph doesn't contain the number of outputs, and a
+        // single one is reported. Other draft models request none until the end of the batch.
+        // ENGINE(llama.cpp b13710): common/speculative.cpp
+        // common_speculative_impl_draft_eagle3::process
+        let may_omit_tokens = outputs > 0;
+        if may_omit_tokens {
+            let is_large_enough = |(unrepeated, _): &(u32, bool)| *unrepeated >= tokens;
+            let skipped = self.passes.iter().position(is_large_enough);
+            self.passes.drain(..skipped.unwrap_or(0));
+        }
+        let (mut left, mut generates) = (tokens, true);
+        while left > 0 {
+            let Some((unrepeated, is_generated)) = self.passes.front_mut() else {
+                // A draft for several requests has one token for each of them, and the main model
+                // has requested logits for all of these requests.
+                return u64::from(tokens) <= self.outputs;
+            };
+            let repeated = left.min(*unrepeated);
+            left -= repeated;
+            *unrepeated -= repeated;
+            generates &= *is_generated;
+            if *unrepeated == 0 || may_omit_tokens {
+                self.passes.pop_front();
+            }
+        }
+        generates
     }
 }
 
@@ -483,7 +504,7 @@ impl Session {
                 run.model = Some(at.model);
             }
             run.add(event.tokens, event.outputs, generates);
-            continues_text = before.is_continued_by(event.tokens);
+            continues_text = before.is_continued_by(event.tokens, event.outputs);
         }
         let kind_if = |generates| match generates {
             true => PassKind::Generating,

@@ -766,6 +766,46 @@ fn draft_passes_have_the_kind_of_the_pass_that_they_repeat() {
     ]);
 }
 
+/// The main model and the draft model can have different physical batch sizes. Then the same tokens
+/// are split into other passes.
+#[test]
+fn draft_passes_can_be_smaller_or_larger_than_those_they_repeat() {
+    use PassKind::{Generating, Prompt};
+    check_kinds(&[
+        // Each pass of the draft model has at most 8 tokens. The first pass contains generated
+        // tokens of two requests and a part of two prompts.
+        (7, 16, 8, Prompt),
+        (7, 1, 1, Generating),
+        (7, 8, 1, Prompt),
+        (7, 27, 1, Prompt),
+        (8, 8, 0, Prompt),
+        (8, 8, 0, Prompt),
+        (8, 1, 0, Generating),
+        (8, 8, 0, Prompt),
+        (8, 8, 0, Prompt),
+        (8, 8, 0, Prompt),
+        (8, 8, 0, Prompt),
+        (8, 3, 1, Prompt),
+        (8, 2, 2, Generating),
+        // Each pass of the main model has at most 8 tokens.
+        (7, 8, 4, Prompt),
+        (7, 2, 1, Prompt),
+        (7, 8, 4, Prompt),
+        (7, 2, 1, Prompt),
+        (7, 8, 0, Prompt),
+        (7, 5, 1, Prompt),
+        (8, 10, 0, Prompt),
+        (8, 10, 0, Prompt),
+        (8, 13, 1, Prompt),
+        (7, 8, 8, Generating),
+        (7, 4, 4, Generating),
+        (7, 8, 0, Prompt),
+        (7, 8, 1, Prompt),
+        (8, 12, 0, Generating),
+        (8, 16, 1, Prompt),
+    ]);
+}
+
 /// The number of outputs is unknown for an EAGLE3 model, so a single one is reported.
 #[test]
 fn drafts_for_several_requests_are_generated_text() {

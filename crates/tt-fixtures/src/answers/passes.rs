@@ -72,6 +72,7 @@ fn continues_text(lines: &[Event], before: &[RecordedPass], pass: &RecordedPass)
     let main = before.split_off(after_last(before.iter().rposition(of_draft)));
     draft.push(pass);
     // The draft model repeats the passes of the main model in the same order, but can omit tokens.
+    // In no recording, it splits the tokens into other passes.
     let mut left = main.iter();
     let mut repeated = None;
     for repeat in draft {

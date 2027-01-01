@@ -862,10 +862,10 @@ impl ReferenceSession {
             return false;
         }
         // The last passes of the main model, and those of the draft model after them, up to this one.
-        let mut runs: [Vec<&PassBegan>; 2] = Default::default();
+        let mut runs: [Vec<(usize, &PassBegan)>; 2] = Default::default();
         let mut model = self.graph_of(this).model;
         let mut run = 1;
-        for (_, begin) in self.begins[..=index].iter().rev() {
+        for (index, (_, begin)) in self.begins[..=index].iter().enumerate().rev() {
             if begin.tokens == 0 {
                 continue;
             }
@@ -876,24 +876,36 @@ impl ReferenceSession {
                 model = self.graph_of(begin).model;
                 run = 0;
             }
-            runs[run].insert(0, begin);
+            runs[run].insert(0, (index, begin));
         }
         let [main, draft] = runs;
-        // Each pass of the draft model repeats the next one of the main model that is large enough.
-        let mut left = main[main.len().saturating_sub(MAX_COMPARED_PASSES)..].iter();
-        let mut repeated = None;
-        for begin in draft {
-            let mut next = left.clone();
-            repeated = next.find(|main| main.tokens >= begin.tokens);
-            if repeated.is_some() {
-                left = next;
+        // For each token that the draft model hasn't repeated yet, the index of its pass.
+        let mut left: Vec<usize> = Vec::new();
+        for (index, main) in &main[main.len().saturating_sub(MAX_COMPARED_PASSES)..] {
+            left.extend((0..main.tokens).map(|_| *index));
+        }
+        let mut repeated = Vec::new();
+        for (_, begin) in draft {
+            let tokens = usize::try_from(begin.tokens).unwrap();
+            // If a pass has outputs, tokens can be missing in it. Then it repeats the next pass with
+            // enough of them, and nothing is left of that one.
+            let may_omit_tokens = begin.outputs > 0;
+            if may_omit_tokens {
+                let is_one_pass = |part: &[usize]| part[0] == part[tokens - 1];
+                let skipped = left.windows(tokens).position(is_one_pass);
+                left.drain(..skipped.unwrap_or(0));
+            }
+            repeated = left.drain(..tokens.min(left.len())).collect();
+            if may_omit_tokens && let Some(last) = repeated.last() {
+                left.retain(|index| index != last);
             }
         }
-        let outputs = main.iter().map(|main| u64::from(main.outputs)).sum();
-        match repeated {
-            Some(main) => self.has_all_outputs(main),
-            None => u64::from(this.tokens) <= outputs,
+        if u32::try_from(repeated.len()) == Ok(this.tokens) {
+            let is_generated = |index: &usize| self.has_all_outputs(&self.begins[*index].1);
+            return repeated.iter().all(is_generated);
         }
+        let outputs = main.iter().map(|(_, main)| u64::from(main.outputs)).sum();
+        u64::from(this.tokens) <= outputs
     }
 
     // The state after a pass, and the current one.
