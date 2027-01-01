@@ -52,6 +52,15 @@ impl Memory {
         assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
     }
 
+    /// Locks every page as soon as it is mapped. Otherwise the kernel can evict it or clear its
+    /// accessed bit at any time to reclaim memory.
+    /// KERNEL(7.0, 7.4): mm/vmscan.c `should_skip_vma`, mm/rmap.c `folio_referenced_one`
+    fn lock(&self) {
+        // SAFETY: the range is mapped, and its contents don't change.
+        let result = unsafe { libc::mlock2(self.start, self.pages * PAGE, libc::MLOCK_ONFAULT) };
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    }
+
     /// Reads one byte of a page.
     fn read(&self, page: usize) {
         assert!(page < self.pages);
@@ -182,6 +191,7 @@ fn root_accessed_bits_show_which_pages_were_read() {
     stay_on_this_cpu();
     let tables = PageTables::load().unwrap();
     let memory = Memory::map(Some(&file_with_pages("accessed", PAGES)), PAGES);
+    memory.lock();
     // With this advice, the kernel reads single pages from disk, so each folio has one page.
     memory.advise(0, PAGES, libc::MADV_RANDOM);
     let read = tables.read(own_pid(), &memory.addresses()).unwrap();
@@ -226,6 +236,7 @@ fn root_first_page_and_size_of_a_folio_are_found() {
     stay_on_this_cpu();
     let tables = PageTables::load().unwrap();
     let memory = Memory::map(Some(&file_with_pages("folios", PAGES)), PAGES);
+    memory.lock();
     memory.advise(0, PAGES, libc::MADV_POPULATE_READ);
     let flags = File::open("/proc/kpageflags").unwrap();
     let is_tail = |frame: u64| {
