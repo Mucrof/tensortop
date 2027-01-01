@@ -600,8 +600,9 @@ fn root_recording_waits_for_the_process_to_start_an_engine() {
     let arguments = ["--passes", "60", &own];
     let recording = Recording::launch(&mut Command::new(PROGRAM), &dir, &arguments);
     let message = recording.next_message().unwrap();
-    let waits = " has no model loaded. Waiting for one.";
-    assert!(message.ends_with(waits), "{message}");
+    let waits =
+        message.starts_with("No model was found in ") && message.ends_with(". Waiting for one.");
+    assert!(waits, "{message}");
     let (_, server) = engine(&dir);
     assert_eq!(recording.wait_until_attached(), "");
     let (status, output_text) = server.busy_during(|| recording.wait_for_exit());

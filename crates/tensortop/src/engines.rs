@@ -80,7 +80,7 @@ pub fn select_for_tracing(args: &TraceArgs) -> anyhow::Result<(u32, Engine)> {
     let (pid, engine) = match (process, processes.first().filter(is_running)) {
         (Some(name), Some(first)) if processes.iter().all(has_no_engine) => {
             message::print_message(&format!(
-                "{} has no model loaded. Waiting for one.",
+                "No model was found in {}. Waiting for one.",
                 first.program
             ));
             let mut next = EngineSearch::new(Some(name), model);
