@@ -4,7 +4,7 @@ use std::{collections::HashSet, fs, path::PathBuf};
 
 use crate::{
     Engine, Error,
-    memory::{Process, Stat},
+    memory::{Process, Stat, may_be_short_for},
 };
 
 /// A process that was asked for, or a descendant of one.
@@ -29,24 +29,13 @@ impl ProcessEntry {
         Some(ProcessEntry { pid, stat, process })
     }
 
-    /// Whether a program with this name can have the name that the kernel shows. The kernel
-    /// truncates it, even in the middle of a character.
-    fn may_have_name(&self, name: &str) -> bool {
-        let short = &self.stat.program;
-        name.starts_with(short.trim_end_matches(char::REPLACEMENT_CHARACTER))
-    }
-
-    /// The full program name. The kernel truncates it, so the rest comes from the command line.
     fn program(&self) -> String {
-        let arguments = self.process.arguments();
-        let program = arguments.first().and_then(|path| path.rsplit('/').next());
-        let program = program.filter(|name| self.may_have_name(name));
-        program.unwrap_or(&self.stat.program).to_owned()
+        self.process.program_name(&self.stat.program)
     }
 
     fn has_name(&self, name: &str) -> bool {
         // Compare the short name first. It's already known and rules out nearly all processes.
-        self.may_have_name(name) && self.program() == name
+        may_be_short_for(&self.stat.program, name) && self.program() == name
     }
 }
 
@@ -111,17 +100,24 @@ mod tests {
 
     use super::*;
 
-    /// Starts a program with this name. Returns its PID, and the processes that are found with this
-    /// selector, or with the PID if there is none.
-    fn find_program(name: &[u8], selector: Option<&str>) -> (u32, Vec<FoundProcess>) {
+    /// Starts a program with this name, or a loader that runs it. Returns its PID, and the processes
+    /// that are found with this selector, or with the PID if there is none.
+    fn find_program(
+        name: &[u8],
+        loader: &[&str],
+        selector: Option<&str>,
+    ) -> (u32, Vec<FoundProcess>) {
         let dir = format!("tensortop-find-{}-{}", std::process::id(), name.len());
         let dir = std::env::temp_dir().join(dir);
         fs::create_dir(&dir).unwrap();
         let program = dir.join(OsStr::from_bytes(name));
         symlink("/bin/sh", &program).unwrap();
+        let words = loader.iter().map(OsStr::new).chain([program.as_os_str()]);
+        let words: Vec<&OsStr> = words.collect();
         // It waits for input until it is killed.
-        let mut command = Command::new(&program);
-        let command = command.args(["-c", "read line"]).stdin(Stdio::piped());
+        let mut command = Command::new(words[0]);
+        let command = command.args(&words[1..]).args(["-c", "read line"]);
+        let command = command.stdin(Stdio::piped());
         let mut start_process = command.spawn().unwrap();
         let pid = start_process.id();
         // The kernel shows the command line a moment after the name.
@@ -137,7 +133,7 @@ mod tests {
 
     #[test]
     fn process_with_a_non_utf8_name_is_found() {
-        let (pid, processes) = find_program(b"\xff", None);
+        let (pid, processes) = find_program(b"\xff", &[], None);
         let pids: Vec<u32> = processes.iter().map(|process| process.pid).collect();
         assert_eq!(pids, [pid]);
     }
@@ -146,11 +142,24 @@ mod tests {
     fn process_is_found_by_name_if_the_kernel_cuts_it_off_in_a_character() {
         // The kernel shows 15 bytes, and the last character has two.
         let name = format!("find-{:09}\u{fc}", std::process::id());
-        let (pid, processes) = find_program(name.as_bytes(), Some(&name));
-        let found: Vec<(u32, &str)> = processes
-            .iter()
-            .map(|process| (process.pid, process.program.as_str()))
-            .collect();
-        assert_eq!(found, [(pid, name.as_str())]);
+        let (pid, processes) = find_program(name.as_bytes(), &[], Some(&name));
+        assert_eq!(pids_and_names(&processes), [(pid, name.as_str())]);
+    }
+
+    /// LocalAI starts its engine like this.
+    #[test]
+    fn process_started_with_the_dynamic_loader_has_the_name_of_its_program() {
+        let name = format!("loaded-{}", std::process::id());
+        let loader = Process::current().dynamic_loader();
+        for options in [&[][..], &["--library-path", "/usr/lib"]] {
+            let loader = [&[loader.as_str()], options].concat();
+            let (pid, processes) = find_program(name.as_bytes(), &loader, Some(&name));
+            assert_eq!(pids_and_names(&processes), [(pid, name.as_str())]);
+        }
+    }
+
+    fn pids_and_names(found: &[FoundProcess]) -> Vec<(u32, &str)> {
+        let names = found.iter().map(|one| (one.pid, one.program.as_str()));
+        names.collect()
     }
 }

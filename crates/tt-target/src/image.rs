@@ -8,7 +8,7 @@
 use std::{fs, fs::File, io, os::unix::fs::FileExt};
 
 use crate::{
-    memory::{Address, Mapping, Mappings, Process},
+    memory::{Address, Mapping, Mappings, Process, file_name},
     system::open_file,
 };
 
@@ -102,11 +102,22 @@ pub fn add_symtab_functions(
     // If the file was deleted, this link and `maps` both have " (deleted)" at the end of the path,
     // so they still match.
     let path = fs::read_link(&link)?;
+    let of_loader = process.program_of_loader();
+    // The path on the command line can be relative, so only compare the name.
+    let is_it = |image: &&mut Image| match &of_loader {
+        Some(program) => file_name(program) == file_name(&image.path),
+        None => path.as_os_str() == image.path.as_str(),
+    };
     // The program can be mapped twice, but its file only needs to be read once.
-    let is_it = |image: &&mut Image| path.as_os_str() == image.path.as_str();
     if let Some(program) = images.iter_mut().find(is_it) {
         let bias = program.bias;
-        let found = functions(&open_file(&link)?, prefixes)?;
+        let file = match of_loader {
+            Some(_) => process
+                .file("root")
+                .join(program.path.trim_start_matches('/')),
+            None => link,
+        };
+        let found = functions(&open_file(&file)?, prefixes)?;
         let in_memory = |(name, address)| (name, Address(address).plus(bias));
         program.symtab = found.into_iter().map(in_memory).collect();
     }
@@ -288,7 +299,11 @@ impl DynamicSymbols {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::{
+        io::{Read, Write},
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
 
     use super::*;
 
@@ -331,6 +346,41 @@ mod tests {
         let mut program = program.clone();
         program.symtab.push((name.clone(), Address(1)));
         assert_eq!(program.function(process, &name).unwrap(), None);
+    }
+
+    #[test]
+    fn unexported_function_is_found_if_the_dynamic_loader_has_started_the_program() {
+        const PROGRAM: &str = r#"
+            #include <stdio.h>
+            void unexported_function(void) { puts("ready"); fflush(stdout); }
+            int main(void) { unexported_function(); getchar(); }
+        "#;
+        let name = format!("tensortop-loaded-{}", std::process::id());
+        let program = std::env::temp_dir().join(&name);
+        let mut compiler = Command::new("cc");
+        let compiler = compiler.args(["-x", "c", "-", "-o"]).arg(&program);
+        let mut compiler = compiler.stdin(Stdio::piped()).spawn().unwrap();
+        let mut source = compiler.stdin.take().unwrap();
+        source.write_all(PROGRAM.as_bytes()).unwrap();
+        drop(source);
+        assert!(compiler.wait().unwrap().success());
+
+        let mut command = Command::new(Process::current().dynamic_loader());
+        let command = command.arg(format!("./{name}"));
+        let command = command.current_dir(std::env::temp_dir());
+        let command = command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut started = command.spawn().unwrap();
+        started.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
+        let process = Process(started.id().cast_signed());
+        let (mut images, _) = images(process, &process.mappings().unwrap());
+        let added = add_symtab_functions(process, &mut images, &["unexported_"]);
+        started.kill().unwrap();
+        started.wait().unwrap();
+        fs::remove_file(&program).unwrap();
+        added.unwrap();
+        let functions = images.iter().flat_map(|image| &image.symtab);
+        let names: Vec<&str> = functions.map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["unexported_function"]);
     }
 
     /// A crafted library with these values in its ELF header. All symbols that it exports have the

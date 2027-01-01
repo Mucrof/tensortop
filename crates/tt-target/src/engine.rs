@@ -16,7 +16,7 @@ use crate::{
     ggml::{self, Layout},
     image::{Image, add_symtab_functions, images},
     info,
-    memory::{Address, Mapping, Mappings, Process},
+    memory::{Address, Mapping, Mappings, Process, file_name},
     probe_location::{self, ProbeLocation},
     system,
 };
@@ -101,12 +101,15 @@ fn engine_images(process: Process, images: &[Image]) -> Vec<(&Image, Address, Ad
 /// Whether a path has a name that is typical for an engine. The library with ggml's scheduler, or a
 /// program that has it built in, is usually named after ggml or llama.cpp.
 pub fn has_engine_name(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
+    let name = file_name(path);
     ["ggml", "llama"].iter().any(|part| name.contains(part))
 }
 
 /// Whether the program of this process has such a name.
 pub fn has_engine_program(process: Process) -> bool {
+    if let Some(program) = process.program_of_loader() {
+        return has_engine_name(&program);
+    }
     let program = process.file("exe").read_link().unwrap_or_default();
     has_engine_name(&program.to_string_lossy())
 }

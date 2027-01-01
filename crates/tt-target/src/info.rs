@@ -67,9 +67,9 @@ fn options(arguments: &[String]) -> Vec<(String, Option<String>)> {
 }
 
 pub fn target(process: Process) -> Option<Target> {
-    let program = process.read_text("comm").ok()?;
+    let short = process.read_text("comm").ok()?;
     Some(Target {
-        program: program.trim_end().to_owned(),
+        program: process.program_name(short.trim_end()),
         pid: u32::try_from(process.0).ok()?,
     })
 }

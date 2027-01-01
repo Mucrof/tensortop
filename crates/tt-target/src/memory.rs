@@ -167,6 +167,53 @@ impl Mappings {
     }
 }
 
+/// Options of the dynamic loader that are followed by a value. `ld.so --help` lists them.
+const LOADER_OPTIONS: [&str; 7] = [
+    "--argv0",
+    "--audit",
+    "--glibc-hwcaps-mask",
+    "--glibc-hwcaps-prepend",
+    "--inhibit-rpath",
+    "--library-path",
+    "--preload",
+];
+
+/// Whether a program with this name is the dynamic loader. The name can be truncated.
+fn is_dynamic_loader(name: &str) -> bool {
+    let mut others = ["ld-linux", "ld-musl"].iter();
+    name == "ld.so" || others.any(|start| name.starts_with(start))
+}
+
+/// Some programs bring their own C library and start with its loader, as in
+/// `ld.so --library-path DIR PROGRAM`. Removes everything before the program.
+fn without_loader(mut arguments: Vec<String>) -> Vec<String> {
+    let is_loader = |program: &String| is_dynamic_loader(file_name(program));
+    if !arguments.first().is_some_and(is_loader) {
+        return arguments;
+    }
+    let mut start = 1;
+    while let Some(option) = arguments.get(start).filter(|one| one.starts_with("--")) {
+        start += 1 + usize::from(LOADER_OPTIONS.contains(&option.as_str()));
+    }
+    // Without a program, the loader only prints some information.
+    if start < arguments.len() {
+        arguments.drain(..start);
+    }
+    arguments
+}
+
+pub fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Whether the kernel can show `short` as the name of a process that runs a program with this name.
+/// The kernel truncates it, even in the middle of a character. If the dynamic loader was started
+/// with the program as an argument, it shows the name of the loader.
+pub fn may_be_short_for(short: &str, name: &str) -> bool {
+    let start = short.trim_end_matches(char::REPLACEMENT_CHARACTER);
+    name.starts_with(start) || is_dynamic_loader(short)
+}
+
 /// A process, identified by its PID.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Process(pub i32);
@@ -239,12 +286,39 @@ impl Process {
         Process(i32::try_from(std::process::id()).unwrap())
     }
 
-    /// Command line, starting with the program name.
+    /// Path of the dynamic loader of this process.
+    #[cfg(test)]
+    pub fn dynamic_loader(self) -> String {
+        let maps = self.mappings().unwrap();
+        let mut paths = maps.iter().map(|mapping| &mapping.path);
+        let loader = paths.find(|path| is_dynamic_loader(file_name(path)));
+        loader.unwrap().clone()
+    }
+
+    /// Command line, starting with the program name. If the program was started with the dynamic
+    /// loader, as in `ld.so PROGRAM`, this doesn't include the loader and its options.
     pub fn arguments(self) -> Vec<String> {
         let line = fs::read(self.file("cmdline")).unwrap_or_default();
         let argument = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         let line = line.strip_suffix(b"\0").unwrap_or(&line);
-        line.split(|byte| *byte == 0).map(argument).collect()
+        without_loader(line.split(|byte| *byte == 0).map(argument).collect())
+    }
+
+    /// Returns the full program name. `short` is the name in the kernel, which truncates it, so the
+    /// rest comes from the command line.
+    pub fn program_name(self, short: &str) -> String {
+        let arguments = self.arguments();
+        let name = arguments.first().map(|program| file_name(program));
+        let name = name.filter(|name| may_be_short_for(short, name));
+        name.unwrap_or(short).to_owned()
+    }
+
+    /// Returns the program on the command line if the process was started with the dynamic loader.
+    /// `/proc/PID/exe` is then the loader, which has mapped the program like a library.
+    pub fn program_of_loader(self) -> Option<String> {
+        let program = self.file("exe").read_link().ok()?;
+        let is_loader = is_dynamic_loader(file_name(&program.to_string_lossy()));
+        is_loader.then(|| self.arguments().swap_remove(0))
     }
 
     /// Path of a file in `/proc/PID`.
