@@ -172,6 +172,10 @@ fn root_next_engine_is_a_busy_or_new_one() {
             assert_next(&mut EngineSearch::new(which, &[]), idle(&first), None);
         }
     });
+    // An engine without OpenMP polls for new work for some milliseconds after a pass, which also uses
+    // CPU time.
+    // ENGINE(llama.cpp b13710): ggml/src/ggml-cpu/ggml-cpu.c ggml_graph_compute_poll_for_work
+    thread::sleep(Duration::from_secs(1));
     // Both have computed since the last scan, but that was too long ago.
     assert_next(&mut next, None, None);
 }
