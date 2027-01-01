@@ -105,7 +105,8 @@ pub struct Graph {
     pub tokens: Option<u32>,
     /// Whether the engine needs logits. If not, it computes something else, such as an embedding.
     pub computes_logits: bool,
-    /// Number of tokens that request logits. `None` if it's unknown, or if there are no logits.
+    /// Number of tokens that request logits. `None` if it's unknown, or if the engine computes
+    /// something else.
     pub outputs: Option<u32>,
     /// Whether a GPU computes the last operation, or another device that isn't the CPU. The compute
     /// call can then return before that device has finished. If the last operation is computed by
@@ -172,6 +173,17 @@ struct Sample {
     buffer_address: Address,
     /// `None` if the buffer can't be read.
     buffer: Option<Buffer>,
+}
+
+/// What the engine computes a graph for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Goal {
+    Logits,
+    /// Embeddings, a ranking, or the input of a decoder.
+    Embeddings,
+    /// No token requests an output, as in all passes of a long prompt except for the last one. They
+    /// only fill the KV cache.
+    OnlyCache,
 }
 
 /// A tensor that the scheduler has copied for an operation.
@@ -405,23 +417,26 @@ impl GraphReader {
             let embeddings = tensors.find(|tensor| tensor.name() == name);
             graph.tokens = embeddings.map(|tensor| to_u32(tensor.sizes()[1]));
         }
-        graph.computes_logits = self.computes_logits(&nodes, &graph);
-        if graph.computes_logits {
-            let outputs = input(self.layout.variant.output_ids).map(|(_, outputs)| outputs);
-            graph.outputs = outputs.or_else(|| self.output_rows(block, &nodes, graph.tokens?));
-        }
+        let goal = self.goal(&nodes, &graph);
+        graph.computes_logits = goal == Goal::Logits;
+        graph.outputs = match goal {
+            Goal::Logits => {
+                let outputs = input(self.layout.variant.output_ids).map(|(_, outputs)| outputs);
+                outputs.or_else(|| self.output_rows(block, &nodes, graph.tokens?))
+            }
+            Goal::Embeddings => None,
+            Goal::OnlyCache => Some(0),
+        };
         Ok(graph)
     }
 
     /// Returns the total size of the buffers that contain the KV cache and the recurrent state. The
     /// graph accesses them through views, which have the same buffer. `None` if there are no such
     /// views, or if the size is unknown.
-    /// ENGINE(llama.cpp b13710): src/llama-kv-cache.cpp "cache_%sk_l%d",
-    /// src/llama-memory-recurrent.cpp "cache_r_l%d"
     fn cache_bytes(&self, block: &StructBlock<'_>, nodes: &[Node<'_>]) -> Option<u64> {
         let is_view = |(_, node): &&Node<'_>| {
             let owner = node.view_of();
-            node.name().starts_with(b"cache_") && !owner.is_none() && !self.is_result(block, owner)
+            is_cache(node) && !owner.is_none() && !self.is_result(block, owner)
         };
         let mut largest_views: BTreeMap<Address, RawTensor<'_>> = BTreeMap::new();
         for (_, view) in nodes.iter().filter(is_view) {
@@ -442,26 +457,45 @@ impl GraphReader {
         (!sizes.is_empty()).then(|| sizes.into_iter().fold(0, u64::saturating_add))
     }
 
-    /// Returns whether the engine needs the logits of this graph. For embeddings and rankings, and in
-    /// the encoder of a model such as T5, it requests an output for every token, as if it had
-    /// generated them. Some versions then still compute the logits.
+    /// Returns what the engine computes this graph for. For embeddings and rankings, and in the
+    /// encoder of a model such as T5, it requests an output for every token, as if it had generated
+    /// them. Some versions then still compute the logits.
     /// ENGINE(llama.cpp b8681, b13710): src/llama-graph.cpp build_pooling, src/models/t5.cpp,
     /// src/llama-context.cpp llama_context::encode, llama_context::decode
-    fn computes_logits(&self, nodes: &[Node<'_>], graph: &Graph) -> bool {
+    fn goal(&self, nodes: &[Node<'_>], graph: &Graph) -> Goal {
         let position = |name: &[u8]| nodes.iter().rposition(|(_, node)| node.name() == name);
         let embeddings = position(b"result_embd_pooled");
-        let Some(logits) = position(b"result_output") else {
-            // The graph of PLaMo 3 doesn't name its logits. With tied embeddings, the output matrix
-            // is the embedding table.
-            // ENGINE(llama.cpp b8681, b13710): src/models/plamo3.cpp
-            let is_output = |(weight, access): &(WeightId, Access)| {
-                let name = &*self.known_structs.by_id[weight.0].name;
-                *access == Access::Whole && matches!(name, "output.weight" | "token_embd.weight")
+        if let Some(logits) = position(b"result_output") {
+            let has_both = self.layout.variant.embeds_generated_text;
+            return match embeddings {
+                Some(at) if !has_both || at > logits => Goal::Embeddings,
+                _ => Goal::Logits,
             };
-            return embeddings.is_none() && graph.reads.iter().any(is_output);
+        }
+        // Some embedding models compute their result with the output matrix.
+        // ENGINE(llama.cpp b13710): src/models/gemma-embedding2.cpp, src/models/wavtokenizer-dec.cpp
+        if embeddings.is_some() || position(b"result_embd").is_some() {
+            return Goal::Embeddings;
+        }
+        // The graph of PLaMo 3 doesn't name its logits. With tied embeddings, the output matrix is
+        // the embedding table.
+        // ENGINE(llama.cpp b8681, b13710): src/models/plamo3.cpp
+        let is_output = |(weight, access): &(WeightId, Access)| {
+            let name = &*self.known_structs.by_id[weight.0].name;
+            *access == Access::Whole && matches!(name, "output.weight" | "token_embd.weight")
         };
-        let has_both = self.layout.variant.embeds_generated_text;
-        embeddings.is_none_or(|at| has_both && at < logits)
+        if graph.reads.iter().any(is_output) {
+            return Goal::Logits;
+        }
+        // If no token requests logits, most graphs still contain `result_output` with an empty
+        // result. PLaMo 3 doesn't name it, and the graph of DeepSeek V4.1 ends with the last layer.
+        // ModernBERT doesn't name its embeddings either, but it has no cache.
+        // ENGINE(llama.cpp b13710): src/models/deepseek41.cpp, src/models/modern-bert.cpp
+        let has_cache = nodes.iter().any(|(_, node)| is_cache(node));
+        match position(b"result_norm") {
+            None if has_cache => Goal::OnlyCache,
+            _ => Goal::Embeddings,
+        }
     }
 
     /// Returns the number of tokens that request logits if the input with their positions has no
@@ -1157,6 +1191,13 @@ fn layer_of(name: &str) -> &str {
 fn is_on_gpu(node: &RawTensor<'_>, buffers: &Buffers) -> bool {
     let buffer = buffers.get(&node.buffer());
     buffer.is_some_and(|(_, data)| data.memory_of(node.data()) != Some(Memory::Cpu))
+}
+
+/// Returns whether this is the KV cache or the recurrent state of a layer, or a view of them.
+/// ENGINE(llama.cpp b13710): src/llama-kv-cache.cpp "cache_%sk_l%d",
+/// src/llama-memory-recurrent.cpp "cache_r_l%d"
+fn is_cache(node: &RawTensor<'_>) -> bool {
+    node.name().starts_with(b"cache_")
 }
 
 fn check_whole(whole: &impl Fn() -> bool) -> Result<(), String> {
@@ -2340,7 +2381,7 @@ mod tests {
     /// Without a name, logits are recognized by the matrix that they are computed with.
     #[test]
     fn outputs_are_counted_if_the_logits_have_no_name() {
-        let outputs_of = |matrix, last| {
+        let outputs_of = |matrix, last, names: [&str; 2], outputs| {
             let mut memory = TestMemory::new();
             let model = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
             let matrix = memory.add_tensor(&NewTensor {
@@ -2350,7 +2391,7 @@ mod tests {
                 ..NewTensor::default()
             });
             memory.used += 100 << 10;
-            let inputs = [("inp_tokens", 5), ("out_ids", 2)].map(|(name, count)| {
+            let inputs = [("inp_tokens", 5), ("out_ids", outputs)].map(|(name, count)| {
                 memory.add_tensor(&NewTensor {
                     name,
                     sizes: [count, 1, 1, 1],
@@ -2358,11 +2399,12 @@ mod tests {
                 })
             });
             let nodes = [
-                (LOOK_UP, [8, 5, 1, 1], [matrix, inputs[0]]),
-                (last, [40, 2, 1, 1], [matrix, inputs[1]]),
+                (names[0], LOOK_UP, [8, 5, 1, 1], [matrix, inputs[0]]),
+                (names[1], last, [40, outputs, 1, 1], [matrix, inputs[1]]),
             ];
-            let nodes = nodes.map(|(operation, sizes, sources)| {
+            let nodes = nodes.map(|(name, operation, sizes, sources)| {
                 memory.add_tensor(&NewTensor {
+                    name,
                     operation,
                     sizes,
                     sources: &sources,
@@ -2371,15 +2413,23 @@ mod tests {
             });
             let graph = memory.add_graph(&nodes, &inputs);
             let graph = graph_reader().read(graph, || true).0.unwrap();
-            assert_eq!(graph.computes_logits, graph.outputs.is_some());
-            graph.outputs
+            (graph.computes_logits, graph.outputs)
         };
-        assert_eq!(outputs_of("output.weight", MULTIPLY), Some(2));
-        assert_eq!(outputs_of("token_embd.weight", MULTIPLY), Some(2));
-        // The embedding table is only used for the input.
-        assert_eq!(outputs_of("token_embd.weight", LOOK_UP), None);
-        // The matrix of a ranking model
-        assert_eq!(outputs_of("cls.output.weight", MULTIPLY), None);
+        let (output, table) = ("output.weight", "token_embd.weight");
+        let cache = ["cache_k_l0 (view)", ""];
+        assert_eq!(outputs_of(output, MULTIPLY, cache, 2), (true, Some(2)));
+        assert_eq!(outputs_of(table, MULTIPLY, cache, 2), (true, Some(2)));
+        // No token requests logits. ggml skips the operation, or the engine leaves it out.
+        assert_eq!(outputs_of(output, MULTIPLY, cache, 0), (false, Some(0)));
+        assert_eq!(outputs_of(table, LOOK_UP, cache, 2), (false, Some(0)));
+        // Embedding models without a name, or with a projection, and a ranking model
+        let unnamed = outputs_of(table, LOOK_UP, ["", ""], 2);
+        assert_eq!(unnamed, (false, None));
+        let embedding = outputs_of(output, MULTIPLY, ["", "result_embd"], 2);
+        assert_eq!(embedding, (false, None));
+        let names = ["", "result_embd_pooled"];
+        let ranking = outputs_of("cls.output.weight", MULTIPLY, names, 2);
+        assert_eq!(ranking, (false, None));
     }
 
     /// ik_llama.cpp has larger structs, multiplies two matrices of an expert in one operation, and
