@@ -1463,3 +1463,21 @@ fn model_with_too_many_experts_is_rejected() {
         assert_eq!(result, expected, "{layers} layers with {names:?}");
     }
 }
+
+/// A session keeps unloaded models, so their tensors need memory as well.
+#[test]
+fn tensors_of_unloaded_models_are_limited() {
+    let model = |number, tensors: u32| {
+        let tensors = (0..tensors).map(|tensor| (format!("t{tensor}"), vec![1], 1));
+        let line = model_with_tensors(number, tensors);
+        from_line(&line).unwrap().unwrap()
+    };
+    let mut session = session_after(&[START]);
+    for number in 1..=4 {
+        session.observe(model(number, 65536)).unwrap();
+        let unloaded = format!(r#"{{"model_gone":{number},"at":0}}"#);
+        play(&mut session, &unloaded);
+    }
+    let error = session.observe(model(5, 1)).unwrap_err();
+    assert_eq!(error.to_string(), "too many models");
+}

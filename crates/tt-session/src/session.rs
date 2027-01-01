@@ -68,8 +68,9 @@ const MAX_COMPARED_PASSES: usize = 64;
 /// Maximum number of entries in all graphs together. Each graph has one entry per tensor of its
 /// model. A graph is only dropped together with its model, because any later pass can use it again.
 const MAX_GRAPH_ENTRIES: usize = 1 << 25;
-/// Limits for the models that are loaded at the same time, and for the number of their tensors.
-/// Real engines stay far below them. They keep a corrupt recording from using up all memory.
+/// Limits for the models that are loaded at the same time, and for the number of tensors of all
+/// models that are kept. Real engines stay far below them. They keep a corrupt recording from using
+/// up all memory.
 const MAX_LOADED_MODELS: usize = 64;
 const MAX_TENSORS: usize = 1 << 18;
 /// Number of unloaded models to keep. If one of them is loaded again, it keeps its number and its
@@ -317,12 +318,10 @@ impl Session {
             return Err("duplicate model number".into());
         }
         let new_model = Model::new(table).map_err(|error| InvalidObservation(error.to_string()))?;
-        let loaded_models = || {
-            let models = self.models.values();
-            models.filter(|model| model.load_state != LoadState::Unloaded)
-        };
-        let tensors: usize = loaded_models().map(|model| model.tensors.len()).sum();
-        if loaded_models().count() >= MAX_LOADED_MODELS
+        let models = || self.models.values();
+        let loaded = models().filter(|model| model.load_state != LoadState::Unloaded);
+        let tensors: usize = models().map(|model| model.tensors.len()).sum();
+        if loaded.count() >= MAX_LOADED_MODELS
             || tensors + new_model.tensors().count() > MAX_TENSORS
         {
             return Err("too many models".into());
