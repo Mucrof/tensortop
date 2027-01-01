@@ -307,13 +307,17 @@ fn compare(process: Process, library: &Image, variant: &'static Variant) -> Resu
         Some(Accessor::Table(table)) => table,
         _ => return Err("unexpected code in ggml_op_name".into()),
     };
-    let version = |name: &str| match accessor(name) {
+    let text = |name: &str| match accessor(name) {
         Some(Accessor::Constant(text)) => process.text(Address(text)).ok(),
         _ => None,
     };
-    let commit = version("ggml_commit")
-        .map(|c| format!(", {c}"))
-        .unwrap_or_default();
+    // ggml's build scripts use this value if the source code isn't in a git repository.
+    // ENGINE(llama.cpp b13710): ggml/CMakeLists.txt GGML_BUILD_COMMIT
+    let commit = text("ggml_commit").filter(|commit| commit != "unknown");
+    let version = text("ggml_version").map(|number| match commit {
+        Some(commit) => format!("ggml {number}, {commit}"),
+        None => format!("ggml {number}"),
+    });
     Ok(Layout {
         variant,
         tensor_bytes,
@@ -323,9 +327,7 @@ fn compare(process: Process, library: &Image, variant: &'static Variant) -> Resu
         n_backends: field("ggml_backend_sched_get_n_backends"),
         backends: code("ggml_backend_sched_get_backend").and_then(|code| array_offset(&code)),
         operations: operations(process, table)?,
-        version: version("ggml_version")
-            .map(|v| format!("ggml {v}{commit}"))
-            .or(variant.name.map(str::to_owned)),
+        version: version.or(variant.name.map(str::to_owned)),
     })
 }
 
