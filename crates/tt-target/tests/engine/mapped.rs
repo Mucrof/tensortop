@@ -18,7 +18,7 @@ use crate::{
     model,
     next::{MAX_WAIT, THREE_SCANS, next_engine},
     pages::{
-        assert_same_as_kernel, drop_cached_pages, in_ram, loaded_bytes, reported_read_bytes,
+        assert_same_as_kernel, cached_bytes, drop_cached_pages, in_ram, reported_read_bytes,
         session,
     },
     trace_until_exit,
@@ -73,7 +73,7 @@ fn root_model_file_of_a_process_without_ggml_is_traced() {
     let is_loading =
         |observation: &&Observation| matches!(observation, Observation::ModelLoading { .. });
     assert_eq!(trace.all.iter().find(is_loading), None);
-    let read = loaded_bytes(&file, &vec![false; in_ram(&file).len()]);
+    let read = cached_bytes(&file);
     assert!(read >= bytes / 4);
     assert_eq!(reported_read_bytes(&trace, ModelId(1)), read);
     let session = session(&trace);

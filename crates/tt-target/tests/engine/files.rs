@@ -19,7 +19,7 @@ use tt_session::{ModelId, Observation};
 use crate::{
     engine, model,
     pages::{
-        assert_same_as_kernel, drop_cached_pages, has_uncertain_reads, in_ram, loaded_bytes,
+        assert_same_as_kernel, cached_bytes, drop_cached_pages, has_uncertain_reads,
         reported_read_bytes, request_after_eviction, session,
     },
     trace,
@@ -236,9 +236,9 @@ fn write_while_asleep(name: &str, delete: bool) {
         next_check();
         // Its header is in RAM already, because the last check has read it.
         let file = File::open(path).unwrap();
-        let before = in_ram(&file);
+        let before = cached_bytes(&file);
         assert!(server.complete(&[1, 2, 3], 5).unwrap());
-        read = loaded_bytes(&file, &before);
+        read = cached_bytes(&file) - before;
     });
     assert!(delete || fs::metadata(path).unwrap().ino() == inode);
     let trace = traces.remove(0);

@@ -115,11 +115,21 @@ pub fn read_bytes(pid: u32) -> u64 {
     line.unwrap().parse().unwrap()
 }
 
-/// Returns the size of the pages that are in RAM now, but weren't before.
-pub fn loaded_bytes(file: &File, before: &[bool]) -> u64 {
-    let pages = in_ram(file).into_iter().zip(before);
-    let loaded = pages.filter(|(now, before)| *now && !**before);
-    u64::try_from(loaded.count()).unwrap() * PAGE
+/// Returns how many bytes of the file are in the page cache. Unlike [`in_ram`], this includes pages
+/// that the kernel is still reading. After a request, it can still be reading ahead.
+/// KERNEL(7.0, 7.4): mm/filemap.c cachestat, mm/mincore.c mincore_page
+pub fn cached_bytes(file: &File) -> u64 {
+    // The libc crate lacks this number on x86-64. It's the same on every architecture.
+    const SYS_CACHESTAT: libc::c_long = 451;
+    // Offset and length of the range. A length of 0 means the rest of the file.
+    let range = [0_u64; 2];
+    // The first of the five counters is the number of cached pages.
+    let mut counters = [0_u64; 5];
+    let (from, to) = (&raw const range, &raw mut counters);
+    // SAFETY: the kernel reads two numbers and writes five, which is the size of the arrays.
+    let result = unsafe { libc::syscall(SYS_CACHESTAT, file.as_raw_fd(), from, to, 0) };
+    assert_eq!(result, 0);
+    counters[0] * PAGE
 }
 
 /// Evicts all pages, sends a request, and returns how many bytes of the files the engine read from
@@ -135,8 +145,7 @@ pub fn request_after_eviction(
         evict(server.pid(), file);
     }
     assert!(server.complete(tokens, answer_tokens).unwrap());
-    let loaded = |file: &File| loaded_bytes(file, &vec![false; in_ram(file).len()]);
-    files.iter().map(loaded).sum()
+    files.iter().map(cached_bytes).sum()
 }
 
 /// Returns the disk reads of a model after the warm-up in bytes, according to the observations:
@@ -304,11 +313,10 @@ fn root_attaching_only_loads_the_header_of_an_evicted_model() {
     let _no_searches = delay_engine_searches().unwrap();
     evict(server.pid(), &file);
     engine(&server);
-    let loaded = in_ram(&file).iter().filter(|in_ram| **in_ram).count();
-    let expected = header_bytes.next_multiple_of(PIECE_BYTES) / PAGE;
+    let expected = header_bytes.next_multiple_of(PIECE_BYTES);
     assert_eq!(
-        loaded,
-        size(expected),
+        cached_bytes(&file),
+        expected,
         "the header has {header_bytes} bytes"
     );
 }

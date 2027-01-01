@@ -486,7 +486,13 @@ fn root_ended_passes_have_all_experts_if_tracing_stops_in_between() {
                     assert!(server.complete(&prompt, 1).unwrap());
                 }
             };
-            let start = || drop(scope.spawn(work));
+            let start = || {
+                // `trace` stops shortly after this, and on a slow machine no other pass may end.
+                for _ in 0..2 {
+                    assert!(server.complete(&prompt, 1).unwrap());
+                }
+                scope.spawn(work);
+            };
             trace(&server, vec![engine(&server)], start).remove(0)
         });
         let passes = trace.passes();
