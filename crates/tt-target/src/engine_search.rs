@@ -336,15 +336,15 @@ mod tests {
             assert!(begin.elapsed() < Duration::from_secs(30), "{checks} scans");
             // Thread IDs come from the same counter as PIDs, so this looks like a new process.
             std::thread::spawn(|| {}).join().unwrap();
-            let before = Instant::now();
             assert!(next.poll(None).err().unwrap() <= FAST_SCAN_INTERVAL);
-            let Some((looked, duration)) = next.last_scan.filter(|_| next.last_scan != last) else {
+            let Some((end, duration)) = next.last_scan.filter(|_| next.last_scan != last) else {
                 continue;
             };
-            if let Some((time, duration)) = last {
-                assert!(before - time >= FAST_SCAN_INTERVAL.max(duration * MAX_CPU_SHARE));
+            if let Some((last_end, last_duration)) = last {
+                let pause = end - duration - last_end;
+                assert!(pause >= FAST_SCAN_INTERVAL.max(last_duration * MAX_CPU_SHARE));
             }
-            (last, checks) = (Some((looked, duration)), checks + 1);
+            (last, checks) = (Some((end, duration)), checks + 1);
         }
         assert!(next.none_running());
     }
