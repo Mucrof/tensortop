@@ -106,6 +106,11 @@ token. The model above uses 8 of its 64 experts per layer. Such a model can run
 with less RAM than its size if the right experts are cached at the right time.
 tensortop shows which ones these are, and what it costs when they are missing.
 
+Granite Switch is a dense model that contains several LoRA adapters and uses at
+most one of them for each token. tensortop shows the used adapters in the same
+way as experts. In the passes of a long prompt before the last one they are
+unknown, and also if a GPU computes the last layer.
+
 ## How much RAM a model needs
 
 `tensortop report` prints how much of the model a recorded engine used, and how
@@ -283,6 +288,14 @@ source code. Other GPU drivers have not been examined.
 
 An engine that runs from an AppImage works too. If it is statically linked, it
 counts as an engine without symbols.
+
+We also compared the results with the pages of the model file that llama.cpp
+b13880 accesses, for small generated models of 179 of its 193 architectures. On
+the CPU, tensortop reported exactly the tensors and experts that the engine read,
+with one exception: if a prompt uses several adapters of Granite Switch,
+tensortop counts all of them in the last layer, although some of its matrices may
+not use them. With the software driver for Vulkan, it reported the same tensors
+as on the CPU.
 
 ### Engines whose passes can't be traced
 
