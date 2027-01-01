@@ -79,6 +79,12 @@ struct tt_find_file_args {
 	__u64 file_system; /* number of the file system as in statfs, set by find_file */
 };
 
+/* Argument of find_page_structs. */
+struct tt_known_page {
+	__u64 address; /* where user space has mapped it. It is the only page of its file */
+	__u64 pfn;     /* its page frame number */
+};
+
 /* Argument of query_pages. */
 struct tt_query {
 	__u64 mapping;

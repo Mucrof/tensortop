@@ -1138,23 +1138,22 @@ fn root_doctor_reports_missing_sources() {
     let same_reason = |line: &String| line.ends_with("  unavailable for the same reason.");
     assert!(lines[1..].iter().all(same_reason), "{lines:?}");
 
+    let without_capability = |name: &str| {
+        let sets = ["--inh-caps", "--bounding-set"].map(|set| format!("{set}=-{name}"));
+        let mut command = Command::new("setpriv");
+        source_lines(command.args(sets).args([PROGRAM, "doctor"]))
+    };
     // Without this capability, the kernel hides its addresses from root. With the setting
     // kernel.kptr_restrict=2, it always does.
     let mut expected = works;
     expected[4] = "  accessed      unavailable: the kernel rejected a query of the page tables: it \
                    hides its addresses, because kernel.kptr_restrict is 2 or CAP_SYSLOG is missing.";
-    let without_syslog = [
-        "--inh-caps=-syslog",
-        "--bounding-set=-syslog",
-        PROGRAM,
-        "doctor",
-    ];
-    let lines = source_lines(Command::new("setpriv").args(without_syslog));
-    assert_eq!(lines, expected);
+    assert_eq!(without_capability("syslog"), expected);
 
-    // Without capabilities, as in a container.
-    let without_rights = ["--inh-caps=-all", "--bounding-set=-all", PROGRAM, "doctor"];
-    let lines = source_lines(Command::new("setpriv").args(without_rights));
+    // The page cache programs also work if the kernel hides page frame numbers.
+    assert_eq!(without_capability("sys_admin")[2..4], works[2..4]);
+
+    // As in a container.
     let first = "  used tensors  unavailable: root lacks the required capabilities.";
-    assert_eq!(lines[0], first);
+    assert_eq!(without_capability("all")[0], first);
 }

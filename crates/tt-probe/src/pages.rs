@@ -15,11 +15,13 @@
 //! later get their own maps and their own copy of the programs. All copies share the intervals.
 
 use std::{
-    array, fs, io,
+    array,
+    fs::{self, File},
+    io,
     ops::Range,
     os::{
         fd::{AsFd, AsRawFd, BorrowedFd},
-        unix::fs::MetadataExt,
+        unix::fs::{FileExt, MetadataExt},
     },
     sync::{
         Mutex, OnceLock, PoisonError,
@@ -47,7 +49,7 @@ const PAGE_CACHE_EVENTS: [&str; 2] = ["on_added", "on_removed"];
 /// Not available in all kernels.
 const DIRECT_IO_EVENTS: [&str; 2] = ["on_direct_read_begin", "on_direct_read_end"];
 
-/// Maximum number of times that files can be added. Each time takes 25 file descriptors, and the
+/// Maximum number of times that files can be added. Each time takes 26 file descriptors, and the
 /// usual limit per process is 1,024.
 const MAX_GROUPS: usize = 32;
 
@@ -122,6 +124,18 @@ struct TracedFile {
     file_system: u64,
 }
 
+/// Returns the page frame number of a page in our memory, or `None` if the kernel hides it because
+/// we lack `CAP_SYS_ADMIN`.
+/// KERNEL(7.0, 7.4): fs/proc/task_mmu.c `pagemap_read`, `PM_PFRAME_MASK`
+fn page_frame(address: u64, page_bytes: u64) -> Option<u64> {
+    let mut entry = [0; 8];
+    let pages = File::open("/proc/self/pagemap").ok()?;
+    let offset = address / page_bytes * 8;
+    pages.read_exact_at(&mut entry, offset).ok()?;
+    let frame = u64::from_ne_bytes(entry) & ((1 << 55) - 1);
+    (frame != 0).then_some(frame)
+}
+
 /// Files that were added together. They have their own programs and maps.
 struct FileGroup {
     programs: Object,
@@ -167,6 +181,7 @@ impl FileGroup {
             files: Vec::new(),
             programs,
         };
+        group.find_page_structs();
         let mut first_block = 0;
         for (file, blocks) in files.iter().zip(sizes) {
             group.register_file(*file, first_block, blocks)?;
@@ -177,6 +192,33 @@ impl FileGroup {
 
     fn program(&self, name: &str) -> Option<ProgramMut<'_>> {
         self.programs.progs_mut().find(|p| p.name() == name)
+    }
+
+    /// Tells the programs where the kernel's array of `struct page` is, with the help of a page of
+    /// our own. They need it to distinguish files with the same inode number. Everything else also
+    /// works if this fails, for example because we lack `CAP_SYS_ADMIN`.
+    #[allow(unsafe_code, reason = "std has no API for memory mappings")]
+    fn find_page_structs(&self) {
+        // SAFETY: the call takes an integer and returns one.
+        let page_bytes = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let Ok(size) = usize::try_from(page_bytes) else {
+            return;
+        };
+        let (any_address, mode) = (std::ptr::null_mut(), libc::PROT_READ);
+        // The kernel creates a file for shared memory. The program reads the page cache of this file.
+        // KERNEL(7.0, 7.4): mm/shmem.c shmem_zero_setup
+        let flags = libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_POPULATE;
+        // SAFETY: the kernel picks an unused address.
+        let page = unsafe { libc::mmap(any_address, size, mode, flags, -1, 0) };
+        if page == libc::MAP_FAILED {
+            return;
+        }
+        let address = page.addr() as u64;
+        if let Some(frame) = page_frame(address, size as u64) {
+            let _ = self.run_with_file("find_page_structs", [address, frame, 0, 0, 0, 0, 0]);
+        }
+        // SAFETY: this is the mapping created above, and nothing refers to it.
+        unsafe { libc::munmap(page, size) };
     }
 
     /// Registers a file with the programs. Its events go to the given blocks.

@@ -425,7 +425,6 @@ int find_file(struct tt_find_file_args *args)
 {
 	/* A copy, because bpf_map_update_elem doesn't accept a pointer into the argument. */
 	struct tt_file file = args->file;
-	__u64 symbol;
 	long error;
 
 	found_mapping = 0;
@@ -437,10 +436,6 @@ int find_file(struct tt_find_file_args *args)
 	args->file_system = found_file_system;
 	if (!file.mapping)
 		return 0;
-	/* KERNEL(7.0, 7.4): arch/x86/kernel/head64.c vmemmap_base.
-	 * Other architectures don't have this variable. */
-	if (!vmemmap && !bpf_kallsyms_lookup_name("vmemmap_base", sizeof("vmemmap_base"), 0, &symbol))
-		bpf_probe_read_kernel(&vmemmap, sizeof(vmemmap), (void *)symbol);
 	return bpf_map_update_elem(&files, &found_id, &file, BPF_NOEXIST);
 }
 
@@ -574,6 +569,33 @@ __noinline int read_words(struct tt_query_result *result, __u64 node)
 		result->present[i & 63] = present;
 		result->uptodate[i & 63] = uptodate;
 	}
+	return 0;
+}
+
+/*
+ * Called by user space, with a page whose page frame number it knows. This number is also the index
+ * of the page's struct page, and we can read the address of this struct from the page cache. The
+ * difference is the start of the array.
+ *
+ * The variable vmemmap_base contains it as well. But with kernel.kptr_restrict=2, the kernel hides
+ * the addresses of its variables from everyone.
+ * KERNEL(7.0, 7.4): kernel/ksyms_common.c kallsyms_show_value
+ */
+SEC("syscall")
+int find_page_structs(struct tt_known_page *page)
+{
+	__u64 entry = 0;
+	long error;
+
+	found_mapping = 0;
+	error = bpf_find_vma(bpf_get_current_task_btf(), page->address, read_vma_file, 0, 0);
+	if (error)
+		return error;
+	/* If only the first page is cached, the root entry points to its folio. */
+	bpf_core_read(&entry, sizeof(entry),
+		      &((struct address_space *)found_mapping)->i_pages.xa_head);
+	if (IS_FOLIO(entry))
+		vmemmap = entry - page->pfn * bpf_core_type_size(struct page);
 	return 0;
 }
 
