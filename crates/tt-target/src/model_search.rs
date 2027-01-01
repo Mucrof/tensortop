@@ -6,8 +6,15 @@
 //! doesn't use. For this reason, a file only counts if the engine has loaded the tensors in it.
 
 use std::{
-    borrow::Cow, cmp::Reverse, collections::BTreeSet, ffi::OsStr, io::BufRead, iter,
-    os::unix::ffi::OsStrExt, path::Path,
+    borrow::Cow,
+    cmp::Reverse,
+    collections::BTreeSet,
+    ffi::OsStr,
+    io::BufRead,
+    iter,
+    os::unix::ffi::OsStrExt,
+    path::Path,
+    time::{Duration, Instant},
 };
 
 use tt_model::TensorId;
@@ -32,6 +39,19 @@ const MAX_PATH_BYTES: usize = 4096;
 /// Maximum number of different texts that are checked for a path. A program can contain a whole
 /// catalog of models.
 const MAX_TEXTS: usize = 1000;
+/// Maximum number of texts that are looked at, including equal ones. Each can take a few
+/// microseconds, because it can have 4 KiB. An engine has a few of them, but any user can fill the
+/// memory of a process with them, and that must not hold up a scan of all processes.
+const MAX_OCCURRENCES: usize = 50_000;
+/// A path that is a part of a text can have this many slashes. A text can contain many other paths
+/// before it, for example in JSON.
+const MAX_SLASHES: usize = 32;
+/// Maximum duration of reading and comparing the files. This usually takes a few milliseconds per
+/// file. But the kernel can need 17 ms for a path that doesn't exist, if it leads through 40 symlinks
+/// with long targets, and 1,000 texts can contain 33,000 paths. Comparing a file takes 2.5 µs per
+/// tensor in the engine's memory, which can contain hundreds of thousands. If the files are on a very
+/// slow disk, this limit means that the model isn't found, and the user has to name it.
+const MAX_DURATION: Duration = Duration::from_secs(5);
 /// How many tensors of a buffer are compared with the file, and how many bytes of each.
 const COMPARED_TENSORS: usize = 8;
 const COMPARED_BYTES: u64 = 4096;
@@ -49,11 +69,26 @@ pub fn find_models(searcher: &Searcher) -> Vec<ModelOnDisk> {
     let mut texts = TextScan::default();
     searcher.read_memory(&maps, &mut texts);
     let paths = texts.found.iter().flat_map(|text| paths_in(text));
-    let mut models = Files::read_models(process, paths);
-    let matches = models
-        .iter()
-        .map(|on_disk| Match::new(process, &buffers, on_disk));
+    loaded_models(process, &buffers, paths, MAX_DURATION)
+}
+
+/// Returns the models at these paths whose tensors are in the engine's buffers. Returns none if this
+/// takes longer than `max_duration`, because one of the other files could match better.
+fn loaded_models<'a>(
+    process: Process,
+    buffers: &[Vec<Weight>],
+    paths: impl Iterator<Item = &'a Path>,
+    max_duration: Duration,
+) -> Vec<ModelOnDisk> {
+    let started = Instant::now();
+    let has_time = || started.elapsed() < max_duration;
+    let mut models = Files::read_models(process, paths.take_while(|_| has_time()));
+    let compared = models.iter().take_while(|_| has_time());
+    let matches = compared.map(|on_disk| Match::new(process, buffers, on_disk));
     let matches: Vec<Match> = matches.collect();
+    if !has_time() {
+        return Vec::new();
+    }
     let mut is_loaded = matches.iter().map(|one| one.is_loaded(&matches));
     models.retain(|_| is_loaded.next() == Some(true));
     models
@@ -162,6 +197,8 @@ fn has_other_data(
 struct TextScan {
     /// Sorted, so that the result doesn't change if there are too many files to read all of them.
     found: BTreeSet<Vec<u8>>,
+    /// Number of texts so far, including equal ones.
+    occurrences: usize,
 }
 
 impl Scan for TextScan {
@@ -170,7 +207,8 @@ impl Scan for TextScan {
     }
 
     fn add_chunk(&mut self, chunk: &[u8]) {
-        for text in texts(chunk) {
+        for text in texts(chunk).take(MAX_OCCURRENCES - self.occurrences) {
+            self.occurrences += 1;
             if self.found.len() < MAX_TEXTS && !self.found.contains(&*text) {
                 self.found.insert(text.into_owned());
             }
@@ -210,17 +248,18 @@ fn texts(bytes: &[u8]) -> impl Iterator<Item = Cow<'_, [u8]>> {
     })
 }
 
-/// Returns the paths that a text can end with: the whole text, or the rest from any slash on. In a
-/// log message or in JSON, for example, there is something else before the path.
+/// Returns the paths that a text can end with: the whole text, or the rest from one of the last
+/// slashes on. In a log message or in JSON, for example, there is something else before the path.
 fn paths_in(text: &[u8]) -> impl Iterator<Item = &Path> {
-    let slashes = (1..text.len()).filter(|at| text[*at] == b'/');
-    let starts = iter::once(0).chain(slashes);
-    starts.map(|start| Path::new(OsStr::from_bytes(&text[start..])))
+    let slashes = (1..text.len()).rev().filter(|at| text[*at] == b'/');
+    let starts: Vec<usize> = slashes.take(MAX_SLASHES).chain([0]).collect();
+    let paths = starts.into_iter().rev().map(|start| &text[start..]);
+    paths.map(|path| Path::new(OsStr::from_bytes(path)))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{env, fs, sync::atomic::AtomicBool};
+    use std::{env, fs, path::PathBuf, sync::atomic::AtomicBool};
 
     use super::*;
     use crate::{
@@ -261,16 +300,14 @@ mod tests {
         }
     }
 
-    /// With a GPU, the embedding table can be the only tensor that stays in RAM, and it can be the
-    /// only difference between two quantizations.
-    #[test]
-    fn file_with_another_version_of_a_tensor_is_rejected() {
-        let process = Process::current();
-        let dir = env::current_exe().unwrap().with_file_name("model-search");
+    /// Creates a model file, and returns its path and the weights of an engine that has loaded it
+    /// into the memory of a GPU.
+    fn loaded_file(name: &str) -> (PathBuf, Vec<Weight>) {
+        let dir = env::current_exe().unwrap().with_file_name(name);
         fs::create_dir_all(&dir).unwrap();
         let file = tt_fixtures::routed(&dir, 6).unwrap().file;
-        let on_disk = &Files::read_models(process, iter::once(file.as_path()))[0];
-        let weights = on_disk.model.tensors().map(|(_, tensor)| Weight {
+        let on_disk = Files::read_models(Process::current(), iter::once(file.as_path()));
+        let weights = on_disk[0].model.tensors().map(|(_, tensor)| Weight {
             name: tensor.name.clone(),
             ty: tensor.ty.0,
             size_bytes: tensor.range.len_bytes(),
@@ -281,8 +318,20 @@ mod tests {
             experts: 1,
             buffer: Address::NONE,
         });
-        let (table, others): (Vec<_>, Vec<_>) =
-            weights.partition(|weight| weight.name == "token_embd.weight");
+        let weights = weights.collect();
+        (file, weights)
+    }
+
+    /// With a GPU, the embedding table can be the only tensor that stays in RAM, and it can be the
+    /// only difference between two quantizations.
+    #[test]
+    fn file_with_another_version_of_a_tensor_is_rejected() {
+        let process = Process::current();
+        let (file, weights) = loaded_file("model-search");
+        let on_disk = &Files::read_models(process, iter::once(file.as_path()))[0];
+        let (table, others): (Vec<_>, Vec<_>) = weights
+            .into_iter()
+            .partition(|weight| weight.name == "token_embd.weight");
         let is_possible = |table: Option<Weight>| {
             let buffers = [table.into_iter().collect(), others.clone()];
             Match::new(process, &buffers, on_disk).is_possible()
@@ -293,6 +342,35 @@ mod tests {
         assert!(!is_possible(Some(Weight { ty, ..table })));
         // The engine can also ignore a tensor.
         assert!(is_possible(None));
+    }
+
+    #[test]
+    fn model_is_not_found_if_there_was_no_time_to_compare_all_files() {
+        let (file, weights) = loaded_file("model-search-time");
+        let found = |max_duration| {
+            let paths = iter::once(file.as_path());
+            let buffers = [weights.clone()];
+            loaded_models(Process::current(), &buffers, paths, max_duration).len()
+        };
+        assert_eq!((found(Duration::MAX), found(Duration::ZERO)), (1, 0));
+    }
+
+    /// Any user can run a process with such memory, and we scan all processes.
+    #[test]
+    fn number_of_checked_texts_and_paths_is_limited() {
+        let (utf_8, utf_16) = (&b".gguf\0"[..], &b"\0.\0g\0g\0u\0f\0\0\0"[..]);
+        for text in [utf_8, utf_16] {
+            let mut scan = TextScan::default();
+            // Many small chunks, because another test searches the memory of this process.
+            let chunk = text.repeat(100);
+            for _ in 0..MAX_OCCURRENCES / 100 {
+                scan.add_chunk(&chunk);
+            }
+            scan.add_chunk(b"/models/a.gguf");
+            assert_eq!(scan.found.len(), 1, "{:?}", scan.found);
+        }
+        let deep = [&b"/a".repeat(MAX_PATH_BYTES / 2)[..], b"/a.gguf"].concat();
+        assert_eq!(paths_in(&deep).count(), 1 + MAX_SLASHES);
     }
 
     #[test]
