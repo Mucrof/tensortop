@@ -220,7 +220,8 @@ const LAYOUT: EngineLayout = EngineLayout {
     mul_mat_id: 0,
     nodes: 0,
     n_nodes: 0,
-    backends: 0,
+    n_backends: 0,
+    backends: None,
 };
 const _: () = assert!(
     offset_of!(TestTensor, sources) == 0
@@ -320,11 +321,11 @@ fn traced_events(programs: &Programs<'_>, on: &[(Probe, *const ())]) -> Result<V
                 ..
             } => {
                 returns_to.set(Some(Address(address)));
-                format!("call {scheduler} {graph}")
+                format!("call {} {graph}", scheduler.address)
             }
             EventKind::Return { status, .. } => format!("return {status}"),
-            EventKind::Reset { scheduler } => format!("reset {scheduler}"),
-            EventKind::Wait { scheduler, .. } => format!("wait {scheduler}"),
+            EventKind::Reset { scheduler } => format!("reset {}", scheduler.address),
+            EventKind::Wait { scheduler, .. } => format!("wait {}", scheduler.address),
             EventKind::RowLookup(ids) => {
                 let ids: Vec<Vec<i32>> = ids.by_token().map(Iterator::collect).collect();
                 format!("rows {ids:?}")

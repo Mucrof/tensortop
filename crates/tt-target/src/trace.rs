@@ -163,7 +163,8 @@ impl Engine {
         let layout = self.ggml.as_ref().ok().map(|ggml| &ggml.layout);
         let variant = layout.map_or(&LLAMA_CPP, |layout| layout.variant);
         let operations = layout.map(|layout| &layout.operations);
-        let backends = layout.and_then(|layout| layout.scheduler_backends);
+        let n_backends = layout.and_then(|layout| layout.n_backends);
+        let backends = layout.and_then(|layout| layout.backends);
         let layout = EngineLayout {
             sources: offset(variant.sources)?,
             sizes: offset(tensor::SIZES)?,
@@ -175,7 +176,8 @@ impl Engine {
             nodes: offset(variant.nodes)?,
             n_nodes: offset(variant.n_nodes)?,
             // If it's unknown, the program that uses it isn't attached.
-            backends: offset(backends.unwrap_or(0))?,
+            n_backends: offset(n_backends.unwrap_or(0))?,
+            backends: backends.map(offset).transpose()?,
         };
         let text = match self.files.needs_vocabulary {
             true => TokenIds::Read,

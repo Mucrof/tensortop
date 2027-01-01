@@ -27,7 +27,8 @@ const LAYOUT: EngineLayout = EngineLayout {
     mul_mat_id: 7,
     nodes: 8,
     n_nodes: 4,
-    backends: 12,
+    n_backends: 12,
+    backends: Some(16),
 };
 const BUFFER_BYTES: u32 = 1 << 20;
 /// Numbers of two types in ggml.
@@ -141,12 +142,31 @@ extern "C" fn reset(scheduler: u64) -> u64 {
     black_box(scheduler + 1)
 }
 
-/// The last value stands in for `n_backends` of the scheduler.
-type Scheduler = [u32; 4];
+/// Stands in for `ggml_backend_sched`, with the layout above.
+#[repr(C)]
+struct Scheduler {
+    other_fields: [u32; 3],
+    n_backends: u32,
+    backends: [u64; 2],
+}
+
+impl Scheduler {
+    fn new(n_backends: u32) -> Scheduler {
+        Scheduler {
+            other_fields: [7; 3],
+            n_backends,
+            backends: [0xba_c0, 0xba_c1],
+        }
+    }
+
+    fn address(&self) -> u64 {
+        std::ptr::from_ref(self) as u64
+    }
+}
 
 #[inline(never)]
 extern "C" fn synchronize(scheduler: &Scheduler) -> i32 {
-    black_box(-i32::try_from(scheduler[3]).unwrap())
+    black_box(-i32::try_from(scheduler.n_backends).unwrap())
 }
 
 /// Calls the function from the same place every time.
@@ -189,12 +209,12 @@ fn describe(event: &Event<'_>) -> String {
             ..
         } => {
             format!(
-                "call {} {scheduler} {graph} after {resets} resets",
-                event.call
+                "call {} {} {graph} after {resets} resets",
+                event.call, scheduler.address
             )
         }
-        EventKind::Reset { scheduler } => format!("reset {scheduler}"),
-        EventKind::Wait { scheduler, .. } => format!("wait {scheduler}"),
+        EventKind::Reset { scheduler } => format!("reset {}", scheduler.address),
+        EventKind::Wait { scheduler, .. } => format!("wait {}", scheduler.address),
         EventKind::Expert { matrix, inputs } => format!("expert {matrix} with {inputs} inputs"),
     }
 }
@@ -729,7 +749,7 @@ mod realigned {
 #[test]
 #[ignore = "needs root"]
 fn root_waits_are_only_reported_with_a_gpu() {
-    let [cpu, gpu]: [Scheduler; 2] = [1, 2].map(|backends| [7, 7, 7, backends]);
+    let [cpu, gpu] = [1, 2].map(Scheduler::new);
     let (log, last) = (RefCell::new(Vec::new()), RefCell::new((0, 0)));
     let result = with_programs(LAYOUT, TokenIds::Ignore, BUFFER_BYTES, |programs| {
         let events = programs.events().unwrap();
@@ -759,9 +779,60 @@ fn root_waits_are_only_reported_with_a_gpu() {
         drop((entry, end));
     });
     result.unwrap();
-    let wait = format!("wait {}", std::ptr::from_ref(&gpu).addr());
+    let wait = format!("wait {}", gpu.address());
     let expected = [wait.clone(), wait, "call 0 return -2".to_owned()];
     assert_eq!(log.into_inner(), expected);
+}
+
+#[test]
+#[ignore = "needs root"]
+fn root_events_contain_the_first_backend_of_the_scheduler() {
+    let scheduler = Scheduler::new(2);
+    let address = scheduler.address();
+    const UNREADABLE: u64 = 5;
+    for (backends, known) in [(LAYOUT.backends, scheduler.backends[0]), (None, 0)] {
+        let log = RefCell::new(Vec::new());
+        let layout = EngineLayout { backends, ..LAYOUT };
+        let result = with_programs(layout, TokenIds::Ignore, BUFFER_BYTES, |programs| {
+            let events = programs.events().unwrap();
+            let reader = events.reader(|event| {
+                log.borrow_mut().push(match event.kind {
+                    EventKind::Begin { scheduler, .. } => ("begin", scheduler),
+                    EventKind::Reset { scheduler } => ("reset", scheduler),
+                    EventKind::Wait { scheduler, .. } => ("wait", scheduler),
+                    other => panic!("{other:?}"),
+                });
+            });
+            let reader = reader.unwrap();
+            let attached = [
+                (Probe::Reset, reset as *const ()),
+                (Probe::Compute, compute as *const ()),
+                (Probe::Synchronize, synchronize as *const ()),
+            ]
+            .map(|(probe, function)| attach(programs, probe, function as u64));
+            black_box(reset(address));
+            black_box(compute(address, 6, &Lookups(&[])));
+            wait_for_gpu(&scheduler);
+            black_box(reset(UNREADABLE));
+            reader.read().unwrap();
+            drop(attached);
+        });
+        result.unwrap();
+        let expected = [
+            ("reset", address, known),
+            ("begin", address, known),
+            ("wait", address, known),
+            ("reset", UNREADABLE, 0),
+        ]
+        .map(|(event, address, first_backend)| {
+            let scheduler = tt_probe::Scheduler {
+                address,
+                first_backend,
+            };
+            (event, scheduler)
+        });
+        assert_eq!(log.into_inner(), expected);
+    }
 }
 
 /// The threads of ik_llama.cpp divide each expert into parts. Only the first part is reported.

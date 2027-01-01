@@ -5,8 +5,14 @@
 //! resets the scheduler first, because ggml aborts if a second graph is allocated without a reset.
 //! A graph therefore stays valid from its compute call until the next reset of its scheduler, and
 //! only the first call after a reset has to read a new one.
-//! ENGINE(llama.cpp b13710): src/llama-context.cpp process_ubatch, ggml/src/ggml-backend.cpp
-//! ggml_backend_sched_alloc_graph
+//! ENGINE(llama.cpp b13710, b13880): src/llama-context.cpp process_ubatch,
+//! ggml/src/ggml-backend.cpp ggml_backend_sched_alloc_graph
+//!
+//! Newer versions of llama.cpp create several schedulers for a context. Each of them keeps its graph,
+//! so that batches of different sizes can take turns without a rebuild. Everything else belongs to
+//! the context: it computes one graph at a time, and waiting for one of its schedulers means waiting
+//! for all of them, because they use the same backends.
+//! ENGINE(llama.cpp b13880): src/llama-context.cpp process_ubatch, synchronize
 //!
 //! If a pass ends on a GPU, the compute call can return before the GPU has finished. Usually the
 //! engine then immediately waits for the GPU, and the pass is over when it has waited. It doesn't
@@ -18,7 +24,7 @@
 //! tools/server/server-context.cpp
 //!
 //! The first call often returns before the probe at its return address is attached, in particular
-//! with a GPU. The next event of the same thread or scheduler shows that it's over.
+//! with a GPU. The next event of the same thread or context shows that it's over.
 //!
 //! Every event contains the number of events that were lost before it. A lost event can be the end
 //! of any call or the reset of any scheduler, so everything known from before a gap is discarded.
@@ -35,7 +41,7 @@ use std::{
     sync::Arc,
 };
 
-use tt_probe::{Event, EventKind, PageInterval, RowIds};
+use tt_probe::{Event, EventKind, PageInterval, RowIds, Scheduler};
 use tt_session::{Reason, Source, UsedExperts};
 
 use crate::{
@@ -51,6 +57,12 @@ use crate::{
 /// limit only matters if no intervals are collected.
 const MAX_SPANS: usize = 4096;
 
+/// Maximum number of schedulers whose last graph is kept. The engine can free a scheduler without a
+/// call that we trace, so the number would grow if it does that often. A context has up to 17 at a
+/// time.
+/// ENGINE(llama.cpp b13880): src/llama-context.h gf_res_max, src/llama-context.cpp sched_reserve
+pub const MAX_LAST_GRAPHS: usize = 256;
+
 /// The GPU may have finished between the return of the compute call and the start of the wait, so
 /// the measured time of the pass can be too long by this gap. If it is more than this fraction of
 /// the time (5 %), the time counts as unknown.
@@ -59,6 +71,22 @@ const MAX_GAP: u64 = 20;
 /// If the engine hasn't started to wait for the GPU this long after a compute call has returned, it
 /// doesn't need the result.
 const UNNEEDED_AFTER_NS: u64 = 1_000_000_000;
+
+/// Identifies a context of llama.cpp by the address of its first backend. Each context creates its
+/// own backends, and all of its schedulers use them. If the backend is unknown, this is the address
+/// of the scheduler, which is enough for versions that create one scheduler per context.
+/// ENGINE(llama.cpp b13710, b13880): src/llama-context.cpp llama_context, sched_new, process_ubatch
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Context(Address);
+
+impl From<Scheduler> for Context {
+    fn from(scheduler: Scheduler) -> Context {
+        Context(Address(match scheduler.first_backend {
+            0 => scheduler.address,
+            backend => backend,
+        }))
+    }
+}
 
 /// Reads compute graphs out of the engine. This is a trait so that tests can run without an engine.
 pub trait GraphSource {
@@ -86,6 +114,7 @@ pub enum Message {
         call: u64,
         at_ns: u64,
         scheduler: Address,
+        context: Context,
         graph: Arc<Graph>,
     },
     /// `experts` has one entry per expert selection of the graph. `tokens` contains the input token
@@ -124,7 +153,7 @@ pub enum Message {
 struct CallSpan {
     call: u64,
     thread: u32,
-    scheduler: Address,
+    context: Context,
     return_address: u64,
     /// Stack pointer at function entry.
     stack: u64,
@@ -138,7 +167,7 @@ struct CallSpan {
 /// A running compute call, or one that has returned.
 struct RunningCall {
     call: u64,
-    scheduler: Address,
+    context: Context,
     began_ns: u64,
     /// Whether the probe at the return address had already fired when the call began. If not, the
     /// probe may not be attached yet when the call returns.
@@ -159,9 +188,9 @@ struct RunningCall {
     gap_ns: Option<u64>,
 }
 
-/// What the GPU does between two compute calls of a scheduler.
+/// What the GPU does between two compute calls of a context.
 enum GpuState {
-    /// It has finished all graphs of this scheduler.
+    /// It has finished all graphs of this context.
     Idle,
     /// It may still be computing the graph of a call that returned at `returned_ns`. `run` is `None`
     /// if the end of this call was reported because the engine didn't wait for it.
@@ -176,9 +205,9 @@ pub struct Calls<'a, L, T> {
     send: T,
     /// The running call of each thread, or the call whose results the thread waits for.
     running: HashMap<u32, RunningCall>,
-    /// The state of the GPU for each scheduler. Schedulers without an entry are unknown, or their
-    /// compute call is running.
-    gpu: HashMap<Address, GpuState>,
+    /// The state of the GPU for each context. Contexts without an entry are unknown, or their compute
+    /// call is running.
+    gpu: HashMap<Context, GpuState>,
     /// The current graph of each scheduler, with its address. Valid until the scheduler is reset.
     current: HashMap<Address, (Address, Arc<Graph>)>,
     expert_status: &'a ExpertStatus,
@@ -226,9 +255,9 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
                 ended_interval,
             } => {
                 self.add_return_address(returns_to, false);
-                let scheduler = Address(scheduler);
-                self.finish_calls(event, scheduler);
-                let is_queued = match self.gpu.remove(&scheduler) {
+                let context = Context::from(scheduler);
+                self.finish_calls(event, context);
+                let is_queued = match self.gpu.remove(&context) {
                     Some(GpuState::Computing { run, .. }) => {
                         if let Some(run) = run {
                             self.report_end(run, None);
@@ -239,7 +268,7 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
                     None => None,
                 };
                 let before = interval.saturating_sub(u64::from(ended_interval));
-                self.close_spans(event.thread, scheduler, before);
+                self.close_spans(event.thread, context, before);
                 self.start_interval(interval);
                 if self.spans.len() >= MAX_SPANS {
                     self.drop_spans();
@@ -249,7 +278,7 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
                 self.spans.push(CallSpan {
                     call: event.call,
                     thread: event.thread,
-                    scheduler,
+                    context,
                     return_address: returns_to,
                     stack: event.stack,
                     is_unknown: !is_known,
@@ -263,23 +292,23 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
                 interval,
             } => self.end(event, address, status, interval),
             EventKind::Reset { scheduler } => {
-                let scheduler = Address(scheduler);
-                self.current.remove(&scheduler);
+                let context = Context::from(scheduler);
+                self.current.remove(&Address(scheduler.address));
                 // If a call still seems to be running, its end was missed. A call could also reset
                 // the scheduler itself, but only if its graph isn't allocated yet, and such a
                 // graph can't be read.
-                self.finish_calls(event, scheduler);
-                self.close_spans(event.thread, scheduler, self.interval);
+                self.finish_calls(event, context);
+                self.close_spans(event.thread, context, self.interval);
             }
             EventKind::Wait {
                 scheduler,
                 returns_to,
             } => {
                 self.add_return_address(returns_to, true);
-                let scheduler = Address(scheduler);
-                self.finish_calls(event, scheduler);
-                self.close_spans(event.thread, scheduler, self.interval);
-                self.wait(event, scheduler, returns_to);
+                let context = Context::from(scheduler);
+                self.finish_calls(event, context);
+                self.close_spans(event.thread, context, self.interval);
+                self.wait(event, context, returns_to);
             }
             EventKind::RowLookup(ids) => self.handle_lookup(event.thread, &ids),
             EventKind::Expert { matrix, inputs } => self.handle_expert(Address(matrix), inputs),
@@ -344,16 +373,15 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
     }
 
     /// Finishes the calls that must be over, because this event is on the same thread or belongs to
-    /// the same scheduler, which only computes one graph at a time. If the probe at the return
+    /// the same context, which only computes one graph at a time. If the probe at the return
     /// address had fired before the call began, the end is missing because an exception was thrown
     /// out of the call, and nothing is reported. Otherwise the call returned before the probe was
     /// attached. Its result is unknown then, and it counts as successful, because errors are rare.
     /// ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_sched_alloc_splits doesn't
     /// call `ggml_backend_sched_synchronize`, so a wait never begins during a compute call.
-    fn finish_calls(&mut self, event: &Event<'_>, scheduler: Address) {
-        let is_over = |thread: &u32, run: &mut RunningCall| {
-            *thread == event.thread || run.scheduler == scheduler
-        };
+    fn finish_calls(&mut self, event: &Event<'_>, context: Context) {
+        let is_over =
+            |thread: &u32, run: &mut RunningCall| *thread == event.thread || run.context == context;
         let finished: Vec<(u32, RunningCall)> = self.running.extract_if(is_over).collect();
         for (_, run) in finished {
             if run.gap_ns.is_some() {
@@ -365,13 +393,11 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
         }
     }
 
-    /// Sets the last interval of all calls on this thread or with this scheduler that still count
-    /// as running.
-    fn close_spans(&mut self, thread: u32, scheduler: Address, interval: u64) {
+    /// Sets the last interval of all calls on this thread or of this context that still count as
+    /// running.
+    fn close_spans(&mut self, thread: u32, context: Context, interval: u64) {
         for span in &mut self.spans {
-            if span.last_interval.is_none()
-                && (span.thread == thread || span.scheduler == scheduler)
-            {
+            if span.last_interval.is_none() && (span.thread == thread || span.context == context) {
                 span.last_interval = Some(interval);
             }
         }
@@ -430,12 +456,14 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
     fn begin(
         &mut self,
         event: &Event<'_>,
-        scheduler: Address,
+        scheduler: Scheduler,
         at: Address,
         returns_to: u64,
         resets: u32,
         is_queued: Option<bool>,
     ) -> bool {
+        let context = Context::from(scheduler);
+        let scheduler = Address(scheduler.address);
         let known = self
             .current
             .get(&scheduler)
@@ -454,6 +482,7 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
             call,
             at_ns: began_ns,
             scheduler,
+            context,
             graph: graph.clone(),
         });
         let experts = graph
@@ -463,7 +492,7 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
             .collect();
         let running = RunningCall {
             call,
-            scheduler,
+            context,
             began_ns,
             is_probed: self.return_addresses.get(&returns_to) == Some(&true),
             graph,
@@ -493,6 +522,9 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
             (self.send)(Message::Weights { changes, at_ns });
         }
         let graph = Arc::new(graph?);
+        if self.current.len() >= MAX_LAST_GRAPHS {
+            self.current.clear();
+        }
         self.current.insert(scheduler, (at, graph.clone()));
         Some(graph)
     }
@@ -516,7 +548,7 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
         };
         if run.gap_ns.is_some() {
             // The engine has waited for the GPU.
-            self.gpu.insert(run.scheduler, GpuState::Idle);
+            self.gpu.insert(run.context, GpuState::Idle);
             self.report_end(run, Some(event.at_ns));
         } else if status == 0 {
             // Otherwise the call has failed and didn't compute the whole graph.
@@ -529,7 +561,7 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
     fn handle_return(&mut self, mut run: RunningCall, returned_ns: Option<u64>, lost_lookups: u32) {
         // The engine only looks up experts during the compute call, not while it waits for the GPU.
         run.has_lost_experts |= growth(run.lost_lookups, lost_lookups).is_some();
-        let scheduler = run.scheduler;
+        let context = run.context;
         let state = if run.graph.ends_on_gpu {
             // If the return was missed, the call may have returned right after it began.
             let returned_ns = returned_ns.unwrap_or(run.began_ns);
@@ -539,13 +571,13 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
             self.report_end(run, returned_ns);
             GpuState::Idle
         };
-        self.gpu.insert(scheduler, state);
+        self.gpu.insert(context, state);
     }
 
-    /// Handles the start of a wait until the GPU has finished all graphs of this scheduler.
-    fn wait(&mut self, event: &Event<'_>, scheduler: Address, returns_to: u64) {
+    /// Handles the start of a wait until the GPU has finished all graphs of this context.
+    fn wait(&mut self, event: &Event<'_>, context: Context, returns_to: u64) {
         // The next compute call can't begin before the wait is over, so the GPU will be idle then.
-        let before = self.gpu.insert(scheduler, GpuState::Idle);
+        let before = self.gpu.insert(context, GpuState::Idle);
         let Some(GpuState::Computing {
             run: Some(run),
             returned_ns,
@@ -813,7 +845,19 @@ mod tests {
     use super::*;
     use crate::graph::WeightId;
 
-    const SCHEDULER: u64 = 0x10;
+    /// The scheduler that most calls use, another one of its context, and one of another context.
+    const SCHEDULER: Scheduler = Scheduler {
+        address: 0x10,
+        first_backend: 0x60,
+    };
+    const SAME_CONTEXT: Scheduler = Scheduler {
+        address: 0x11,
+        ..SCHEDULER
+    };
+    const OTHER_CONTEXT: Scheduler = Scheduler {
+        address: 0x12,
+        first_backend: 0x61,
+    };
     const LIST: u64 = 0x20;
     const NUMBERS: u64 = 0x30;
     const BACK: u64 = 0x40;
@@ -937,6 +981,17 @@ mod tests {
         )
     }
 
+    /// Moves an event to another scheduler.
+    fn on(new: Scheduler, mut event: Event<'static>) -> Event<'static> {
+        match &mut event.kind {
+            EventKind::Begin { scheduler, .. }
+            | EventKind::Reset { scheduler }
+            | EventKind::Wait { scheduler, .. } => *scheduler = new,
+            EventKind::Return { .. } | EventKind::RowLookup(_) | EventKind::Expert { .. } => {}
+        }
+        event
+    }
+
     /// Row indices as an event contains them.
     fn raw(ids: &[i32]) -> Vec<[u8; 4]> {
         ids.iter().map(|id| id.to_le_bytes()).collect()
@@ -1006,6 +1061,29 @@ mod tests {
             messages(graphs, &events),
             [texts_after(1), texts_after(2), texts_after(3)].concat()
         );
+    }
+
+    #[test]
+    fn each_scheduler_of_a_context_keeps_its_graph() {
+        let graphs = vec![list(1), list(2), list(3)];
+        let events = [
+            begin(1),
+            back(1),
+            on(SAME_CONTEXT, begin(2)),
+            back(2),
+            begin(3),
+            back(3),
+            on(SAME_CONTEXT, reset(3)),
+            begin(4),
+            back(4),
+            on(SAME_CONTEXT, begin(5)),
+            back(5),
+        ];
+        let mut log = messages(graphs, &events);
+        log.retain(|line| line.ends_with("tokens"));
+        let expected = [(1, 1), (2, 2), (3, 1), (4, 1), (5, 3)];
+        let expected = expected.map(|(call, tokens)| format!("{call}: Some({tokens}) tokens"));
+        assert_eq!(log, expected);
     }
 
     #[test]
@@ -1221,11 +1299,8 @@ mod tests {
         assert_eq!(messages(vec![Some(graph)], &events)[1], on_gpu);
 
         // Another thread runs the same model at the same time.
-        let mut other = begin(2);
+        let mut other = on(OTHER_CONTEXT, begin(2));
         other.thread = 9;
-        if let EventKind::Begin { scheduler, .. } = &mut other.kind {
-            *scheduler += 8;
-        }
         let events = [&[begin(1), other], &all[..], &[back(2)]].concat();
         let unknown = "1 took 1000: [([], Some(Lost { events: 1 }))]";
         assert_eq!(messages(vec![list(3), list(3)], &events)[2], unknown);
@@ -1346,12 +1421,9 @@ mod tests {
     /// attached, and call 2 after that.
     #[test]
     fn return_of_another_call_does_not_hide_a_missed_one() {
-        let on_thread_2 = |mut event: Event<'static>| {
-            event.thread = 2;
-            if let EventKind::Begin { scheduler, .. } = &mut event.kind {
-                *scheduler += 8;
-            }
-            event
+        let on_thread_2 = |event| Event {
+            thread: 2,
+            ..on(OTHER_CONTEXT, event)
         };
         let events = [
             begin(1),
@@ -1430,6 +1502,25 @@ mod tests {
         // If the CPU computes the last layer, the call has already waited for the GPU.
         let expected = ["1 took 100: []", "2 took 100: []"];
         assert_eq!(ends(list(0), &events), expected);
+    }
+
+    /// llama.cpp always waits for the main scheduler of the context, even if another one has computed
+    /// the pass.
+    #[test]
+    fn pass_on_the_gpu_ends_after_a_wait_for_any_scheduler_of_its_context() {
+        let ends_after_wait_for = |scheduler| {
+            let events = [
+                at(0, on(scheduler, wait(0))),
+                at(10, waited(0)),
+                at(100, begin(1)),
+                at(200, back(1)),
+                at(210, on(scheduler, wait(1))),
+                at(1100, waited(1)),
+            ];
+            ends(list_on_gpu(0), &events)
+        };
+        assert_eq!(ends_after_wait_for(SAME_CONTEXT), ["1 took 1000: []"]);
+        assert!(ends_after_wait_for(OTHER_CONTEXT).is_empty());
     }
 
     /// The parts of a long prompt.
@@ -1547,23 +1638,20 @@ mod tests {
     /// Moves an event to this thread and scheduler, and to interval `now`. `new` is set if the
     /// event started that interval.
     fn move_event(
-        at: (u32, u64),
-        mut event: Event<'static>,
+        (thread, scheduler): (u32, Scheduler),
+        event: Event<'static>,
         now: u64,
         new: bool,
     ) -> Event<'static> {
-        let (thread, call) = at;
+        let mut event = on(scheduler, event);
         match &mut event.kind {
             EventKind::Begin {
-                scheduler,
                 interval,
                 ended_interval,
                 ..
-            } => (*scheduler, *interval, *ended_interval) = (call, now, new),
-            EventKind::Reset { scheduler } => *scheduler = call,
+            } => (*interval, *ended_interval) = (now, new),
             EventKind::Return { interval, .. } => *interval = now,
-            EventKind::Wait { scheduler, .. } => *scheduler = call,
-            EventKind::RowLookup(_) | EventKind::Expert { .. } => {}
+            _ => {}
         }
         Event { thread, ..event }
     }
@@ -1600,7 +1688,7 @@ mod tests {
 
     #[test]
     fn interval_is_assigned_to_the_calls_that_ran_in_it() {
-        let (one, two) = ((1, SCHEDULER), (2, SCHEDULER + 1));
+        let (one, two) = ((1, SCHEDULER), (2, OTHER_CONTEXT));
         let groups = [
             // Call 1 runs from interval 0 to 1. The reader ended interval 0, not a new call.
             vec![move_event(one, begin(1), 0, false)],
@@ -1636,7 +1724,7 @@ mod tests {
 
     #[test]
     fn pass_on_the_gpu_keeps_its_intervals_until_the_engine_has_waited() {
-        let (one, two) = ((1, SCHEDULER), (1, SCHEDULER + 1));
+        let (one, two) = ((1, SCHEDULER), (1, OTHER_CONTEXT));
         let groups = [
             vec![
                 move_event(one, begin(1), 0, false),
@@ -1670,10 +1758,16 @@ mod tests {
     /// The probe for the end of the first call is attached too late, and the engine continues on
     /// another thread.
     #[test]
-    fn call_ends_at_the_latest_when_its_scheduler_starts_the_next_one() {
-        let (one, two) = ((1, SCHEDULER), (2, SCHEDULER));
-        for next in [vec![], vec![move_event(two, reset(1), 0, false)]] {
-            let next = [next, vec![move_event(two, begin(2), 1, true)]].concat();
+    fn call_ends_at_the_latest_when_its_context_starts_the_next_one() {
+        let one = (1, SCHEDULER);
+        let cases = [SCHEDULER, SAME_CONTEXT].map(|scheduler| (2, scheduler));
+        for (two, is_reset) in cases
+            .into_iter()
+            .flat_map(|two| [(two, false), (two, true)])
+        {
+            let reset = is_reset.then(|| move_event(two, reset(1), 0, false));
+            let next = move_event(two, begin(2), 1, true);
+            let next = reset.into_iter().chain([next]).collect();
             let groups = [
                 [vec![move_event(one, begin(1), 0, false)], next].concat(),
                 vec![

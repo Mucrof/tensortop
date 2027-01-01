@@ -186,9 +186,12 @@ pub struct Layout {
     pub buffer_usage: usize,
     pub buffer_size: usize,
     pub buffer_context: usize,
-    /// Offset of the number of backends in `ggml_backend_sched`. `None` if unknown, which only
-    /// matters for engines with a GPU.
-    pub scheduler_backends: Option<usize>,
+    /// Offset of `n_backends` in `ggml_backend_sched`. `None` if unknown, which only matters for
+    /// engines with a GPU.
+    pub n_backends: Option<usize>,
+    /// Offset of the array `backends` in the same struct. `None` if unknown, which only matters for
+    /// engines that create several schedulers for a context.
+    pub backends: Option<usize>,
     pub operations: Operations,
     /// Version reported by the library.
     pub version: Option<String>,
@@ -346,6 +349,20 @@ fn decode(code: &[u8], address: Address) -> Option<Accessor> {
     None
 }
 
+/// Returns the offset of the array that a function reads an element of, or `None` if the code
+/// doesn't contain the usual instruction. The array is in the struct that the first argument points
+/// to, and has elements of 8 bytes.
+fn array_offset(code: &[u8]) -> Option<usize> {
+    let offset = code.windows(5).find_map(|instruction| match instruction {
+        // mov N(%rdi,INDEX,8),%rax with any index register
+        [0x48, 0x8b, 0x44, operand, offset] if operand & 0xc7 == 0xc7 => Some(*offset),
+        _ => None,
+    });
+    // A higher number would be a negative displacement.
+    let offset = offset.filter(|offset| *offset < 0x80 && offset.is_multiple_of(8));
+    offset.map(usize::from)
+}
+
 /// Finds the variant above whose offsets match the accessor functions in `library`. If there is
 /// none, the error describes the first difference to llama.cpp.
 pub fn detect_layout(process: Process, library: &Image) -> Result<Layout, String> {
@@ -463,7 +480,8 @@ fn compare(process: Process, library: &Image, variant: &'static Variant) -> Resu
         buffer_usage: buffer("ggml_backend_buffer_get_usage")?,
         buffer_size,
         buffer_context,
-        scheduler_backends: field("ggml_backend_sched_get_n_backends"),
+        n_backends: field("ggml_backend_sched_get_n_backends"),
+        backends: code("ggml_backend_sched_get_backend").and_then(|(code, _)| array_offset(&code)),
         operations: operations(process, table)?,
         version: version("ggml_version")
             .map(|v| format!("ggml {v}{commit}"))
@@ -578,6 +596,40 @@ mod tests {
             (&[0x55, 0x48, 0x89, 0xe5, 0xc3], None),
         ] {
             assert_eq!(decode(code, at), expected, "{code:02x?}");
+        }
+    }
+
+    #[test]
+    fn array_offset_is_read_from_the_accessor() {
+        // `ggml_backend_sched_get_backend` in Ubuntu's package with llama.cpp b8681 and in
+        // ik_llama.cpp 34eb4f67.
+        let ubuntu = [
+            0xf3, 0x0f, 0x1e, 0xfa, 0x55, 0x48, 0x89, 0xe5, 0x48, 0x85, 0xff, 0x74, 0x34, 0x85,
+            0xf6, 0x78, 0x0f, 0x39, 0x77, 0x04, 0x7e, 0x0a, 0x48, 0x63, 0xf6, 0x5d, 0x48, 0x8b,
+            0x44, 0xf7, 0x08, 0xc3,
+        ];
+        let ik_llama = [
+            0xf3, 0x0f, 0x1e, 0xfa, 0x85, 0xf6, 0x78, 0x0e, 0x39, 0x77, 0x04, 0x7e, 0x09, 0x48,
+            0x63, 0xf6, 0x48, 0x8b, 0x44, 0xf7, 0x08, 0xc3, 0x50, 0x48, 0x8d, 0x0d, 0x42, 0x80,
+            0xf6, 0x01, 0x48, 0x8d,
+        ];
+        assert_eq!(array_offset(&ubuntu), Some(8));
+        assert_eq!(array_offset(&ik_llama), Some(8));
+        // mov 0x10(%rdi,%rax,8),%rax
+        assert_eq!(
+            array_offset(&[0x48, 0x8b, 0x44, 0xc7, 0x10, 0xc3]),
+            Some(16)
+        );
+        for other in [
+            // mov 0x8(%rsi,%rax,8),%rax reads from the second argument.
+            &[0x48, 0x8b, 0x44, 0xc6, 0x08, 0xc3][..],
+            // mov 0x8(%rdi,%rsi,4),%rax has elements of 4 bytes.
+            &[0x48, 0x8b, 0x44, 0xb7, 0x08, 0xc3],
+            // mov -0x8(%rdi,%rsi,8),%rax
+            &[0x48, 0x8b, 0x44, 0xf7, 0xf8, 0xc3],
+            &[0xc3],
+        ] {
+            assert_eq!(array_offset(other), None, "{other:02x?}");
         }
     }
 }

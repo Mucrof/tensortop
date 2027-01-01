@@ -272,14 +272,14 @@ it can't determine are shown as unknown. It never guesses.
 | llama.cpp with `--cpu-moe` (all experts in RAM, everything else on the GPU), or with `--override-tensor` for some of the expert tensors | yes | yes | for the expert tensors in RAM | for these tensors, with `--load-mode mmap` |
 | Any other program that maps a GGUF file, and llama.cpp without symbols | with [`--accessed-bits`](#engines-whose-passes-cant-be-traced) | with `--accessed-bits` | only the file, not copies of its tensors | yes, per second instead of per pass |
 
-The rows without a GPU are tested with five builds of llama.cpp (built from
-source, statically linked, the official releases b13710 and b13876, and the
-Ubuntu package), with ik_llama.cpp at commit 34eb4f67, and with Ollama 0.40.26.
-The last row is tested with a statically linked llama.cpp without symbols and a
-small test program. The rows with a GPU have not been tested on a real one, only
-with a software driver for Vulkan, the same two releases of llama.cpp and small
-models. For Ollama and AMD's driver, they are based on the source code. Other GPU
-drivers have not been examined.
+The rows without a GPU are tested with six builds of llama.cpp (built from
+source, statically linked, the official releases b13710, b13876 and b13880, and
+the Ubuntu package), with ik_llama.cpp at commit 34eb4f67, and with Ollama
+0.40.26. The last row is tested with a statically linked llama.cpp without
+symbols and a small test program. The rows with a GPU have not been tested on a
+real one, only with a software driver for Vulkan, the same three releases of
+llama.cpp and small models. For Ollama and AMD's driver, they are based on the
+source code. Other GPU drivers have not been examined.
 
 An engine that runs from an AppImage works too. If it is statically linked, it
 counts as an engine without symbols.

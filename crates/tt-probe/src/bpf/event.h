@@ -23,6 +23,7 @@ struct tt_event {
 	__u64 time_ns;   /* CLOCK_MONOTONIC */
 	__u64 call;      /* begin: number of this compute call, starting at 1. Others: calls so far */
 	__u64 scheduler; /* begin, reset, wait: address of the scheduler */
+	__u64 first_backend; /* the same: address of the scheduler's first backend, 0 if unknown */
 	/* Begin: address of the compute graph. Row lookup: address of the ggml_tensor with the row
 	 * indices. Expert: address of the matrix. */
 	__u64 object;

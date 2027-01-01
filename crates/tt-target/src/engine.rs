@@ -152,7 +152,7 @@ impl Ggml {
             |at| probe_location::function_entry(process, maps, at).map_err(Error::NoProbeLocation);
         let synchronize = find_function(process, library, SYNCHRONIZE_FUNCTION);
         // The eBPF program reads the number of backends.
-        let synchronize = synchronize.filter(|_| layout.scheduler_backends.is_some());
+        let synchronize = synchronize.filter(|_| layout.n_backends.is_some());
         Ok(Ggml {
             probe_locations: ProbeLocations {
                 compute: location(compute)?,

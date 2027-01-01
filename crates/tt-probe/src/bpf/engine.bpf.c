@@ -75,10 +75,10 @@ __u64 last_waited_call = 0;
 
 /* Set before loading: the offsets of some fields in ggml_tensor, ggml_cgraph and ggml_backend_sched,
  * the numbers of two operations, the amount of unread data at which the reader is woken up, and the
- * amount above which no more row lookups are sent. */
+ * amount above which no more row lookups are sent. backends_offset is 0 if it's unknown. */
 const volatile __u32 src_offset = 0, ne_offset = 0, nb_offset = 0, data_offset = 0, op_offset = 0;
 const volatile __u32 nodes_offset = 0, n_nodes_offset = 0;
-const volatile __u32 n_backends_offset = 0;
+const volatile __u32 n_backends_offset = 0, backends_offset = 0;
 const volatile __u32 op_none = 0, op_mul_mat_id = 0;
 const volatile __u64 wakeup_bytes = 0, max_lookup_bytes = 0;
 /* Whether to send token IDs. If not, the verifier removes the code that reads them. */
@@ -105,6 +105,7 @@ static __always_inline void fill_event(struct pt_regs *ctx, struct tt_event *e,
 	e->time_ns = bpf_ktime_get_ns();
 	e->call = calls;
 	e->scheduler = 0;
+	e->first_backend = 0;
 	e->object = 0;
 	e->address = 0;
 	e->stack = entry_stack(ctx);
@@ -128,6 +129,17 @@ static __always_inline struct tt_event *reserve_event(struct pt_regs *ctx, enum 
 	else
 		__sync_fetch_and_add(&lost_events, 1);
 	return e;
+}
+
+/* Adds the scheduler to an event. It is the first argument of all probed functions that use one. Not
+ * inlined, because the callers need their stack for other values. */
+static __noinline void add_scheduler(struct pt_regs *ctx, struct tt_event *e)
+{
+	e->scheduler = PT_REGS_PARM1(ctx);
+	if (backends_offset &&
+	    bpf_probe_read_user(&e->first_backend, sizeof(e->first_backend),
+				(void *)(e->scheduler + backends_offset)))
+		e->first_backend = 0;
 }
 
 /*
@@ -188,7 +200,7 @@ int on_compute(struct pt_regs *ctx)
 	e = reserve_event(ctx, TT_BEGIN);
 	if (e) {
 		e->call = call;
-		e->scheduler = PT_REGS_PARM1(ctx);
+		add_scheduler(ctx, e);
 		e->object = PT_REGS_PARM2(ctx);
 		if (bpf_probe_read_user(&e->address, sizeof(e->address), (void *)entry_stack(ctx)))
 			e->address = 0;
@@ -222,7 +234,7 @@ int on_reset(struct pt_regs *ctx)
 	e = reserve_event(ctx, TT_RESET);
 	if (!e)
 		return 0;
-	e->scheduler = PT_REGS_PARM1(ctx);
+	add_scheduler(ctx, e);
 	bpf_ringbuf_submit(e, BPF_RB_NO_WAKEUP);
 	return 0;
 }
@@ -248,7 +260,7 @@ int on_synchronize(struct pt_regs *ctx)
 	e = reserve_event(ctx, TT_WAIT);
 	if (!e)
 		return 0;
-	e->scheduler = (__u64)scheduler;
+	add_scheduler(ctx, e);
 	if (bpf_probe_read_user(&e->address, sizeof(e->address), (void *)entry_stack(ctx)))
 		e->address = 0;
 	/* Wake the reader in time to attach a probe at the return address if it is a new one. Only

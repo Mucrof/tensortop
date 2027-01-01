@@ -25,7 +25,7 @@ use crate::{
     access_tracker::AccessTracker,
     accessed::CheckResult,
     buffer::Memory,
-    calls::Message,
+    calls::{Context, MAX_LAST_GRAPHS, Message},
     counters::anonymous_bytes,
     files::{Files, ModelOnDisk},
     ggml::type_before_repacking,
@@ -79,19 +79,19 @@ struct MatchedGraph {
     no_experts: Vec<UsedExperts>,
 }
 
-/// Identifies a ggml scheduler. Every llama.cpp context has its own. Its compute calls without
-/// input tokens are treated like those of another scheduler, because they aren't passes: they
-/// prepare the input for one, as the encoder of a draft model does.
+/// Identifies a context of llama.cpp. Its compute calls without input tokens are treated like those
+/// of another context, because they aren't passes: they prepare the input for one, as the encoder of
+/// a draft model does.
 /// ENGINE(llama.cpp b13710): common/speculative.cpp common_speculative_impl_draft_eagle3,
 /// common_speculative_impl_draft_dflash
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct SchedulerKey {
-    address: Address,
+struct ContextKey {
+    context: Context,
     has_tokens: bool,
 }
 
-/// What is known about the passes of a ggml scheduler, or about its calls without input tokens.
-struct Scheduler {
+/// What is known about the passes of a context, or about its calls without input tokens.
+struct ReportedContext {
     id: ContextId,
     /// Index of the model in `Files::models`.
     model_index: usize,
@@ -197,7 +197,7 @@ impl NamedWeights {
 struct RunningPass {
     graph: Arc<Graph>,
     matched: MatchedGraph,
-    scheduler: SchedulerKey,
+    context: ContextKey,
 }
 
 pub struct Reporter<'a, T> {
@@ -208,7 +208,7 @@ pub struct Reporter<'a, T> {
     start_ns: u64,
     weights: NamedWeights,
     maps: Mappings,
-    schedulers: HashMap<SchedulerKey, Scheduler>,
+    contexts: HashMap<ContextKey, ReportedContext>,
     /// The models that the session knows, keyed by their index in `Files::models`. The session only
     /// remembers the last `MAX_UNLOADED_MODELS` unloaded models, so older ones are removed here as
     /// well.
@@ -222,9 +222,9 @@ pub struct Reporter<'a, T> {
     next_context: u32,
     next_model: u32,
     graphs: Vec<ComputeGraph>,
-    /// The last compute graph of each scheduler. llama.cpp reuses graphs, so most passes don't have
-    /// to be matched again.
-    last_graphs: HashMap<SchedulerKey, (Arc<Graph>, Option<MatchedGraph>)>,
+    /// The last compute graph of each scheduler, which is identified by its address and its context.
+    /// llama.cpp reuses graphs, so most passes don't have to be matched again.
+    last_graphs: HashMap<(Address, ContextKey), (Arc<Graph>, Option<MatchedGraph>)>,
     running: HashMap<u64, RunningPass>,
     /// Set once a tensor was found at the wrong file offset. The engine's structs probably have a
     /// different layout than we expect, so all further passes are ignored.
@@ -274,7 +274,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             start_ns,
             weights: NamedWeights::default(),
             maps: Mappings::default(),
-            schedulers: HashMap::new(),
+            contexts: HashMap::new(),
             models: BTreeMap::new(),
             load_changes: 0,
             checked_files: None,
@@ -548,16 +548,22 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
     /// Matches the last graphs of a model again after a search has found the originals of tensors in
     /// the expert cache.
     fn match_graphs_again(&mut self, on_disk: usize, now_ns: u64) {
-        let schedulers = self.schedulers.iter();
-        let schedulers = schedulers.filter(|(_, scheduler)| scheduler.model_index == on_disk);
-        let schedulers: Vec<SchedulerKey> = schedulers.map(|(key, _)| *key).collect();
-        for scheduler in schedulers {
-            let Some((graph, _)) = self.last_graphs.get(&scheduler) else {
-                continue;
-            };
-            let graph = graph.clone();
-            let matched = self.match_graph(scheduler, &graph, now_ns, now_ns);
-            self.last_graphs.insert(scheduler, (graph, matched));
+        let mut last_graphs = Vec::new();
+        for ((scheduler, context), (graph, matched)) in &self.last_graphs {
+            let model_index = self
+                .contexts
+                .get(context)
+                .map(|context| context.model_index);
+            if model_index == Some(on_disk) {
+                let before = matched.as_ref().map(|matched| matched.id);
+                last_graphs.push((before, *scheduler, *context, graph.clone()));
+            }
+        }
+        last_graphs.sort_unstable_by_key(|(before, ..)| *before);
+        for (_, scheduler, context, graph) in last_graphs {
+            let matched = self.match_graph(context, &graph, now_ns, now_ns);
+            self.last_graphs
+                .insert((scheduler, context), (graph, matched));
         }
     }
 
@@ -705,9 +711,10 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         }
         let originals = &mut self.weights.originals;
         originals.retain(|(model, _), _| *model != on_disk);
-        let own = |_: &SchedulerKey, scheduler: &mut Scheduler| scheduler.model_index == on_disk;
-        for (scheduler, _) in self.schedulers.extract_if(own) {
-            self.last_graphs.remove(&scheduler);
+        let own = |_: &ContextKey, context: &mut ReportedContext| context.model_index == on_disk;
+        for (dropped, _) in self.contexts.extract_if(own) {
+            self.last_graphs
+                .retain(|(_, context), _| *context != dropped);
         }
         if let Some(ram) = &mut self.ram {
             ram.drop_copies(on_disk);
@@ -806,10 +813,11 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
                 call,
                 at_ns,
                 scheduler,
+                context,
                 graph,
             } => {
                 if !self.has_misplaced_tensor {
-                    self.begin_pass(call, at_ns, scheduler, graph, now_ns);
+                    self.begin_pass(call, at_ns, (scheduler, context), graph, now_ns);
                 }
             }
             Message::Ended {
@@ -1008,7 +1016,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         &mut self,
         call: u64,
         at_ns: u64,
-        scheduler: Address,
+        (scheduler, context): (Address, Context),
         graph: Arc<Graph>,
         now_ns: u64,
     ) {
@@ -1019,21 +1027,24 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             return;
         }
         let at = self.time(at_ns);
-        let scheduler = SchedulerKey {
-            address: scheduler,
+        let context = ContextKey {
+            context,
             has_tokens: graph.tokens.is_some(),
         };
         let known = self
             .last_graphs
-            .get(&scheduler)
+            .get(&(scheduler, context))
             .filter(|(last, _)| Arc::ptr_eq(last, &graph));
         let matched = match known {
             Some((_, matched)) => matched.clone(),
-            None if !scheduler.has_tokens && !self.prepares_pass(&graph) => return,
+            None if !context.has_tokens && !self.prepares_pass(&graph) => return,
             None => {
-                let matched = self.match_graph(scheduler, &graph, at_ns, now_ns);
+                let matched = self.match_graph(context, &graph, at_ns, now_ns);
+                if self.last_graphs.len() >= MAX_LAST_GRAPHS {
+                    self.last_graphs.clear();
+                }
                 self.last_graphs
-                    .insert(scheduler, (graph.clone(), matched.clone()));
+                    .insert((scheduler, context), (graph.clone(), matched.clone()));
                 matched
             }
         };
@@ -1069,7 +1080,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         let running = RunningPass {
             graph,
             matched,
-            scheduler,
+            context,
         };
         self.running.insert(call, running);
         // The model was unloaded or reloaded after this pass began, so the locations from its graph
@@ -1119,12 +1130,12 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
     /// Returns the text of a pass's input tokens, or `None` if the tokens or the vocabulary are
     /// unknown.
     fn pass_text(&mut self, run: &RunningPass, tokens: Option<&[u32]>) -> Option<String> {
-        let mut scheduler = self.schedulers.get_mut(&run.scheduler);
+        let mut context = self.contexts.get_mut(&run.context);
         // Drop the incomplete sequence even if the tokens of this pass are unknown, because later
         // tokens don't continue it.
-        let unfinished = scheduler
+        let unfinished = context
             .as_mut()
-            .map(|scheduler| mem::take(&mut scheduler.partial_utf8));
+            .map(|context| mem::take(&mut context.partial_utf8));
         let mut bytes = unfinished.unwrap_or_default();
         let vocabulary = self
             .files
@@ -1136,8 +1147,8 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             bytes.extend(vocabulary.get(*word).unwrap_or("\u{fffd}".as_bytes()));
         }
         let (text, rest) = decode_utf8(&bytes);
-        if let Some(scheduler) = scheduler {
-            scheduler.partial_utf8 = rest.to_vec();
+        if let Some(context) = context {
+            context.partial_utf8 = rest.to_vec();
         }
         Some(text)
     }
@@ -1201,7 +1212,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
     /// be.
     fn match_graph(
         &mut self,
-        scheduler: SchedulerKey,
+        context: ContextKey,
         graph: &Graph,
         at_ns: u64,
         now_ns: u64,
@@ -1337,7 +1348,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         let mut new = ComputeGraph {
             graph: GraphId(0),
             model: model_id,
-            context: self.context_id(scheduler, on_disk, model_id, &reads),
+            context: self.context_id(context, on_disk, model_id, &reads),
             reads,
             selections: experts,
             matched: u32::try_from(matched.len()).unwrap_or(u32::MAX),
@@ -1454,26 +1465,22 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         model
     }
 
-    /// Returns the number of a scheduler. `reads` are the tensors that its graph reads.
+    /// Returns the number of a context. `reads` are the tensors that one of its graphs reads.
     fn context_id(
         &mut self,
-        key: SchedulerKey,
+        key: ContextKey,
         on_disk: usize,
         model: ModelId,
         reads: &[Read],
     ) -> ContextId {
-        // A new scheduler for another model can reuse the address of a freed one.
-        let known = self.schedulers.get(&key);
+        // A new context for another model can reuse the address of a freed one.
+        let known = self.contexts.get(&key);
         if let Some(known) = known.filter(|known| known.model_index == on_disk) {
             return known.id;
         }
-        // Reloading a model creates a new scheduler. It takes over the number of an earlier one
-        // that read the same tensors and no longer exists, so that its passes continue.
-        let used: HashSet<ContextId> = self
-            .schedulers
-            .values()
-            .map(|scheduler| scheduler.id)
-            .collect();
+        // Reloading a model creates a new context. It takes over the number of an earlier one that
+        // read the same tensors and no longer exists, so that its passes continue.
+        let used: HashSet<ContextId> = self.contexts.values().map(|context| context.id).collect();
         let is_it = |old: &&ComputeGraph| {
             old.model == model && old.reads == reads && !used.contains(&old.context)
         };
@@ -1482,12 +1489,12 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             self.next_context += 1;
             ContextId(self.next_context - 1)
         });
-        let new = Scheduler {
+        let new = ReportedContext {
             id,
             model_index: on_disk,
             partial_utf8: Vec::new(),
         };
-        self.schedulers.insert(key, new);
+        self.contexts.insert(key, new);
         id
     }
 
@@ -1744,7 +1751,7 @@ mod tests {
 
     use tt_fixtures::{GeneratedModel, GeneratedTensor, Mapper};
     use tt_model::{PageSize, Piece, TensorTable};
-    use tt_probe::{FileEvents, PageWord};
+    use tt_probe::{FileEvents, PageWord, Scheduler};
     use tt_session::{PassNumber, Session, TableTraffic, Usage};
 
     use super::*;
@@ -1874,6 +1881,7 @@ mod tests {
             call,
             at_ns: 1000 + call,
             scheduler: Address(1),
+            context: context(1),
             graph: graph.clone(),
         };
         reporter.handle(weights_message(vec![weight]), 1000);
@@ -2059,7 +2067,7 @@ mod tests {
     }
 
     #[test]
-    fn scheduler_address_can_be_reused_by_another_model() {
+    fn address_of_a_context_can_be_reused_by_another_model() {
         let (small, large) = (
             TestModel::new("dense", "reuse"),
             TestModel::new("many-layers", "reuse"),
@@ -2218,13 +2226,27 @@ mod tests {
         }
     }
 
-    fn begin_message(call: u64, scheduler: u64, graph: &Graph) -> Message {
-        let graph = Arc::new(graph.clone());
+    /// The context whose first backend is at this address.
+    fn context(first_backend: u64) -> Context {
+        Context::from(Scheduler {
+            address: 0,
+            first_backend,
+        })
+    }
+
+    /// The start of a call in a context with a single scheduler.
+    fn begin_message(call: u64, context: u64, graph: &Graph) -> Message {
+        begin_on_scheduler(call, (context, context), graph)
+    }
+
+    fn begin_on_scheduler(call: u64, at: (u64, u64), graph: &Graph) -> Message {
+        let (scheduler, backend) = at;
         Message::Began {
             call,
             at_ns: 1000 + call,
             scheduler: Address(scheduler),
-            graph,
+            context: context(backend),
+            graph: Arc::new(graph.clone()),
         }
     }
 
@@ -2638,8 +2660,8 @@ mod tests {
         }
     }
 
-    /// A token can end in the middle of a UTF-8 sequence, which the next pass of the same scheduler
-    /// continues.
+    /// A token can end in the middle of a UTF-8 sequence. The next pass of the same context continues
+    /// it, even on another scheduler.
     #[test]
     fn utf8_character_can_span_two_passes() {
         let model = TestModel::new("dense", "text");
@@ -2648,18 +2670,19 @@ mod tests {
         files.models[0].vocabulary = Some(tokens.iter().map(|word| word.to_vec()).collect());
         let graph = graph_reading(&[0]);
         let mut messages = vec![weights_message(vec![model.weight("blk.0.attn_q.weight")])];
-        let passes: [(u64, Option<&[u32]>, _); 7] = [
-            (1, Some(&[0]), Some("caf")),
-            (2, Some(&[2]), Some(" \u{fffd}!")),
+        let (main, same_context, other_context) = ((1, 1), (2, 1), (3, 3));
+        let passes: [(_, Option<&[u32]>, _); 7] = [
+            (main, Some(&[0]), Some("caf")),
+            (other_context, Some(&[2]), Some(" \u{fffd}!")),
             // There is no token 9.
-            (1, Some(&[1, 9, 3]), Some("\u{e9}\u{fffd}")),
-            (1, None, None),
-            (1, Some(&[2, 3]), Some(" \u{fffd}!")),
-            (1, Some(&[2]), Some("\u{fffd} \u{fffd}!")),
-            (1, Some(&[]), Some("")),
+            (same_context, Some(&[1, 9, 3]), Some("\u{e9}\u{fffd}")),
+            (main, None, None),
+            (main, Some(&[2, 3]), Some(" \u{fffd}!")),
+            (main, Some(&[2]), Some("\u{fffd} \u{fffd}!")),
+            (main, Some(&[]), Some("")),
         ];
         for (call, (scheduler, tokens, _)) in (1..).zip(&passes) {
-            messages.push(begin_message(call, *scheduler, &graph));
+            messages.push(begin_on_scheduler(call, *scheduler, &graph));
             messages.push(Message::Ended {
                 call,
                 duration_ns: Some(1),
@@ -2671,7 +2694,7 @@ mod tests {
         assert_eq!(texts(&observe_with(files, messages)), expected);
     }
 
-    /// The encoder of a draft model runs on the same scheduler between two passes.
+    /// The encoder of a draft model runs in the same context between two passes.
     #[test]
     fn utf8_character_can_span_a_call_without_tokens() {
         let model = TestModel::new("dense", "encoder-text");
@@ -2857,6 +2880,7 @@ mod tests {
             call,
             at_ns: 1000 + call,
             scheduler: Address(1),
+            context: context(1),
             graph: layer.clone(),
         };
         // Only the second model has an output matrix. The engine reuses the graph of the layer.
@@ -2981,7 +3005,7 @@ mod tests {
         session
     }
 
-    /// After a reload the engine has a new scheduler, usually at another address.
+    /// After a reload the engine has a new context, usually at another address.
     #[test]
     fn reloaded_model_continues_its_pass_history() {
         let model = TestModel::new("dense", "loaded_again");
@@ -2991,7 +3015,7 @@ mod tests {
             weights_message(vec![query.clone(), key.clone()]),
             begin_message(1, 1, &graph_reading(&[0, 1])),
             unload_message(&[1], vec![key, query], 5),
-            // This scheduler reads different tensors, so it doesn't continue the old one.
+            // This context reads different tensors, so it doesn't continue the old one.
             begin_message(5, 2, &graph_reading(&[0])),
             begin_message(6, 3, &graph_reading(&[1, 0])),
         ]);
@@ -3041,7 +3065,7 @@ mod tests {
 
     /// Two contexts of the same model compute identical graphs.
     #[test]
-    fn identical_schedulers_of_one_model_stay_separate() {
+    fn identical_contexts_of_one_model_stay_separate() {
         let model = TestModel::new("dense", "contexts");
         let weights = || vec![model.weight("blk.0.attn_q.weight")];
         let both = |first| {
@@ -3061,6 +3085,43 @@ mod tests {
             .collect();
         let expected = [(GraphId(1), ContextId(1)), (GraphId(2), ContextId(2))];
         assert_eq!(graphs, expected);
+    }
+
+    /// Newer versions of llama.cpp compute a prompt and the generated tokens on different schedulers.
+    /// After a reload, the context has new ones.
+    #[test]
+    fn schedulers_of_a_context_share_its_number() {
+        let model = TestModel::new("dense", "schedulers");
+        let weights = || {
+            let names = ["blk.0.attn_q.weight", "blk.1.attn_q.weight"];
+            names.map(|name| model.weight(name)).to_vec()
+        };
+        let (prompt, token) = (graph_reading(&[0, 1]), graph_reading(&[1, 0]));
+        let draft = graph_reading(&[1]);
+        let mut messages = vec![weights_message(weights())];
+        for (first_call, first_scheduler, backends) in [(1, 10, [1, 2]), (7, 20, [3, 4])] {
+            let [main, other] = backends;
+            let calls = [
+                (first_scheduler, main, &prompt),
+                (first_scheduler + 1, other, &draft),
+                (first_scheduler + 2, main, &token),
+                (first_scheduler + 3, other, &draft),
+                (first_scheduler, main, &prompt),
+            ];
+            for (call, (scheduler, backend, graph)) in (first_call..).zip(calls) {
+                messages.push(begin_on_scheduler(call, (scheduler, backend), graph));
+            }
+            messages.push(unload_message(&[0, 1], weights(), first_call + 5));
+        }
+        let observations = observe(messages);
+        let graphs = reported_graphs(&observations);
+        let contexts: Vec<ContextId> = graphs.iter().map(|graph| graph.context).collect();
+        assert_eq!(contexts, [1, 2, 1].map(ContextId));
+        let passes: Vec<u32> = reported_passes(&observations)
+            .iter()
+            .map(|(graph, ..)| *graph)
+            .collect();
+        assert_eq!(passes, [1, 2, 3, 2, 1, 1, 2, 3, 2, 1]);
     }
 
     /// After a reload the copies are at new addresses, which are unknown until the next pass.
@@ -3720,6 +3781,7 @@ mod tests {
             call: 1,
             at_ns: 10_150_000_000,
             scheduler: Address(1),
+            context: context(1),
             graph: Arc::new(graph_reading(&[0])),
         };
         reporter.handle(began, 10_150_000_000);
@@ -3951,6 +4013,7 @@ mod tests {
                         call,
                         at_ns: at_ms * 1_000_000,
                         scheduler: Address(1),
+                        context: context(1),
                         graph: graph.clone(),
                     };
                     reporter.handle(began, now_ns.get());
@@ -4685,8 +4748,8 @@ mod tests {
         assert_eq!(reported_passes(&observations), passes);
     }
 
-    /// The encoder of a draft model runs on the scheduler of the draft passes, before the first of
-    /// them. After a reload, both keep their numbers.
+    /// The encoder of a draft model runs in the context of the draft passes, before the first of them.
+    /// After a reload, both keep their numbers.
     #[test]
     fn calls_without_tokens_have_a_separate_context_number() {
         let model = TestModel::new("dense", "encoder");

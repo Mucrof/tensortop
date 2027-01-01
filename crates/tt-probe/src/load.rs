@@ -165,7 +165,10 @@ pub struct EngineLayout {
     pub nodes: u32,
     pub n_nodes: u32,
     /// `n_backends` in `ggml_backend_sched`. Only used by [`Probe::Synchronize`].
-    pub backends: u32,
+    pub n_backends: u32,
+    /// `backends` in the same struct. If this is `None`, no event has a
+    /// [`first_backend`](crate::Scheduler::first_backend).
+    pub backends: Option<u32>,
 }
 
 /// Whether to read the token IDs of each pass. They reveal the text.
@@ -278,7 +281,8 @@ pub fn with_programs<R>(
         constants.op_mul_mat_id = layout.mul_mat_id;
         constants.nodes_offset = layout.nodes;
         constants.n_nodes_offset = layout.n_nodes;
-        constants.n_backends_offset = layout.backends;
+        constants.n_backends_offset = layout.n_backends;
+        constants.backends_offset = layout.backends.unwrap_or(0);
         constants.with_text = text == TokenIds::Read;
         // The rest is headroom for events that arrive before the reader wakes up.
         constants.wakeup_bytes = u64::from(buffer_bytes / 4);

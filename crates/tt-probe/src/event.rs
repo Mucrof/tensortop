@@ -22,6 +22,14 @@ pub struct Event<'a> {
     pub kind: EventKind<'a>,
 }
 
+/// A `ggml_backend_sched` of the engine.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Scheduler {
+    pub address: u64,
+    /// Address of the first `ggml_backend` that it uses. 0 if unknown.
+    pub first_backend: u64,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EventKind<'a> {
     /// The engine has entered the compute function. `resets` is the number of scheduler resets so
@@ -29,7 +37,7 @@ pub enum EventKind<'a> {
     /// events that belongs to this call, and `ended_interval` is set if the call ended the previous
     /// interval.
     Begin {
-        scheduler: u64,
+        scheduler: Scheduler,
         graph: u64,
         returns_to: u64,
         resets: u32,
@@ -44,10 +52,13 @@ pub enum EventKind<'a> {
         interval: u64,
     },
     /// The engine has entered the function that resets a scheduler.
-    Reset { scheduler: u64 },
+    Reset { scheduler: Scheduler },
     /// The engine starts to wait until the GPU has finished all work of this scheduler. Not sent if
     /// the scheduler only uses the CPU.
-    Wait { scheduler: u64, returns_to: u64 },
+    Wait {
+        scheduler: Scheduler,
+        returns_to: u64,
+    },
     /// The engine is about to run a `GET_ROWS` with the IDs of selected experts, or to compute
     /// experts that a GPU has selected. With text enabled, every other `GET_ROWS` is reported too,
     /// including the one with the token IDs.
@@ -114,12 +125,12 @@ impl<'a> RowIds<'a> {
 }
 
 const _: () = assert!(
-    size_of::<tt_event>() == 88,
-    "the eBPF programs send events of 88 bytes"
+    size_of::<tt_event>() == 96,
+    "the eBPF programs send events of 96 bytes"
 );
 const _: () = assert!(
-    size_of::<tt_row_lookup>() == 112,
-    "the row indices start at byte 112 of an event"
+    size_of::<tt_row_lookup>() == 120,
+    "the row indices start at byte 120 of an event"
 );
 
 /// Reads a value from the start of `bytes`. Also returns the remaining bytes.
@@ -139,9 +150,13 @@ impl Pod for tt_row_lookup {}
 /// Parses an event. Returns `None` if it is too short or its kind is unknown.
 pub(crate) fn read(bytes: &[u8]) -> Option<Event<'_>> {
     let (e, _) = split_value::<tt_event>(bytes)?;
+    let scheduler = Scheduler {
+        address: e.scheduler,
+        first_backend: e.first_backend,
+    };
     let kind = match e.kind {
         tt_event_kind::TT_BEGIN => EventKind::Begin {
-            scheduler: e.scheduler,
+            scheduler,
             graph: e.object,
             returns_to: e.address,
             resets: e.resets,
@@ -153,11 +168,9 @@ pub(crate) fn read(bytes: &[u8]) -> Option<Event<'_>> {
             status: e.status,
             interval: e.interval,
         },
-        tt_event_kind::TT_RESET => EventKind::Reset {
-            scheduler: e.scheduler,
-        },
+        tt_event_kind::TT_RESET => EventKind::Reset { scheduler },
         tt_event_kind::TT_WAIT => EventKind::Wait {
-            scheduler: e.scheduler,
+            scheduler,
             returns_to: e.address,
         },
         tt_event_kind::TT_ROW_LOOKUP => {
@@ -201,11 +214,11 @@ mod tests {
         }
     }
 
-    /// Builds an event as the probe sends it: 88 bytes of `tt_event`, 24 more bytes of
+    /// Builds an event as the probe sends it: 96 bytes of `tt_event`, 24 more bytes of
     /// `tt_row_lookup`, and the row indices.
     fn record(used: u32, tokens: u32, ids: &[i32]) -> Vec<u8> {
-        let mut bytes = vec![0; 88];
-        bytes[56..60].copy_from_slice(&3_u32.to_le_bytes());
+        let mut bytes = vec![0; 96];
+        bytes[64..68].copy_from_slice(&3_u32.to_le_bytes());
         for n in [2, used, 7, 1, tokens, 0] {
             bytes.extend(n.to_le_bytes());
         }
