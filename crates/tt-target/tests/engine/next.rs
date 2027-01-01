@@ -19,9 +19,10 @@ use crate::{StopOnDrop, model};
 
 /// Normally enough time for three scans.
 pub const THREE_SCANS: Duration = Duration::from_secs(2);
-/// How long to wait for an engine that has to be found. On a busy machine a scan can take more than
-/// 100 ms, and the next one is delayed by 20 times as long.
-pub const MAX_WAIT: Duration = Duration::from_secs(20);
+/// How long to wait for an engine that has to be found. On a busy machine a scan can take half a
+/// second, the next one is delayed by 20 times as long, and it can take two of them to notice that
+/// an engine is busy.
+pub const MAX_WAIT: Duration = Duration::from_secs(60);
 
 /// Returns the engine that replaces the current one, or `None` if there is none within this time.
 pub fn next_engine(
@@ -60,6 +61,23 @@ fn assert_next(
     };
     let found = next_pid(next, traced, timeout);
     assert_eq!(found, expected.map(Server::pid), "traced: {traced:?}");
+}
+
+/// Starts an engine while the search continues, as in the program, and returns it. The search has to
+/// find it. On a busy machine, an engine can need more than two seconds to start. If the search only
+/// continued after that, the engine wouldn't count as new anymore.
+#[track_caller]
+fn start_and_find(
+    next: &mut EngineSearch,
+    traced: Option<(u32, IdleReason)>,
+    start: impl FnOnce() -> Server + Send,
+) -> Server {
+    let (found, server) = thread::scope(|scope| {
+        let start = scope.spawn(start);
+        (next_pid(next, traced, MAX_WAIT), start.join().unwrap())
+    });
+    assert_eq!(found, Some(server.pid()), "traced: {traced:?}");
+    server
 }
 
 /// Starting the program `kill` instead would take longer than the engine needs to load the model.
@@ -134,12 +152,10 @@ fn root_next_engine_is_a_busy_or_new_one() {
     let mut next = EngineSearch::new(Some(&name), &[]);
     let _without_model = start(&[]);
     assert_next(&mut next, None, None);
-    let first = start(&with_model);
-    assert_next(&mut next, None, Some(&first));
-    let second = start(&with_model);
     let idle = |server: &Server| Some((server.pid(), IdleReason::Idle));
     let without = |server: &Server| Some((server.pid(), IdleReason::NoModel));
-    assert_next(&mut next, idle(&first), Some(&second));
+    let first = start_and_find(&mut next, None, || start(&with_model));
+    let second = start_and_find(&mut next, idle(&first), || start(&with_model));
     // The first one is new as well, but was started earlier.
     assert_next(&mut next, idle(&second), None);
 
