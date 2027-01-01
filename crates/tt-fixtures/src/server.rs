@@ -60,33 +60,42 @@ fn server_options() -> Result<(Vec<String>, Client)> {
     Ok((options, Client { port }))
 }
 
-/// Returns whether the engine in `TENSORTOP_ENGINE_DIR` is ik_llama.cpp. It has no `--load-mode`,
-/// and it only repacks tensors if it is told to.
-/// ENGINE(ik_llama.cpp 34eb4f67): common/common.cpp gpt_params_find_arg
-pub fn is_ik_llama_cpp() -> Result<bool> {
-    static KNOWN: OnceLock<bool> = OnceLock::new();
-    if let Some(known) = KNOWN.get() {
-        return Ok(*known);
+/// Returns the help text of the llama-server in `TENSORTOP_ENGINE_DIR`, which shows the options that
+/// it has.
+fn help() -> Result<&'static str> {
+    static HELP: OnceLock<String> = OnceLock::new();
+    if let Some(help) = HELP.get() {
+        return Ok(help);
     }
-    let help = Command::new(server_path()?).arg("--help").output()?;
-    let has_load_modes = String::from_utf8_lossy(&help.stdout).contains("--load-mode");
-    Ok(*KNOWN.get_or_init(|| !has_load_modes))
+    let output = Command::new(server_path()?).arg("--help").output()?;
+    Ok(HELP.get_or_init(|| String::from_utf8_lossy(&output.stdout).into_owned()))
 }
 
-/// Translates the options about loading a model for ik_llama.cpp.
+/// Returns whether the engine in `TENSORTOP_ENGINE_DIR` is ik_llama.cpp, which only repacks tensors
+/// if it is told to.
+/// ENGINE(ik_llama.cpp 34eb4f67): common/common.cpp gpt_params_find_arg
+pub fn is_ik_llama_cpp() -> Result<bool> {
+    Ok(help()?.contains("--run-time-repack"))
+}
+
+/// Translates the options about loading a model for ik_llama.cpp, and for older versions of
+/// llama.cpp without `--load-mode`.
 fn translated<'a>(options: &[&'a str]) -> Result<Vec<&'a str>> {
-    if !is_ik_llama_cpp()? {
+    if help()?.contains("--load-mode") {
         return Ok(options.to_vec());
     }
+    let is_ik_llama_cpp = is_ik_llama_cpp()?;
     let mut translated = Vec::new();
     let mut options = options.iter();
     while let Some(option) = options.next() {
         match *option {
-            "--no-repack" => {}
+            "--no-repack" if is_ik_llama_cpp => {}
             "--load-mode" => match options.next() {
                 Some(&"mmap") => {}
                 // Repacks the tensors after copying them. llama.cpp does this by default.
-                Some(&"none") => translated.push("--run-time-repack"),
+                Some(&"none") if is_ik_llama_cpp => translated.push("--run-time-repack"),
+                Some(&"none") => translated.push("--no-mmap"),
+                Some(&"dio") if !is_ik_llama_cpp => translated.push("--direct-io"),
                 other => {
                     let reason = format!("this engine has no load mode {other:?}");
                     return Err(Error::other(reason));
