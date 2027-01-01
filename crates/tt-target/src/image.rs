@@ -5,17 +5,22 @@
 //! are only in `.symtab`, which isn't loaded into memory, so that table is read from the program's
 //! file.
 
-use std::{fs, fs::File, io, os::unix::fs::FileExt};
+use std::{fs, fs::File, io, os::unix::fs::FileExt, path::PathBuf};
 
 use crate::{
-    memory::{Address, Mapping, Mappings, Process, file_name},
-    system::open_file,
+    files::mapping_link,
+    memory::{Address, Mapping, Mappings, Process},
+    system::{open_file, open_path, reopen},
 };
 
 /// A loaded program or library.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Image {
     pub path: String,
+    /// The link to its file in `/proc/PID/map_files`.
+    link: PathBuf,
+    /// Whether this is a program and not a library.
+    is_program: bool,
     /// Load bias: add it to an address in the file to get the address in memory.
     bias: u64,
     /// `None` if there is no dynamic symbol table, as in a static executable.
@@ -34,6 +39,7 @@ struct DynamicSymbols {
 
 const PT_LOAD: u64 = 1;
 const PT_DYNAMIC: u64 = 2;
+const PT_INTERP: u64 = 3;
 
 /// Limits for values that come from the process. Any user can run a process with crafted libraries,
 /// and that must not hold up a scan of all processes. Real processes have a few hundred libraries
@@ -102,22 +108,21 @@ pub fn add_symtab_functions(
     // If the file was deleted, this link and `maps` both have " (deleted)" at the end of the path,
     // so they still match.
     let path = fs::read_link(&link)?;
-    let of_loader = process.program_of_loader();
-    // The path on the command line can be relative, so only compare the name.
-    let is_it = |image: &&mut Image| match &of_loader {
-        Some(program) => file_name(program) == file_name(&image.path),
-        None => path.as_os_str() == image.path.as_str(),
+    // The loader has mapped the program like a library. The path on the command line can be a
+    // symlink, and the file can have been moved or replaced, so it isn't compared.
+    let has_loader = process.program_of_loader().is_some();
+    let is_it = |image: &&mut Image| match has_loader {
+        true => image.is_program,
+        false => path.as_os_str() == image.path.as_str(),
     };
     // The program can be mapped twice, but its file only needs to be read once.
     if let Some(program) = images.iter_mut().find(is_it) {
         let bias = program.bias;
-        let file = match of_loader {
-            Some(_) => process
-                .file("root")
-                .join(program.path.trim_start_matches('/')),
-            None => link,
+        let file = match has_loader {
+            true => program.open_file(process)?,
+            false => open_file(&link)?,
         };
-        let found = functions(&open_file(&file)?, prefixes)?;
+        let found = functions(&file, prefixes)?;
         let in_memory = |(name, address)| (name, Address(address).plus(bias));
         program.symtab = found.into_iter().map(in_memory).collect();
     }
@@ -166,6 +171,7 @@ impl Image {
         };
         const NAMES: u64 = 5;
         const SYMBOLS: u64 = 6;
+        const LIBRARY_NAME: u64 = 14;
         const GNU_HASH: u64 = 0x6fff_fef5;
         let exported = match (entry(NAMES), entry(SYMBOLS), entry(GNU_HASH)) {
             (Some(names), Some(symbols), Some(hash)) => Some(DynamicSymbols {
@@ -177,10 +183,28 @@ impl Image {
         };
         Ok(Some(Image {
             path: first.path.clone(),
+            link: process.file(&mapping_link(first)),
+            // A program names the dynamic loader that it needs. So do a few libraries that can be
+            // started, such as `libc.so.6`, but they also have a library name.
+            is_program: segment_of(PT_INTERP).is_some() && entry(LIBRARY_NAME).is_none(),
             bias,
             exported,
             symtab: Vec::new(),
         }))
+    }
+
+    /// Opens the mapped file, because another one can be at its path by now.
+    fn open_file(&self, process: Process) -> io::Result<File> {
+        match open_path(&self.link) {
+            // Only root can follow this link. Other users can't set a probe either, and only need
+            // the symbols to see that the process is an engine.
+            // KERNEL(7.0, 7.4): fs/proc/base.c proc_map_files_get_link
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                let path = self.path.trim_start_matches('/');
+                open_file(&process.file("root").join(path))
+            }
+            found => reopen(&found?),
+        }
     }
 
     /// Returns the address of a function in memory.
@@ -300,7 +324,9 @@ impl DynamicSymbols {
 #[cfg(test)]
 mod tests {
     use std::{
-        io::{Read, Write},
+        io::{BufRead, BufReader, Write},
+        os::unix::fs::symlink,
+        path::Path,
         process::{Command, Stdio},
         time::{Duration, Instant},
     };
@@ -348,15 +374,22 @@ mod tests {
         assert_eq!(program.function(process, &name).unwrap(), None);
     }
 
-    #[test]
-    fn unexported_function_is_found_if_the_dynamic_loader_has_started_the_program() {
+    /// Starts a program with the dynamic loader and a symlink, and then calls `change` with the path
+    /// of its file. Returns the functions that are found, and the one that the program has.
+    fn functions_of_loaded_program(
+        name: &str,
+        change: impl FnOnce(&Path),
+    ) -> [Vec<(String, Address)>; 2] {
         const PROGRAM: &str = r#"
             #include <stdio.h>
-            void unexported_function(void) { puts("ready"); fflush(stdout); }
+            void unexported_function(void) { printf("%p\n", unexported_function); fflush(stdout); }
             int main(void) { unexported_function(); getchar(); }
         "#;
-        let name = format!("tensortop-loaded-{}", std::process::id());
-        let program = std::env::temp_dir().join(&name);
+        let name = format!("tensortop-symbols-{name}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("program");
+        symlink(&program, dir.join("link")).unwrap();
         let mut compiler = Command::new("cc");
         let compiler = compiler.args(["-x", "c", "-", "-o"]).arg(&program);
         let mut compiler = compiler.stdin(Stdio::piped()).spawn().unwrap();
@@ -366,21 +399,43 @@ mod tests {
         assert!(compiler.wait().unwrap().success());
 
         let mut command = Command::new(Process::current().dynamic_loader());
-        let command = command.arg(format!("./{name}"));
-        let command = command.current_dir(std::env::temp_dir());
+        let command = command.arg("./link").current_dir(&dir);
         let command = command.stdin(Stdio::piped()).stdout(Stdio::piped());
         let mut started = command.spawn().unwrap();
-        started.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
+        let mut output = BufReader::new(started.stdout.take().unwrap());
+        let mut address = String::new();
+        output.read_line(&mut address).unwrap();
+        change(&program);
         let process = Process(started.id().cast_signed());
         let (mut images, _) = images(process, &process.mappings().unwrap());
         let added = add_symtab_functions(process, &mut images, &["unexported_"]);
         started.kill().unwrap();
         started.wait().unwrap();
-        fs::remove_file(&program).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
         added.unwrap();
-        let functions = images.iter().flat_map(|image| &image.symtab);
-        let names: Vec<&str> = functions.map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names, ["unexported_function"]);
+        let address = address.trim().trim_start_matches("0x");
+        let address = Address(u64::from_str_radix(address, 16).unwrap());
+        let found = images.into_iter().flat_map(|image| image.symtab);
+        let expected = ("unexported_function".to_owned(), address);
+        [found.collect(), vec![expected]]
+    }
+
+    #[test]
+    fn unexported_function_is_found_if_the_dynamic_loader_has_started_the_program() {
+        let [found, expected] = functions_of_loaded_program("loaded", |_| {});
+        assert_eq!(found, expected);
+    }
+
+    /// The symbols of the new file would lead to wrong addresses.
+    #[test]
+    #[ignore = "needs root"]
+    fn root_unexported_function_is_found_if_the_file_of_the_program_was_replaced() {
+        let replace = |program: &Path| {
+            fs::remove_file(program).unwrap();
+            fs::copy("/proc/self/exe", program).unwrap();
+        };
+        let [found, expected] = functions_of_loaded_program("replaced", replace);
+        assert_eq!(found, expected);
     }
 
     /// A crafted library with these values in its ELF header. All symbols that it exports have the
