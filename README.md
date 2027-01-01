@@ -410,7 +410,9 @@ kernel uses the same bits to decide which pages to evict.
   passes in which the text model reads the encoded image count as a part of the
   prompt.
 - **Parallel requests are not separated.** A server can process several requests
-  in one pass. The map is correct for the pass, but not for a single request.
+  in one pass. The map is correct for the pass, but not for a single request. If
+  the pass contains a prompt, the report also counts the generated tokens of the
+  other requests as prompt tokens.
 - **A file system that doesn't respond can block the search for engines.** To
   find them, tensortop reads the memory of every process. This can hang if one
   of the programs is on a FUSE or network file system whose server is gone.
