@@ -57,7 +57,7 @@
 //! | `unsupported_engine` | `what` | the passes of this engine can't be traced, for this reason |
 //! | `other_file` | `what` | the engine loaded the model from this file, which isn't listed |
 //! | `no_file` | | the engine runs a model that isn't in any of the files that were found |
-//! | `bad_file` | `what` | the model file can't be read |
+//! | `bad_file` | `what` | the model file can't be read, or its tensors differ from those in the engine |
 //! | `on_gpu` | | computed on the GPU |
 //! | `long_pass` | `followed` | only the first `followed` tokens of a pass are traced |
 //! | `lost` | `records` | this many events were dropped because the buffer was full |

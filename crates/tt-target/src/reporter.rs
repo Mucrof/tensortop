@@ -33,10 +33,10 @@ use crate::{
     graph::{Graph, WeightChanges, WeightId},
     load_state::{Check, LoadTracker},
     memory::{Address, Mapping, Mappings, Process},
-    merged::{matches_file, merged_by_ollama, tensors_in},
+    merged::{differs_from_file, matches_file, merged_by_ollama, tensors_in},
     ram::RamTracker,
     raw_struct::Weight,
-    search::{SearchRequest, TensorKey},
+    search::{SearchRequest, SearchResult, TensorKey},
 };
 
 /// Maximum number of passes to report per interval. Every pass starts a new interval if the reader
@@ -115,6 +115,9 @@ struct ReportedModel {
     /// `None` once a memory search has found tensors of this model, or after too many failed
     /// searches.
     search: Option<PendingSearch>,
+    /// The tensors that the last memory search has found. `None` if there was none since the model was
+    /// loaded, or if it can have missed some.
+    found: Option<HashSet<TensorId>>,
 }
 
 /// Schedule of the memory searches for a loaded model. They stop as soon as a compute graph shows
@@ -462,7 +465,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
     }
 
     /// Handles the result of a memory search.
-    fn handle_search_result(&mut self, buffers: Vec<Vec<Weight>>, now_ns: u64) {
+    fn handle_search_result(&mut self, result: SearchResult, now_ns: u64) {
         let finished = self.running_search.take();
         // If a model was loaded or unloaded during the search, some addresses may be stale. Discard
         // the result and let the next check request a new search.
@@ -470,14 +473,20 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             && finished == Some(self.load_changes)
             && !self.has_misplaced_tensor
         {
-            self.report_locations(buffers, now_ns);
+            self.report_locations(result, now_ns);
+            let graphs = self.last_graphs.values();
+            let unknown = graphs.filter(|(_, matched)| matched.is_none());
+            let unknown: Vec<Arc<Graph>> = unknown.map(|(graph, _)| graph.clone()).collect();
+            for graph in unknown {
+                self.reject_models(&graph, now_ns);
+            }
         }
     }
 
     /// Reports the location of every tensor that was found and that no compute graph has named yet.
-    fn report_locations(&mut self, buffers: Vec<Vec<Weight>>, now_ns: u64) {
+    fn report_locations(&mut self, result: SearchResult, now_ns: u64) {
         let mut found: BTreeMap<usize, Vec<(TensorId, Location, Weight)>> = BTreeMap::new();
-        for weights in buffers {
+        for weights in result.buffers {
             let Some(on_disk) = self.model_of(&weights) else {
                 continue;
             };
@@ -503,6 +512,9 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             let Some(search) = &mut reported.search else {
                 continue;
             };
+            let tensors = found.get(on_disk).into_iter().flatten();
+            let tensors = tensors.map(|(tensor, ..)| *tensor).collect();
+            reported.found = result.is_complete.then_some(tensors);
             let Some(found) = found.remove(on_disk).filter(|found| !found.is_empty()) else {
                 search.failed += 1;
                 search.next_ns = now_ns + (nanoseconds(CHECK_INTERVAL) << (search.failed - 1));
@@ -679,6 +691,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             next_ns: at_ns.saturating_add(nanoseconds(WARM_UP_TIME)),
             failed: 0,
         });
+        reported.found = None;
         if load_state != LoadState::Loaded {
             self.load_changes += 1;
             (reported.load_change, reported.load_changed_ns) = (self.load_changes, at_ns);
@@ -849,7 +862,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
                     self.report(Observation::SourceChanged { source, state, at });
                 }
             }
-            Message::SearchResult(buffers) => self.handle_search_result(buffers, now_ns),
+            Message::SearchResult(result) => self.handle_search_result(result, now_ns),
             Message::CheckResult(result) => self.handle_check_result(result, now_ns),
             Message::IntervalsFlushed => {
                 let differed = self
@@ -1219,8 +1232,12 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         now_ns: u64,
     ) -> Option<MatchedGraph> {
         let at = self.time(at_ns);
-        let Some((on_disk, own_reads)) = self.find_model(graph) else {
-            self.report_missing_file(at);
+        let is_same = |(on_disk, reads): &(usize, Vec<(WeightId, Access)>)| {
+            self.other_versions(*on_disk, reads).is_empty()
+        };
+        let Some((on_disk, own_reads)) = self.find_model(graph).filter(is_same) else {
+            self.reject_models(graph, at_ns);
+            self.report_missing_file(None, at);
             return None;
         };
         if mem::take(&mut self.is_file_missing) {
@@ -1453,6 +1470,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             load_change: 0,
             graph_info: GraphInfo::default(),
             search: Some(PendingSearch::default()),
+            found: None,
         };
         self.models.insert(on_disk, reported);
         let on_disk = &self.files.models[on_disk];
@@ -1590,17 +1608,59 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         }
     }
 
-    /// Reports that the file of the model in use is unknown. Does nothing if another model is
-    /// loaded, because the passes are counted as lost in any case.
-    fn report_missing_file(&mut self, at: Time) {
+    /// Reports a model as unloaded if the file at its path isn't the one that the engine has loaded:
+    /// this graph, which matches no file, reads other versions of its tensors, and a memory search has
+    /// found none of them as they are in the file. The graph alone doesn't show this, because it can
+    /// belong to a second model whose file is unknown, such as a draft model.
+    fn reject_models(&mut self, graph: &Graph, at_ns: u64) {
+        let is_replaced = |(on_disk, reported): &(usize, &ReportedModel)| {
+            let model = &self.files.models[*on_disk].model;
+            let mut others = self.other_versions(*on_disk, &graph.reads);
+            // The engine doesn't load these by default.
+            others.retain(|tensor| model.tensor(*tensor).is_some_and(|tensor| !tensor.skipped));
+            let is_missing =
+                |found: &HashSet<TensorId>| others.iter().all(|one| !found.contains(one));
+            let is_unused = reported.graph_info.graphs.is_empty();
+            is_unused && !others.is_empty() && reported.found.as_ref().is_some_and(is_missing)
+        };
+        let replaced = self.loaded_models().filter(is_replaced);
+        let replaced: Vec<usize> = replaced.map(|(on_disk, _)| on_disk).collect();
+        for on_disk in replaced {
+            self.report_load_state(on_disk, LoadState::Unloaded, at_ns);
+            let path = self.files.models[on_disk].path.display();
+            let error = format!("{path}: its tensors differ from those in the engine");
+            self.report_missing_file(Some(error), self.time(at_ns));
+        }
+    }
+
+    /// Returns the tensors that have another type or size in the engine than in the model's file. Only
+    /// checks a file that the engine has neither mapped nor open. It was found by its path, and can
+    /// have been replaced after the engine has copied the model.
+    fn other_versions(&self, on_disk: usize, reads: &[(WeightId, Access)]) -> Vec<TensorId> {
+        let on_disk = &self.files.models[on_disk];
+        if on_disk.is_mapped(&self.maps) || on_disk.is_open_in(&self.files.open_files) {
+            return Vec::new();
+        }
+        let weights = reads.iter().filter_map(|(id, _)| self.weights.get(*id));
+        // The expert cache only contains some of the experts, so its tensors are smaller.
+        let originals = weights.filter(|weight| weight.memory != Some(Memory::ExpertCache));
+        let tensors = originals.flat_map(|weight| tensors_in(weight, &on_disk.model));
+        let others =
+            tensors.filter(|(tensor, weight)| differs_from_file(weight, &on_disk.model, *tensor));
+        others.map(|(tensor, _)| tensor).collect()
+    }
+
+    /// Reports that the file of the model in use is unknown, or why it can't be used. Does nothing if
+    /// another model is loaded, because the passes are counted as lost in any case.
+    fn report_missing_file(&mut self, error: Option<String>, at: Time) {
         let mut models = self.models.values();
         let has_loaded_model = models.any(|model| model.load.state() == LoadState::Loaded);
         if self.is_file_missing || has_loaded_model {
             return;
         }
         self.is_file_missing = true;
-        let reason = self.files.error();
-        let state = SourceState::Unavailable(reason.map_or(Reason::NoFile, Reason::BadFile));
+        let error = error.or_else(|| self.files.error());
+        let state = SourceState::Unavailable(error.map_or(Reason::NoFile, Reason::BadFile));
         let source = Source::Tensors;
         self.report(Observation::SourceChanged { source, state, at });
     }
@@ -1743,7 +1803,10 @@ mod tests {
         fs::{self, File},
         os::unix::fs::MetadataExt,
         path::{Path, PathBuf},
-        sync::mpsc::channel,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc::channel,
+        },
     };
 
     use tt_fixtures::{GeneratedModel, GeneratedTensor, Mapper};
@@ -1921,6 +1984,165 @@ mod tests {
             states.collect::<Vec<_>>(),
             [LoadState::Loaded, LoadState::Unloaded]
         );
+    }
+
+    /// What happens in an engine that has copied its model.
+    enum CopyStep {
+        /// A pass reads these tensors.
+        Pass([usize; 2]),
+        /// The memory search ends.
+        Search { is_complete: bool },
+    }
+
+    /// The path on the engine's command line leads to a file with two F32 tensors of 64 bytes, and the
+    /// engine has `tensors`, two in each buffer. Returns the number of reported passes, the state of
+    /// the model, the changes of the sources without the path, and the number of memory searches.
+    fn run_with_copied_model(
+        tensors: &[(&str, u32, u64)],
+        steps: &[CopyStep],
+    ) -> (usize, LoadState, Vec<String>, usize) {
+        static NUMBER: AtomicUsize = AtomicUsize::new(0);
+        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+        let dir = Directory::new(&format!("compared-{number}"));
+        // So small that it fits into the memory of the shell.
+        let path = dir.0.join("model.gguf");
+        sparse_model_with(&path, &[("token_embd.weight", 64), ("output.weight", 64)]);
+        let shell = Shell::new(&["-m", path.to_str().unwrap()]);
+        let weight = |(index, (name, ty, size_bytes)): (usize, &(&str, u32, u64))| Weight {
+            name: (*name).to_owned(),
+            ty: *ty,
+            size_bytes: *size_bytes,
+            buffer: Address(index as u64 / 2 + 1),
+            ..in_the_heap(shell.process())
+        };
+        let weights: Vec<Weight> = tensors.iter().enumerate().map(weight).collect();
+
+        let files = Files::new(shell.process(), &[]).unwrap();
+        let (search, requests) = channel();
+        let mut observations = Vec::new();
+        let report = |observation| observations.push(observation);
+        let mut reporter = Reporter::new(shell.process(), files, 0, report).with_search(search);
+        reporter.poll(|| 0);
+        reporter.handle(weights_message(weights.clone()), 0);
+        let mut searches = Vec::new();
+        for (step, second) in steps.iter().zip(1..) {
+            let now_ns = second * 1_000_000_000;
+            searches.extend(requests.try_iter());
+            reporter.handle(
+                match step {
+                    CopyStep::Pass(reads) => begin_message(second, 1, &graph_reading(reads)),
+                    CopyStep::Search { is_complete } => {
+                        let request: &SearchRequest = searches.last().unwrap();
+                        let is_wanted = |weight: &&Weight| {
+                            let key = TensorKey {
+                                name: weight.name.clone(),
+                                ty: weight.ty,
+                                size_bytes: weight.size_bytes,
+                            };
+                            request.required.contains(&key)
+                        };
+                        let buffers = weights.chunks(2);
+                        let found = buffers.map(|weights| weights.iter().filter(is_wanted));
+                        Message::SearchResult(SearchResult {
+                            buffers: found.map(|weights| weights.cloned().collect()).collect(),
+                            is_complete: *is_complete,
+                        })
+                    }
+                },
+                now_ns,
+            );
+            reporter.poll(|| now_ns);
+        }
+        searches.extend(requests.try_iter());
+        let state = reporter.models[&0].load.state();
+        drop(reporter);
+        let passes = reported_passes(&observations).len();
+        let path = path.to_str().unwrap();
+        let changes = source_changes(&observations).into_iter();
+        let changes = changes.map(|change| format!("{change:?}").replace(path, "PATH"));
+        (passes, state, changes.collect(), searches.len())
+    }
+
+    const TABLE: (&str, u32, u64) = ("token_embd.weight", 0, 64);
+    const OUTPUT: (&str, u32, u64) = ("output.weight", 0, 64);
+
+    /// If the file at the path has other tensors than the engine, it was replaced after the engine has
+    /// copied it, and says nothing about the engine.
+    #[test]
+    fn copied_model_is_compared_with_the_file_at_its_path() {
+        use CopyStep::{Pass, Search};
+        const PASS: CopyStep = Pass([0, 1]);
+        let result = |tensors: [(&str, u32, u64); 2], steps: &[CopyStep]| {
+            let (passes, state, changes, _) = run_with_copied_model(&tensors, steps);
+            (passes, state, changes)
+        };
+        let same = [
+            [TABLE, OUTPUT],
+            // ik_llama.cpp converts some tensors to this type, and Ollama can shorten the embedding
+            // table.
+            [TABLE, (OUTPUT.0, 168, 96)],
+            [(TABLE.0, 0, 32), OUTPUT],
+        ];
+        for tensors in same {
+            let (loaded, steps) = ((2, LoadState::Loaded, vec![]), [PASS, PASS]);
+            assert_eq!(result(tensors, &steps), loaded, "{tensors:?}");
+        }
+        let other = [
+            [TABLE, (OUTPUT.0, 8, 64)],
+            [TABLE, (OUTPUT.0, 0, 32)],
+            [(TABLE.0, 0, 96), OUTPUT],
+            // Another model
+            [(TABLE.0, 0, 96), (OUTPUT.0, 0, 96)],
+        ];
+        for tensors in other {
+            // The tensors could belong to a second model until the memory search has finished.
+            let (is_complete, unknown) = (true, (0, LoadState::Loaded, vec![]));
+            assert_eq!(result(tensors, &[PASS, PASS]), unknown, "{tensors:?}");
+            let limited = [PASS, Search { is_complete: false }, PASS];
+            assert_eq!(result(tensors, &limited), unknown, "{tensors:?}");
+
+            let reason = "PATH: its tensors differ from those in the engine";
+            let change = format!("(Tensors, Unavailable(BadFile({reason:?})))");
+            let replaced = (0, LoadState::Unloaded, vec![change]);
+            for steps in [
+                [PASS, Search { is_complete }],
+                [Search { is_complete }, PASS],
+            ] {
+                assert_eq!(result(tensors, &steps), replaced, "{tensors:?}");
+            }
+        }
+    }
+
+    /// The path of a draft model can be unknown, for example if the engine has downloaded it.
+    #[test]
+    fn model_stays_loaded_if_a_model_without_a_file_runs_first() {
+        use CopyStep::{Pass, Search};
+        const MAIN: CopyStep = Pass([0, 1]);
+        const DRAFT: CopyStep = Pass([2, 3]);
+        const SEARCH: CopyStep = Search { is_complete: true };
+        let drafts = [
+            [(TABLE.0, 0, 96), (OUTPUT.0, 0, 96)],
+            // One of its tensors is the same as in the main model.
+            [TABLE, (OUTPUT.0, 8, 64)],
+        ];
+        for draft in drafts {
+            let tensors = [&[TABLE, OUTPUT][..], &draft].concat();
+            let orders = [
+                [DRAFT, DRAFT, SEARCH, DRAFT, DRAFT, DRAFT],
+                [SEARCH, DRAFT, DRAFT, DRAFT, DRAFT, DRAFT],
+            ];
+            for steps in orders {
+                let expected = (0, LoadState::Loaded, vec![], 1);
+                assert_eq!(run_with_copied_model(&tensors, &steps), expected);
+            }
+            let (passes, ..) = run_with_copied_model(&tensors, &[DRAFT, SEARCH, MAIN, DRAFT, MAIN]);
+            assert_eq!(passes, 2);
+        }
+
+        // The search doesn't find a tensor that the engine has converted, but the pass has used it.
+        let converted = [TABLE, (OUTPUT.0, 168, 96), TABLE, (OUTPUT.0, 8, 64)];
+        let (passes, state, ..) = run_with_copied_model(&converted, &[SEARCH, MAIN, DRAFT]);
+        assert_eq!((passes, state), (1, LoadState::Loaded));
     }
 
     /// The engine has a copy of the model, so it can still use that.
@@ -3481,6 +3703,14 @@ mod tests {
         }
     }
 
+    /// The result of a search that has read everything.
+    fn found_in(buffers: Vec<Vec<Weight>>) -> SearchResult {
+        SearchResult {
+            buffers,
+            is_complete: true,
+        }
+    }
+
     fn found_locations(observations: &[Observation]) -> Vec<FoundLocations> {
         let locations = |observation: &Observation| match observation {
             Observation::LocationsFound(locations) => Some(locations.clone()),
@@ -3520,7 +3750,7 @@ mod tests {
                 addresses.push(second);
                 // A check while the search is running must not start another one.
                 reporter.poll(|| now_ns + 1);
-                reporter.handle(Message::SearchResult(Vec::new()), now_ns);
+                reporter.handle(Message::SearchResult(found_in(Vec::new())), now_ns);
             }
         }
         assert_eq!(addresses, [0, 1, 3, 7, 15, 31]);
@@ -3609,7 +3839,7 @@ mod tests {
         };
         assert!(request.merged.contains(&key) && !request.required.contains(&key));
         reporter.maps = reporter.process.mappings().unwrap();
-        reporter.report_locations(vec![vec![merged]], 0);
+        reporter.report_locations(found_in(vec![vec![merged]]), 0);
         drop(reporter);
         let mut expected = vec![(gate, Location::Copied), (up, Location::Copied)];
         expected.sort_unstable_by_key(|(tensor, _)| *tensor);
@@ -3701,7 +3931,8 @@ mod tests {
                 CacheStep::Search => {
                     reporter.search_if_due(1000 + call);
                     assert_eq!(searches.try_iter().count(), 1, "a search is needed");
-                    reporter.report_locations(vec![vec![original.clone()]], 1000 + call);
+                    let found = found_in(vec![vec![original.clone()]]);
+                    reporter.report_locations(found, 1000 + call);
                     continue;
                 }
                 CacheStep::Reload => {
@@ -3770,7 +4001,7 @@ mod tests {
         let files = Files::new(shell.process(), &[]).unwrap();
         let (search, searches) = channel();
         let weight = in_the_heap(shell.process());
-        let found = || Message::SearchResult(vec![vec![weight.clone()]]);
+        let found = || Message::SearchResult(found_in(vec![vec![weight.clone()]]));
         let mut observations = Vec::new();
         let reporter = Reporter::new(shell.process(), files, 0, |observation| {
             observations.push(observation)
@@ -3872,7 +4103,7 @@ mod tests {
                 let main = reporter.models.get_mut(&0).unwrap();
                 main.load.set(LoadState::Unloaded);
             }
-            reporter.report_locations(buffers, 0);
+            reporter.report_locations(found_in(buffers), 0);
             drop(reporter);
             let results = found_locations(&observations).into_iter();
             results
@@ -3962,15 +4193,9 @@ mod tests {
             ..weight(5, own(&memory[1]))
         };
         let twice = vec![copied, weight(0, own(&memory[1])), other];
-        reporter.report_locations(
-            vec![
-                of_file,
-                vec![converted],
-                twice,
-                vec![weight(5, Address(16))],
-            ],
-            5000,
-        );
+        let unmapped = vec![weight(5, Address(16))];
+        let buffers = vec![of_file, vec![converted], twice, unmapped];
+        reporter.report_locations(found_in(buffers), 5000);
         let copies_query = |query| match query {
             RamQuery::Copies { pieces, .. } => Some(pieces),
             RamQuery::Pages { .. } => None,
@@ -3978,7 +4203,7 @@ mod tests {
         let queried = query_receiver.try_iter().find_map(copies_query).unwrap();
         assert_eq!(queried, [pieces[0], pieces[1], pieces[1]]);
         // A second result must not be reported again.
-        reporter.report_locations(vec![vec![weight(0, in_file(0))]], 6000);
+        reporter.report_locations(found_in(vec![vec![weight(0, in_file(0))]]), 6000);
         drop(reporter);
         let expected = [
             (0, Location::File),

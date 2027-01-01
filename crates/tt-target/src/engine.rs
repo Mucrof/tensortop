@@ -20,7 +20,7 @@ use crate::{
     memory::{Address, Mapping, Mappings, Process, file_name},
     model_search::find_models,
     probe_location::{self, ProbeLocation},
-    search::Searcher,
+    search::{MAX_SCAN_BYTES, Searcher},
     system,
 };
 
@@ -223,6 +223,7 @@ impl Engine {
                 process: self.process,
                 layout: ggml.layout.clone(),
                 page_bytes,
+                max_bytes: MAX_SCAN_BYTES,
                 cancelled: &AtomicBool::new(false),
             });
         }

@@ -48,7 +48,7 @@ use crate::{
     query::{QueryRunner, RamResult},
     ram::RamTracker,
     reporter::{PageTracer, Reporter, disk_state},
-    search::Searcher,
+    search::{MAX_SCAN_BYTES, Searcher},
     system::{self, EventFd, now_ns, wait},
 };
 
@@ -325,6 +325,7 @@ impl Engine {
                     process,
                     layout: ggml.layout.clone(),
                     page_bytes,
+                    max_bytes: MAX_SCAN_BYTES,
                     cancelled: &cancelled,
                 };
                 scope.spawn(move || {

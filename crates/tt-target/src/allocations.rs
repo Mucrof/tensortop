@@ -19,9 +19,18 @@ const MAX_PARTS: usize = 10_000;
 pub struct Part {
     pub start: Address,
     pub bytes: u64,
-    /// If this is a heap, the address of the one that glibc has created before it for the same
-    /// threads, or [`Address::NONE`] for the first one. `None` for everything else.
-    pub previous_heap: Option<Address>,
+    pub kind: PartKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PartKind {
+    /// A heap. `previous` is the one that glibc has created before it for the same threads, if any.
+    Heap {
+        previous: Address,
+    },
+    /// A single large block that glibc has allocated.
+    Block,
+    Other,
 }
 
 /// Returns the parts of a mapping. Neighboring parts that weren't allocated by glibc are returned as
@@ -33,7 +42,7 @@ pub fn split(process: Process, mapping: &Mapping, page_bytes: u64) -> Vec<Part> 
     let unknown_part = |from: u64, to: u64| Part {
         start: Address(from),
         bytes: to - from,
-        previous_heap: None,
+        kind: PartKind::Other,
     };
     let mut parts = Vec::new();
     let end = mapping.end.0;
@@ -65,10 +74,12 @@ fn split_main_heap(mapping: &Mapping, page_bytes: u64) -> Vec<Part> {
     let part = |start: u64| Part {
         start: Address(start),
         bytes: (mapping.end.0 - start).min(HEAP_BYTES + page_bytes),
-        previous_heap: Some(match start == mapping.start.0 {
-            true => Address::NONE,
-            false => Address(start - HEAP_BYTES),
-        }),
+        kind: PartKind::Heap {
+            previous: match start == mapping.start.0 {
+                true => Address::NONE,
+                false => Address(start - HEAP_BYTES),
+            },
+        },
     };
     starts.map(part).collect()
 }
@@ -92,7 +103,7 @@ fn allocation(process: Process, at: Address, page_bytes: u64) -> Option<Part> {
         return Some(Part {
             start: at,
             bytes: possible.into_iter().find(|bytes| is_valid(*bytes))?,
-            previous_heap: None,
+            kind: PartKind::Block,
         });
     }
 
@@ -109,7 +120,9 @@ fn allocation(process: Process, at: Address, page_bytes: u64) -> Option<Part> {
     is_heap.then_some(Part {
         start: at,
         bytes: accessible,
-        previous_heap: Some(Address(previous)),
+        kind: PartKind::Heap {
+            previous: Address(previous),
+        },
     })
 }
 
@@ -141,7 +154,7 @@ mod tests {
         let expected = Part {
             start: Address(start),
             bytes: LARGE + PAGE,
-            previous_heap: None,
+            kind: PartKind::Block,
         };
         assert_eq!(allocated(start), Some(expected));
         assert_eq!(allocated(start + PAGE), None);
@@ -151,7 +164,8 @@ mod tests {
         let start = address_of(&small) / HEAP_BYTES * HEAP_BYTES;
         let heap = allocated(start).unwrap();
         assert!((start..start + heap.bytes).contains(&address_of(&small)));
-        assert_eq!(heap.previous_heap, Some(Address::NONE));
+        let previous = Address::NONE;
+        assert_eq!(heap.kind, PartKind::Heap { previous });
     }
 
     fn split_mapping(start: u64, bytes: u64, path: &str) -> Vec<Part> {
@@ -193,10 +207,18 @@ mod tests {
             heap + 6 * PAGE,
             start + 4 * HEAP_BYTES,
         ];
-        let expected = starts.windows(2).map(|w| Part {
+        let previous = Address(HEAP_BYTES);
+        let kinds = [
+            PartKind::Block,
+            PartKind::Block,
+            PartKind::Other,
+            PartKind::Heap { previous },
+            PartKind::Other,
+        ];
+        let expected = starts.windows(2).zip(kinds).map(|(w, kind)| Part {
             start: Address(w[0]),
             bytes: w[1] - w[0],
-            previous_heap: (w[0] == heap).then_some(Address(HEAP_BYTES)),
+            kind,
         });
         assert_eq!(split_memory(&memory), expected.collect::<Vec<_>>());
     }
@@ -206,7 +228,9 @@ mod tests {
         const START: u64 = 0x5555_0000_1000;
         let parts = split_mapping(START, 2 * HEAP_BYTES + 3 * PAGE, "[heap]");
         let parts = parts.iter().map(|part| {
-            let previous = part.previous_heap.unwrap();
+            let PartKind::Heap { previous } = part.kind else {
+                panic!("{part:?}")
+            };
             (part.start.0, part.bytes, previous.0)
         });
         let (second, third) = (START + HEAP_BYTES, START + 2 * HEAP_BYTES);

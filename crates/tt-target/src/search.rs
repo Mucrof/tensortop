@@ -17,7 +17,7 @@ use std::{
 };
 
 use crate::{
-    allocations::{Part, split},
+    allocations::{Part, PartKind, split},
     buffer::{Buffer, BufferData, Memory},
     ggml::{Layout, USAGE_WEIGHTS},
     memory::{Address, Mapping, Mappings, Process},
@@ -29,9 +29,11 @@ use crate::{
 /// Maximum amount of engine memory to scan, which takes about 0.2 seconds. The parts that are most
 /// likely to contain the tensor structs come first, so the limit only matters if something can't be
 /// found.
-const MAX_SCAN_BYTES: u64 = 256 << 20;
+pub const MAX_SCAN_BYTES: u64 = 256 << 20;
 /// llama.cpp allocates a block for the structs of all tensors, with 368 bytes for each. So a larger
-/// block contains something else, unless the model has more than 2,800 tensors.
+/// block contains something else, unless the model has more than 2,800 tensors. If hundreds of saved
+/// prompts are in smaller blocks, the structs of such a model can be missed, and the search still
+/// counts as complete.
 /// ENGINE(llama.cpp b13710): src/llama-model-loader.cpp llama_model_loader::create_tensor
 const MAX_STRUCTS_BYTES: u64 = 1 << 20;
 /// Maximum size of the `pagemap` entries to read. That covers 128 GiB of address space, for which
@@ -66,10 +68,21 @@ pub struct SearchRequest {
     pub merged: Vec<TensorKey>,
 }
 
+/// The tensors that a search has found.
+#[derive(PartialEq, Debug)]
+pub struct SearchResult {
+    /// Grouped by buffer. A tensor that the engine keeps in two buffers is in both groups.
+    pub buffers: Vec<Vec<Weight>>,
+    /// False if the search can have missed some, because it has reached a limit.
+    pub is_complete: bool,
+}
+
 pub struct Searcher<'a> {
     pub process: Process,
     pub layout: Layout,
     pub page_bytes: u64,
+    /// The limit for one scan, which is [`MAX_SCAN_BYTES`] except in tests.
+    pub max_bytes: u64,
     /// Set on shutdown to cancel a running search.
     pub cancelled: &'a AtomicBool,
 }
@@ -90,20 +103,26 @@ pub trait Scan {
 }
 
 impl Searcher<'_> {
-    /// Passes the engine's anonymous memory to `scan`, up to a limit.
-    pub fn read_memory(&self, maps: &Mappings, scan: &mut impl Scan) {
-        let Ok(pagemap) = File::open(self.process.file("pagemap")) else {
-            return;
+    /// Passes the engine's anonymous memory to `scan`, up to a limit. Returns whether everything was
+    /// read that can contain tensor structs. If the engine has exited, this is false.
+    pub fn read_memory(&self, maps: &Mappings, scan: &mut impl Scan) -> bool {
+        let pagemap = match File::open(self.process.file("pagemap")) {
+            Ok(pagemap) if !maps.is_empty() => pagemap,
+            _ => return false,
         };
-        let mut budget_bytes = MAX_SCAN_BYTES;
+        let mut budget_bytes = self.max_bytes;
         let mut buffer = vec![0; CHUNK_BYTES + scan.overlap_bytes()];
-        for part in self.searchable(maps) {
+        let (parts, with_structs) = self.searchable(maps);
+        for (index, part) in parts.into_iter().enumerate() {
             // Only read resident pages. Reading the others would swap them back in.
             let resident = resident_ranges(&pagemap, part, self.page_bytes, self.cancelled);
-            for (start, end) in resident.unwrap_or_default() {
+            let Ok(resident) = resident else {
+                return false;
+            };
+            for (start, end) in resident {
                 for at in (start..end).step_by(CHUNK_BYTES) {
                     if budget_bytes == 0 || self.cancelled.load(Ordering::Relaxed) {
-                        return;
+                        return with_structs.is_some_and(|count| index >= count);
                     }
                     let count = usize::try_from(end - at).unwrap_or(usize::MAX);
                     let count = count.min(buffer.len());
@@ -115,13 +134,18 @@ impl Searcher<'_> {
                 }
             }
             if scan.is_complete() {
-                return;
+                return true;
             }
         }
+        with_structs.is_some()
     }
 
     /// Returns the writable anonymous memory in the order of the scan. Mappings are left out if their
     /// `pagemap` entries exceed the limit.
+    ///
+    /// The second value is the number of parts after which there are no more tensor structs, because
+    /// glibc has allocated each of the others as one block that is too large. It's `None` if a mapping
+    /// was left out.
     ///
     /// glibc puts small blocks into the heap of the thread that allocates them. A thread fills
     /// several heaps of 64 MiB one after the other, and llama.cpp allocates the structs when it loads
@@ -129,7 +153,7 @@ impl Searcher<'_> {
     /// the prompts that the server saves. So the heaps are scanned in the order in which they were
     /// created, and the small blocks after the first heap of each thread. All other parts follow from
     /// small to large, because the largest ones contain tensor data.
-    fn searchable(&self, maps: &Mappings) -> Vec<(Address, u64)> {
+    fn searchable(&self, maps: &Mappings) -> (Vec<(Address, u64)>, Option<usize>) {
         const ENTRY_BYTES: u64 = 8;
         /// A crafted chain of heaps can be endless.
         const MAX_HEAPS: usize = 16;
@@ -140,6 +164,7 @@ impl Searcher<'_> {
             .filter(|mapping| mapping.writable && mapping.file.is_none())
             .collect();
         mappings.sort_by_key(|mapping| (!is_heap(mapping), size(mapping)));
+        let count = mappings.len();
         let mut pagemap_bytes = 0;
         mappings.retain(|mapping| {
             let total = pagemap_bytes + size(mapping) / self.page_bytes * ENTRY_BYTES;
@@ -149,17 +174,22 @@ impl Searcher<'_> {
             }
             fits
         });
+        let has_all = mappings.len() == count;
         let parts = mappings
             .into_iter()
             .flat_map(|mapping| split(self.process, mapping, self.page_bytes));
         let mut parts: Vec<Part> = parts.collect();
+        let previous_of = |part: &Part| match part.kind {
+            PartKind::Heap { previous } => Some(previous),
+            PartKind::Block | PartKind::Other => None,
+        };
         let previous = parts
             .iter()
-            .filter_map(|part| Some((part.start, part.previous_heap?)));
+            .filter_map(|part| Some((part.start, previous_of(part)?)));
         let previous: HashMap<Address, Address> = previous.collect();
         let order = |part: &Part| {
             // 1 for the first heap of a thread, and 0 if this isn't a heap.
-            let chain = iter::successors(part.previous_heap, |at| previous.get(at).copied());
+            let chain = iter::successors(previous_of(part), |at| previous.get(at).copied());
             let rank = match chain.take(MAX_HEAPS).count() {
                 0 if part.bytes < MAX_STRUCTS_BYTES => 1,
                 0 => usize::MAX,
@@ -169,16 +199,17 @@ impl Searcher<'_> {
             (rank, part.bytes, part.start)
         };
         parts.sort_by_cached_key(order);
-        let parts = parts.into_iter();
-        parts.map(|part| (part.start, part.bytes)).collect()
+        let can_contain_structs =
+            |part: &Part| part.kind != PartKind::Block || part.bytes < MAX_STRUCTS_BYTES;
+        let last = parts.iter().rposition(can_contain_structs);
+        let with_structs = has_all.then_some(last.map_or(0, |last| last + 1));
+        let parts = parts.into_iter().map(|part| (part.start, part.bytes));
+        (parts.collect(), with_structs)
     }
 
-    /// Returns the tensors that were found, grouped by buffer. A tensor that the engine keeps in
-    /// two buffers is in both groups. Returns `None` if the search was cancelled.
-    pub fn search(&self, request: SearchRequest) -> Option<Vec<Vec<Weight>>> {
-        let Ok(maps) = self.process.mappings() else {
-            return Some(Vec::new());
-        };
+    /// Returns the tensors that were found, or `None` if the search was cancelled.
+    pub fn search(&self, request: SearchRequest) -> Option<SearchResult> {
+        let maps = self.process.mappings().unwrap_or_default();
         let missing: HashSet<TensorKey> = request.required.into_iter().collect();
         let mut wanted = missing.clone();
         wanted.extend(request.optional);
@@ -194,10 +225,10 @@ impl Searcher<'_> {
     /// Returns the tensors of all loaded models, grouped by buffer. If the engine has merged some of
     /// them, only the merged tensor is included.
     pub fn all_tensors(&self, maps: &Mappings) -> Vec<Vec<Weight>> {
-        self.find_tensors(maps, None)
+        self.find_tensors(maps, None).buffers
     }
 
-    fn find_tensors(&self, maps: &Mappings, wanted: Option<Wanted>) -> Vec<Vec<Weight>> {
+    fn find_tensors(&self, maps: &Mappings, wanted: Option<Wanted>) -> SearchResult {
         let mut scan = TensorScan {
             searcher: self,
             maps,
@@ -205,8 +236,12 @@ impl Searcher<'_> {
             buffers: HashMap::new(),
             found: BTreeMap::new(),
         };
-        self.read_memory(maps, &mut scan);
-        scan.found.into_values().map(without_overlaps).collect()
+        let is_complete = self.read_memory(maps, &mut scan);
+        let buffers = scan.found.into_values().map(without_overlaps).collect();
+        SearchResult {
+            buffers,
+            is_complete,
+        }
     }
 }
 
@@ -390,7 +425,7 @@ pub mod tests {
             self,
             tests::{CONTEXT, SIZE, USAGE, VULKAN, layout},
         },
-        files::tests::Directory,
+        files::tests::{Directory, Shell},
         ggml::{LLAMA_CPP, Variant, tensor},
         system::{FreshMemory, map_code},
     };
@@ -416,6 +451,8 @@ pub mod tests {
             process: Process::current(),
             layout: layout(),
             page_bytes: PAGE as u64,
+            // All tests share the memory of this process, which can be larger than the usual limit.
+            max_bytes: u64::MAX,
             cancelled,
         }
     }
@@ -484,7 +521,9 @@ pub mod tests {
             optional: keys(optional),
             merged: Vec::new(),
         };
-        searcher(&AtomicBool::new(false)).search(request).unwrap()
+        let found = searcher(&AtomicBool::new(false)).search(request).unwrap();
+        assert!(found.is_complete);
+        found.buffers
     }
 
     fn names(found: &[Vec<Weight>]) -> Vec<&str> {
@@ -664,7 +703,7 @@ pub mod tests {
                 ..SearchRequest::default()
             };
             let found = searcher.search(request).unwrap();
-            names(&found)
+            names(&found.buffers)
                 .into_iter()
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
@@ -791,7 +830,7 @@ pub mod tests {
             MAIN + HEAP + 4096
         ));
         let cancelled = AtomicBool::new(false);
-        let parts = searcher(&cancelled).searchable(&maps);
+        let (parts, _) = searcher(&cancelled).searchable(&maps);
         let starts: Vec<u64> = parts.iter().map(|(start, _)| start.0).collect();
         let rest = blocks + saved + small;
         let expected = [
@@ -821,9 +860,10 @@ pub mod tests {
         );
         // The last mapping has 4 TiB, so reading its `pagemap` entries would take half a minute.
         let cancelled = AtomicBool::new(false);
-        let parts = searcher(&cancelled).searchable(&maps);
+        let (parts, with_structs) = searcher(&cancelled).searchable(&maps);
         let starts: Vec<u64> = parts.iter().map(|(start, _)| start.0).collect();
         assert_eq!(starts, [0x50_0000, 0xb0_0000, 0x40_0000, 0x10_0000]);
+        assert_eq!(with_structs, None);
     }
 
     #[test]
@@ -841,8 +881,63 @@ pub mod tests {
         let maps = Mappings::parse(&format!("{start:x}-{end:x} rw-p 00000000 00:00 0 \n"));
         let cancelled = AtomicBool::new(false);
         let part = |page, pages| (Address((start + page * PAGE) as u64), (pages * PAGE) as u64);
-        let parts = searcher(&cancelled).searchable(&maps);
+        let (parts, _) = searcher(&cancelled).searchable(&maps);
         assert_eq!(parts, [part(6, 2), part(0, 6)]);
+    }
+
+    #[test]
+    fn search_is_incomplete_if_the_engine_exits() {
+        struct Killer(Shell);
+        impl Scan for Killer {
+            fn overlap_bytes(&self) -> usize {
+                0
+            }
+
+            fn add_chunk(&mut self, _: &[u8]) {
+                self.0.end();
+            }
+        }
+        let engine = Shell::new(&[]);
+        let cancelled = AtomicBool::new(false);
+        let searcher = Searcher {
+            process: engine.process(),
+            ..searcher(&cancelled)
+        };
+        let maps = searcher.process.mappings().unwrap();
+        let (parts, _) = searcher.searchable(&maps);
+        assert!(parts.len() > 1);
+        assert!(!searcher.read_memory(&maps, &mut Killer(engine)));
+    }
+
+    /// A copied model is usually larger than the limit, so the search can't read all of it. But the
+    /// structs aren't in the blocks that glibc has allocated for the weights.
+    #[test]
+    fn limit_only_matters_if_the_rest_can_contain_structs() {
+        struct Nothing;
+        impl Scan for Nothing {
+            fn overlap_bytes(&self) -> usize {
+                0
+            }
+
+            fn add_chunk(&mut self, _: &[u8]) {}
+        }
+        const IS_MMAPPED: usize = 2;
+        // One chunk is read before the limit is checked.
+        let bytes = CHUNK_BYTES + PAGE;
+        let mut memory = FreshMemory::new(bytes);
+        // Make all pages resident.
+        memory.fill(0);
+        let start = memory.as_ptr().addr();
+        let end = start + bytes;
+        let maps = Mappings::parse(&format!("{start:x}-{end:x} rw-p 00000000 00:00 0 \n"));
+        let cancelled = AtomicBool::new(false);
+        let searcher = Searcher {
+            max_bytes: CHUNK_BYTES as u64,
+            ..searcher(&cancelled)
+        };
+        assert!(!searcher.read_memory(&maps, &mut Nothing));
+        memory[8..16].copy_from_slice(&(bytes | IS_MMAPPED).to_le_bytes());
+        assert!(searcher.read_memory(&maps, &mut Nothing));
     }
 
     #[test]

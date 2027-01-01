@@ -171,7 +171,8 @@ pub enum Reason {
     OtherFile(String),
     /// The engine runs a model that isn't in any of the files that we found.
     NoFile,
-    /// The model file can't be read. Contains the error.
+    /// The model file can't be read, or its tensors differ from those in the engine. Contains the
+    /// error.
     BadFile(String),
     ComputedOnGpu,
     /// Only the first `traced` tokens of a pass are traced.

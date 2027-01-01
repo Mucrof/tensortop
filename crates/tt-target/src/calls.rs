@@ -50,7 +50,7 @@ use crate::{
     graph::{Graph, Selection, WeightChanges},
     memory::Address,
     query::RamResult,
-    raw_struct::Weight,
+    search::SearchResult,
 };
 
 /// Maximum number of calls to remember for later intervals. A single interval has far fewer, so the
@@ -142,8 +142,7 @@ pub enum Message {
         other_bytes: u64,
     },
     RamResult(RamResult),
-    /// Result of a memory search: the tensors that were found, grouped by buffer.
-    SearchResult(Vec<Vec<Weight>>),
+    SearchResult(SearchResult),
     CheckResult(CheckResult),
     /// All intervals that had begun before the last `RamResult::Pages` have been sent.
     IntervalsFlushed,

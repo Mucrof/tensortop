@@ -5,12 +5,13 @@
 
 use tt_model::{Piece, TensorId};
 use tt_session::{
-    Amount, BytesByLocation, EngineState, LoadState, Location, ModelView, Session, Source, Stats,
+    Amount, BytesByLocation, EngineState, LoadState, Location, ModelView, Reason, Session, Source,
+    SourceState, Stats,
 };
 
 use crate::format::{escape, plural};
 use crate::map_text::{in_ram, location_word};
-use crate::state::{model_name, unavailable_reason};
+use crate::state::{model_name, reason_text, unavailable_reason};
 
 /// Printed for unknown values. It isn't a number, because 0 would be a valid value.
 const UNKNOWN: &str = "unknown";
@@ -168,6 +169,11 @@ fn no_location_known(model: &ModelView) -> bool {
 
 /// Explains why there is no table if no loaded model was found.
 pub fn no_model_message(session: &Session) -> String {
+    if let Some(SourceState::Unavailable(reason @ Reason::BadFile(_))) =
+        session.sources().get(&Source::Tensors)
+    {
+        return format!("The engine has a model, but {}.", reason_text(reason));
+    }
     let what = match session.models().is_empty() {
         true => "No model was found in the engine. If it has one, pass its path with --model.",
         false => "The engine has no model loaded.",

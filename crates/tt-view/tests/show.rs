@@ -6,7 +6,9 @@
 
 use tt_fixtures::{ExpectedStats, Part, RamBytes, SyntheticRecording, recordings};
 use tt_session::recording::Reader;
-use tt_session::{EngineState, ModelId, PassNumber, Session};
+use tt_session::{
+    EngineState, ModelId, Observation, PassNumber, Reason, Session, Source, SourceState, Time,
+};
 use tt_view::show;
 
 fn played_session(recording: &SyntheticRecording) -> Session {
@@ -52,6 +54,24 @@ fn unloaded_models_are_not_shown() {
         }
     }
     assert!(without > 1 && loading > 1, "{without}, {loading}");
+}
+
+#[test]
+fn unusable_model_file_is_named() {
+    let mut session = Session::new(64 << 20);
+    let recording = recordings().into_iter().next().unwrap();
+    let start = Reader::new(recording.text.as_bytes()).unwrap().next();
+    session.observe(start.unwrap().unwrap()).unwrap();
+    let error = "/models/a.gguf: its tensors differ from those in the engine";
+    let reason = Reason::BadFile(error.to_owned());
+    let changed = Observation::SourceChanged {
+        source: Source::Tensors,
+        state: SourceState::Unavailable(reason),
+        at: Time(0),
+    };
+    session.observe(changed).unwrap();
+    let expected = format!("The engine has a model, but the model file can't be used ({error}).");
+    assert_eq!(show::no_model_message(&session), expected);
 }
 
 #[test]

@@ -267,9 +267,12 @@ functions that run the graph, and reads the graph from the engine's memory.
 probes on the page cache report every page that is read from disk or evicted.
 Direct I/O bypasses the page cache, so tensortop has separate probes for it.
 
-tensortop compares the tensors it finds in the engine with the model file before
-it shows anything. If they don't match, it says so and shows less. Values that
-it can't determine are shown as unknown. It never guesses.
+Before tensortop shows a pass, it checks that the tensors come from the model
+file. If the engine has mapped the file, each tensor in the mapping has to be at
+the right offset. If tensortop only knows the path of the file, the names, types
+and sizes of the tensors have to be the same. If a check fails, tensortop says so
+and shows less. Values that it can't determine are shown as unknown. It never
+guesses.
 
 ## Supported configurations
 

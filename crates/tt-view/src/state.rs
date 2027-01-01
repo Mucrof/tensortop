@@ -589,7 +589,7 @@ pub(crate) fn reason_text(reason: &Reason) -> String {
         }
         Reason::NoFile => "the model file was not found".to_owned(),
         Reason::BadFile(detail) => {
-            format!("the model file can't be read ({})", escape(detail))
+            format!("the model file can't be used ({})", escape(detail))
         }
         Reason::ComputedOnGpu => "they are computed on the GPU".to_owned(),
         Reason::LongPass { traced } => {

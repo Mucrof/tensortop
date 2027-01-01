@@ -198,6 +198,15 @@ pub fn type_before_repacking(ty: u32) -> u32 {
     }
 }
 
+/// Whether ik_llama.cpp can have loaded a tensor of the first type as the second one. It creates
+/// some types only while it loads a model, and the size of the tensor can change as well.
+/// ENGINE(ik_llama.cpp 34eb4f67): ggml/include/ggml.h GGML_TYPE_TQK6 to GGML_TYPE_F8_E4M3_B128,
+/// src/llama-model-loader.cpp import_nvfp4, import_f8_e4m3
+pub fn is_converted(in_file: u32, in_engine: u32) -> bool {
+    // The pair is F16 and BF16, see `type_before_repacking`.
+    matches!(in_engine, 162..=170) || (in_file, in_engine) == (1, 30)
+}
+
 /// Struct layout and operation numbers of an engine.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Layout {

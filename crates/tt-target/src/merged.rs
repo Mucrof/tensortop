@@ -13,7 +13,12 @@ use std::borrow::Cow;
 
 use tt_model::{Model, TensorId};
 
-use crate::{ggml::type_before_repacking, memory::Address, raw_struct::Weight, search::TensorKey};
+use crate::{
+    ggml::{is_converted, type_before_repacking},
+    memory::Address,
+    raw_struct::Weight,
+    search::TensorKey,
+};
 
 /// Names of the merged tensors, and their parts in the order in which they are in memory.
 const MERGED: [(&str, &[&str]); 4] = [
@@ -49,6 +54,21 @@ pub fn matches_file(weight: &Weight, model: &Model, tensor: TensorId) -> bool {
     model.tensor(tensor).is_some_and(|t| {
         type_before_repacking(t.ty.0) == weight.ty && t.range.len_bytes() == weight.size_bytes
     })
+}
+
+/// Whether the engine can't have loaded this tensor from the file. Two quantizations of a model have
+/// the same tensor names, for example.
+pub fn differs_from_file(weight: &Weight, model: &Model, tensor: TensorId) -> bool {
+    let Some(in_file) = model.tensor(tensor) else {
+        return false;
+    };
+    let ty = type_before_repacking(in_file.ty.0);
+    // Ollama removes unused rows at the end of an embedding table.
+    // ENGINE(ollama 0.40.26): llama/compat/llama-ollama-compat.cpp handle_gemma3n
+    let is_shortened = weight.name == "token_embd.weight"
+        && weight.ty == ty
+        && weight.size_bytes < in_file.range.len_bytes();
+    !matches_file(weight, model, tensor) && !is_converted(ty, weight.ty) && !is_shortened
 }
 
 /// Splits a merged tensor. Returns `None` if it isn't one, or if the sizes of the parts don't match.
