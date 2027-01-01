@@ -497,9 +497,17 @@ static __always_inline void read_entry(__u64 entry)
 		uptodate = ~0ULL;
 }
 
-/* Walks down to the node that has one slot per word of the block, or as far as the tree goes. */
-static __noinline __u64 find_node(struct address_space *file, __u64 index)
+/*
+ * Walks down to the node that has one slot per word of the block, or as far as the tree goes.
+ *
+ * This function and the next two are not static, so the verifier checks each of them once, on its
+ * own. It would check a static function again for every state of the caller. And until 6.8, it
+ * rejects a static function that returns while the RCU read lock is held.
+ * KERNEL(6.8): kernel/bpf/verifier.c do_check
+ */
+__noinline __u64 find_node(__u64 mapping, __u64 index)
 {
+	const struct address_space *file = (const struct address_space *)mapping;
 	__u64 entry = 0;
 	__u8 shift = 0;
 	int i;
@@ -520,12 +528,7 @@ static __noinline __u64 find_node(struct address_space *file, __u64 index)
 	return entry;
 }
 
-/*
- * Reads the 64 pages of a word from the node that has one slot per page.
- *
- * This function and the next one are not static, so the verifier checks each of them once, on its
- * own. It would check a static function again for every state of the caller.
- */
+/* Reads the 64 pages of a word from the node that has one slot per page. */
 __noinline int read_word(struct tt_query_result *result, __u32 word, __u64 node)
 {
 	int i;
@@ -597,7 +600,7 @@ int query_pages(struct tt_query *query)
 		result->folio_starts[i & 63] = 0;
 	}
 	bpf_rcu_read_lock();
-	entry = find_node((struct address_space *)query->mapping, block * TT_BLOCK_PAGES);
+	entry = find_node(query->mapping, block * TT_BLOCK_PAGES);
 	if (IS_NODE(entry)) {
 		if (level == 6)
 			read_words(result, entry);

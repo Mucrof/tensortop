@@ -100,6 +100,11 @@ fn known_reason(log: &str, lockdown: &str) -> Option<&'static str> {
     if log.contains("failed to find valid kernel BTF") {
         return Some("it has no type information (CONFIG_DEBUG_INFO_BTF)");
     }
+    // Syscall programs can call this function since 6.10.
+    // KERNEL(6.9, 6.10): kernel/bpf/helpers.c kfunc_init
+    if log.contains("calling kernel function bpf_task_from_pid is not allowed") {
+        return Some("it is too old (this needs Linux 6.10)");
+    }
     // The file lists all modes, with the active one in brackets. "integrity", which distributions
     // use with Secure Boot, has no effect on us.
     // KERNEL(7.0, 7.4): kernel/bpf/helpers.c bpf_base_func_proto
@@ -459,5 +464,13 @@ mod tests {
         }
         let reason = known_reason(log, "none integrity [confidentiality]\n").unwrap();
         assert!(reason.contains("lockdown mode"), "{reason}");
+    }
+
+    #[test]
+    fn old_kernel_is_recognized_by_the_message_of_its_verifier() {
+        // From Ubuntu's 6.8.0-166.
+        let log = "calling kernel function bpf_task_from_pid is not allowed\nprocessed 72 insns";
+        let reason = known_reason(log, "[none] integrity confidentiality\n").unwrap();
+        assert!(reason.contains("too old"), "{reason}");
     }
 }
