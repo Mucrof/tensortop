@@ -152,16 +152,24 @@ mod tests {
         assert_eq!(pids_and_names(&processes), [(pid, name.as_str())]);
     }
 
-    /// LocalAI starts its engine like this.
+    /// LocalAI starts its engine like this, and a llamafile has a loader with the other name.
     #[test]
     fn process_started_with_the_dynamic_loader_has_the_name_of_its_program() {
         let name = format!("loaded-{}", std::process::id());
         let loader = Process::current().dynamic_loader();
-        for options in [&[][..], &["--library-path", "/usr/lib"]] {
-            let loader = [&[loader.as_str()], options].concat();
-            let (pid, processes) = find_program(name.as_bytes(), &loader, Some(&name));
+        let dir = std::env::temp_dir().join(format!("tensortop-{name}"));
+        fs::create_dir(&dir).unwrap();
+        let renamed = dir.join(".ape-1.10");
+        fs::copy(&loader, &renamed).unwrap();
+        for loader in [
+            &[loader.as_str()][..],
+            &[&loader, "--library-path", "/usr/lib"],
+            &[renamed.to_str().unwrap()],
+        ] {
+            let (pid, processes) = find_program(name.as_bytes(), loader, Some(&name));
             assert_eq!(pids_and_names(&processes), [(pid, name.as_str())]);
         }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     fn pids_and_names(found: &[FoundProcess]) -> Vec<(u32, &str)> {

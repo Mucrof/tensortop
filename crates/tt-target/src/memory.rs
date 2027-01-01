@@ -179,9 +179,12 @@ const LOADER_OPTIONS: [&str; 7] = [
 ];
 
 /// Whether a program with this name is the dynamic loader. The name can be truncated.
+///
+/// A llamafile isn't an ELF file, so it has another loader, which is started in the same way. It's
+/// either installed as `ape`, or the llamafile unpacks it as `.ape-1.10`, for example.
 fn is_dynamic_loader(name: &str) -> bool {
-    let mut others = ["ld-linux", "ld-musl"].iter();
-    name == "ld.so" || others.any(|start| name.starts_with(start))
+    let mut others = ["ld-linux", "ld-musl", ".ape-"].iter();
+    ["ld.so", "ape"].contains(&name) || others.any(|start| name.starts_with(start))
 }
 
 /// Some programs bring their own C library and start with its loader, as in
