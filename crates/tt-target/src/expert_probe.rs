@@ -8,10 +8,15 @@
 //! Most of these functions are in the CPU backend library, and an engine can ship a dozen variants
 //! of that library. At startup, it loads one after the other to find the best one for this CPU. If
 //! we attach that early, the library may not be there yet, or the engine may unload it again, so
-//! the probes have to move with it.
+//! the probes have to move with it. One of the other variants can also stay mapped without being
+//! used: glibc doesn't unload a library that was the first to define a unique C++ symbol. So every
+//! library that has the function gets a probe.
 //! ENGINE(llama.cpp b13710): ggml/src/ggml-backend-reg.cpp ggml_backend_load_best
 
-use std::sync::{Mutex, PoisonError};
+use std::{
+    mem,
+    sync::{Mutex, PoisonError},
+};
 
 use tt_probe::{AttachedProbe, Probe};
 use tt_session::Reason;
@@ -55,8 +60,16 @@ pub struct ExpertProbes<'a> {
     /// The code that was mapped at the last search for the functions. Empty if the search has to be
     /// repeated in any case.
     searched_code: Vec<Mapping>,
-    /// The probes, with the library that contains the function. Empty if one can't be attached.
-    probes: Vec<(Mapping, AttachedProbe)>,
+    /// Empty if one of them can't be attached.
+    probes: Vec<ExpertProbe>,
+}
+
+struct ExpertProbe {
+    program: Probe,
+    function: Address,
+    /// The library that contains the function.
+    library: Mapping,
+    probe: AttachedProbe,
 }
 
 impl ExpertProbes<'_> {
@@ -81,20 +94,35 @@ impl ExpertProbes<'_> {
         maps: &Mappings,
         attach: impl Fn(Probe, &ProbeLocation) -> Result<AttachedProbe, Reason>,
     ) -> bool {
-        let is_mapped =
-            |(library, _): &(Mapping, AttachedProbe)| maps.at(library.start) == Some(library);
-        let are_attached = !self.probes.is_empty() && self.probes.iter().all(is_mapped);
         let code = maps.code();
-        if code == self.searched_code || are_attached {
+        if code == self.searched_code {
             return false;
         }
         self.searched_code = code;
         let (images, _) = find_images(self.process, maps);
-        let attached = |(program, function): &(Probe, &'static str)| {
-            let (library, location) = find(self.process, &images, function, maps)?;
-            Ok((library, attach(*program, &location)?))
+        let mut old = mem::take(&mut self.probes);
+        let mut attached = |(program, name): &(Probe, &'static str)| {
+            let found = find(self.process, &images, name, maps)?.into_iter();
+            let probes = found.map(|(function, library)| {
+                let is_it = |probe: &ExpertProbe| {
+                    (probe.program, probe.function) == (*program, function)
+                        && probe.library == *library
+                };
+                if let Some(index) = old.iter().position(is_it) {
+                    return Ok(old.swap_remove(index));
+                }
+                let location = probe_location::function_entry(self.process, maps, function);
+                let location = location.map_err(Reason::UnknownLayout)?;
+                Ok(ExpertProbe {
+                    program: *program,
+                    function,
+                    library: library.clone(),
+                    probe: attach(*program, &location)?,
+                })
+            });
+            probes.collect::<Result<Vec<_>, Reason>>()
         };
-        let probes = self.variant.expert_probes.iter().map(attached);
+        let probes = self.variant.expert_probes.iter().map(&mut attached);
         let mut probes: Result<Vec<_>, Reason> = probes.collect();
         if let Ok(probes) = &mut probes {
             let optional = self.variant.optional_expert_probes.iter();
@@ -112,35 +140,35 @@ impl ExpertProbes<'_> {
             }
         }
         let is_new = self.status.set(probes.as_ref().err().cloned());
-        // This drops the old probes. It comes last because detaching takes a while.
-        self.probes = probes.unwrap_or_default();
+        self.probes = probes.unwrap_or_default().into_iter().flatten().collect();
+        // This comes last because detaching takes a while.
+        drop(old);
         is_new
     }
 
     /// Returns the probes, so that the caller can detach them together with the others.
     pub fn into_probes(self) -> impl Iterator<Item = AttachedProbe> {
-        self.probes.into_iter().map(|(_, probe)| probe)
+        self.probes.into_iter().map(|probe| probe.probe)
     }
 }
 
-fn find(
+/// Returns the address of this function in each library that has it.
+fn find<'a>(
     process: Process,
     images: &[Image],
     function: &str,
-    maps: &Mappings,
-) -> Result<(Mapping, ProbeLocation), Reason> {
+    maps: &'a Mappings,
+) -> Result<Vec<(Address, &'a Mapping)>, Reason> {
     let functions = images
         .iter()
         .filter_map(|image| find_function(process, image, function));
-    let found: Vec<Address> = functions.collect();
-    let library = match found.as_slice() {
-        [one] => maps.at(*one).map(|library| (*one, library)),
-        _ => None,
-    };
-    let (at, library) = library.ok_or_else(|| Reason::EngineLacks(function.to_owned()))?;
-    let location =
-        probe_location::function_entry(process, maps, at).map_err(Reason::UnknownLayout)?;
-    Ok((library.clone(), location))
+    let found: Vec<_> = functions
+        .filter_map(|at| Some((at, maps.at(at)?)))
+        .collect();
+    match found.is_empty() {
+        true => Err(Reason::EngineLacks(function.to_owned())),
+        false => Ok(found),
+    }
 }
 
 #[cfg(test)]

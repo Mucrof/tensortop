@@ -393,6 +393,48 @@ fn root_experts_with_biases_are_reported() {
     }
 }
 
+/// An engine with several CPU libraries loads all of them to find the best one. glibc never unloads
+/// a library that was the first to define certain C++ symbols, so one of the others can stay mapped
+/// without being used. Here, the second library is a preloaded copy, which then does all the work.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_experts_are_reported_if_an_unused_cpu_library_is_mapped() {
+    if is_ik_llama_cpp().unwrap() {
+        return println!("ik_llama.cpp has no separate CPU library");
+    }
+    let routed = model("two_libraries");
+    let libraries = |server: &Server| {
+        let maps = fs::read_to_string(format!("/proc/{}/maps", server.pid())).unwrap();
+        let paths = maps
+            .lines()
+            .filter_map(|line| line.split_ascii_whitespace().nth(5));
+        let mut found: Vec<PathBuf> = paths.map(PathBuf::from).collect();
+        let is_cpu_library = |path: &PathBuf| path.to_string_lossy().contains("libggml-cpu");
+        found.retain(is_cpu_library);
+        found.dedup();
+        found
+    };
+    let library = libraries(&Server::start(&routed.file, &[], &[]).unwrap()).remove(0);
+    let copy = routed.file.with_file_name("libggml-cpu-copy.so");
+    let (mut bytes, name) = (fs::read(&library).unwrap(), b"libggml-cpu");
+    // With the same SONAME, the loader would use the copy instead of the original.
+    while let Some(at) = bytes.windows(name.len()).position(|part| part == name) {
+        bytes[at] = b'L';
+    }
+    fs::write(&copy, bytes).unwrap();
+    let variables = [
+        ("LD_PRELOAD", copy.to_str().unwrap()),
+        // The copy can't find the other libraries relative to its own path.
+        (
+            "LD_LIBRARY_PATH",
+            library.parent().unwrap().to_str().unwrap(),
+        ),
+    ];
+    let server = Server::start(&routed.file, &[], &variables).unwrap();
+    assert_eq!(libraries(&server).len(), 2);
+    compare_with_known_routing(&routed, &server, &[3, 50, 101, 7], 20);
+}
+
 /// Lets the engine process a prompt that is longer than the micro-batch size and generate 40
 /// tokens. Checks the experts, and returns the tokens of each pass and the reported texts.
 fn trace_a_long_prompt(name: &str, has_text: bool) -> (Vec<Vec<u32>>, Vec<Option<String>>) {
