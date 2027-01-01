@@ -281,28 +281,41 @@ guesses.
 | llama.cpp on the CPU with `--no-repack`, and KoboldCpp with `--usemmap` | yes | yes | yes | yes |
 | llama.cpp on the CPU with default options (x86) | yes | yes | yes, but about three quarters of a 4-bit model are repacked copies | yes, for the rest |
 | ik_llama.cpp on the CPU | yes | yes | yes | yes, but with `-rtr` only while loading |
-| Ollama 0.30 or newer without a GPU, and KoboldCpp without `--usemmap` | yes | yes | yes, but almost everything is a copy | only while loading |
+| Ollama 0.30 or newer without a GPU, KoboldCpp without `--usemmap`, and LLamaSharp with its default `LoadMode` | yes | yes | yes, but almost everything is a copy | only while loading |
 | llama.cpp or Ollama with the whole model on a GPU | as listed in the compute graph | no | only that they are on the GPU | only while loading |
 | llama.cpp with a MoE model that doesn't fit on the GPU. By default it keeps the experts of some layers in RAM | yes | in these layers | for these experts | for these experts |
 | llama.cpp with `--cpu-moe` (all experts in RAM, everything else on the GPU), or with `--override-tensor` for some of the expert tensors | yes | yes | for the expert tensors in RAM | for these tensors, with `--load-mode mmap` |
 | Any other program that maps a GGUF file, and llama.cpp without symbols | with [`--accessed-bits`](#engines-whose-passes-cant-be-traced) | with `--accessed-bits` | only the file, not copies of its tensors | yes, per second instead of per pass |
 
-The rows without a GPU are tested with these builds of llama.cpp: the official
-releases b13710, b13876 and b13880, the packages of Homebrew, Nix, Arch Linux,
-Debian unstable and openSUSE Tumbleweed (1.2.0), conda-forge (b13842), Fedora 45
-(b9840) and Ubuntu (b8681), and builds from source with GCC and clang, including
-a statically linked one. They are also tested with ik_llama.cpp at commit
-34eb4f67, Ollama 0.40.26, KoboldCpp 1.127.1, llama-cpp-python 0.3.38,
-text-generation-webui 4.9, LocalAI 5.3.1 and the engine of Jan 0.8.8. The last
-four behave like llama.cpp with default options. The last row of the table is
-tested with a statically linked llama.cpp without symbols and a small test
-program. The rows with a GPU have not been tested on a real one, only with a
-software driver for Vulkan, the same three releases of llama.cpp and small
+The rows without a GPU are tested with these programs:
+
+| Program | Tested versions |
+|---|---|
+| llama.cpp | The official releases b13710, b13876, b13880 and b13885, and five older ones, the oldest of which is b4120 (November 2024). The packages of Homebrew, Nix, Arch Linux, Debian unstable and openSUSE Tumbleweed (1.2.0), conda-forge (b13842), Fedora 45 (b9840) and Ubuntu (b8681). Builds from source with GCC and clang, including a statically linked one |
+| ik_llama.cpp | Five commits, from 869557c8 (November 2025) to f68c64b (December 2026) |
+| Ollama, KoboldCpp, LLamaSharp | 0.40.26, 1.127.1, 1.1.2 |
+| Programs that behave like llama.cpp with default options | llama-cpp-python 0.3.38, node-llama-cpp 3.22.5, text-generation-webui 4.9, LocalAI 5.3.1, and the engines of Jan 0.8.8, Tabby 0.32.0, RamaLama 0.26.0 and Docker Model Runner 1.2.11 |
+| Programs in the last row of the table above | A statically linked llama.cpp without symbols, llamafile 0.10.7, the Python package of GPT4All (2.8.2) and a small test program |
+
+Versions of llama.cpp before b4111 and of ik_llama.cpp before 869557c8 have other
+data structures, so they belong in the last row as well.
+
+The rows with a GPU have not been tested on a real one, only with a software
+driver for Vulkan, the four newest releases of llama.cpp in this list and small
 models. For Ollama and AMD's driver, they are based on the source code. Other GPU
 drivers have not been examined.
 
-An engine that runs from an AppImage works too. If it is statically linked, it
-counts as an engine without symbols.
+An engine in a container works too, if tensortop runs outside of it. We tested
+this with the engines from the container images of RamaLama and Docker Model
+Runner in separate namespaces, but not with Docker or Podman. An engine that
+runs from an AppImage also works. If it is statically linked, it counts as an
+engine without symbols.
+
+A llamafile counts as an engine without symbols as well, because it stores them
+in a format that tensortop can't read. If its model is a separate file (`-m
+FILE`), tensortop shows it. It doesn't find a model inside the llamafile, or one
+that was loaded with `--no-mmap`. GPT4All is in the last row, because it loads
+several builds of ggml at once.
 
 We also compared the results with the pages of the model file that llama.cpp
 b13880 accesses, for small generated models of 179 of its 193 architectures. On
