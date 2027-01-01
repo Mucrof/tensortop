@@ -16,6 +16,7 @@ use std::{
 };
 
 use crate::{
+    allocations::split,
     buffer::{Buffer, BufferData, Memory},
     ggml::{Layout, USAGE_WEIGHTS},
     memory::{Address, Mapping, Mappings, Process},
@@ -76,7 +77,8 @@ pub trait Scan {
 
     fn add_chunk(&mut self, chunk: &[u8]);
 
-    /// Whether the rest of the memory doesn't matter. This is checked after every mapping.
+    /// Whether the rest of the memory doesn't matter. This is checked after every mapping, or after
+    /// each of its parts if it was split.
     fn is_complete(&self) -> bool {
         false
     }
@@ -90,10 +92,9 @@ impl Searcher<'_> {
         };
         let mut budget_bytes = MAX_SCAN_BYTES;
         let mut buffer = vec![0; CHUNK_BYTES + scan.overlap_bytes()];
-        for mapping in searchable(maps, self.page_bytes) {
+        for part in self.searchable(maps) {
             // Only read resident pages. Reading the others would swap them back in.
-            let full_range = (mapping.start, mapping.end.0 - mapping.start.0);
-            let resident = resident_ranges(&pagemap, full_range, self.page_bytes, self.cancelled);
+            let resident = resident_ranges(&pagemap, part, self.page_bytes, self.cancelled);
             for (start, end) in resident.unwrap_or_default() {
                 for at in (start..end).step_by(CHUNK_BYTES) {
                     if budget_bytes == 0 || self.cancelled.load(Ordering::Relaxed) {
@@ -102,7 +103,7 @@ impl Searcher<'_> {
                     let count = usize::try_from(end - at).unwrap_or(usize::MAX);
                     let count = count.min(buffer.len());
                     let chunk = &mut buffer[..count];
-                    let read = system::read_up_to(self.process.0, mapping.start.0 + at, chunk);
+                    let read = system::read_up_to(self.process.0, part.0.0 + at, chunk);
                     let chunk = &chunk[..read.unwrap_or(0)];
                     budget_bytes = budget_bytes.saturating_sub(chunk.len() as u64);
                     scan.add_chunk(chunk);
@@ -112,6 +113,37 @@ impl Searcher<'_> {
                 return;
             }
         }
+    }
+
+    /// Returns the writable anonymous memory: the heap first, then the others from small to large.
+    /// The largest parts contain tensor data and are the least likely to contain structs. Mappings
+    /// are left out if their `pagemap` entries exceed the limit.
+    fn searchable(&self, maps: &Mappings) -> Vec<(Address, u64)> {
+        const ENTRY_BYTES: u64 = 8;
+        let size = |mapping: &Mapping| mapping.end.0 - mapping.start.0;
+        let is_heap = |mapping: &Mapping| mapping.path == "[heap]";
+        let mut mappings: Vec<&Mapping> = maps
+            .iter()
+            .filter(|mapping| mapping.writable && mapping.file.is_none())
+            .collect();
+        mappings.sort_by_key(|mapping| (!is_heap(mapping), size(mapping)));
+        let mut pagemap_bytes = 0;
+        mappings.retain(|mapping| {
+            let total = pagemap_bytes + size(mapping) / self.page_bytes * ENTRY_BYTES;
+            let fits = total <= MAX_PAGEMAP_BYTES;
+            if fits {
+                pagemap_bytes = total;
+            }
+            fits
+        });
+        let parts = mappings.into_iter().flat_map(|mapping| {
+            let parts = split(self.process, mapping, self.page_bytes).into_iter();
+            parts.map(move |(start, bytes)| (!is_heap(mapping), bytes, start))
+        });
+        let mut parts: Vec<(bool, u64, Address)> = parts.collect();
+        parts.sort_unstable();
+        let parts = parts.into_iter();
+        parts.map(|(_, bytes, start)| (start, bytes)).collect()
     }
 
     /// Returns the tensors that were found, grouped by buffer. A tensor that the engine keeps in
@@ -174,29 +206,6 @@ fn without_overlaps(weights: BTreeSet<Weight>) -> Vec<Weight> {
         .collect()
 }
 
-/// Writable anonymous mappings: the heap first, then the others from small to large. The largest
-/// ones contain tensor data and are the least likely to contain structs. They are left out if their
-/// `pagemap` entries exceed the limit.
-fn searchable(maps: &Mappings, page_bytes: u64) -> Vec<&Mapping> {
-    const ENTRY_BYTES: u64 = 8;
-    let size = |mapping: &Mapping| mapping.end.0 - mapping.start.0;
-    let mut found: Vec<&Mapping> = maps
-        .iter()
-        .filter(|mapping| mapping.writable && mapping.file.is_none())
-        .collect();
-    found.sort_by_key(|mapping| (mapping.path != "[heap]", size(mapping)));
-    let mut pagemap_bytes = 0;
-    found.retain(|mapping| {
-        let total = pagemap_bytes + size(mapping) / page_bytes * ENTRY_BYTES;
-        let fits = total <= MAX_PAGEMAP_BYTES;
-        if fits {
-            pagemap_bytes = total;
-        }
-        fits
-    });
-    found
-}
-
 /// The tensors to search for.
 struct Wanted {
     tensors: HashSet<TensorKey>,
@@ -247,8 +256,8 @@ impl Scan for TensorScan<'_> {
         }
     }
 
-    /// The current mapping is always finished. A second model can contain a tensor with the same
-    /// name, type and size.
+    /// A second model can contain a tensor with the same name, type and size. For this reason, the
+    /// current part of the memory is always finished.
     fn is_complete(&self) -> bool {
         let wanted = self.wanted.as_ref();
         wanted.is_some_and(|wanted| wanted.missing.is_empty())
@@ -735,11 +744,29 @@ pub mod tests {
              10000000000-50000000000 rw-p 00000000 00:00 0 \n",
         );
         // The last mapping has 4 TiB, so reading its `pagemap` entries would take half a minute.
-        let starts: Vec<u64> = searchable(&maps, PAGE as u64)
-            .iter()
-            .map(|mapping| mapping.start.0)
-            .collect();
+        let cancelled = AtomicBool::new(false);
+        let parts = searcher(&cancelled).searchable(&maps);
+        let starts: Vec<u64> = parts.iter().map(|(start, _)| start.0).collect();
         assert_eq!(starts, [0x50_0000, 0xb0_0000, 0x40_0000, 0x10_0000]);
+    }
+
+    #[test]
+    fn merged_allocations_are_scanned_from_small_to_large() {
+        // Two blocks for which glibc would create a mapping. Each one begins with its size and a
+        // flag.
+        const IS_MMAPPED: usize = 2;
+        let mut memory = FreshMemory::new(8 * PAGE);
+        for (page, pages) in [(0, 6), (6, 2)] {
+            let header = (pages * PAGE) | IS_MMAPPED;
+            memory[page * PAGE + 8..][..8].copy_from_slice(&header.to_le_bytes());
+        }
+        let range = memory.as_ptr_range();
+        let (start, end) = (range.start.addr(), range.end.addr());
+        let maps = Mappings::parse(&format!("{start:x}-{end:x} rw-p 00000000 00:00 0 \n"));
+        let cancelled = AtomicBool::new(false);
+        let part = |page, pages| (Address((start + page * PAGE) as u64), (pages * PAGE) as u64);
+        let parts = searcher(&cancelled).searchable(&maps);
+        assert_eq!(parts, [part(6, 2), part(0, 6)]);
     }
 
     #[test]

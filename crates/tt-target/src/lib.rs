@@ -7,6 +7,7 @@
 mod access_tracker;
 mod accessed;
 mod accessor;
+mod allocations;
 mod buffer;
 mod calls;
 mod counters;
