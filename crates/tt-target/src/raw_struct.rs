@@ -20,6 +20,8 @@ pub struct Weight {
     pub memory: Option<Memory>,
     /// The engine has repacked it into a faster layout.
     pub is_repacked: bool,
+    /// Size of the second dimension.
+    pub rows: u32,
     /// Size of the third dimension, which is the number of experts in a stacked expert tensor.
     pub experts: u32,
     /// Address of the buffer struct. Every model allocates its own buffers.
@@ -35,6 +37,15 @@ impl Weight {
             Memory::Cpu | Memory::GpuAddress => Some(self.data),
             Memory::GpuOffset | Memory::ExpertCache => None,
         }
+    }
+
+    /// Returns how many rows of this matrix a view contains, given the size of the view. `None` if it
+    /// contains all of them, or if this isn't a matrix.
+    pub fn viewed_rows(&self, view_bytes: u64) -> Option<u64> {
+        let all_rows = u64::from(self.rows);
+        let row_bytes = self.size_bytes.checked_div(all_rows)?.max(1);
+        let rows = view_bytes.div_ceil(row_bytes);
+        (self.experts == 1 && rows < all_rows).then_some(rows)
     }
 }
 
@@ -91,8 +102,21 @@ impl<'a> RawTensor<'a> {
     /// Total size, computed as `nb[3] * ne[3]`. This is correct for contiguous tensors, which all
     /// weights are, and doesn't need a table of block sizes per type.
     pub fn size_bytes(&self) -> u64 {
-        let last_stride = self.fields.u64(tensor::STRIDES + 24);
-        last_stride.saturating_mul(self.sizes()[3])
+        self.bytes_along(3)
+    }
+
+    /// Size of the memory that a view covers, including gaps between its rows. In a transposed view,
+    /// the last dimension doesn't have the largest stride. The first dimension is left out, because
+    /// the stride of a quantized type is the size of a block there.
+    pub fn view_bytes(&self) -> u64 {
+        self.bytes_along(1)
+            .max(self.bytes_along(2))
+            .max(self.bytes_along(3))
+    }
+
+    fn bytes_along(&self, dimension: usize) -> u64 {
+        let stride = self.fields.u64(tensor::STRIDES + 8 * dimension);
+        stride.saturating_mul(self.sizes()[dimension])
     }
 
     pub fn sources(self) -> impl Iterator<Item = Address> + use<'a> {
@@ -149,6 +173,7 @@ impl<'a> RawTensor<'a> {
             data: self.data(),
             memory,
             is_repacked: self.is_repacked(),
+            rows: to_u32(self.sizes()[1]),
             experts: to_u32(self.sizes()[2]),
             buffer: self.buffer(),
         }

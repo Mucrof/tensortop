@@ -149,6 +149,7 @@ mod tests {
             data: Address(1000),
             memory: Some(Memory::Cpu),
             is_repacked: false,
+            rows: 1,
             experts: 1,
             buffer: Address::NONE,
         };

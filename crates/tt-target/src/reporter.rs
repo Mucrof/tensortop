@@ -1803,6 +1803,7 @@ mod tests {
             data: Address(0),
             memory: None,
             is_repacked: false,
+            rows: 1,
             experts: 1,
             buffer: Address(buffer),
         };
@@ -1857,6 +1858,7 @@ mod tests {
             data: Address(0),
             memory: None,
             is_repacked: false,
+            rows: 1,
             experts: 1,
             buffer: Address::NONE,
         };
@@ -1987,6 +1989,7 @@ mod tests {
             data: Address(0),
             memory: None,
             is_repacked: false,
+            rows: 1,
             experts: 1,
             buffer: Address::NONE,
         };
@@ -2153,6 +2156,7 @@ mod tests {
                 data: self.mapping.address().plus(tensor.offset_bytes),
                 memory: Some(Memory::Cpu),
                 is_repacked: false,
+                rows: 0,
                 experts: 0,
                 buffer: self.mapping.address(),
             }
@@ -2304,6 +2308,7 @@ mod tests {
                 data: Address(data),
                 memory,
                 is_repacked,
+                rows: 1,
                 experts: 1,
                 buffer: Address::NONE,
             };
@@ -3342,6 +3347,7 @@ mod tests {
             data: heap.start,
             memory: Some(Memory::Cpu),
             is_repacked: false,
+            rows: 1,
             experts: 1,
             buffer: Address::NONE,
         }
@@ -3714,6 +3720,7 @@ mod tests {
             data: Address(u64::try_from((&raw const *memory).addr()).unwrap()),
             memory: Some(Memory::Cpu),
             is_repacked: false,
+            rows: 1,
             experts: 1,
             buffer: Address::NONE,
         };
@@ -3789,6 +3796,7 @@ mod tests {
             data,
             memory: Some(Memory::Cpu),
             is_repacked: index == 3,
+            rows: 1,
             experts: 1,
             buffer: Address::NONE,
         };
@@ -3888,6 +3896,7 @@ mod tests {
             data: Address(0),
             memory: None,
             is_repacked: false,
+            rows: 1,
             experts: 1,
             buffer: Address::NONE,
         };

@@ -197,6 +197,8 @@ struct CopiedTensor {
     /// The original if it's the result of an operation, or another tensor with the same content.
     result: Option<Address>,
     sizes: [u64; 4],
+    /// See [`RawTensor::view_bytes`].
+    view_bytes: u64,
 }
 
 /// The numbers of the chosen experts, as an operation uses them.
@@ -638,6 +640,16 @@ impl GraphReader {
                     continue;
                 };
                 graph.uses_expert_cache |= is_cached;
+                // Some graphs only read a few rows of a matrix, through a view. Gemma 3n reads the row
+                // of the padding token for images.
+                // ENGINE(llama.cpp b13710): src/models/gemma3n.cpp build_inp_per_layer
+                // ENGINE(ik_llama.cpp 34eb4f67): src/graphs/build_gemma4.cpp
+                let view_bytes = source_struct.map(|operand| operand.view_bytes());
+                let viewed_rows = view_bytes
+                    .or_else(|| Some(copy?.view_bytes))
+                    .filter(|_| access == Access::Whole)
+                    .and_then(|bytes| self.known_structs.by_id[weight.0].viewed_rows(bytes));
+                let access = viewed_rows.map_or(access, |_| Access::Rows);
                 let bit = match access {
                     Access::Whole => 1,
                     Access::Rows => 2,
@@ -656,13 +668,14 @@ impl GraphReader {
                     Access::Whole => {}
                     Access::Rows => {
                         let all = |sizes: [u64; 4]| sizes.into_iter().fold(1, u64::saturating_mul);
-                        let rows: u64 = other(1).map_or(0, all);
+                        let rows = viewed_rows.unwrap_or_else(|| other(1).map_or(0, all));
                         match graph.rows.iter_mut().find(|r| r.0 == weight) {
                             Some(known) => known.1 = known.1.saturating_add(rows),
                             None => graph.rows.push((weight, rows)),
                         }
                         let (table, ids) = (&self.known_structs.by_id[weight.0], node.source(1));
                         if graph.token_ids.is_none()
+                            && viewed_rows.is_none()
                             && is_token_table(&table.name)
                             && !self.is_result(block, ids)
                         {
@@ -946,10 +959,12 @@ impl GraphReader {
             // their content is different.
             let mut contents = found.iter().map(|at| self.same_values(block, *at));
             let first = contents.next();
+            let tensor = RawTensor::new(bytes, self.layout.variant);
             let copy = CopiedTensor {
                 weight: weight.or_else(|| found.iter().find_map(viewed_weight)),
                 result: first.filter(|first| contents.all(|other| other == *first)),
-                sizes: RawTensor::new(bytes, self.layout.variant).sizes(),
+                sizes: tensor.sizes(),
+                view_bytes: tensor.view_bytes(),
             };
             (*at, copy)
         });
@@ -1528,9 +1543,10 @@ mod tests {
         let up = weight(&mut memory, "up_exps", [8, 4, 16, 1]);
         let bias = weight(&mut memory, "bias_exps", [8, 16, 1, 1]);
         let unused = weight(&mut memory, "unused", [8, 8, 1, 1]);
-        let part = memory.add_tensor(&NewTensor {
+        let same_table = memory.add_tensor(&NewTensor {
             operation: VIEW,
             view_of: table,
+            sizes: [8, 100, 1, 1],
             ..NewTensor::default()
         });
         let kept = memory.add_tensor(&NewTensor {
@@ -1575,8 +1591,8 @@ mod tests {
             node(ADD_EXPERTS, one, false, &[tokens, bias, ids]),
             node(EXPERTS, one, false, &[up, tokens, ids]),
             // The embedding table again, as a matrix and through a view.
-            node(MULTIPLY, one, false, &[part, tokens]),
-            node(MULTIPLY, one, false, &[part, tokens]),
+            node(MULTIPLY, one, false, &[same_table, tokens]),
+            node(MULTIPLY, one, false, &[same_table, tokens]),
             // The engine doesn't compute these three.
             node(MULTIPLY, one, true, &[unused, tokens]),
             node(MULTIPLY, [8, 0, 1, 1], false, &[unused, tokens]),
@@ -1937,8 +1953,57 @@ mod tests {
             let graph = memory.add_graph(nodes, &[tokens, table]);
             let (graph, changes) = graph_reader().read(graph, || true);
             assert_eq!(changes.added[0].name, "token_types.weight");
-            assert_eq!(graph.unwrap().reads, [(WeightId(0), Access::Whole)]);
+            let graph = graph.unwrap();
+            assert_eq!(graph.reads, [(WeightId(0), Access::Rows)]);
+            assert_eq!(graph.rows, [(WeightId(0), 1)]);
         }
+    }
+
+    /// Some graphs read a row without looking it up, for example the one of the padding token.
+    #[test]
+    fn rows_are_counted_if_they_are_read_through_a_view() {
+        let reads = |sizes, strides: [u64; 4]| {
+            let mut memory = TestMemory::new();
+            let model = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
+            let table = memory.add_tensor(&NewTensor {
+                name: "per_layer_token_embd.weight",
+                sizes: [8, 100, 1, 1],
+                buffer: model,
+                ..NewTensor::default()
+            });
+            memory.used += 80 << 10;
+            let view = memory.add_tensor(&NewTensor {
+                operation: VIEW,
+                sizes,
+                view_of: table,
+                sources: &[table],
+                ..NewTensor::default()
+            });
+            for (i, stride) in strides.iter().enumerate() {
+                let at = memory.index(view) + tensor::STRIDES + 8 * i;
+                memory.write(at, &stride.to_le_bytes());
+            }
+            let sum = memory.add_tensor(&NewTensor {
+                operation: MULTIPLY,
+                sizes,
+                sources: &[view],
+                ..NewTensor::default()
+            });
+            let graph = memory.add_graph(&[view, sum], &[table]);
+            let graph = graph_reader().read(graph, || true).0.unwrap();
+            assert_eq!(graph.token_ids, None);
+            (graph.reads, graph.rows)
+        };
+        let rows = |count| {
+            let id = WeightId(0);
+            (vec![(id, Access::Rows)], vec![(id, count)])
+        };
+        let whole = (vec![(WeightId(0), Access::Whole)], Vec::new());
+        assert_eq!(reads([8, 1, 1, 1], [4, 32, 32, 32]), rows(1));
+        assert_eq!(reads([8, 3, 1, 1], [4, 32, 96, 96]), rows(3));
+        // The first half of every row, and the whole table with its dimensions in reverse order
+        assert_eq!(reads([4, 100, 1, 1], [4, 32, 3200, 3200]), whole);
+        assert_eq!(reads([1, 1, 100, 8], [3200, 3200, 32, 4]), whole);
     }
 
     /// Builds graphs with the expert cache (`--moe-cache-mib`). Layer 3 has 16 experts, and the cache
@@ -2085,6 +2150,7 @@ mod tests {
             data: Address::NONE,
             memory: Some(Memory::ExpertCache),
             is_repacked: false,
+            rows: 4,
             experts: 16,
             buffer: new.cache,
         };
