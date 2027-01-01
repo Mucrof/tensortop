@@ -3,8 +3,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::fs;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tt_model::{Piece, SetId};
 use tt_session::recording::{ReadError, Reader, VERSION, Writer, from_line, to_line};
@@ -234,6 +236,34 @@ fn list_that_needs_too_much_memory_is_rejected() {
     let line = format!(r#"{{"pass":1,"ns":1,"rows":[],"experts":[{experts}]}}"#);
     let error = from_line(&line).unwrap_err().to_string();
     assert!(error.starts_with("too many entries in a list"), "{error}");
+}
+
+/// A compressed recording of a few kilobytes can contain a line of 64 MiB that repeats the same value.
+/// If skipping a value took much longer than reading it, such a line would block the program.
+#[test]
+fn values_are_skipped_as_fast_as_they_are_read() {
+    const VALUES: usize = 2_000_000;
+    // The elapsed time would depend on what else is running.
+    let cpu_time = || {
+        let times = fs::read_to_string("/proc/thread-self/schedstat").unwrap();
+        Duration::from_nanos(times.split(' ').next().unwrap().parse().unwrap())
+    };
+    let time = |line: String| {
+        let before = cpu_time();
+        assert!(from_line(&line).is_ok());
+        cpu_time() - before
+    };
+    let numbers = vec!["0"; VALUES].join(",");
+    let read = time(format!(
+        r#"{{"disk":[{numbers}],"at":0,"model":1,"read":[],"gone":[],"tables":[]}}"#
+    ));
+    let skipped = time(format!(r#"{{"a later kind":[{numbers}]}}"#));
+    let escapes = r"\n".repeat(VALUES);
+    let escaped = time(format!(r#"{{"a later kind":"{escapes}"}}"#));
+    assert!(
+        skipped < 4 * read && escaped < 4 * read,
+        "{read:?} for numbers, {skipped:?} if they are skipped, {escaped:?} for escape sequences"
+    );
 }
 
 #[test]

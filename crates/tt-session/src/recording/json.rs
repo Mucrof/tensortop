@@ -185,8 +185,8 @@ impl<'a> Json<'a> {
 
     /// Reads the part of an escape sequence that follows the backslash.
     fn escaped(&mut self) -> Result<char, LineError> {
+        let before = *self;
         let letter = self.rest().chars().next();
-        let wrong = self.error("invalid escape sequence");
         self.position += letter.map_or(0, char::len_utf8);
         match letter {
             Some(same @ ('"' | '\\' | '/')) => Ok(same),
@@ -196,22 +196,23 @@ impl<'a> Json<'a> {
             Some('r') => Ok('\r'),
             Some('t') => Ok('\t'),
             Some('u') => {
-                let wrong = self.error("invalid unicode escape");
+                let before = *self;
+                let wrong = || before.error("invalid unicode escape");
                 let first = self.code()?;
                 let code = if (0xd800..0xdc00).contains(&first) && self.rest().starts_with("\\u") {
                     // Characters above U+FFFF are written as a surrogate pair.
                     self.position += 2;
                     let second = self.code()?;
                     if !(0xdc00..0xe000).contains(&second) {
-                        return Err(wrong);
+                        return Err(wrong());
                     }
                     0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
                 } else {
                     first
                 };
-                char::from_u32(code).ok_or(wrong)
+                char::from_u32(code).ok_or_else(wrong)
             }
-            _ => Err(wrong),
+            _ => Err(before.error("invalid escape sequence")),
         }
     }
 
@@ -261,17 +262,18 @@ impl<'a> Json<'a> {
     /// Skips any number that is valid in JSON. The format only uses non-negative integers, but
     /// later versions could add keys with other numbers.
     fn skip_number(&mut self) -> Result<(), LineError> {
-        let wrong = self.error("expected a value");
+        let before = *self;
+        let wrong = || before.error("expected a value");
         self.consume_if(b'-');
         let zero = self.rest().starts_with('0');
         let digits = self.skip_digits();
         if digits == 0 || (zero && digits > 1) {
-            return Err(wrong);
+            return Err(wrong());
         }
         if self.rest().starts_with('.') {
             self.position += 1;
             if self.skip_digits() == 0 {
-                return Err(wrong);
+                return Err(wrong());
             }
         }
         if self.rest().starts_with(['e', 'E']) {
@@ -280,7 +282,7 @@ impl<'a> Json<'a> {
                 self.position += 1;
             }
             if self.skip_digits() == 0 {
-                return Err(wrong);
+                return Err(wrong());
             }
         }
         Ok(())
