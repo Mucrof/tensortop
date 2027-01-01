@@ -10,7 +10,7 @@ use std::{
 
 use tt_fixtures::{Server, engine_directory, routed, routed_with_biases};
 use tt_model::{Piece, TensorId};
-use tt_session::{ModelId, Observation, Pass, PassBegan, SchedulerId, Session};
+use tt_session::{ContextId, ModelId, Observation, Pass, PassBegan, Session};
 use tt_target::Engine;
 
 use crate::{
@@ -63,7 +63,7 @@ fn sleep_and_wake(name: &str, options: &[&str]) -> Session {
     // are reported.
     let mut prompts = 0;
     for (graph, begin, end) in trace.passes() {
-        assert_eq!(graph.scheduler, SchedulerId(1));
+        assert_eq!(graph.context, ContextId(1));
         if is_prompt(begin) {
             assert_eq!(end.unwrap().experts, expected_experts(&routed, PROMPT));
             prompts += 1;

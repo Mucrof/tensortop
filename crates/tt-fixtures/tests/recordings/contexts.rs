@@ -1,4 +1,4 @@
-//! Only the passes of the main scheduler count, which isn't always the first one.
+//! Only the passes of the main context count, which isn't always the first one.
 
 use tt_fixtures::{ExpectedPass, Part};
 

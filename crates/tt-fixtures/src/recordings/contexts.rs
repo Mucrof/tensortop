@@ -1,4 +1,4 @@
-//! Several llama.cpp contexts for one model, each with its own scheduler.
+//! Several llama.cpp contexts for one model.
 
 use super::{Header, RecordingBuilder, Scenario, all_parts, idle_interval, pages, reads, tensor};
 use crate::Part;
@@ -22,17 +22,17 @@ fn model(later: Vec<(u64, u32)>) -> Model {
             tensor("blk.0.attn_output.weight", &[32, 96], 12288),
             tensor("output.weight", &[32, 64], 24576),
         ],
-        scheduler: 1,
-        scheduler_changes: later,
+        context: 1,
+        context_changes: later,
         is_draft: false,
     }
 }
 
-fn list(scheduler: u32, reads: Vec<Read>) -> Graph {
+fn list(context: u32, reads: Vec<Read>) -> Graph {
     Graph {
-        number: scheduler,
+        number: context,
         model: 1,
-        scheduler,
+        context,
         reads,
         selections: Vec::new(),
         cache_bytes: None,
@@ -60,9 +60,9 @@ fn start(recording: &mut RecordingBuilder, later: Vec<(u64, u32)>) {
     });
 }
 
-/// Adds a complete pass of a scheduler, and the disk traffic during that pass.
-fn pass(recording: &mut RecordingBuilder, scheduler: u32, tokens: u32, file: DiskInterval) {
-    let call = recording.begin(scheduler, tokens, 1);
+/// Adds a complete pass of a context, and the disk traffic during that pass.
+fn pass(recording: &mut RecordingBuilder, context: u32, tokens: u32, file: DiskInterval) {
+    let call = recording.begin(context, tokens, 1);
     recording.end(call, Vec::new(), vec![(0, u64::from(tokens))]);
     recording.disk(DiskInterval {
         calls: vec![call],
@@ -141,7 +141,7 @@ pub(super) fn back() -> Scenario {
 
 /// A draft model with an encoder, which prepares the drafts after each pass of the main model. Both
 /// run on the same context. But the encoder has no input tokens (calls 2 and 6), so its graph has a
-/// separate scheduler number. Page 1 contains the only tensor that it reads.
+/// separate context number. Page 1 contains the only tensor that it reads.
 pub(super) fn encoder() -> Scenario {
     let draft = Model {
         number: 2,
@@ -151,18 +151,18 @@ pub(super) fn encoder() -> Scenario {
             tensor("fc.weight", &[32, 32], 4096),
             tensor("blk.0.attn_output.weight", &[32, 64], 8192),
         ],
-        scheduler: 3,
+        context: 3,
         is_draft: true,
         ..model(Vec::new())
     };
     let mut recording = RecordingBuilder::new();
     start(&mut recording, Vec::new());
     recording.model(draft.clone());
-    for (scheduler, tensor) in [(2, 0), (3, 1)] {
+    for (context, tensor) in [(2, 0), (3, 1)] {
         let reads = reads(&[(tensor, Access::Whole, Location::File)]);
         recording.graph(Graph {
             model: 2,
-            ..list(scheduler, reads)
+            ..list(context, reads)
         });
     }
     recording.ram(RamSnapshot {
@@ -172,10 +172,10 @@ pub(super) fn encoder() -> Scenario {
         copies: Vec::new(),
         tables: Vec::new(),
     });
-    let mut call = |scheduler, tokens: u32, outputs, disk: DiskInterval| {
-        let call = recording.begin(scheduler, tokens, outputs);
+    let mut call = |context, tokens: u32, outputs, disk: DiskInterval| {
+        let call = recording.begin(context, tokens, outputs);
         // Only the main model has an embedding table.
-        let rows = (scheduler == 1).then_some((0, u64::from(tokens)));
+        let rows = (context == 1).then_some((0, u64::from(tokens)));
         recording.end(call, Vec::new(), rows.into_iter().collect());
         recording.disk(DiskInterval {
             calls: vec![call],

@@ -43,7 +43,7 @@ pub(super) fn attached() -> Scenario {
     let graph = |number, access| Graph {
         number,
         model: 1,
-        scheduler: 1,
+        context: 1,
         reads: reads(&[
             (0, Access::Rows, Location::File),
             (1, access, Location::File),
@@ -110,8 +110,8 @@ fn first_snapshot(recording: &mut RecordingBuilder) {
             expert_tensor("blk.0.ffn_down_exps.weight", [32, 48], 4, 38912),
             tensor("output_norm.weight", &[64], 63488),
         ],
-        scheduler: 1,
-        scheduler_changes: Vec::new(),
+        context: 1,
+        context_changes: Vec::new(),
         is_draft: false,
     });
     recording.ram(RamSnapshot {

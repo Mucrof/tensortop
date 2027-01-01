@@ -32,8 +32,8 @@ pub(super) fn long() -> Scenario {
             // Pages 11 and 12.
             tensor("output.weight", &[32, 64], 45056),
         ],
-        scheduler: 1,
-        scheduler_changes: Vec::new(),
+        context: 1,
+        context_changes: Vec::new(),
         is_draft: false,
     };
     let expert = |expert| Part::Expert {
@@ -46,7 +46,7 @@ pub(super) fn long() -> Scenario {
     recording.graph(Graph {
         number: 1,
         model: 1,
-        scheduler: 1,
+        context: 1,
         reads: reads(&[
             (0, Access::Rows, Location::File),
             (1, Access::Experts, Location::File),

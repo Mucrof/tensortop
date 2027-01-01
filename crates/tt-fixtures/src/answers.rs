@@ -321,7 +321,7 @@ fn is_partial(
     let Some(end) = pass.end else {
         // A pass is no longer running once the next one has begun. If its end was missed, its reads
         // are complete when an interval doesn't contain it.
-        let passes = passes::of_scheduler(events, model.number, pass.graph.scheduler);
+        let passes = passes::of_context(events, model.number, pass.graph.context);
         return passes.last().is_some_and(|last| last.begin.call == call)
             || intervals.last().filter(is_own).is_some();
     };
@@ -347,7 +347,7 @@ pub(crate) fn expected_passes(events: &[Event]) -> Vec<ExpectedPass> {
             continue;
         };
         let start = passes::start(events, pass.begin.call).unwrap_or(0);
-        let counted = passes::main_scheduler(&events[..start], model);
+        let counted = passes::main_context(&events[..start], model);
         let drafts = all[..index]
             .iter()
             .rev()
@@ -355,8 +355,8 @@ pub(crate) fn expected_passes(events: &[Event]) -> Vec<ExpectedPass> {
             .filter(|other| other.begin.tokens > 0)
             .count();
         let next = own.get(this + 1);
-        // The pass can't be queried before its scheduler has become the main one.
-        let since = model.scheduler_changes.last();
+        // The pass can't be queried before its context has become the main one.
+        let since = model.context_changes.last();
         let since = since.and_then(|(call, _)| passes::start(events, *call));
         let own_lines = until_last_about(events, model, &own[..=this]).len();
         let parts = Parts::new(events, model);
@@ -394,7 +394,7 @@ pub(crate) fn expected_passes(events: &[Event]) -> Vec<ExpectedPass> {
 }
 
 /// Whether `pass` was a draft pass for `this`: either a pass of a draft model, or a pass of the same
-/// model on another scheduler. `counted` was the main scheduler until then, so its passes don't
+/// model on another context. `counted` was the main context until then, so its passes don't
 /// count.
 fn is_draft_pass_of(
     events: &[Event],
@@ -403,7 +403,7 @@ fn is_draft_pass_of(
     counted: u32,
 ) -> bool {
     match pass.graph.model == this.graph.model {
-        true => ![counted, this.graph.scheduler].contains(&pass.graph.scheduler),
+        true => ![counted, this.graph.context].contains(&pass.graph.context),
         false => model(events, pass.graph.model).is_some_and(|model| model.is_draft),
     }
 }

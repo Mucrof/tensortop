@@ -1,9 +1,9 @@
-//! The passes of one scheduler. They are stored in small groups, and each group has a summary of
+//! The passes of one context. They are stored in small groups, and each group has a summary of
 //! what its passes used. A search for the last use of something skips all groups whose summary
 //! doesn't contain it, so it's fast even if the last use was long ago.
 //!
 //! A pass can consist of several parts: the pass itself and the draft passes before it, which are
-//! stored with their own scheduler.
+//! stored with their own context.
 
 use std::cmp::Ordering;
 use std::collections::VecDeque;
@@ -41,7 +41,7 @@ pub(crate) struct PassRecord {
     pub access: Arc<[u16]>,
     /// Size of `access` if this is the first pass that uses it, otherwise 0.
     pub access_bytes: usize,
-    /// Number of passes of other schedulers that began since the previous pass.
+    /// Number of passes of other contexts that began since the previous pass.
     pub other_passes: u32,
     /// Kind of the pass if its model isn't a draft model.
     pub kind: PassKind,
@@ -157,7 +157,7 @@ impl Group {
     }
 }
 
-/// The passes of a scheduler, with indices from 0. The number of a pass is its index plus one.
+/// The passes of a context, with indices from 0. The number of a pass is its index plus one.
 #[derive(Default, Debug)]
 pub(crate) struct Passes {
     groups: VecDeque<Group>,
@@ -209,7 +209,7 @@ impl Passes {
         group.records.get_mut(index)
     }
 
-    /// Finds the pass of a compute call. The calls of one scheduler are in ascending order.
+    /// Finds the pass of a compute call. The calls of one context are in ascending order.
     pub(crate) fn find(&self, call: CallId) -> Option<u64> {
         let last = self.last()?;
         // Almost all observations are about the latest pass.

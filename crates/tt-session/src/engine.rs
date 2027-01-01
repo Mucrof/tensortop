@@ -113,8 +113,8 @@ pub(crate) fn engine_state<'a>(
     }
     let open = || {
         loaded().flat_map(|model| {
-            let schedulers = model.schedulers.iter();
-            let last = schedulers.filter_map(|scheduler| scheduler.passes.last());
+            let contexts = model.contexts.iter();
+            let last = contexts.filter_map(|context| context.passes.last());
             let open =
                 last.filter(|pass| pass.end.is_none() && model.is_current_load(pass.pass.began));
             open.map(move |pass| (model, pass))

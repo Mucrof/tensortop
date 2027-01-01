@@ -36,7 +36,7 @@ pub(super) fn asked() -> Scenario {
         Graph {
             number,
             model: 1,
-            scheduler: 1,
+            context: 1,
             reads: reads(&read),
             selections: sets(),
             cache_bytes: None,
@@ -129,8 +129,8 @@ fn model() -> Model {
             // The start of page 14.
             tensor("output_norm.weight", &[64], 57344),
         ],
-        scheduler: 1,
-        scheduler_changes: Vec::new(),
+        context: 1,
+        context_changes: Vec::new(),
         is_draft: false,
     }
 }

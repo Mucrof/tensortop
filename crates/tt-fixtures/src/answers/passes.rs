@@ -24,7 +24,7 @@ impl RecordedPass<'_> {
     }
 }
 
-/// The passes of all schedulers, in the order in which they began.
+/// The passes of all contexts, in the order in which they began.
 pub(super) fn all(lines: &[Event]) -> Vec<RecordedPass<'_>> {
     let mut passes = Vec::new();
     for event in lines {
@@ -89,11 +89,11 @@ fn continues_text(lines: &[Event], before: &[RecordedPass], pass: &RecordedPass)
     is_draft && continues
 }
 
-/// Returns the main scheduler of a model after these lines. Only its passes count.
-pub(super) fn main_scheduler(lines: &[Event], model: &Model) -> u32 {
+/// Returns the main context of a model after these lines. Only its passes count.
+pub(super) fn main_context(lines: &[Event], model: &Model) -> u32 {
     let has_begun = |(call, _): &&(u64, u32)| start(lines, *call).is_some();
-    let later = model.scheduler_changes.iter().rev().find(has_begun);
-    later.map_or(model.scheduler, |(_, scheduler)| *scheduler)
+    let later = model.context_changes.iter().rev().find(has_begun);
+    later.map_or(model.context, |(_, context)| *context)
 }
 
 /// Returns the index of the event with which a call begins.
@@ -102,18 +102,18 @@ pub(super) fn start(lines: &[Event], call: u64) -> Option<usize> {
     lines.iter().position(is_it)
 }
 
-/// The passes of a model, without draft passes on another scheduler.
+/// The passes of a model, without draft passes on another context.
 pub(super) fn passes_of<'a>(lines: &'a [Event], model: &Model) -> Vec<RecordedPass<'a>> {
-    of_scheduler(lines, model.number, main_scheduler(lines, model))
+    of_context(lines, model.number, main_context(lines, model))
 }
 
-pub(super) fn of_scheduler(lines: &[Event], model: u32, scheduler: u32) -> Vec<RecordedPass<'_>> {
+pub(super) fn of_context(lines: &[Event], model: u32, context: u32) -> Vec<RecordedPass<'_>> {
     let mut passes = all(lines);
-    passes.retain(|pass| (pass.graph.model, pass.graph.scheduler) == (model, scheduler));
+    passes.retain(|pass| (pass.graph.model, pass.graph.context) == (model, context));
     passes
 }
 
-/// The passes of a model on all schedulers, as described by the lines so far, and the draft passes
+/// The passes of a model on all contexts, as described by the lines so far, and the draft passes
 /// that are a part of each of them.
 pub(super) struct Parts<'a> {
     /// For each pass, in the order in which they began: its draft passes, latest first, and the pass
@@ -125,17 +125,17 @@ impl<'a> Parts<'a> {
     pub(super) fn new(lines: &'a [Event], model: &Model) -> Parts<'a> {
         let mut passes = all(lines);
         passes.retain(|pass| pass.graph.model == model.number);
-        // The passes that other schedulers have run since the previous pass. A pass that began
-        // before its scheduler was the main one has none. In no recording, more than 64 of them
+        // The passes that other contexts have run since the previous pass. A pass that began
+        // before its context was the main one has none. In no recording, more than 64 of them
         // precede a pass, or the model is unloaded in between.
         let parts = |(index, pass): (usize, &RecordedPass<'a>)| {
             let begin = start(lines, pass.begin.call).unwrap_or(0);
-            let scheduler = pass.graph.scheduler;
-            let counted = [scheduler, main_scheduler(&lines[..begin], model)];
-            let is_main = main_scheduler(&lines[..=begin], model) == scheduler;
+            let context = pass.graph.context;
+            let counted = [context, main_context(&lines[..begin], model)];
+            let is_main = main_context(&lines[..=begin], model) == context;
             let before = passes[..index].iter().rev();
             let drafts =
-                before.take_while(|other| is_main && !counted.contains(&other.graph.scheduler));
+                before.take_while(|other| is_main && !counted.contains(&other.graph.context));
             drafts.chain([pass]).copied().collect()
         };
         Parts {

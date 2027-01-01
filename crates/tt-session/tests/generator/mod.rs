@@ -6,9 +6,9 @@ use tt_model::{
     TensorTable, TensorType,
 };
 use tt_session::{
-    Access, AccessedWindow, CallId, ComputeGraph, CopyRange, DiskInterval, ExpertSelection,
-    FoundLocations, GraphId, Location, ModelId, Observation, PageRun, PassBegan, PassEnded,
-    PieceList, ProcessCounters, RamSnapshot, Read, Reason, SchedulerId, Source, SourceState, Start,
+    Access, AccessedWindow, CallId, ComputeGraph, ContextId, CopyRange, DiskInterval,
+    ExpertSelection, FoundLocations, GraphId, Location, ModelId, Observation, PageRun, PassBegan,
+    PassEnded, PieceList, ProcessCounters, RamSnapshot, Read, Reason, Source, SourceState, Start,
     TableBytes, TableRows, TableTraffic, Time, UncheckedReason, UsedExperts,
 };
 
@@ -44,8 +44,8 @@ impl Random {
 struct LoadedModel {
     id: ModelId,
     model: Model,
-    /// The scheduler of the model's first graph, which reads the whole model.
-    scheduler: SchedulerId,
+    /// The context of the model's first graph, which reads the whole model.
+    context: ContextId,
     /// The pages for which the last snapshot only reported a total.
     totals_only: Vec<(FileIndex, PageRange)>,
 }
@@ -177,7 +177,7 @@ impl Generator {
             Observation::ModelFound { model, table, .. } => self.models.push(LoadedModel {
                 id: *model,
                 model: Model::new(table.clone()).unwrap(),
-                scheduler: SchedulerId(model.0 * 10),
+                context: ContextId(model.0 * 10),
                 totals_only: Vec::new(),
             }),
             Observation::Ram(ram) => {
@@ -355,15 +355,15 @@ impl Generator {
         if random.one_in(3) {
             experts.reverse();
         }
-        let scheduler = match is_first {
-            true => model.scheduler,
-            false => SchedulerId(model.scheduler.0 + random.below_u32(3)),
+        let context = match is_first {
+            true => model.context,
+            false => ContextId(model.context.0 + random.below_u32(3)),
         };
         let graph = u32::try_from(self.graphs.len()).unwrap() + 1;
         Observation::Graph(ComputeGraph {
             graph: GraphId(graph),
             model: model.id,
-            scheduler,
+            context,
             matched: random.below_u32(3).min(u32::from(!reads.is_empty())),
             reads,
             selections: experts,

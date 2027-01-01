@@ -28,10 +28,10 @@ mod stats;
 mod usage;
 
 pub use observation::{
-    Access, AccessedWindow, CallId, ComputeGraph, CopyRange, DiskInterval, EngineInfo,
+    Access, AccessedWindow, CallId, ComputeGraph, ContextId, CopyRange, DiskInterval, EngineInfo,
     ExpertSelection, FoundLocations, GraphId, Location, Machine, ModelId, Observation, PageRun,
-    PassBegan, PassEnded, PieceList, ProcessCounters, RamSnapshot, Read, Reason, SchedulerId,
-    Source, SourceState, Start, TableBytes, TableRows, TableTraffic, Target, Time, UncheckedReason,
+    PassBegan, PassEnded, PieceList, ProcessCounters, RamSnapshot, Read, Reason, Source,
+    SourceState, Start, TableBytes, TableRows, TableTraffic, Target, Time, UncheckedReason,
     UsedExperts,
 };
 pub use run_usage::RunUsage;

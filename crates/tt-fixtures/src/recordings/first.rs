@@ -33,8 +33,8 @@ pub(super) fn first() -> Scenario {
             // The rest of page 20, and pages 21 to 24.
             tensor("output.weight", &[64, 64], 82176),
         ],
-        scheduler: 1,
-        scheduler_changes: Vec::new(),
+        context: 1,
+        context_changes: Vec::new(),
         is_draft: false,
     };
     let sets = vec![ExpertSelection {
@@ -48,7 +48,7 @@ pub(super) fn first() -> Scenario {
     recording.graph(Graph {
         number: 1,
         model: 1,
-        scheduler: 1,
+        context: 1,
         reads: reads(&[
             (0, Access::Rows, Location::File),
             (1, Access::Whole, Location::File),

@@ -8,10 +8,10 @@ use tt_model::{Model, Piece, TensorId};
 
 use tt_session::{
     Access, Accessed, AccessedWindow, Amount, BytesByLocation, BytesRead, CallId, ComputeGraph,
-    DiskActivity, DiskInterval, Engine, EngineState, FoundLocations, GraphId, GraphMatch,
-    LoadState, Location, ModelId, Observation, PageRun, Pass, PassBegan, PassEnd, PassEnded,
-    PassKind, PassNumber, PieceList, ProcessCounters, RamSnapshot, Read, Reason, Residency,
-    SchedulerId, Source, SourceState, Start, Stats, TableTraffic, Time, UnattributedReads,
+    ContextId, DiskActivity, DiskInterval, Engine, EngineState, FoundLocations, GraphId,
+    GraphMatch, LoadState, Location, ModelId, Observation, PageRun, Pass, PassBegan, PassEnd,
+    PassEnded, PassKind, PassNumber, PieceList, ProcessCounters, RamSnapshot, Read, Reason,
+    Residency, Source, SourceState, Start, Stats, TableTraffic, Time, UnattributedReads,
     UncheckedReason, Usage, UseCount, UsedExperts, WorkingSet,
 };
 
@@ -22,8 +22,8 @@ const MAX_COMPARED_PASSES: usize = 64;
 /// Byte ranges per tensor, relative to its start. They are sorted and don't overlap.
 type ByteRanges = BTreeMap<TensorId, Vec<(u64, u64)>>;
 
-/// Identifies the passes that one scheduler runs with one model.
-type ContextOfModel = (ModelId, SchedulerId);
+/// Identifies the passes that one context runs with one model.
+type ContextOfModel = (ModelId, ContextId);
 
 #[derive(Default, Debug)]
 pub struct ReferenceSession {
@@ -41,7 +41,7 @@ pub struct ReferenceSession {
     /// The lines of passes that began before the last unload or reload of their model, but were
     /// reported after it.
     late_begins: Vec<(usize, ModelId)>,
-    /// All main schedulers so far, each with the line of the pass that made it the main one.
+    /// All main contexts so far, each with the line of the pass that made it the main one.
     main_contexts: Vec<(usize, ContextOfModel)>,
     ends: BTreeMap<CallId, (usize, PassEnded)>,
     intervals: Vec<(usize, DiskInterval)>,
@@ -351,7 +351,7 @@ impl ReferenceSession {
 
     fn check_begin(&self, pass: &PassBegan) -> Result<(), String> {
         let (_, graph) = self.graphs.get(&pass.graph).ok_or("unknown graph")?;
-        let context = (graph.model, graph.scheduler);
+        let context = (graph.model, graph.context);
         if self.begins.iter().any(|(_, other)| other.call == pass.call) {
             return Err("the call has already begun".to_owned());
         }
@@ -481,7 +481,7 @@ impl ReferenceSession {
         }
     }
 
-    // Models, schedulers and passes.
+    // Models, contexts and passes.
 
     fn page(&self) -> u64 {
         self.start.as_ref().map_or(4096, |start| start.page.bytes())
@@ -614,7 +614,7 @@ impl ReferenceSession {
 
     fn max_graph_bytes(&self, context: ContextOfModel) -> u64 {
         let graphs = self.graphs.values().map(|(_, graph)| graph);
-        let graphs = graphs.filter(|graph| (graph.model, graph.scheduler) == context);
+        let graphs = graphs.filter(|graph| (graph.model, graph.context) == context);
         graphs
             .map(|graph| self.read_bytes(graph))
             .max()
@@ -622,16 +622,16 @@ impl ReferenceSession {
     }
 
     /// Returns the sort key of a model. The model whose graphs read the most bytes comes first. If
-    /// two are equal, the one whose scheduler appeared first comes first.
+    /// two are equal, the one whose context appeared first comes first.
     fn rank(&self, model: ModelId) -> Option<(std::cmp::Reverse<u64>, usize)> {
         let first_line = |context: ContextOfModel| {
             let graphs = self.graphs.values();
-            let matching = graphs.filter(|(_, graph)| (graph.model, graph.scheduler) == context);
+            let matching = graphs.filter(|(_, graph)| (graph.model, graph.context) == context);
             matching.map(|(line, _)| *line).min()
         };
         let graphs = self.graphs.values().map(|(_, graph)| graph);
         let contexts = graphs.filter(|graph| graph.model == model);
-        let contexts = contexts.map(|graph| (graph.model, graph.scheduler));
+        let contexts = contexts.map(|graph| (graph.model, graph.context));
         contexts
             .filter_map(|context| {
                 let max = self.max_graph_bytes(context);
@@ -646,24 +646,24 @@ impl ReferenceSession {
 
     fn context_of(&self, begin: &PassBegan) -> ContextOfModel {
         let graph = self.graph_of(begin);
-        (graph.model, graph.scheduler)
+        (graph.model, graph.context)
     }
 
-    /// Returns the passes of a scheduler as indices into `begins`.
+    /// Returns the passes of a context as indices into `begins`.
     fn passes_of_context(&self, context: ContextOfModel) -> Vec<usize> {
         let of = |index: &usize| self.context_of(&self.begins[*index].1) == context;
         (0..self.begins.len()).filter(of).collect()
     }
 
-    /// Returns the main scheduler before this line.
+    /// Returns the main context before this line.
     fn main_context_before(&self, model: ModelId, line: usize) -> Option<ContextOfModel> {
         let mains = self.main_contexts.iter().rev();
         let mut mains = mains.filter(|(since, (id, _))| *since < line && *id == model);
         mains.next().map(|(_, context)| *context)
     }
 
-    /// Decides whether the scheduler of the latest pass becomes the main one. This happens if it
-    /// has run too many passes since the last pass of the main scheduler, because then that one is
+    /// Decides whether the context of the latest pass becomes the main one. This happens if it
+    /// has run too many passes since the last pass of the main context, because then that one is
     /// probably no longer used. The limit depends on how much of the model each of them reads. A
     /// compute call without input tokens doesn't count.
     fn update_main_context(&mut self) {
@@ -713,7 +713,7 @@ impl ReferenceSession {
         })
     }
 
-    /// Returns all passes since the last one of this scheduler or of the main one, except for those
+    /// Returns all passes since the last one of this context or of the main one, except for those
     /// from before the model was loaded.
     fn passes_since_previous(&self, index: usize) -> Vec<usize> {
         let (line, begin) = &self.begins[index];
@@ -734,8 +734,8 @@ impl ReferenceSession {
         (first..index).filter(is_since_load).collect()
     }
 
-    /// Returns a pass and its draft passes. Those are the last 64 passes that other schedulers have
-    /// run with the same model since the previous pass. Only a pass of the main scheduler has any.
+    /// Returns a pass and its draft passes. Those are the last 64 passes that other contexts have
+    /// run with the same model since the previous pass. Only a pass of the main context has any.
     fn parts_of(&self, index: usize) -> Vec<usize> {
         let (line, begin) = &self.begins[index];
         let context = self.context_of(begin);
@@ -902,7 +902,7 @@ impl ReferenceSession {
         })
     }
 
-    /// Returns the number of the pass, counted among the passes of the main scheduler.
+    /// Returns the number of the pass, counted among the passes of the main context.
     pub fn number_of_pass(&self, point: StatePoint) -> Option<PassNumber> {
         let index = self
             .passes_of(point.model)
@@ -2093,10 +2093,8 @@ impl ReferenceSession {
         let graph = self.graph_of(begin);
         let end = self.ends.get(&begin.call);
         if end.is_none() {
-            let is_last = self
-                .passes_of_context((graph.model, graph.scheduler))
-                .last()
-                == Some(&index);
+            let is_last =
+                self.passes_of_context((graph.model, graph.context)).last() == Some(&index);
             if is_last && !self.is_abandoned(begin) {
                 return true;
             }
@@ -2499,7 +2497,7 @@ impl ReferenceSession {
         let is_open = |begin: &PassBegan| {
             let graph = self.graph_of(begin);
             let last = self
-                .passes_of_context((graph.model, graph.scheduler))
+                .passes_of_context((graph.model, graph.context))
                 .last()
                 .copied();
             let is_last = last.is_some_and(|last| self.begins[last].1.call == begin.call);

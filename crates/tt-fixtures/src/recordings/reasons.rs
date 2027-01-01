@@ -33,14 +33,14 @@ pub(super) fn reasons() -> Scenario {
             // Pages 19 and 20.
             tensor("output.weight", &[32, 64], 77824),
         ],
-        scheduler: 1,
-        scheduler_changes: Vec::new(),
+        context: 1,
+        context_changes: Vec::new(),
         is_draft: false,
     };
     let graph = Graph {
         number: 1,
         model: 1,
-        scheduler: 1,
+        context: 1,
         reads: reads(&[
             (0, Access::Rows, Location::File),
             (1, Access::Experts, Location::File),

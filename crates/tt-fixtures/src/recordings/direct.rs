@@ -34,7 +34,7 @@ pub(super) fn direct() -> Scenario {
     recording.graph(Graph {
         number: 1,
         model: 1,
-        scheduler: 1,
+        context: 1,
         reads: reads(&[
             (0, Access::Rows, Location::Copied),
             (1, Access::Whole, Location::Copied),
@@ -126,8 +126,8 @@ fn model() -> Model {
             // The start of page 15.
             tensor("output_norm.weight", &[64], 61440),
         ],
-        scheduler: 1,
-        scheduler_changes: Vec::new(),
+        context: 1,
+        context_changes: Vec::new(),
         is_draft: false,
     }
 }

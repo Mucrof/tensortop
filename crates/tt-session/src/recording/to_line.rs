@@ -139,7 +139,7 @@ fn write_table(line: &mut Object, table: &TensorTable) {
 fn write_graph(line: &mut Object, graph: &ComputeGraph) {
     line.number("list", graph.graph.0);
     line.number("model", graph.model.0);
-    line.number("scheduler", graph.scheduler.0);
+    line.number("scheduler", graph.context.0);
     line.list("reads", &graph.reads, |text, read| {
         let (access, name) = (access_word(read.access), location_word(read.location));
         push(

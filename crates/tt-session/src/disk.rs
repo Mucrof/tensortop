@@ -85,7 +85,7 @@ impl ModelState {
     /// none or if some have been dropped.
     fn intervals_of(&self, number: u64) -> Option<impl Iterator<Item = (u64, &Interval)>> {
         let this = PassId {
-            scheduler: self.main?,
+            context: self.main?,
             index: number,
         };
         let pass = self.passes()?.get(number)?;
@@ -150,7 +150,7 @@ impl ModelState {
         let began = |pass: &PassRecord| -> Time { pass.pass.began };
         let between = self.intervals.ended(pass.map(began), next.map(began));
         let is_between = move |interval: &&Interval| {
-            let is_part = |id: &PassId| Some(self.whole(*id).scheduler) == self.main;
+            let is_part = |id: &PassId| Some(self.whole(*id).context) == self.main;
             interval.line > line && !interval.passes.iter().any(is_part)
         };
         let mut intervals = between.filter(is_between).peekable();
@@ -352,11 +352,11 @@ impl ModelState {
         Amount::new(used, may_be_more && used < read.all)
     }
 
-    /// Returns the pass of the main scheduler that a pass is a part of, or the pass itself.
+    /// Returns the pass of the main context that a pass is a part of, or the pass itself.
     fn whole(&self, id: PassId) -> PassId {
         let whole = self.record(id).and_then(|pass| pass.part_of);
         whole
-            .filter(|whole| Some(whole.scheduler) == self.main)
+            .filter(|whole| Some(whole.context) == self.main)
             .unwrap_or(id)
     }
 
@@ -367,7 +367,7 @@ impl ModelState {
         let mut users = interval.passes.to_vec();
         for id in &interval.passes {
             let whole = self.whole(*id);
-            if Some(whole.scheduler) == self.main && run.binary_search(&whole.index).is_ok() {
+            if Some(whole.context) == self.main && run.binary_search(&whole.index).is_ok() {
                 users.push(whole);
                 users.extend(self.record(whole).iter().flat_map(|pass| &*pass.drafts));
             }

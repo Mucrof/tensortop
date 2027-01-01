@@ -15,9 +15,9 @@ use tt_model::{
     TensorTable, TensorType,
 };
 use tt_session::{
-    Access, CallId, ComputeGraph, DiskInterval, ExpertSelection, GraphId, Location, ModelId,
-    ModelView, Observation, PageRun, PassBegan, PassEnded, PassKind, PassNumber, ProcessCounters,
-    RamSnapshot, Read, SchedulerId, Session, Start, TableRows, Time, UsedExperts,
+    Access, CallId, ComputeGraph, ContextId, DiskInterval, ExpertSelection, GraphId, Location,
+    ModelId, ModelView, Observation, PageRun, PassBegan, PassEnded, PassKind, PassNumber,
+    ProcessCounters, RamSnapshot, Read, Session, Start, TableRows, Time, UsedExperts,
 };
 
 const PAGE: u64 = 4096;
@@ -170,7 +170,7 @@ impl Engine {
         let graph = ComputeGraph {
             graph: GraphId(1),
             model: MODEL,
-            scheduler: SchedulerId(1),
+            context: ContextId(1),
             reads: tensors().map(read).collect(),
             selections: sets
                 .map(|set| ExpertSelection {

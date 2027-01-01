@@ -35,10 +35,10 @@ pub(crate) struct UnlistedActivity {
     pub direct_bytes: u64,
 }
 
-/// Identifies a pass by the index of its scheduler in the model and its index in that scheduler.
+/// Identifies a pass by the index of its context in the model and its index in that context.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) struct PassId {
-    pub scheduler: usize,
+    pub context: usize,
     pub index: u64,
 }
 

@@ -62,11 +62,11 @@ pub(crate) struct Model {
     /// File names and sizes.
     pub files: Vec<(&'static str, u64)>,
     pub tensors: Vec<Tensor>,
-    /// The main scheduler of the model. Another one that reads the same file computes draft passes,
+    /// The main context of the model. Another one that reads the same file computes draft passes,
     /// as an MTP head does.
-    pub scheduler: u32,
-    /// Changes of the main scheduler: from this call on, the passes of this scheduler count.
-    pub scheduler_changes: Vec<(u64, u32)>,
+    pub context: u32,
+    /// Changes of the main context: from this call on, the passes of this context count.
+    pub context_changes: Vec<(u64, u32)>,
     /// Set for a draft model, which proposes tokens for another model.
     pub is_draft: bool,
 }
@@ -104,7 +104,7 @@ pub(crate) enum Location {
 pub(crate) struct Graph {
     pub number: u32,
     pub model: u32,
-    pub scheduler: u32,
+    pub context: u32,
     pub reads: Vec<Read>,
     pub selections: Vec<ExpertSelection>,
     pub cache_bytes: Option<u64>,
@@ -358,7 +358,7 @@ impl Graph {
             r#"{{"list":{},"model":{},"scheduler":{},"reads":{reads},"experts":{sets},"matched":{}{cache}}}"#,
             self.number,
             self.model,
-            self.scheduler,
+            self.context,
             matched.len(),
         )
     }

@@ -35,8 +35,8 @@ pub(super) fn passes() -> Scenario {
             // The rest of page 25, pages 26 to 28, and the start of page 29.
             tensor("output.weight", &[64, 64], 102656),
         ],
-        scheduler: 1,
-        scheduler_changes: Vec::new(),
+        context: 1,
+        context_changes: Vec::new(),
         is_draft: false,
     };
     let sets: Vec<ExpertSelection> = [2, 4]
@@ -69,7 +69,7 @@ pub(super) fn passes() -> Scenario {
     let graph = |number, accesses: &[_]| Graph {
         number,
         model: 1,
-        scheduler: 1,
+        context: 1,
         reads: reads(accesses),
         selections: sets.clone(),
         cache_bytes: None,

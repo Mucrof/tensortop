@@ -955,9 +955,9 @@ fn listing_pages_of_a_counted_tensor_is_rejected() {
     is_refused(&mut session, "[0,8,1,0]", "");
 }
 
-/// An engine can create a new context for every request and never use the old ones again. Each of
-/// them has its own scheduler, and with this many experts, a pass needs 3.6 kB. The limit leaves
-/// room for 80 passes: the last 16, which are always kept, and 64 draft passes of the oldest one.
+/// An engine can create a new context for every request and never use the old ones again. With this
+/// many experts, a pass needs 3.6 kB. The limit leaves room for 80 passes: the last 16, which are
+/// always kept, and 64 draft passes of the oldest one.
 #[test]
 fn abandoned_contexts_are_freed() {
     const KEEP_BYTES: usize = 290_000;
@@ -969,8 +969,8 @@ fn abandoned_contexts_are_freed() {
     let mut pass = |session: &mut Session, context: u32| {
         call += 1;
         let graph = GRAPH.replace(r#""list":7"#, &format!(r#""list":{context}"#));
-        let scheduler = format!(r#""scheduler":{context}"#);
-        play(session, &graph.replace(r#""scheduler":1"#, &scheduler));
+        let number = format!(r#""scheduler":{context}"#);
+        play(session, &graph.replace(r#""scheduler":1"#, &number));
         let at = 1000 * call;
         for line in [
             format!(r#"{{"begin":{call},"at":{at},"list":{context},"tokens":1,"outputs":1}}"#),
@@ -1031,9 +1031,9 @@ fn abandoned_contexts_are_freed() {
 /// than all kept passes of the first context, but it must still be known what was in RAM after it.
 #[test]
 fn history_covers_passes_of_all_contexts() {
-    let graph = |number: u32, scheduler: u32, reads: &str| {
+    let graph = |number: u32, context: u32, reads: &str| {
         format!(
-            r#"{{"list":{number},"model":1,"scheduler":{scheduler},"reads":[{reads}],"experts":[],"matched":1}}"#
+            r#"{{"list":{number},"model":1,"scheduler":{context},"reads":[{reads}],"experts":[],"matched":1}}"#
         )
     };
     let router = r#"[1,"whole","file"]"#;

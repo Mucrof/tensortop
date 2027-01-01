@@ -122,7 +122,7 @@ fn load(recording: &mut RecordingBuilder) {
     recording.graph(Graph {
         number: 1,
         model: 1,
-        scheduler: 1,
+        context: 1,
         reads: reads(&[
             (0, Access::Rows, Location::File),
             (1, Access::Whole, Location::File),
@@ -154,8 +154,8 @@ fn model() -> Model {
             tensor("token_embd.weight", &[64, 64], 4096),
             tensor("output.weight", &[64, 64], 20480),
         ],
-        scheduler: 1,
-        scheduler_changes: Vec::new(),
+        context: 1,
+        context_changes: Vec::new(),
         is_draft: false,
     }
 }

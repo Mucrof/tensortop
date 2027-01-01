@@ -199,16 +199,16 @@ pub enum EngineActivity {
 pub struct ExpectedPass {
     /// Model number in the recording. Passes of unloaded models are included.
     pub model: u32,
-    /// Counted from 1 for each model. If several schedulers run the same model, only the passes of
-    /// the main one count, meaning the scheduler that is the main one at the end of the recording.
+    /// Counted from 1 for each model. If several contexts run the same model, only the passes of
+    /// the main one count, meaning the context that is the main one at the end of the recording.
     pub pass: u64,
-    /// Compute call number, as in its lines. All schedulers share this counter.
+    /// Compute call number, as in its lines. All contexts share this counter.
     pub call: u64,
     /// Last line that affects the answers about this pass, counted from 1. From there on they stay
     /// the same while the model is loaded.
     ///
     /// If the pass shares an interval with others, their end lines matter too, because they show
-    /// how much of the data read from disk was used. If its scheduler only becomes the main one
+    /// how much of the data read from disk was used. If its context only becomes the main one
     /// later, this is the line where that happens.
     pub last_line: u64,
     pub began_ns: u64,

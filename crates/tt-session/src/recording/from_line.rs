@@ -11,10 +11,10 @@ use super::json::Json;
 use super::to_line::{source_word, unchecked_word};
 use super::{LineError, VERSION};
 use crate::{
-    Access, AccessedWindow, CallId, ComputeGraph, CopyRange, DiskInterval, EngineInfo,
+    Access, AccessedWindow, CallId, ComputeGraph, ContextId, CopyRange, DiskInterval, EngineInfo,
     ExpertSelection, FoundLocations, GraphId, Location, Machine, ModelId, Observation, PageRun,
-    PassBegan, PassEnded, PieceList, ProcessCounters, RamSnapshot, Read, Reason, SchedulerId,
-    Source, SourceState, Start, TableBytes, TableRows, TableTraffic, Target, Time, UncheckedReason,
+    PassBegan, PassEnded, PieceList, ProcessCounters, RamSnapshot, Read, Reason, Source,
+    SourceState, Start, TableBytes, TableRows, TableTraffic, Target, Time, UncheckedReason,
     UsedExperts,
 };
 
@@ -266,14 +266,14 @@ fn read_load_state(json: &mut Json, kind: &str) -> Result<Observation> {
 }
 
 fn read_graph(json: &mut Json) -> Result<ComputeGraph> {
-    let (mut graph, mut model, mut scheduler) = (None, None, None);
+    let (mut graph, mut model, mut context) = (None, None, None);
     let (mut reads, mut experts, mut matched, mut cache_bytes) = (None, None, None, None);
     let (mut uses_expert_cache, mut ends_on_gpu, mut computes_logits) = (false, false, true);
     json.object(|json, key| {
         match key {
             "list" => graph = Some(GraphId(json.small()?)),
             "model" => model = Some(ModelId(json.small()?)),
-            "scheduler" => scheduler = Some(SchedulerId(json.small()?)),
+            "scheduler" => context = Some(ContextId(json.small()?)),
             "reads" => reads = Some(json.list(read_access)?),
             "experts" => experts = Some(json.list(read_selection)?),
             "matched" => matched = Some(json.small()?),
@@ -288,7 +288,7 @@ fn read_graph(json: &mut Json) -> Result<ComputeGraph> {
     Ok(ComputeGraph {
         graph: need(graph, "list")?,
         model: need(model, "model")?,
-        scheduler: need(scheduler, "scheduler")?,
+        context: need(context, "scheduler")?,
         reads: need(reads, "reads")?,
         selections: need(experts, "experts")?,
         matched: need(matched, "matched")?,

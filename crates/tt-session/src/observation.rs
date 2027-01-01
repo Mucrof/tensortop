@@ -12,16 +12,16 @@ pub struct Time(pub u64);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct ModelId(pub u32);
 
-/// Identifies a ggml scheduler. Every llama.cpp context has its own, including the context of a
-/// draft model.
+/// Identifies a llama.cpp context, which has the KV cache and the compute graphs of a model. A
+/// draft model or a multi-token prediction head has a separate context.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct SchedulerId(pub u32);
+pub struct ContextId(pub u32);
 
 /// Identifies a compute graph within a session.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct GraphId(pub u32);
 
-/// Sequence number of a compute call, shared by all schedulers. A gap means that a call was missed
+/// Sequence number of a compute call, shared by all contexts. A gap means that a call was missed
 /// or wasn't a pass.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct CallId(pub u64);
@@ -209,7 +209,7 @@ pub struct ComputeGraph {
     /// Different graphs never share a number. A graph that is used again keeps its number.
     pub graph: GraphId,
     pub model: ModelId,
-    pub scheduler: SchedulerId,
+    pub context: ContextId,
     /// One entry per tensor, kind of access and location. An embedding table that is also used as
     /// the output matrix has two entries. Tensors without an entry aren't read.
     pub reads: Vec<Read>,
@@ -317,7 +317,7 @@ pub struct PassBegan {
     pub at: Time,
     pub graph: GraphId,
     /// Number of input tokens. 0 if the call only prepares the next pass over the model, as the
-    /// encoder of a draft model does. The graph of such a call has a separate scheduler number.
+    /// encoder of a draft model does. The graph of such a call has a separate context number.
     pub tokens: u32,
     /// Number of tokens that request logits. Equal to `tokens` in a pass that generates text. At most
     /// 1 if the number is unknown, or if the engine computes something else, such as an embedding.

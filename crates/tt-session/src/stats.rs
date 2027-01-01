@@ -2,17 +2,17 @@
 
 use crate::{CallId, Location, ModelId, Reason, Time};
 
-/// Number of a pass, counted from 1 for each scheduler of a model.
+/// Number of a pass, counted from 1 for each context of a model.
 ///
-/// Only the passes of a model's main scheduler count. All other schedulers are assumed to propose
+/// Only the passes of a model's main context count. All other contexts are assumed to propose
 /// tokens for it, as a multi-token prediction head does. Their draft passes are a part of the next
 /// pass that counts: queries about what a pass used or read from disk include them.
 ///
-/// If the engine creates a new context for the same model and abandons the old one, the new
-/// scheduler becomes the main one. From then on, all of its passes count and those of the old one
-/// don't. This happens
+/// If the engine creates a new context for the same model and abandons the old one, the new one
+/// becomes the main context. From then on, all of its passes count and those of the old one don't.
+/// This happens
 ///
-/// - with its first pass since the main scheduler's last one if it reads more of the model,
+/// - with its first pass since the main context's last one if it reads more of the model,
 /// - with its second one if it reads the same amount, because two contexts can also take turns,
 /// - with its 65th one if it reads less, because there are never that many draft passes in a row.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -54,7 +54,7 @@ pub struct Pass {
     pub tokens: u32,
     pub outputs: u32,
     /// Number of draft passes that began since the previous pass, which is the last one on the same
-    /// scheduler or on the main scheduler at that time. Also counts the passes of a draft model,
+    /// context or on the main context at that time. Also counts the passes of a draft model,
     /// although they aren't a part of this pass. 0 for a pass of a draft model.
     pub draft_passes: u32,
     /// Other passes that share an interval with this one, so their disk reads can't be told apart.

@@ -102,20 +102,21 @@
 //! passes. This only applies to the last 16 models that were unloaded. Any other model gets a new
 //! number and a new `model` line.
 //!
-//! A `list` line contains a compute graph and comes before the first pass that uses it. `reads` has
-//! one entry `[tensor, how, home]` for each tensor and each way in which a pass reads it, so a
-//! tensor can be listed twice. `how` is `whole`, `rows` or `experts`. `home` is the location:
-//! `file`, `converted` (repacked), `copied`, `gpu` or `unknown`. Tensors that aren't listed aren't
-//! read. `experts` has one entry for each expert set that a pass chooses from, in the order in
-//! which they are computed. The entry contains one tensor of the set and the number of experts that
-//! one token uses, or 0 if that's unknown. `matched` is the number of distinct tensors in `reads`
-//! that the file contains with the same name, type and size. A tensor that is read in two ways
-//! counts once. `cache` is the size of the KV cache and is optional. `"expert_cache":true` means
-//! that the engine computes with copies of the experts in its expert cache, for example on a GPU.
-//! `home` is then the location from which it fills this cache. `"ends_on_gpu":true` means that a GPU
-//! computes the last operation, or another device that isn't the CPU. A pass can then take long
-//! without using the CPU. `"logits":false` means that the graph computes something else than logits,
-//! such as an embedding. Its passes then don't generate text, even if they have a single token.
+//! A `list` line contains a compute graph and comes before the first pass that uses it. `scheduler`
+//! identifies the llama.cpp context that computes it. `reads` has one entry `[tensor, how, home]`
+//! for each tensor and each way in which a pass reads it, so a tensor can be listed twice. `how` is
+//! `whole`, `rows` or `experts`. `home` is the location: `file`, `converted` (repacked), `copied`,
+//! `gpu` or `unknown`. Tensors that aren't listed aren't read. `experts` has one entry for each
+//! expert set that a pass chooses from, in the order in which they are computed. The entry contains
+//! one tensor of the set and the number of experts that one token uses, or 0 if that's unknown.
+//! `matched` is the number of distinct tensors in `reads` that the file contains with the same
+//! name, type and size. A tensor that is read in two ways counts once. `cache` is the size of the
+//! KV cache and is optional. `"expert_cache":true` means that the engine computes with copies of
+//! the experts in its expert cache, for example on a GPU. `home` is then the location from which it
+//! fills this cache. `"ends_on_gpu":true` means that a GPU computes the last operation, or another
+//! device that isn't the CPU. A pass can then take long without using the CPU. `"logits":false`
+//! means that the graph computes something else than logits, such as an embedding. Its passes then
+//! don't generate text, even if they have a single token.
 //!
 //! A number never refers to two different models or graphs. A graph that is used again keeps its
 //! number and doesn't need another line, even if the model was reloaded in between. After each
@@ -138,8 +139,8 @@
 //! {"pass":1843,"ns":401000000,"experts":[{"seen":[1],"why":"lost","records":1}],"rows":[[0,2]]}
 //! ```
 //!
-//! Passes are numbered by compute call. All schedulers of the engine share one counter, so the
-//! numbers of a single scheduler are ascending but can have gaps. A pass has a `begin` line when it
+//! Passes are numbered by compute call. All contexts of the engine share one counter, so the
+//! numbers of a single context are ascending but can have gaps. A pass has a `begin` line when it
 //! starts and a `pass` line when it ends, so the recording also contains passes that are still
 //! running or whose end was missed. The `pass` line contains what the pass used. Without it, it's
 //! unknown how much of its graph was computed.
@@ -147,7 +148,7 @@
 //! `tokens` is the number of input tokens, and `outputs` how many of them request logits. If
 //! `tokens` is 0, the engine only prepares the next pass over the same model, for example with the
 //! encoder of a draft model. Such a compute call is a part of that pass. Its graph has a different
-//! `scheduler` number than the passes, even if the engine computes both on the same scheduler.
+//! `scheduler` number than the passes, even if the engine computes both in the same context.
 //!
 //! `ns` is the time that the pass took. The key is missing if that's unknown: a GPU can still be
 //! computing when the engine starts the next pass, for example during a long prompt, and the first

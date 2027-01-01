@@ -15,10 +15,9 @@ use std::{
 use tt_model::{Model, SetId, TensorId};
 use tt_probe::PageInterval;
 use tt_session::{
-    Access, CallId, ComputeGraph, DiskInterval, ExpertSelection, FoundLocations, GraphId,
-    LoadState, Location, MAX_UNLOADED_MODELS, ModelId, Observation, PassBegan, PassEnded,
-    RamSnapshot, Read, Reason, SchedulerId, Source, SourceState, Start, TableRows, Time,
-    UsedExperts,
+    Access, CallId, ComputeGraph, ContextId, DiskInterval, ExpertSelection, FoundLocations,
+    GraphId, LoadState, Location, MAX_UNLOADED_MODELS, ModelId, Observation, PassBegan, PassEnded,
+    RamSnapshot, Read, Reason, Source, SourceState, Start, TableRows, Time, UsedExperts,
 };
 
 use crate::{
@@ -93,7 +92,7 @@ struct SchedulerKey {
 
 /// What is known about the passes of a ggml scheduler, or about its calls without input tokens.
 struct Scheduler {
-    id: SchedulerId,
+    id: ContextId,
     /// Index of the model in `Files::models`.
     model_index: usize,
     /// Incomplete UTF-8 sequence at the end of the last pass. The next token continues it.
@@ -220,7 +219,7 @@ pub struct Reporter<'a, T> {
     checked_files: Option<usize>,
     /// Time of the next full check.
     next_check_ns: u64,
-    next_scheduler: u32,
+    next_context: u32,
     next_model: u32,
     graphs: Vec<ComputeGraph>,
     /// The last compute graph of each scheduler. llama.cpp reuses graphs, so most passes don't have
@@ -280,7 +279,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             load_changes: 0,
             checked_files: None,
             next_check_ns: 0,
-            next_scheduler: 1,
+            next_context: 1,
             next_model: 1,
             graphs: Vec::new(),
             last_graphs: HashMap::new(),
@@ -1338,7 +1337,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         let mut new = ComputeGraph {
             graph: GraphId(0),
             model: model_id,
-            scheduler: self.scheduler_id(scheduler, on_disk, model_id, &reads),
+            context: self.context_id(scheduler, on_disk, model_id, &reads),
             reads,
             selections: experts,
             matched: u32::try_from(matched.len()).unwrap_or(u32::MAX),
@@ -1456,13 +1455,13 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
     }
 
     /// Returns the number of a scheduler. `reads` are the tensors that its graph reads.
-    fn scheduler_id(
+    fn context_id(
         &mut self,
         key: SchedulerKey,
         on_disk: usize,
         model: ModelId,
         reads: &[Read],
-    ) -> SchedulerId {
+    ) -> ContextId {
         // A new scheduler for another model can reuse the address of a freed one.
         let known = self.schedulers.get(&key);
         if let Some(known) = known.filter(|known| known.model_index == on_disk) {
@@ -1470,18 +1469,18 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         }
         // Reloading a model creates a new scheduler. It takes over the number of an earlier one
         // that read the same tensors and no longer exists, so that its passes continue.
-        let used: HashSet<SchedulerId> = self
+        let used: HashSet<ContextId> = self
             .schedulers
             .values()
             .map(|scheduler| scheduler.id)
             .collect();
         let is_it = |old: &&ComputeGraph| {
-            old.model == model && old.reads == reads && !used.contains(&old.scheduler)
+            old.model == model && old.reads == reads && !used.contains(&old.context)
         };
-        let before = self.graphs.iter().find(is_it).map(|old| old.scheduler);
+        let before = self.graphs.iter().find(is_it).map(|old| old.context);
         let id = before.unwrap_or_else(|| {
-            self.next_scheduler += 1;
-            SchedulerId(self.next_scheduler - 1)
+            self.next_context += 1;
+            ContextId(self.next_context - 1)
         });
         let new = Scheduler {
             id,
@@ -2074,14 +2073,11 @@ mod tests {
         let graphs = reported_graphs(&observations);
         let pairs: Vec<_> = graphs
             .iter()
-            .map(|l| (l.scheduler, l.model, l.matched))
+            .map(|l| (l.context, l.model, l.matched))
             .collect();
         assert_eq!(
             pairs,
-            [
-                (SchedulerId(1), ModelId(1), 1),
-                (SchedulerId(2), ModelId(2), 1)
-            ]
+            [(ContextId(1), ModelId(1), 1), (ContextId(2), ModelId(2), 1)]
         );
     }
 
@@ -2421,7 +2417,7 @@ mod tests {
             Observation::Graph(ComputeGraph {
                 graph: GraphId(1),
                 model: ModelId(1),
-                scheduler: SchedulerId(1),
+                context: ContextId(1),
                 reads: vec![
                     read(table, Access::Rows, Location::File),
                     read(gate, Access::Experts, Location::Repacked),
@@ -3005,9 +3001,9 @@ mod tests {
         );
         let graphs: Vec<_> = reported_graphs(&observations)
             .iter()
-            .map(|l| (l.graph, l.scheduler))
+            .map(|l| (l.graph, l.context))
             .collect();
-        let expected = [(GraphId(1), SchedulerId(1)), (GraphId(2), SchedulerId(2))];
+        let expected = [(GraphId(1), ContextId(1)), (GraphId(2), ContextId(2))];
         assert_eq!(graphs, expected);
         let session = session(&observations);
         let passes = session
@@ -3061,9 +3057,9 @@ mod tests {
         let observations = observe(messages);
         let graphs: Vec<_> = reported_graphs(&observations)
             .iter()
-            .map(|l| (l.graph, l.scheduler))
+            .map(|l| (l.graph, l.context))
             .collect();
-        let expected = [(GraphId(1), SchedulerId(1)), (GraphId(2), SchedulerId(2))];
+        let expected = [(GraphId(1), ContextId(1)), (GraphId(2), ContextId(2))];
         assert_eq!(graphs, expected);
     }
 
@@ -4692,7 +4688,7 @@ mod tests {
     /// The encoder of a draft model runs on the scheduler of the draft passes, before the first of
     /// them. After a reload, both keep their numbers.
     #[test]
-    fn calls_without_tokens_have_a_separate_scheduler_number() {
+    fn calls_without_tokens_have_a_separate_context_number() {
         let model = TestModel::new("dense", "encoder");
         let weights = || {
             let names = ["blk.0.attn_q.weight", "blk.1.attn_q.weight"];
@@ -4720,8 +4716,8 @@ mod tests {
         let passes = [first, second, second, first, second, first, second];
         assert_eq!(reported_passes(&observations), passes);
         let graphs = reported_graphs(&observations);
-        let schedulers: Vec<SchedulerId> = graphs.iter().map(|graph| graph.scheduler).collect();
-        assert_eq!(schedulers, [SchedulerId(1), SchedulerId(2)]);
+        let contexts: Vec<ContextId> = graphs.iter().map(|graph| graph.context).collect();
+        assert_eq!(contexts, [ContextId(1), ContextId(2)]);
         // The session only lists the passes with tokens.
         let session = session(&observations);
         let passes = session.passes(ModelId(1));

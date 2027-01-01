@@ -17,7 +17,7 @@ use crate::numbers::index;
 use crate::passes::{PassRecord, Passes};
 use crate::ram::{FolioRun, RamHistory, merge_runs};
 use crate::{
-    DiskInterval, LoadState, Location, ModelId, PageRun, PassNumber, RamSnapshot, SchedulerId, Time,
+    ContextId, DiskInterval, LoadState, Location, ModelId, PageRun, PassNumber, RamSnapshot, Time,
 };
 
 /// Which part of a tensor's copy in anonymous memory is in RAM.
@@ -63,25 +63,25 @@ enum Replaced {
     Copy(usize),
 }
 
-/// The passes of one scheduler over the model.
+/// The passes of one context over the model.
 #[derive(Debug)]
-pub(crate) struct SchedulerState {
-    pub scheduler: SchedulerId,
+pub(crate) struct ContextState {
+    pub context: ContextId,
     /// Line of its first graph.
     pub line: Line,
     /// Total size of the tensors in its largest graph.
     pub max_graph_bytes: u64,
-    /// The session's pass counter, which counts all schedulers, after its latest pass began.
+    /// The session's pass counter, which counts all contexts, after its latest pass began.
     pub pass_counter: Option<u64>,
-    /// Number of its passes since the last pass of the main scheduler. The first field is that
+    /// Number of its passes since the last pass of the main context. The first field is that
     /// pass's `pass_counter`.
     consecutive_passes: (Option<u64>, u32),
     pub passes: Passes,
 }
 
-/// A scheduler that reads less of the model than the main one is assumed to compute draft passes, as
+/// A context that reads less of the model than the main one is assumed to compute draft passes, as
 /// a multi-token prediction head does. If it runs more passes than this between two passes of the
-/// main scheduler, it's assumed to be a new context that has replaced the main one.
+/// main context, it's assumed to have replaced that one.
 const MAX_DRAFT_PASSES: u32 = 64;
 
 #[derive(Debug)]
@@ -102,17 +102,17 @@ pub(crate) struct ModelState {
     /// The session's pass counter when `load_state` last changed.
     pub pass_counter: u64,
     pub graphs: Vec<Graph>,
-    pub schedulers: Vec<SchedulerState>,
-    /// Index of the main scheduler, whose passes count. `None` until a pass with input tokens has
+    pub contexts: Vec<ContextState>,
+    /// Index of the main context, whose passes count. `None` until a pass with input tokens has
     /// begun.
     pub main: Option<usize>,
-    /// The draft passes since the last pass of the main scheduler, each with its line, oldest first.
+    /// The draft passes since the last pass of the main context, each with its line, oldest first.
     /// They will be a part of the next one. Contains no more than [`MAX_DRAFT_PASSES`], so that the
-    /// passes of abandoned schedulers can be dropped.
+    /// passes of abandoned contexts can be dropped.
     pending_drafts: VecDeque<(Line, PassId)>,
     /// Set if this is a draft model, that is, if the engine reads more of another model.
     pub is_draft: bool,
-    /// Rank of the scheduler that reads the most of the model.
+    /// Rank of the context that reads the most of the model.
     rank: Option<Rank>,
     pub tensors: Vec<TensorState>,
     /// How the engine currently reads each tensor, and from which location. For each way of
@@ -168,14 +168,14 @@ pub(crate) struct CheckedSnapshot {
     unlisted: BTreeMap<usize, u64>,
 }
 
-/// Sort key for schedulers. The one that reads the most comes first. If two read the same amount,
+/// Sort key for contexts. The one that reads the most comes first. If two read the same amount,
 /// it's the one whose first graph came earlier.
 pub(crate) type Rank = (Reverse<u64>, Line);
 
-impl SchedulerState {
-    pub(crate) fn new(scheduler: SchedulerId, line: Line) -> SchedulerState {
-        SchedulerState {
-            scheduler,
+impl ContextState {
+    pub(crate) fn new(context: ContextId, line: Line) -> ContextState {
+        ContextState {
+            context,
             line,
             max_graph_bytes: 0,
             pass_counter: None,
@@ -212,7 +212,7 @@ impl ModelState {
             coexisting: BTreeSet::new(),
             pass_counter: started,
             graphs: Vec::new(),
-            schedulers: Vec::new(),
+            contexts: Vec::new(),
             main: None,
             pending_drafts: VecDeque::new(),
             is_draft: false,
@@ -232,15 +232,13 @@ impl ModelState {
         }
     }
 
-    /// The passes of the main scheduler.
+    /// The passes of the main context.
     pub(crate) fn passes(&self) -> Option<&Passes> {
-        self.schedulers
-            .get(self.main?)
-            .map(|scheduler| &scheduler.passes)
+        self.contexts.get(self.main?).map(|context| &context.passes)
     }
 
     pub(crate) fn record(&self, id: PassId) -> Option<&PassRecord> {
-        self.schedulers.get(id.scheduler)?.passes.get(id.index)
+        self.contexts.get(id.context)?.passes.get(id.index)
     }
 
     /// Returns a pass and the draft passes that are a part of it.
@@ -261,14 +259,14 @@ impl ModelState {
         self.rank.map_or(0, |(Reverse(bytes), _)| bytes)
     }
 
-    /// Records the size of a graph of this scheduler. Returns whether that improved the rank of the
+    /// Records the size of a graph of this context. Returns whether that improved the rank of the
     /// model.
-    pub(crate) fn record_graph_size(&mut self, scheduler: usize, bytes: u64) -> bool {
-        let Some(scheduler) = self.schedulers.get_mut(scheduler) else {
+    pub(crate) fn record_graph_size(&mut self, context: usize, bytes: u64) -> bool {
+        let Some(context) = self.contexts.get_mut(context) else {
             return false;
         };
-        scheduler.max_graph_bytes = scheduler.max_graph_bytes.max(bytes);
-        let rank = Some((Reverse(scheduler.max_graph_bytes), scheduler.line));
+        context.max_graph_bytes = context.max_graph_bytes.max(bytes);
+        let rank = Some((Reverse(context.max_graph_bytes), context.line));
         let is_first = self.rank.is_none() || rank < self.rank;
         if is_first {
             self.rank = rank;
@@ -280,36 +278,36 @@ impl ModelState {
     pub(crate) fn set_draft(&mut self, is_draft: bool) {
         if self.is_draft != is_draft {
             self.is_draft = is_draft;
-            for scheduler in &mut self.schedulers {
-                scheduler.passes.set_draft(is_draft);
+            for context in &mut self.contexts {
+                context.passes.set_draft(is_draft);
             }
         }
     }
 
-    /// Returns the value of the pass counter from which draft passes for this scheduler are
-    /// counted. That's the last pass of this scheduler or the main one, or the time at which the
+    /// Returns the value of the pass counter from which draft passes for this context are
+    /// counted. That's the last pass of this context or the main one, or the time at which the
     /// model was loaded if that's later.
-    pub(crate) fn draft_count_start(&self, scheduler: usize) -> u64 {
-        let started = |scheduler: usize| self.schedulers.get(scheduler)?.pass_counter;
-        let last = started(scheduler).max(self.main.and_then(started));
+    pub(crate) fn draft_count_start(&self, context: usize) -> u64 {
+        let started = |context: usize| self.contexts.get(context)?.pass_counter;
+        let last = started(context).max(self.main.and_then(started));
         last.map_or(self.pass_counter, |last| last.max(self.pass_counter))
     }
 
-    /// Handles the start of the latest pass of a scheduler. For the main one, the draft passes since
+    /// Handles the start of the latest pass of a context. For the main one, the draft passes since
     /// the previous pass become a part of it. For any other, the pass may be a draft pass for the
     /// next pass of the main one.
-    pub(crate) fn assign_drafts(&mut self, scheduler: usize) {
-        let Some(passes) = self.schedulers.get(scheduler).map(|state| &state.passes) else {
+    pub(crate) fn assign_drafts(&mut self, context: usize) {
+        let Some(passes) = self.contexts.get(context).map(|state| &state.passes) else {
             return;
         };
         let Some(line) = passes.last().map(|pass| pass.line) else {
             return;
         };
         let this = PassId {
-            scheduler,
+            context,
             index: passes.kept().end - 1,
         };
-        if Some(scheduler) != self.main {
+        if Some(context) != self.main {
             self.pending_drafts.push_back((line, this));
             if self.pending_drafts.len() > index(MAX_DRAFT_PASSES) {
                 self.pending_drafts.pop_front();
@@ -317,8 +315,8 @@ impl ModelState {
             return;
         }
         let mut drafts: Vec<PassId> = self.pending_drafts.drain(..).map(|(_, id)| id).collect();
-        // If this scheduler has just become the main one, its own last pass is the previous one.
-        let previous = drafts.iter().rposition(|id| id.scheduler == scheduler);
+        // If this context has just become the main one, its own last pass is the previous one.
+        let previous = drafts.iter().rposition(|id| id.context == context);
         drafts.drain(..previous.map_or(0, |previous| previous + 1));
         if !drafts.is_empty() {
             self.add_drafts(this, drafts);
@@ -327,10 +325,10 @@ impl ModelState {
 
     /// Makes draft passes a part of a pass that has just begun.
     fn add_drafts(&mut self, this: PassId, drafts: Vec<PassId>) {
-        let mut passes = std::mem::take(&mut self.schedulers[this.scheduler].passes);
+        let mut passes = std::mem::take(&mut self.contexts[this.context].passes);
         let (mut graphs, mut open_parts, mut intervals) = (Vec::new(), 0, BTreeSet::new());
         for id in &drafts {
-            let Some(state) = self.schedulers.get_mut(id.scheduler) else {
+            let Some(state) = self.contexts.get_mut(id.context) else {
                 continue;
             };
             if let Some(draft) = state.passes.get(id.index) {
@@ -353,45 +351,45 @@ impl ModelState {
             (pass.drafts, pass.draft_graphs) = (drafts.into(), graphs.into());
             pass.open_parts += open_parts;
         });
-        self.schedulers[this.scheduler].passes = passes;
+        self.contexts[this.context].passes = passes;
         for interval in intervals {
             self.record_sharing(interval);
         }
     }
 
-    /// Whether the oldest pass of a scheduler can't be dropped yet, because it's a part of a pass
+    /// Whether the oldest pass of a context can't be dropped yet, because it's a part of a pass
     /// that is still kept, or will be a part of the next one.
-    pub(crate) fn is_oldest_needed(&self, scheduler: usize) -> bool {
-        let passes = self.schedulers.get(scheduler);
-        let Some(oldest) = passes.and_then(|scheduler| scheduler.passes.first()) else {
+    pub(crate) fn is_oldest_needed(&self, context: usize) -> bool {
+        let passes = self.contexts.get(context);
+        let Some(oldest) = passes.and_then(|context| context.passes.first()) else {
             return false;
         };
         match oldest.part_of {
             Some(whole) => {
-                let whole_passes = self.schedulers.get(whole.scheduler);
+                let whole_passes = self.contexts.get(whole.context);
                 whole_passes.is_some_and(|state| state.passes.kept().contains(&whole.index))
             }
             None => {
                 let first = self.pending_drafts.front();
-                Some(scheduler) != self.main && first.is_some_and(|(line, _)| oldest.line >= *line)
+                Some(context) != self.main && first.is_some_and(|(line, _)| oldest.line >= *line)
             }
         }
     }
 
-    /// Updates the main scheduler when a pass of the scheduler `scheduler` begins. Isn't called for
-    /// compute calls without input tokens.
+    /// Updates the main context when a pass of `context` begins. Isn't called for compute calls
+    /// without input tokens.
     ///
     /// An engine can create a new context for the same model and never use the old one again, as
-    /// `llama-bench` does for every test. The new context has its own scheduler, and its passes
-    /// would be mistaken for draft passes if it didn't become the main one.
-    pub(crate) fn update_main(&mut self, scheduler: usize) {
-        let main = self.main.and_then(|main| self.schedulers.get(main));
+    /// `llama-bench` does for every test. The passes of the new one would be mistaken for draft
+    /// passes if it didn't become the main one.
+    pub(crate) fn update_main(&mut self, context: usize) {
+        let main = self.main.and_then(|main| self.contexts.get(main));
         let (last, most_bytes) =
             main.map_or((None, 0), |main| (main.pass_counter, main.max_graph_bytes));
-        let Some(this) = self.schedulers.get_mut(scheduler) else {
+        let Some(this) = self.contexts.get_mut(context) else {
             return;
         };
-        if Some(scheduler) != self.main && last.is_some() {
+        if Some(context) != self.main && last.is_some() {
             if this.consecutive_passes.0 != last {
                 this.consecutive_passes = (last, 0);
             }
@@ -406,7 +404,7 @@ impl ModelState {
                 return;
             }
         }
-        self.main = Some(scheduler);
+        self.main = Some(context);
     }
 
     /// Updates the load state. `started` is the current value of the session's pass counter.
@@ -696,9 +694,9 @@ impl ModelState {
             return Err("the interval ends before the previous one");
         }
         let line_of = |pass: &PassId| {
-            let scheduler = self.schedulers.get(pass.scheduler);
-            scheduler
-                .and_then(|scheduler| scheduler.passes.get(pass.index))
+            let context = self.contexts.get(pass.context);
+            context
+                .and_then(|context| context.passes.get(pass.index))
                 .map(|record| record.line)
         };
         passes.sort_unstable_by_key(line_of);
@@ -768,10 +766,10 @@ impl ModelState {
         let passes = interval.passes.clone();
         let number = self.intervals.push(interval);
         for pass in &passes {
-            let Some(scheduler) = self.schedulers.get_mut(pass.scheduler) else {
+            let Some(context) = self.contexts.get_mut(pass.context) else {
                 continue;
             };
-            scheduler.passes.change(pass.index, |record| {
+            context.passes.change(pass.index, |record| {
                 let first = record.intervals.map_or(number, |(first, _)| first);
                 record.intervals = Some((first, number));
                 record.last_interval = Some(line);
@@ -791,17 +789,17 @@ impl ModelState {
         passes.extend(interval.passes.iter().filter_map(part_of));
         passes.sort_unstable();
         passes.dedup();
-        for passes in passes.chunk_by(|one, other| one.scheduler == other.scheduler) {
+        for passes in passes.chunk_by(|one, other| one.context == other.context) {
             if passes.len() < 2 {
                 continue;
             }
             for pass in passes {
                 let others = passes.iter().filter(|other| other.index != pass.index);
                 let others = others.map(|other| PassNumber(other.index + 1));
-                let Some(scheduler) = self.schedulers.get_mut(pass.scheduler) else {
+                let Some(context) = self.contexts.get_mut(pass.context) else {
                     continue;
                 };
-                scheduler.passes.change(pass.index, |record| {
+                context.passes.change(pass.index, |record| {
                     let shared = &mut record.pass.disk_shared_with;
                     shared.extend(others);
                     shared.sort_unstable();
@@ -818,8 +816,8 @@ impl ModelState {
         let Some(last) = self.intervals.last().filter(|last| last.passes.is_empty()) else {
             return false;
         };
-        let began_since = self.schedulers.iter().any(|scheduler| {
-            let latest = scheduler.passes.last();
+        let began_since = self.contexts.iter().any(|context| {
+            let latest = context.passes.last();
             latest.is_some_and(|pass| pass.line > last.line || pass.pass.began >= last.end)
         });
         let read_nothing = (interval.reread_bytes, interval.other_bytes) == (0, 0);
@@ -831,9 +829,9 @@ impl ModelState {
     /// Memory used by everything that can be dropped.
     pub(crate) fn bytes(&self) -> usize {
         let passes: usize = self
-            .schedulers
+            .contexts
             .iter()
-            .map(|scheduler| scheduler.passes.bytes())
+            .map(|context| context.passes.bytes())
             .sum();
         let old = self.replaced_bytes + self.replaced.len() * size_of::<(Line, Replaced)>();
         passes + self.ram.bytes() + self.intervals.bytes() + old
@@ -841,10 +839,10 @@ impl ModelState {
 
     /// Frees everything that is only needed for queries about dropped passes.
     pub(crate) fn free(&mut self) {
-        // Check all schedulers, because another one can still become the main one. Its earlier
+        // Check all contexts, because another one can still become the main one. Its earlier
         // passes count then.
-        let first = |scheduler: &SchedulerState| Some(scheduler.passes.first()?.line);
-        let first = self.schedulers.iter().filter_map(first).min();
+        let first = |context: &ContextState| Some(context.passes.first()?.line);
+        let first = self.contexts.iter().filter_map(first).min();
         self.drop_before(first.unwrap_or(0));
     }
 
@@ -877,8 +875,8 @@ impl ModelState {
                 }
             }
         }
-        for scheduler in &mut self.schedulers {
-            scheduler.passes.free(self.history_start);
+        for context in &mut self.contexts {
+            context.passes.free(self.history_start);
         }
     }
 
@@ -886,9 +884,9 @@ impl ModelState {
     #[cfg(test)]
     pub(crate) fn recount(&self) -> usize {
         let passes: usize = self
-            .schedulers
+            .contexts
             .iter()
-            .map(|scheduler| scheduler.passes.recount())
+            .map(|context| context.passes.recount())
             .sum();
         let copies: usize = self
             .tensors

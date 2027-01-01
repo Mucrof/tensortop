@@ -218,7 +218,7 @@ fn compare_with_expected_passes(models: &Models, server: &Server, on_gpu: bool) 
     let passes = trace.passes();
     let main = passes.first().unwrap().0;
     let found = passes.iter().map(|(graph, begin, _)| {
-        let drafts = graph.scheduler != main.scheduler || graph.model != main.model;
+        let drafts = graph.context != main.context || graph.model != main.model;
         (drafts, begin.tokens as usize, begin.outputs as usize)
     });
     let found: Vec<_> = found.collect();

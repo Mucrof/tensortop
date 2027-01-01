@@ -38,8 +38,8 @@ pub(super) fn locations() -> Scenario {
             // The rest of page 32, pages 33 to 35, and the start of page 36. No pass reads it.
             tensor("blk.2.nextn.eh_proj.weight", &[64, 64], 131328),
         ],
-        scheduler: 1,
-        scheduler_changes: Vec::new(),
+        context: 1,
+        context_changes: Vec::new(),
         is_draft: false,
     };
     let sets = vec![ExpertSelection {
@@ -54,7 +54,7 @@ pub(super) fn locations() -> Scenario {
     let without_output = |number: u32, last_attention: Location| Graph {
         number,
         model: 1,
-        scheduler: 1,
+        context: 1,
         reads: reads(&[
             (0, Access::Rows, Location::File),
             (1, Access::Whole, Location::Copied),
@@ -111,7 +111,7 @@ pub(super) fn locations() -> Scenario {
     recording.graph(Graph {
         number: 2,
         model: 1,
-        scheduler: 1,
+        context: 1,
         reads: reads(&[
             (0, Access::Rows, Location::File),
             (1, Access::Whole, Location::Copied),

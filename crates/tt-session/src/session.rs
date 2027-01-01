@@ -17,14 +17,14 @@ use crate::graph::Graph;
 use crate::history::Line;
 use crate::intervals::PassId;
 use crate::layout::{ModelLayout, Query, total_ones};
-use crate::model_state::{ModelState, PassActivity, SchedulerState};
+use crate::model_state::{ContextState, ModelState, PassActivity};
 use crate::numbers::index;
 use crate::passes::{IncompleteSets, PassRecord, PassResult, Passes};
 use crate::run_usage::RunUsage;
 use crate::{
-    Accessed, AccessedWindow, Amount, BytesRead, CallId, ComputeGraph, DiskActivity, DiskInterval,
-    Engine, EngineState, GraphId, GraphMatch, LoadState, ModelId, Observation, Pass, PassBegan,
-    PassEnd, PassEnded, PassKind, PassNumber, RamSnapshot, SchedulerId, Source, SourceState, Start,
+    Accessed, AccessedWindow, Amount, BytesRead, CallId, ComputeGraph, ContextId, DiskActivity,
+    DiskInterval, Engine, EngineState, GraphId, GraphMatch, LoadState, ModelId, Observation, Pass,
+    PassBegan, PassEnd, PassEnded, PassKind, PassNumber, RamSnapshot, Source, SourceState, Start,
     Stats, Time, UnattributedReads, Usage, UseCount, WorkingSet,
 };
 
@@ -93,7 +93,7 @@ pub struct Session {
     dropped_call: Option<CallId>,
     graphs: BTreeMap<GraphId, GraphRef>,
     graph_entries: usize,
-    /// Number of passes that have begun, over all schedulers.
+    /// Number of passes that have begun, over all contexts.
     passes_begun: u64,
     /// The lines at which the latest passes began, oldest first.
     latest_passes: VecDeque<Line>,
@@ -105,11 +105,11 @@ pub struct Session {
     losses: BTreeMap<Source, u64>,
 }
 
-/// Where a graph is stored: its model, the index of its scheduler, and its index in that model.
+/// Where a graph is stored: its model, the index of its context, and its index in that model.
 #[derive(Clone, Copy, Debug)]
 struct GraphRef {
     model: ModelId,
-    scheduler: usize,
+    context: usize,
     graph: usize,
 }
 
@@ -351,9 +351,9 @@ impl Session {
             .ok_or("unknown model")?;
         let graph = Graph::new(recorded, &model.model, &model.layout)?;
         if let Some(known) = self.graphs.get(&recorded.graph) {
-            let scheduler = model.schedulers.get(known.scheduler);
+            let context = model.contexts.get(known.context);
             let is_same = known.model == recorded.model
-                && scheduler.is_some_and(|scheduler| scheduler.scheduler == recorded.scheduler)
+                && context.is_some_and(|context| context.context == recorded.context)
                 && model.graphs.get(known.graph) == Some(&graph);
             return match is_same {
                 true => Ok(()),
@@ -364,18 +364,18 @@ impl Session {
             return Err("too many compute graphs".into());
         }
         self.graph_entries += graph.access.len();
-        let scheduler = scheduler_index(model, line, recorded.scheduler);
+        let context = context_index(model, line, recorded.context);
         self.graphs.insert(
             recorded.graph,
             GraphRef {
                 model: recorded.model,
-                scheduler,
+                context,
                 graph: model.graphs.len(),
             },
         );
         let bytes = graph.bytes;
         model.add_graph(graph);
-        if model.record_graph_size(scheduler, bytes) {
+        if model.record_graph_size(context, bytes) {
             self.update_draft_models(recorded.model);
         }
         Ok(())
@@ -433,12 +433,12 @@ impl Session {
             return Err("the pass began twice".into());
         }
         let model = self.models.get(&at.model).ok_or("unknown model")?;
-        let scheduler = model
-            .schedulers
-            .get(at.scheduler)
+        let context = model
+            .contexts
+            .get(at.context)
             .ok_or("unknown compute graph")?;
         let goes_back = |(call, start)| call >= event.call || start > event.at;
-        if scheduler.passes.last_start().is_some_and(goes_back) {
+        if context.passes.last_start().is_some_and(goes_back) {
             return Err("the pass began before the previous one".into());
         }
         // A late event for a pass from before the unload doesn't mean that the model is back.
@@ -447,35 +447,32 @@ impl Session {
             self.set_load_state(line, at.model, LoadState::Loaded, event.at);
         }
         let model = self.models.get_mut(&at.model).ok_or("unknown model")?;
-        let begun_before = model.draft_count_start(at.scheduler);
-        let scheduler = model
-            .schedulers
-            .get(at.scheduler)
+        let begun_before = model.draft_count_start(at.context);
+        let context = model
+            .contexts
+            .get(at.context)
             .ok_or("unknown compute graph")?;
-        let is_open = scheduler
-            .passes
-            .last()
-            .is_some_and(|last| last.end.is_none());
+        let is_open = context.passes.last().is_some_and(|last| last.end.is_none());
         model.use_graph(at.graph);
         let graph = model.graphs.get(at.graph);
         let computes_logits = graph.is_none_or(|graph| graph.computes_logits);
         let access = Arc::clone(&model.access);
         // If only the model and the clone above refer to it, no earlier pass shares it.
         let is_new = Arc::strong_count(&access) == 2;
-        let scheduler = model
-            .schedulers
-            .get_mut(at.scheduler)
+        let context = model
+            .contexts
+            .get_mut(at.context)
             .ok_or("unknown compute graph")?;
         if is_open {
-            let before = scheduler.passes.kept().end - 1;
-            scheduler
+            let before = context.passes.kept().end - 1;
+            context
                 .passes
                 .change(before, |pass| pass.pass.end = PassEnd::Missing);
         }
         let others = u32::try_from(self.passes_begun - begun_before).unwrap_or(u32::MAX);
         // A compute call without input tokens, such as the encoder of a draft model, only prepares
         // the next pass. So it's a part of that pass, but doesn't count as a draft pass, and its
-        // scheduler doesn't become the main one.
+        // context doesn't become the main one.
         let has_tokens = event.tokens > 0;
         let generates = computes_logits && event.outputs >= event.tokens;
         let mut continues_text = false;
@@ -495,14 +492,14 @@ impl Session {
         let kind = kind_if(generates);
         let draft_kind = kind_if(generates || computes_logits && continues_text);
         self.passes_begun += u64::from(has_tokens);
-        scheduler.pass_counter = Some(self.passes_begun);
+        context.pass_counter = Some(self.passes_begun);
         self.latest_passes.push_back(line);
         if self.latest_passes.len() > MIN_KEPT_PASSES {
             self.latest_passes.pop_front();
         }
-        scheduler.passes.push(PassRecord {
+        context.passes.push(PassRecord {
             pass: Pass {
-                number: PassNumber(scheduler.passes.kept().end + 1),
+                number: PassNumber(context.passes.kept().end + 1),
                 call: event.call,
                 model: at.model,
                 kind: if model.is_draft { draft_kind } else { kind },
@@ -536,9 +533,9 @@ impl Session {
             model.forget_locations(line);
         }
         if has_tokens {
-            model.update_main(at.scheduler);
+            model.update_main(at.context);
         }
-        model.assign_drafts(at.scheduler);
+        model.assign_drafts(at.context);
         self.check_running_passes();
         Ok(event.at)
     }
@@ -553,9 +550,9 @@ impl Session {
         };
         let model = self.models.get_mut(&model).ok_or("unknown model")?;
         let pass = model
-            .schedulers
-            .get(pass_id.scheduler)
-            .and_then(|scheduler| scheduler.passes.get(pass_id.index));
+            .contexts
+            .get(pass_id.context)
+            .and_then(|context| context.passes.get(pass_id.index));
         let pass = pass.ok_or("the pass never began")?;
         let graph = model
             .graphs
@@ -574,13 +571,13 @@ impl Session {
             activity.last_event = activity.last_event.max(ended_at);
         }
         if let Some(whole) = part_of
-            && let Some(scheduler) = model.schedulers.get_mut(whole.scheduler)
+            && let Some(context) = model.contexts.get_mut(whole.context)
         {
-            scheduler.passes.add_to_summaries(whole.index, graph, &end);
-            scheduler.passes.end_part(whole.index);
+            context.passes.add_to_summaries(whole.index, graph, &end);
+            context.passes.end_part(whole.index);
         }
-        if let Some(scheduler) = model.schedulers.get_mut(pass_id.scheduler) {
-            scheduler
+        if let Some(context) = model.contexts.get_mut(pass_id.context) {
+            context
                 .passes
                 .set_end(pass_id.index, end, event.duration_ns, event.text);
         }
@@ -637,11 +634,11 @@ impl Session {
     /// Finds the pass that a compute call belongs to, and its model.
     fn find_pass(&self, call: CallId) -> Option<(ModelId, PassId)> {
         self.models.iter().find_map(|(model, state)| {
-            let mut streams = (0..).zip(&state.schedulers);
-            let pass = streams.find_map(|(scheduler, state)| {
+            let mut streams = (0..).zip(&state.contexts);
+            let pass = streams.find_map(|(context, state)| {
                 let number = state.passes.find(call)?;
                 Some(PassId {
-                    scheduler,
+                    context,
                     index: number,
                 })
             });
@@ -650,16 +647,16 @@ impl Session {
     }
 
     fn may_be_dropped(&self, call: CallId) -> bool {
-        let mut streams = self.models.values().flat_map(|model| &model.schedulers);
+        let mut streams = self.models.values().flat_map(|model| &model.contexts);
         self.dropped_call.is_some_and(|last| call <= last)
-            || streams.any(|scheduler| scheduler.passes.may_be_freed(call))
+            || streams.any(|context| context.passes.may_be_freed(call))
     }
 
-    /// Updates whether the last pass of each scheduler is still running.
+    /// Updates whether the last pass of each context is still running.
     fn check_running_passes(&mut self) {
         for model in self.models.values_mut() {
-            for scheduler in 0..model.schedulers.len() {
-                let last = model.schedulers[scheduler].passes.last();
+            for context in 0..model.contexts.len() {
+                let last = model.contexts[context].passes.last();
                 let Some(last) = last.filter(|pass| pass.end.is_none()) else {
                     continue;
                 };
@@ -667,7 +664,7 @@ impl Session {
                     true => PassEnd::Missing,
                     false => PassEnd::Running,
                 };
-                let passes = &mut model.schedulers[scheduler].passes;
+                let passes = &mut model.contexts[context].passes;
                 passes.change(passes.kept().end - 1, |pass| pass.pass.end = end);
             }
         }
@@ -697,9 +694,9 @@ impl Session {
         let graph_entries: usize = model.graphs.iter().map(|graph| graph.access.len()).sum();
         self.graph_entries = self.graph_entries.saturating_sub(graph_entries);
         let starts = model
-            .schedulers
+            .contexts
             .iter()
-            .filter_map(|scheduler| scheduler.passes.last_start());
+            .filter_map(|context| context.passes.last_start());
         self.dropped_call = starts.map(|(call, _)| call).chain(self.dropped_call).max();
         for other in self.models.values_mut() {
             other.coexisting.remove(&id);
@@ -728,7 +725,7 @@ impl Session {
             Observation::Graph(graph) => {
                 let nowhere = GraphRef {
                     model,
-                    scheduler: 0,
+                    context: 0,
                     graph: 0,
                 };
                 self.graphs.entry(graph.graph).or_insert(nowhere);
@@ -748,26 +745,25 @@ impl Session {
                 return;
             }
             let first_passes = self.models.iter().flat_map(|(model, state)| {
-                let streams = (0..).zip(&state.schedulers).filter(|(number, scheduler)| {
-                    // Always keep the last pass of a model's main scheduler.
-                    let kept = scheduler.passes.kept();
+                let streams = (0..).zip(&state.contexts).filter(|(number, context)| {
+                    // Always keep the last pass of a model's main context.
+                    let kept = context.passes.kept();
                     kept.end - kept.start > u64::from(Some(*number) == state.main)
                         && !state.is_oldest_needed(*number)
                 });
-                streams.filter_map(|(number, scheduler)| {
-                    Some((scheduler.passes.first()?.line, *model, number))
+                streams.filter_map(|(number, context)| {
+                    Some((context.passes.first()?.line, *model, number))
                 })
             });
             let oldest = first_passes
                 .min()
                 .filter(|(line, ..)| self.latest_passes.front().is_some_and(|first| line < first));
             let has_dropped = match oldest {
-                Some((_, model, scheduler)) => self.models.get_mut(&model).is_some_and(|model| {
-                    let scheduler: Option<&mut SchedulerState> =
-                        model.schedulers.get_mut(scheduler);
-                    scheduler
+                Some((_, model, context)) => self.models.get_mut(&model).is_some_and(|model| {
+                    let context: Option<&mut ContextState> = model.contexts.get_mut(context);
+                    context
                         .into_iter()
-                        .for_each(|scheduler| scheduler.passes.drop_oldest());
+                        .for_each(|context| context.passes.drop_oldest());
                     model.free();
                     true
                 }),
@@ -962,15 +958,15 @@ impl Session {
     }
 }
 
-/// Returns the index of a scheduler in its model. Adds the scheduler if it's new.
-fn scheduler_index(model: &mut ModelState, line: Line, scheduler: SchedulerId) -> usize {
+/// Returns the index of a context in its model. Adds the context if it's new.
+fn context_index(model: &mut ModelState, line: Line, context: ContextId) -> usize {
     let known = model
-        .schedulers
+        .contexts
         .iter()
-        .position(|scheduler_state| scheduler_state.scheduler == scheduler);
+        .position(|context_state| context_state.context == context);
     known.unwrap_or_else(|| {
-        model.schedulers.push(SchedulerState::new(scheduler, line));
-        model.schedulers.len() - 1
+        model.contexts.push(ContextState::new(context, line));
+        model.contexts.len() - 1
     })
 }
 

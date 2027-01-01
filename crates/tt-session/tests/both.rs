@@ -11,8 +11,8 @@ use reference::ReferenceSession;
 use tt_model::Piece;
 use tt_session::recording::Reader;
 use tt_session::{
-    CallId, ComputeGraph, GraphId, ModelId, ModelView, Observation, Pass, PassBegan, PassKind,
-    PassNumber, PredictedReads, SchedulerId, Session, Time, WindowSize,
+    CallId, ComputeGraph, ContextId, GraphId, ModelId, ModelView, Observation, Pass, PassBegan,
+    PassKind, PassNumber, PredictedReads, Session, Time, WindowSize,
 };
 
 /// Both implementations, and the random numbers that select the queries.
@@ -375,7 +375,7 @@ fn fast_and_slow_agree_on_run_usage() {
 /// Four contexts of the same model take turns. Each one runs several passes in a row, sometimes
 /// more than a draft context ever does.
 #[test]
-fn fast_and_slow_agree_on_main_scheduler() {
+fn fast_and_slow_agree_on_main_context() {
     let mut changes = 0;
     for seed in 300..305 {
         let mut random = Random(seed);
@@ -396,7 +396,7 @@ fn fast_and_slow_agree_on_main_scheduler() {
         for (number, reads) in (1..).zip(all_reads) {
             let graph = ComputeGraph {
                 graph: GraphId(number),
-                scheduler: SchedulerId(number),
+                context: ContextId(number),
                 reads: reads.clone(),
                 matched: 0,
                 ..first.clone()
@@ -427,7 +427,7 @@ fn fast_and_slow_agree_on_main_scheduler() {
             counted = first_call;
         }
     }
-    assert!(changes > 20, "only {changes} changes of the main scheduler");
+    assert!(changes > 20, "only {changes} changes of the main context");
 }
 
 /// The memory limit leaves room for some passes in addition to the latest ones, which are always

@@ -8,7 +8,7 @@ use crate::{ExpectedSourceState, Part, UnknownReason};
 
 /// The first model is split into two files and has a draft model. Both get unloaded. Then the
 /// engine loads a copy of the first one, which counts as another model. This time an MTP head
-/// proposes the tokens: a second scheduler that reads the same files.
+/// proposes the tokens: a second context that reads the same files.
 pub(super) fn models() -> Scenario {
     let mut recording = RecordingBuilder::new();
     recording.counters(1_000_000, 0, 0);
@@ -28,8 +28,8 @@ pub(super) fn models() -> Scenario {
             tensor("blk.0.ffn_down.weight", &[32, 32], 8192),
             tensor("output.weight", &[16, 64], 12288),
         ],
-        scheduler: 2,
-        scheduler_changes: Vec::new(),
+        context: 2,
+        context_changes: Vec::new(),
         is_draft: true,
     });
     recording.graph(graph(1, 1, 1, &[1, 2, 3]));
@@ -213,7 +213,7 @@ fn complete_header() -> Header {
     }
 }
 
-fn main_model(number: u32, scheduler: u32) -> Model {
+fn main_model(number: u32, context: u32) -> Model {
     let in_second = |tensor| Tensor { file: 1, ..tensor };
     Model {
         number,
@@ -236,8 +236,8 @@ fn main_model(number: u32, scheduler: u32) -> Model {
             in_second(tensor("output.weight", &[64, 64], 20480)),
             in_second(tensor("blk.1.nextn.eh_proj.weight", &[64, 32], 36864)),
         ],
-        scheduler,
-        scheduler_changes: Vec::new(),
+        context,
+        context_changes: Vec::new(),
         is_draft: false,
     }
 }
@@ -251,7 +251,7 @@ fn pages_of_second_file(first: u64, count: u64) -> PageRun {
 }
 
 /// A graph that reads the embedding table by row, and all of these tensors.
-fn graph(number: u32, model: u32, scheduler: u32, tensors: &[usize]) -> Graph {
+fn graph(number: u32, model: u32, context: u32, tensors: &[usize]) -> Graph {
     let tensors = tensors
         .iter()
         .map(|tensor| (*tensor, Access::Whole, Location::File));
@@ -259,7 +259,7 @@ fn graph(number: u32, model: u32, scheduler: u32, tensors: &[usize]) -> Graph {
     Graph {
         number,
         model,
-        scheduler,
+        context,
         reads: reads(&table.chain(tensors).collect::<Vec<_>>()),
         selections: Vec::new(),
         cache_bytes: None,

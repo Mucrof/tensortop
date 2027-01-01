@@ -80,8 +80,8 @@ fn main_model() -> Model {
         read_ahead_bytes: None,
         files: vec![("example.gguf", end)],
         tensors,
-        scheduler: 1,
-        scheduler_changes: Vec::new(),
+        context: 1,
+        context_changes: Vec::new(),
         is_draft: false,
     }
 }
@@ -98,8 +98,8 @@ fn draft_model() -> Model {
             tensor("blk.0.attn_output.weight", &[32, 32], 2 * PAGE),
             tensor("output.weight", &[4, 256], 3 * PAGE),
         ],
-        scheduler: 2,
-        scheduler_changes: Vec::new(),
+        context: 2,
+        context_changes: Vec::new(),
         is_draft: true,
         ..main_model()
     }
@@ -148,7 +148,7 @@ fn graph(number: u32, has_output: bool) -> Graph {
     Graph {
         number,
         model: 1,
-        scheduler: 1,
+        context: 1,
         reads: reads(&accesses),
         selections: (0..LAYERS).map(set).collect(),
         cache_bytes: Some(262144),
@@ -449,7 +449,7 @@ pub(super) fn example() -> Scenario {
     show.recording.graph(Graph {
         number: 3,
         model: 2,
-        scheduler: 2,
+        context: 2,
         reads: reads(&[
             (0, Access::Rows, Location::File),
             (1, Access::Whole, Location::File),

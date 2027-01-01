@@ -155,15 +155,15 @@ impl<'a> ReplayState<'a> {
                 // The first pass proves that loading has finished.
                 self.loading.remove(&graph.model);
                 ensure(begin.outputs <= begin.tokens, "more outputs than tokens")?;
-                // Calls without input tokens have a separate scheduler number.
+                // Calls without input tokens have a separate context number.
                 let has_other_kind = self.begins.values().any(|other| {
                     let other_graph = self.graphs.get(&other.graph);
-                    other_graph.is_some_and(|other| other.scheduler == graph.scheduler)
+                    other_graph.is_some_and(|other| other.context == graph.context)
                         && (other.tokens > 0) != (begin.tokens > 0)
                 });
                 ensure(
                     !has_other_kind,
-                    "calls of the same scheduler with and without tokens",
+                    "calls of the same context with and without tokens",
                 )?;
                 ensure(
                     self.begins.keys().all(|call| *call < begin.call),
@@ -495,7 +495,7 @@ impl<'a> ReplayState<'a> {
     }
 
     /// Checks that everything a pass used from the file was in RAM or was read while the pass ran,
-    /// and that other schedulers read less than the main one.
+    /// and that other contexts read less than the main one.
     fn finish(&self) -> Result<(), String> {
         for (call, end) in &self.ends {
             let (Some(available), begin) = (self.available.get(call), self.begins[call]) else {
@@ -541,7 +541,7 @@ impl<'a> ReplayState<'a> {
                 )?;
             }
         }
-        // A scheduler whose graphs read less computes draft passes, unless the recording makes it
+        // A context whose graphs read less computes draft passes, unless the recording makes it
         // the main one later.
         let bytes = |graph: &Graph| -> u64 {
             let tensors: BTreeSet<usize> = graph.reads.iter().map(|read| read.tensor).collect();
@@ -551,13 +551,13 @@ impl<'a> ReplayState<'a> {
             sizes.sum()
         };
         let never_counts_later = |graph: &&Graph| {
-            let later = &self.models[&graph.model].scheduler_changes;
-            !later.iter().any(|(_, main)| *main == graph.scheduler)
+            let later = &self.models[&graph.model].context_changes;
+            !later.iter().any(|(_, main)| *main == graph.context)
         };
         let graphs = self.graphs.values().copied().filter(never_counts_later);
         let (draft_graphs, main): (Vec<&Graph>, Vec<&Graph>) = graphs.partition(|graph| {
             let model = self.models[&graph.model];
-            model.is_draft || graph.scheduler != model.scheduler
+            model.is_draft || graph.context != model.context
         });
         let min_bytes = main
             .iter()
@@ -566,7 +566,7 @@ impl<'a> ReplayState<'a> {
             .unwrap_or(u64::MAX);
         ensure(
             draft_graphs.iter().all(|graph| bytes(graph) < min_bytes),
-            "a draft model reads as much as the main scheduler",
+            "a draft model reads as much as the main context",
         )
     }
 }

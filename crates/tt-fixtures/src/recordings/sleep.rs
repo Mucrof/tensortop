@@ -54,7 +54,7 @@ pub(super) fn sleep() -> Scenario {
     recording.graph(Graph {
         number: 1,
         model: 1,
-        scheduler: 1,
+        context: 1,
         reads: reads(&[
             (0, Access::Rows, Location::File),
             (1, Access::Whole, Location::Repacked),
@@ -189,8 +189,8 @@ fn model() -> Model {
             // Pages 13 to 16.
             tensor("output.weight", &[64, 64], 53248),
         ],
-        scheduler: 1,
-        scheduler_changes: Vec::new(),
+        context: 1,
+        context_changes: Vec::new(),
         is_draft: false,
     }
 }

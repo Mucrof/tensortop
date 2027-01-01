@@ -32,8 +32,8 @@ pub(super) fn units() -> Scenario {
             // Pages 529 to 536.
             tensor("output.weight", &[128, 64], 2166784),
         ],
-        scheduler: 1,
-        scheduler_changes: Vec::new(),
+        context: 1,
+        context_changes: Vec::new(),
         is_draft: false,
     };
 
@@ -42,7 +42,7 @@ pub(super) fn units() -> Scenario {
     recording.graph(Graph {
         number: 1,
         model: 1,
-        scheduler: 1,
+        context: 1,
         reads: reads(&[
             (0, Access::Rows, Location::File),
             (2, Access::Experts, Location::File),

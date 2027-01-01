@@ -22,9 +22,9 @@ use std::time::Instant;
 use synthetic::{Random, Scene, models};
 use tt_model::{Model, PageSize, Piece, ReadPattern, TensorId};
 use tt_session::{
-    Access, CallId, ComputeGraph, DiskInterval, ExpertSelection, GraphId, Location, ModelId,
-    Observation, PageRun, PassBegan, PassEnded, PassNumber, RamSnapshot, Read, SchedulerId,
-    Session, Source, SourceState, Start, TableRows, Time, UsedExperts,
+    Access, CallId, ComputeGraph, ContextId, DiskInterval, ExpertSelection, GraphId, Location,
+    ModelId, Observation, PageRun, PassBegan, PassEnded, PassNumber, RamSnapshot, Read, Session,
+    Source, SourceState, Start, TableRows, Time, UsedExperts,
 };
 use tt_view::{ColorSupport, Key, Origin, Screen};
 
@@ -215,7 +215,7 @@ impl Engine<'_> {
         let graph = ComputeGraph {
             graph: GraphId(1),
             model: MODEL,
-            scheduler: SchedulerId(1),
+            context: ContextId(1),
             reads: reads.collect(),
             selections: selections.collect(),
             matched: u32::try_from(tensors().count()).unwrap(),
