@@ -528,6 +528,22 @@ fn pages_that_were_read_twice_count_twice() {
     assert_eq!(cells, ["read", "again", "1000", "B"], "{report}");
 }
 
+/// The report only contains the passes of the main context. Draft passes are a part of them.
+#[test]
+fn passes_of_another_context_are_mentioned() {
+    for (label, passes) in [
+        ("contexts", Some("3 passes")),
+        ("smaller", Some("2 passes")),
+        ("back", Some("67 passes")),
+        ("passes", None),
+    ] {
+        let report = unwrapped(&reports_of(&recording(label).text)[0]);
+        let found = report.split_once(" of another llama.cpp context are not included. ");
+        let found = found.map(|(before, _)| before.rsplit_once(" left out ").unwrap().1);
+        assert_eq!(found, passes, "{report}");
+    }
+}
+
 #[test]
 fn models_without_passes_have_no_report() {
     for label in ["waiting", "idle"] {

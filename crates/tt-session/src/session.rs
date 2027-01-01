@@ -492,6 +492,7 @@ impl Session {
         let kind = kind_if(generates);
         let draft_kind = kind_if(generates || computes_logits && continues_text);
         self.passes_begun += u64::from(has_tokens);
+        context.separate_passes += u64::from(has_tokens);
         context.pass_counter = Some(self.passes_begun);
         self.latest_passes.push_back(line);
         if self.latest_passes.len() > MIN_KEPT_PASSES {
@@ -866,6 +867,14 @@ impl Session {
             .into_iter()
             .flat_map(Passes::iter)
             .map(|pass| &pass.pass)
+    }
+
+    /// Number of passes that [`Session::passes`] leaves out, because they used another llama.cpp
+    /// context and aren't draft passes of a later pass. `llama-bench`, for example, creates a new
+    /// context for each test.
+    pub fn passes_left_out(&self, model: ModelId) -> u64 {
+        let model = self.models.get(&model);
+        model.map_or(0, |model| model.passes_left_out(self.exited_at.is_none()))
     }
 
     /// The model as it was at the end of a pass, or more precisely at the end of the last interval

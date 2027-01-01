@@ -69,6 +69,7 @@ impl Pair {
             assert_eq!(load_state, self.model.load_state(model), "{label}");
             let passes: Vec<Pass> = self.fast.passes(model).cloned().collect();
             assert_eq!(passes, self.model.passes(model), "{label}");
+            self.compare_passes_left_out(model);
             let backwards: Vec<PassNumber> = self
                 .fast
                 .passes(model)
@@ -82,6 +83,12 @@ impl Pair {
                     .eq(passes.iter().map(|pass| &pass.number))
             );
         }
+    }
+
+    fn compare_passes_left_out(&self, model: ModelId) {
+        let fast = usize::try_from(self.fast.passes_left_out(model));
+        let slow = self.model.passes_left_out(model);
+        assert_eq!(fast, Ok(slow), "{}, {model:?}", self.label);
     }
 
     /// Compares all answers about some pieces, as of a pass or for the current state.
@@ -422,10 +429,13 @@ fn fast_and_slow_agree_on_main_context() {
             assert!(both.observe(&Observation::PassBegan(began)));
             let passes: Vec<Pass> = both.fast.passes(first.model).cloned().collect();
             assert_eq!(passes, both.model.passes(first.model), "{}", both.label);
+            both.compare_passes_left_out(first.model);
             let first_call = passes.first().map(|pass| pass.call);
             changes += u32::from(first_call != counted);
             counted = first_call;
         }
+        assert!(both.observe(&Observation::TargetExited { at: Time(400_000) }));
+        both.compare_passes_left_out(first.model);
     }
     assert!(changes > 20, "only {changes} changes of the main context");
 }

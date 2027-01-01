@@ -255,6 +255,15 @@ pub(crate) fn page_messages(frame: &FrameData, findings: Option<PageFindings>) -
     lines
 }
 
+/// Returns how many passes can't be shown, because they used another llama.cpp context. Otherwise it
+/// would look as if the engine had only run the others.
+pub(crate) fn passes_left_out_text(shown: &ShownModel) -> Option<String> {
+    let one = "pass of another llama.cpp context is";
+    let several = "passes of another llama.cpp context are";
+    let passes = shown.passes_left_out;
+    (passes > 0).then(|| format!("{} not shown.", plural(passes, one, several)))
+}
+
 /// Messages that are only shown on the map, because it's the only page about the whole model. None
 /// of them is needed to interpret the numbers.
 pub(crate) fn model_messages(
@@ -275,6 +284,7 @@ pub(crate) fn model_messages(
                 .to_owned(),
         });
     }
+    lines.extend(passes_left_out_text(shown));
     if let (Some(index), several @ 2..) = (shown.position, shown.model_count) {
         let hint = key_hint(frame, "m to switch");
         lines.push(format!("Model {index} of {several}.{hint}"));

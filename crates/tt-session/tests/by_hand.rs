@@ -557,7 +557,8 @@ fn page_cache_bytes_beside_a_copy_can_be_unknown() {
 }
 
 /// Contexts A and B read the whole model, C leaves out one tensor. Each case contains the contexts
-/// of consecutive passes, and the main context after each of them.
+/// of consecutive passes, and the main context after each of them. It also contains how many passes
+/// are neither shown nor draft passes, before and after the engine exits.
 #[test]
 fn new_context_becomes_main_when_old_one_is_abandoned() {
     let reads = r#"[1,"whole","file"],[2,"experts","file"]"#;
@@ -570,17 +571,22 @@ fn new_context_becomes_main_when_old_one_is_abandoned() {
     let lists = [graph(1, &whole), graph(2, &whole), graph(3, reads)];
     let repeat = |context: &str, passes: usize| context.repeat(passes);
     let (sixty_four, all_a) = (repeat("C", 64), repeat("A", 65));
-    for (passes, counted) in [
+    for (passes, counted, left_out) in [
         // They take turns, then B runs twice in a row.
-        ("AABABBBAA".to_owned(), "AAAAABBBA".to_owned()),
+        ("AABABBBAA".to_owned(), "AAAAABBBA".to_owned(), [3, 3]),
         // Draft passes in between make no difference.
-        ("ACBCCBCACA".to_owned(), "AAAAABBBBA".to_owned()),
+        ("ACBCCBCACA".to_owned(), "AAAAABBBBA".to_owned(), [2, 2]),
         // C runs before the first pass of A, as if to read the prompt, and after it.
-        ("CCAC".to_owned(), "CCAA".to_owned()),
-        (format!("A{sixty_four}C"), format!("{all_a}C")),
+        ("CCAC".to_owned(), "CCAA".to_owned(), [2, 3]),
+        // The last pass could be a draft pass of the next one until the engine exits.
+        ("AAB".to_owned(), "AAA".to_owned(), [0, 1]),
+        // Until now, C has only computed draft passes.
+        ("ACAC".to_owned(), "AAAA".to_owned(), [0, 0]),
+        (format!("A{sixty_four}C"), format!("{all_a}C"), [1, 1]),
         (
             format!("A{sixty_four}A{sixty_four}CCA"),
             format!("{all_a}{all_a}CCA"),
+            [66, 66],
         ),
     ] {
         let mut session = session_after(&[START, MODEL]);
@@ -605,6 +611,10 @@ fn new_context_becomes_main_when_old_one_is_abandoned() {
                 "{counted} is the main context after pass {call} of {passes}"
             );
         }
+        let before = session.passes_left_out(THIS_PASS);
+        play(&mut session, r#"{"ended":1000000}"#);
+        let after = session.passes_left_out(THIS_PASS);
+        assert_eq!([before, after], left_out, "left out of {passes}");
     }
 }
 

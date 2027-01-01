@@ -114,6 +114,8 @@ pub struct Scene {
     pub load_state: Option<LoadState>,
     /// The oldest and the latest pass that are kept.
     pub kept: Option<(u64, u64)>,
+    /// Number of passes that used another llama.cpp context.
+    pub passes_left_out: u64,
     pub cache_bytes: Option<u64>,
     pub uses_expert_cache: bool,
     pub read_ahead_bytes: Option<u64>,
@@ -194,6 +196,7 @@ impl Scene {
             has_encoder: false,
             load_state: Some(LoadState::Loaded),
             kept: None,
+            passes_left_out: 0,
             cache_bytes: Some(123 << 20),
             uses_expert_cache: false,
             read_ahead_bytes: Some(128 << 10),
@@ -571,6 +574,7 @@ impl Scene {
             available_passes: self
                 .kept
                 .map(|(oldest, latest)| (PassNumber(oldest), PassNumber(latest))),
+            passes_left_out: self.passes_left_out,
             window: self.range_usage(self.window()),
             prompt: prompt.map(|pass| self.range_usage(pass)),
             cache_bytes: self.cache_bytes,

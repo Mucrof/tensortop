@@ -140,6 +140,16 @@ impl<'a> Report<'a> {
             let message = format!("The recording is very long. The first {left_out} not included.");
             text += &labeled("left out", &message);
         }
+        let left_out = self.session.passes_left_out(self.id);
+        if left_out > 0 {
+            let one = "pass of another llama.cpp context is";
+            let several = "passes of another llama.cpp context are";
+            let message = format!(
+                "{} not included. llama-bench, for example, creates a new one for each test.",
+                plural(left_out, one, several)
+            );
+            text += &labeled("left out", &message);
+        }
         let is_prompt = |pass: &&Pass| pass.kind == PassKind::Prompt;
         let (prompts, generating): (Vec<&Pass>, Vec<&Pass>) =
             passes.into_iter().partition(is_prompt);

@@ -12,7 +12,7 @@ use crate::frame_data::{DiskReads, FrameData, Neighbors, ShownModel};
 use crate::header::draw_title;
 use crate::live::ViewSettings;
 use crate::map::SELECTION_MARK;
-use crate::state::{common_messages, losses_text, no_passes_message};
+use crate::state::{common_messages, losses_text, no_passes_message, passes_left_out_text};
 use crate::text;
 
 /// Columns at which the right-aligned numbers end. `WORK` is where the only left-aligned column
@@ -60,6 +60,7 @@ pub(crate) fn draw_page(canvas: &mut Canvas, frame: &FrameData, settings: &ViewS
     let mut messages = common_messages(frame);
     messages.extend(losses_text(frame));
     let model = frame.model.as_ref();
+    messages.extend(model.and_then(passes_left_out_text));
     let Some(model) = model.filter(|shown| !shown.nearby_passes.is_empty()) else {
         draw_footer(canvas, &messages, width, &hints);
         let lines = wrap(&no_passes_message(frame), width.saturating_sub(2));

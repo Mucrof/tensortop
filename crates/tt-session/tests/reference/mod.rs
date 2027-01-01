@@ -758,6 +758,37 @@ impl ReferenceSession {
             .collect()
     }
 
+    /// Returns how many passes used another context than the main one and aren't draft passes.
+    pub fn passes_left_out(&self, model: ModelId) -> usize {
+        let Some(main) = self.main_context_before(model, usize::MAX) else {
+            return 0;
+        };
+        let drafts = self.parts.iter().flat_map(|parts| &parts[1..]);
+        let mut drafts: BTreeSet<usize> = drafts.copied().collect();
+        if self.exited_at.is_none() {
+            // The next pass of the main context would include these.
+            let last = self.passes_of_context(main).last().copied();
+            let loaded = self.load_states_of(model).last();
+            let loaded_line = loaded.map_or(0, |(line, ..)| line);
+            let is_recent = |index: &usize| {
+                let (line, begin) = &self.begins[*index];
+                Some(*index) > last && *line >= loaded_line && self.context_of(begin).0 == model
+            };
+            let recent = (0..self.begins.len()).rev().filter(is_recent);
+            drafts.extend(recent.take(64));
+        }
+        let only_drafts = |context: ContextOfModel| {
+            let was_main = self.main_contexts.iter().any(|(_, main)| *main == context);
+            !was_main && self.max_graph_bytes(context) < self.max_graph_bytes(main)
+        };
+        let is_left_out = |(index, (_, begin)): &(usize, &(usize, PassBegan))| {
+            let context = self.context_of(begin);
+            let is_other = context.0 == model && context != main && !only_drafts(context);
+            is_other && begin.tokens > 0 && !drafts.contains(index)
+        };
+        self.begins.iter().enumerate().filter(is_left_out).count()
+    }
+
     fn pass(&self, indices: &[usize], nth: usize) -> Pass {
         let begin = &self.begins[indices[nth]].1;
         let graph = self.graph_of(begin);

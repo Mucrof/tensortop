@@ -67,6 +67,8 @@ pub struct ShownModel<'a> {
     pub pass: Option<&'a Pass>,
     /// The oldest and the latest pass that the session still keeps.
     pub available_passes: Option<(PassNumber, PassNumber)>,
+    /// Number of passes that can't be shown, because they used another llama.cpp context.
+    pub passes_left_out: u64,
     /// The last generating passes up to this one.
     pub window: RangeUsage,
     /// The passes that processed the same prompt, up to this one. `None` if this pass generates
@@ -325,6 +327,7 @@ impl<'a> ShownModel<'a> {
             has_encoder: models.iter().any(has_encoder),
             pass,
             available_passes: oldest.zip(newest),
+            passes_left_out: session.passes_left_out(id),
             window: total(window.clone()),
             prompt: reads_prompt.then(|| total(after.prompt())),
             cache_bytes: after.cache_bytes(),

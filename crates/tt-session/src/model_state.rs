@@ -13,7 +13,7 @@ use crate::graph::{COPY, EXPERTS, Graph, ROWS, SCAN_ONLY, WHOLE, location_bits};
 use crate::history::{History, Line};
 use crate::intervals::{Interval, Intervals, PassId, UnlistedActivity};
 use crate::layout::ModelLayout;
-use crate::numbers::index;
+use crate::numbers::{count, index};
 use crate::passes::{PassRecord, Passes};
 use crate::ram::{FolioRun, RamHistory, merge_runs};
 use crate::{
@@ -76,6 +76,11 @@ pub(crate) struct ContextState {
     /// Number of its passes since the last pass of the main context. The first field is that
     /// pass's `pass_counter`.
     consecutive_passes: (Option<u64>, u32),
+    /// Whether it is or was the main context.
+    was_main: bool,
+    /// Number of its passes that aren't draft passes of another one. Compute calls without input
+    /// tokens don't count.
+    pub separate_passes: u64,
     pub passes: Passes,
 }
 
@@ -180,6 +185,8 @@ impl ContextState {
             max_graph_bytes: 0,
             pass_counter: None,
             consecutive_passes: (None, 0),
+            was_main: false,
+            separate_passes: 0,
             passes: Passes::default(),
         }
     }
@@ -332,6 +339,7 @@ impl ModelState {
                 continue;
             };
             if let Some(draft) = state.passes.get(id.index) {
+                state.separate_passes -= u64::from(draft.pass.tokens > 0);
                 if !graphs.contains(&draft.graph) {
                     graphs.push(draft.graph);
                 }
@@ -404,7 +412,33 @@ impl ModelState {
                 return;
             }
         }
+        this.was_main = true;
         self.main = Some(context);
+    }
+
+    /// Returns how many passes used another context than the main one and aren't draft passes.
+    ///
+    /// While the engine can continue, this excludes the passes since the last one of the main
+    /// context, because they can become draft passes of the next one. It always excludes contexts
+    /// that read less than the main one and never were the main one, such as that of a prediction
+    /// head. Their last passes before an unload don't become a part of any other pass.
+    pub(crate) fn passes_left_out(&self, can_continue: bool) -> u64 {
+        let main = self.main.and_then(|main| self.contexts.get(main));
+        let main_bytes = main.map_or(0, |main| main.max_graph_bytes);
+        let is_counted = |number: usize| {
+            let context = self.contexts.get(number);
+            let context = context.filter(|_| Some(number) != self.main);
+            context.filter(|context| context.was_main || context.max_graph_bytes >= main_bytes)
+        };
+        let others = (0..self.contexts.len()).filter_map(is_counted);
+        let separate: u64 = others.map(|context| context.separate_passes).sum();
+        if !can_continue {
+            return separate;
+        }
+        let pending = self.pending_drafts.iter().map(|(_, id)| *id);
+        let pending = pending.filter(|id| is_counted(id.context).is_some());
+        let pending = pending.filter_map(|id| self.record(id));
+        separate - count(pending.filter(|pass| pass.pass.tokens > 0).count())
     }
 
     /// Updates the load state. `started` is the current value of the session's pass counter.

@@ -968,6 +968,29 @@ fn messages_are_sorted_by_importance() {
     );
 }
 
+#[test]
+fn passes_of_another_context_are_mentioned() {
+    for (passes, message) in [
+        (0, None),
+        (1, Some("1 pass of another llama.cpp context is not shown.")),
+        (
+            1_842,
+            Some("1,842 passes of another llama.cpp context are not shown."),
+        ),
+    ] {
+        let mut scene = scenes::low_memory();
+        scene.passes_left_out = passes;
+        for page in [Page::Map, Page::Passes] {
+            let mut settings = ViewSettings::default();
+            settings.page = page;
+            let rows = draw_rows(&scene, &mut settings, 80, 40);
+            let mut rows = rows.iter().map(|row| row.trim());
+            let found = rows.find(|row| row.contains("context"));
+            assert_eq!(found, message, "{page:?}");
+        }
+    }
+}
+
 /// The read-ahead setting of the disk affects how much is read that no pass uses. The sources page
 /// always shows it. The map only does if it's not the default and the shown pass read something.
 #[test]
