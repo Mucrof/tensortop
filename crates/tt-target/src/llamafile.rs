@@ -4,20 +4,53 @@
 //! script that starts a loader, which maps the code. The names of the functions are in a file inside
 //! it.
 
-use std::{fs::File, io, os::unix::fs::FileExt};
+use std::{
+    fs::File,
+    io,
+    os::unix::fs::{FileExt, MetadataExt},
+    sync::{Mutex, PoisonError},
+};
 
 use miniz_oxide::inflate::decompress_to_vec_with_limit;
 use tt_model::zip::{Compression, Member, members};
 
-use crate::image::{MAX_FUNCTIONS, MAX_SYMBOLS_BYTES, matching_name, number};
+use crate::{
+    files::FileVersion,
+    image::{MAX_FUNCTIONS, MAX_SYMBOLS_BYTES, matching_name, number},
+};
 
 /// The symbol table for x86-64. There is another one for ARM.
 /// COSMOPOLITAN(4.0.2): libc/runtime/getsymboltable.c GetSymbolTableFromZip
 const SYMBOL_TABLE: &str = ".symtab.amd64";
 
-/// Returns the symbols whose names start with one of `prefixes`, with their addresses in memory. The
-/// table doesn't say which of them are functions. The list is empty if this isn't a llamafile.
-pub fn symbols(file: &File, prefixes: &[&str]) -> io::Result<Vec<(String, u64)>> {
+/// Names and addresses.
+type Symbols = Vec<(String, u64)>;
+
+/// The prefixes, and the device, inode and version of the file.
+type Key = (&'static [&'static str], u64, u64, FileVersion);
+
+/// The symbols that were read last. While tensortop waits for an engine to load its model, it opens
+/// the process several times per second, and decompressing the table takes most of that time.
+static LAST: Mutex<Option<(Key, Symbols)>> = Mutex::new(None);
+
+/// Returns the symbols whose names start with one of `prefixes`, with their addresses in memory.
+/// The table doesn't say which of them are functions. The list is empty if this isn't a llamafile.
+pub fn symbols(file: &File, prefixes: &'static [&'static str]) -> io::Result<Symbols> {
+    let metadata = file.metadata()?;
+    let version = FileVersion::new(&metadata);
+    let key = (prefixes, metadata.dev(), metadata.ino(), version);
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    match &*last {
+        Some((known, symbols)) if *known == key => Ok(symbols.clone()),
+        _ => {
+            let symbols = read_symbols(file, prefixes)?;
+            *last = Some((key, symbols.clone()));
+            Ok(symbols)
+        }
+    }
+}
+
+pub fn read_symbols(file: &File, prefixes: &[&str]) -> io::Result<Symbols> {
     let members = members(file).map_err(invalid)?;
     let Some(table) = members.iter().find(|member| member.name == SYMBOL_TABLE) else {
         return Ok(Vec::new());
@@ -49,7 +82,7 @@ fn content(archive: &File, member: &Member) -> io::Result<Vec<u8>> {
 
 /// Returns the symbols whose names start with one of `prefixes`, or `None` if the table is invalid.
 /// COSMOPOLITAN(4.0.2): libc/runtime/symbols.internal.h struct SymbolTable
-fn parse(table: &[u8], prefixes: &[&str]) -> Option<Vec<(String, u64)>> {
+fn parse(table: &[u8], prefixes: &[&str]) -> Option<Symbols> {
     const HEADER_BYTES: usize = 72;
     let (header, symbols) = table.split_at_checked(HEADER_BYTES)?;
     // The second number is the version of the format.
@@ -78,6 +111,8 @@ mod tests {
         fs,
         path::Path,
         sync::atomic::{AtomicU32, Ordering},
+        thread,
+        time::Duration,
     };
 
     use miniz_oxide::deflate::compress_to_vec;
@@ -294,6 +329,26 @@ mod tests {
                 assert!(found.len() <= symbols.len(), "{at} {value}: {found:?}");
             }
         }
+    }
+
+    #[test]
+    fn symbols_are_read_again_if_the_file_has_changed() {
+        let name = format!("tensortop-changed-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        fs::write(&path, b"").unwrap();
+        let file = File::open(&path).unwrap();
+        for name in ["ggml_one", "ggml_two"] {
+            let table = symbol_table(0, &[(name, 16)]);
+            let member = ArchivedFile::stored(SYMBOL_TABLE, &table);
+            // The kernel updates the time of a file at most once per tick, which takes up to 10 ms.
+            thread::sleep(Duration::from_millis(20));
+            fs::write(&path, archive(FIRST_BYTES, &[member], false).0).unwrap();
+            for _ in 0..2 {
+                let found = symbols(&file, &PREFIXES).unwrap();
+                assert_eq!(found, [(name.to_owned(), 16)]);
+            }
+        }
+        fs::remove_file(path).unwrap();
     }
 
     /// Returns what is wrong with a file that contains this member.

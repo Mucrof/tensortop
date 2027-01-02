@@ -148,7 +148,7 @@ pub fn add_llamafile(
     process: Process,
     maps: &Mappings,
     images: &mut Vec<Image>,
-    prefixes: &[&str],
+    prefixes: &'static [&'static str],
 ) -> io::Result<()> {
     // Other programs and libraries are mapped from their start, so their files aren't opened.
     let from_start = maps.iter().filter(|mapping| mapping.offset_bytes == 0);

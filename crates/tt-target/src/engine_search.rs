@@ -36,8 +36,12 @@ const SCAN_INTERVAL: Duration = Duration::from_millis(500);
 /// Interval for one second after any process was started. An engine begins to load its model 130 ms
 /// after its start.
 const FAST_SCAN_INTERVAL: Duration = Duration::from_millis(50);
-/// Scans use at most 1/20 of one CPU, even if there are thousands of processes.
+/// Scans use at most 1/20 of one CPU, even if there are thousands of processes. Waiting for the
+/// disk doesn't count, because an engine that is loading a model can keep it busy for seconds.
 const MAX_CPU_SHARE: u32 = 20;
+/// A burst of scans can use this much more. The first scan of a llamafile is slow, because it reads
+/// the symbols, and the next one still has to find the model before the first pass begins.
+const MAX_EXCESS: Duration = Duration::from_millis(100);
 /// How long a process counts as new after its start, which suggests that it's about to be used.
 const NEW_TIME: Duration = Duration::from_secs(2);
 
@@ -77,7 +81,8 @@ pub struct EngineSearch {
     /// When the calls of `poll` began, or resumed after a pause of more than a second. There is a
     /// pause while the traced engine is in use.
     called_since: Instant,
-    /// When the last scan ended, and how long it took.
+    /// When the last scan ended, and the CPU time that all scans had used beyond their share until
+    /// then.
     last_scan: Option<(Instant, Duration)>,
     /// An engine that was new at this time or was started later still counts as new at the next scan.
     /// This is the start of the last scan. But a scan skips all other engines while the current one
@@ -150,7 +155,7 @@ impl EngineSearch {
     ///
     /// The error is the time to wait before the next call.
     pub fn poll(&mut self, traced: Option<(u32, IdleReason)>) -> Result<(u32, Engine), Duration> {
-        let now = Instant::now();
+        let (now, cpu_time) = (Instant::now(), system::cpu_time());
         let has_selector = self.selector.is_some();
         let (mut idle, mut untraceable) = (None, None);
         match traced {
@@ -178,8 +183,9 @@ impl EngineSearch {
             true => FAST_SCAN_INTERVAL,
             false => SCAN_INTERVAL,
         };
-        let due_time =
-            |(time, duration): (Instant, Duration)| time + pause.max(duration * MAX_CPU_SHARE);
+        let due_time = |(time, excess): (Instant, Duration)| {
+            time + pause.max(excess.saturating_sub(MAX_EXCESS) * MAX_CPU_SHARE)
+        };
         let early = self
             .last_scan
             .map(due_time)
@@ -249,7 +255,11 @@ impl EngineSearch {
             self.cpu_times = Some((now, used.collect()));
         }
         let end = Instant::now();
-        self.last_scan = Some((end, end - now));
+        let excess = self.last_scan.map_or(Duration::ZERO, |(last, excess)| {
+            excess.saturating_sub((now - last) / MAX_CPU_SHARE)
+        });
+        let used_time = system::cpu_time().saturating_sub(cpu_time);
+        self.last_scan = Some((end, excess + used_time));
         self.last_call = end;
         let found = found.map(|((_, (_, pid)), engine)| (pid, engine));
         found.ok_or(FAST_SCAN_INTERVAL)
@@ -343,21 +353,24 @@ mod tests {
     #[test]
     fn scans_are_rate_limited() {
         let mut next = EngineSearch::new(Some("no such process"), &[]);
-        let (mut last, mut checks) = (None, 0);
         let begin = Instant::now();
-        while checks < 5 {
-            assert!(begin.elapsed() < Duration::from_secs(30), "{checks} scans");
+        let (mut last, mut used, mut scans) = ((begin, MAX_EXCESS), Duration::ZERO, 0);
+        next.last_scan = Some(last);
+        while scans < 5 {
+            assert!(begin.elapsed() < Duration::from_secs(30), "{scans} scans");
             // Thread IDs come from the same counter as PIDs, so this looks like a new process.
             std::thread::spawn(|| {}).join().unwrap();
+            let cpu_time = system::cpu_time();
             assert!(next.poll(None).err().unwrap() <= FAST_SCAN_INTERVAL);
-            let Some((end, duration)) = next.last_scan.filter(|_| next.last_scan != last) else {
+            let used_time = system::cpu_time() - cpu_time;
+            let scan = next.last_scan.unwrap();
+            if scan == last {
                 continue;
-            };
-            if let Some((last_end, last_duration)) = last {
-                let pause = end - duration - last_end;
-                assert!(pause >= FAST_SCAN_INTERVAL.max(last_duration * MAX_CPU_SHARE));
             }
-            (last, checks) = (Some((end, duration)), checks + 1);
+            let start = next.unchecked_since;
+            assert!(start - last.0 >= FAST_SCAN_INTERVAL);
+            assert!(used <= (start - begin) / MAX_CPU_SHARE);
+            (last, used, scans) = (scan, used + used_time, scans + 1);
         }
         assert!(next.none_running());
     }
@@ -396,8 +409,8 @@ mod tests {
         let mut next = EngineSearch::new(Some(&name), &[]);
         assert!(next.poll(None).is_err());
         let last_call = Instant::now() - pause;
-        let duration = (pause + Duration::from_secs(3)) / MAX_CPU_SHARE;
-        (next.last_call, next.last_scan) = (last_call, Some((last_call, duration)));
+        let excess = MAX_EXCESS + (pause + Duration::from_secs(3)) / MAX_CPU_SHARE;
+        (next.last_call, next.last_scan) = (last_call, Some((last_call, excess)));
         let (server, found) = thread::scope(|scope| {
             let server = scope.spawn(|| start_engine(&name));
             let found = find(&mut next, None, Duration::from_secs(6));

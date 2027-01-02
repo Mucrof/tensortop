@@ -36,6 +36,11 @@ pub fn boot_ns() -> u64 {
     clock_ns(libc::CLOCK_BOOTTIME)
 }
 
+/// CPU time that the calling thread has used.
+pub fn cpu_time() -> Duration {
+    Duration::from_nanos(clock_ns(libc::CLOCK_THREAD_CPUTIME_ID))
+}
+
 /// Returns the ID of the most recently created process or thread on this machine.
 /// KERNEL(7.0, 7.4): fs/proc/loadavg.c loadavg_proc_show
 pub fn latest_process() -> Option<u32> {

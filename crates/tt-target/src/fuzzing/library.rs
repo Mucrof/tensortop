@@ -120,7 +120,7 @@ pub fn read_library(data: &[u8]) {
 
     let file = file_with(data);
     let mut found = functions(file, &[PREFIX]).unwrap_or_default();
-    found.extend(llamafile::symbols(file, &[PREFIX]).unwrap_or_default());
+    found.extend(llamafile::read_symbols(file, &[PREFIX]).unwrap_or_default());
     for (name, _) in found {
         assert!(name.starts_with(PREFIX) && name.len() <= 256, "{name:?}");
     }

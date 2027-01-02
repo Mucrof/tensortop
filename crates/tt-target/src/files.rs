@@ -56,14 +56,14 @@ pub struct ModelOnDisk {
 
 /// Identifies the content of a file. It changes with every write.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct FileVersion {
+pub struct FileVersion {
     size_bytes: u64,
     /// Seconds and nanoseconds. Unlike the modification time, programs can't set this one.
     changed: (i64, i64),
 }
 
 impl FileVersion {
-    fn new(metadata: &Metadata) -> FileVersion {
+    pub fn new(metadata: &Metadata) -> FileVersion {
         FileVersion {
             size_bytes: metadata.len(),
             changed: (metadata.ctime(), metadata.ctime_nsec()),
@@ -1198,7 +1198,6 @@ pub mod tests {
         os::unix::fs::OpenOptionsExt,
         process::{Child, ChildStdout, Command, Stdio},
         slice,
-        time::Duration,
     };
 
     use tt_fixtures::{ArchivedFile, archive};
@@ -1318,12 +1317,9 @@ pub mod tests {
         }
     }
 
-    /// Returns how much CPU time this thread has used. Limits for the duration of a calculation refer
-    /// to it, because the elapsed time depends on what else is running.
-    pub fn cpu_time() -> Duration {
-        let times = fs::read_to_string("/proc/thread-self/schedstat").unwrap();
-        Duration::from_nanos(times.split(' ').next().unwrap().parse().unwrap())
-    }
+    /// Limits for the duration of a calculation refer to the CPU time, because the elapsed time
+    /// depends on what else is running.
+    pub use crate::system::cpu_time;
 
     const USUAL: [&str; 3] = [
         "tiny-00001-of-00003.gguf",
