@@ -5,7 +5,7 @@ use std::{
     ops::Deref,
     os::unix::{fs::FileExt, process::CommandExt},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStderr, Command, Stdio},
     sync::{
         OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -176,6 +176,25 @@ impl Server {
             let server = server.env("LLAMA_ARG_MODEL", model).envs(variables);
             server.args(options)
         })
+    }
+
+    /// Starts a server without waiting for it. Its dynamic linker prints a line for every symbol, and
+    /// blocks when the returned pipe is full. At that time, it has mapped all libraries, but the
+    /// tables in most of them are still empty. It continues when the pipe is read.
+    pub fn start_unlinked(model: &Path) -> Result<(Server, ChildStderr)> {
+        let (options, client) = server_options()?;
+        let mut program = Command::new(server_path()?)
+            .args(options)
+            .arg("-m")
+            .arg(model)
+            .env("LD_DEBUG", "bindings")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let messages = program.stderr.take();
+        let server = Server { program, client };
+        Ok((server, messages.ok_or_else(|| Error::other("no pipe"))?))
     }
 
     /// Starts a server with this name in `argv[0]`, so a test can tell it apart from other engines.

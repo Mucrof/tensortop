@@ -1,7 +1,9 @@
 //! Lists the running engines and selects the one to trace.
 
 use std::ops::ControlFlow;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail};
 use tt_session::Observation;
@@ -13,6 +15,10 @@ use tt_view::engines as view;
 
 use crate::message;
 use crate::options::{EngineArgs, TraceArgs, TraceOptions};
+
+/// How long to wait for an engine that may still be loading its libraries. This usually takes a few
+/// milliseconds, but longer if they have to be read from disk.
+const MAX_LINKING_TIME: Duration = Duration::from_secs(2);
 
 /// Returns the list of running engines as text. If the machine lacks a required feature, no engine
 /// can be traced and the list says so.
@@ -62,17 +68,35 @@ pub fn tracing_error(pid: u32, error: &Error) -> anyhow::Error {
     anyhow!("Cannot attach to process {pid}: {}", reason(error))
 }
 
+/// Like `find_engines`, but searches again if no engine can be traced and one of them looks
+/// unsupported. An engine that was just started looks like that, because the tables of ggml are empty
+/// until the dynamic linker has processed them.
+fn find_linked_engines(which: Option<&str>, models: &[PathBuf]) -> Vec<FoundProcess> {
+    let began = Instant::now();
+    loop {
+        let found = find_engines(which, models);
+        let can_trace = found.iter().any(|one| one.engine.is_ok());
+        let is_unsupported =
+            |one: &FoundProcess| matches!(one.engine, Err(Error::UnknownLayout(_)));
+        let may_be_linking = !can_trace && found.iter().any(is_unsupported);
+        if !may_be_linking || began.elapsed() > MAX_LINKING_TIME {
+            return found;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Returns the only matching engine. By default its experts are traced, but not its text.
 pub fn select_engine(which: &EngineArgs) -> anyhow::Result<(u32, Engine)> {
     let process = which.process.as_deref();
-    single_engine(process, find_engines(process, &which.model))
+    single_engine(process, find_linked_engines(process, &which.model))
 }
 
 /// Like `select_engine`, but applies the tracing options. If the named process has not started an
 /// engine yet, this waits until it has started one that has a model loaded. Ctrl+C ends the wait.
 pub fn select_for_tracing(args: &TraceArgs) -> anyhow::Result<(u32, Engine)> {
     let EngineArgs { process, model } = &args.engine;
-    let processes = find_engines(process.as_deref(), model);
+    let processes = find_linked_engines(process.as_deref(), model);
     // Child processes may have exited since the search.
     let has_no_engine =
         |one: &FoundProcess| matches!(one.engine, Err(Error::NoEngine | Error::NoProcess));

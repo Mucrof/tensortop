@@ -8,7 +8,7 @@ mod pty;
 mod recording;
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -610,6 +610,26 @@ fn root_recording_waits_for_the_process_to_start_an_engine() {
         (&*output_text, status.code()),
         ("Recorded 60 passes to recording.\n", Some(0))
     );
+}
+
+/// While the dynamic linker is working, ggml looks like an unsupported version.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_engine_is_traced_if_it_is_still_loading_its_libraries() {
+    let dir = test_dir("linking");
+    let model = routed(&dir, 6).unwrap();
+    let (server, mut messages) = Server::start_unlinked(&model.file).unwrap();
+    let pid = server.pid().to_string();
+    wait_until("a full pipe", || {
+        let blocked_in = fs::read_to_string(format!("/proc/{pid}/wchan")).unwrap();
+        blocked_in.contains("pipe_write")
+    });
+    let recording = Recording::launch(&mut Command::new(PROGRAM), &dir, &[&pid]);
+    thread::sleep(Duration::from_millis(500));
+    thread::spawn(move || io::copy(&mut messages, &mut io::sink()));
+    assert_eq!(recording.wait_until_attached(), "");
+    recording.signal("INT");
+    assert_eq!(recording.wait_for_exit().0.code(), Some(0));
 }
 
 /// An engine that was selected by name can be started again, and the map continues. A recording
