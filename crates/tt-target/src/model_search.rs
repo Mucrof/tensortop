@@ -28,6 +28,7 @@ use crate::{
     merged::{self, matches_file, tensors_in},
     raw_struct::Weight,
     search::{Scan, Searcher},
+    speech_part::find_prefix,
 };
 
 /// The names of the files have this extension.
@@ -89,6 +90,7 @@ impl KnownModels {
                     && all.all(|(tensor, part)| !merged::differs_from_file(part, model, *tensor))
             };
             buffer.iter().filter(is_from_it).count() * 2 > buffer.len()
+                || find_prefix(buffer.iter(), model).is_some()
         })
     }
 }

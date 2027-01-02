@@ -38,6 +38,7 @@ mod ram;
 mod raw_struct;
 mod reporter;
 mod search;
+mod speech_part;
 mod system;
 mod trace;
 

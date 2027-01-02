@@ -96,6 +96,9 @@ If a request contains an image or audio, llama.cpp first encodes it with a
 separate model (`--mmproj`). This encoder also has its own map and its own
 passes. If one of them takes several seconds, the title says ENCODING. The passes
 in which the text model then reads the result count as a part of the prompt.
+Models that generate speech work the same way: the passes of everything in the
+`--mmproj` file belong to that file, also if llama.cpp loads a part of it as a
+second text model.
 
 The engine needs no patch, no special build and no restart. Some views only work
 if the engine was started with certain options. See [Supported

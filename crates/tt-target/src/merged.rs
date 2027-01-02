@@ -130,16 +130,16 @@ pub fn merged_by_ollama(model: &Model) -> Vec<TensorKey> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use tt_model::{FileIndex, ModelFile, TableEntry, TensorTable, TensorType};
 
     use super::*;
     use crate::buffer::Memory;
 
-    const F32: u32 = 0;
+    pub const F32: u32 = 0;
 
     /// A model that contains only these tensors, given by their names and sizes.
-    fn model(architecture: &str, tensors: &[(&str, u64)]) -> Model {
+    pub fn model(architecture: &str, tensors: &[(&str, u64)]) -> Model {
         let mut end = 0;
         let entry = |(name, size_bytes): &(&str, u64)| {
             end += size_bytes;

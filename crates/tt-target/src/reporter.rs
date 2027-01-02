@@ -39,6 +39,7 @@ use crate::{
     ram::RamTracker,
     raw_struct::Weight,
     search::{SearchRequest, SearchResult, TensorKey},
+    speech_part::{find_prefix, is_created_table},
 };
 
 /// Maximum number of passes to report per interval. Every pass starts a new interval if the reader
@@ -201,6 +202,17 @@ struct NamedWeights {
 impl NamedWeights {
     fn get(&self, id: WeightId) -> Option<&Weight> {
         Some(&self.all.get(id.0)?.0)
+    }
+
+    /// Changes the name of a tensor to the one in the mmproj file, unless it already has that name
+    /// or isn't in the file.
+    fn add_prefix(&mut self, id: WeightId, prefix: &str) {
+        if let Some((weight, _)) = self.all.get_mut(id.0)
+            && !weight.name.starts_with(prefix)
+            && !is_created_table(weight)
+        {
+            weight.name.insert_str(0, prefix);
+        }
     }
 
     /// Remembers the expert tensors in main memory that a graph reads. The next graph may only read
@@ -644,7 +656,18 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
     /// Reports the location of every tensor that was found and that no compute graph has named yet.
     fn report_locations(&mut self, result: SearchResult, now_ns: u64) {
         let mut found: BTreeMap<usize, Vec<(TensorId, Location, Weight)>> = BTreeMap::new();
-        for weights in result.buffers {
+        for mut weights in result.buffers {
+            if weights.iter().any(is_created_table) {
+                let Some(prefix) = self.prefix_in_mmproj(weights.iter()) else {
+                    continue;
+                };
+                for weight in weights
+                    .iter_mut()
+                    .filter(|weight| !is_created_table(weight))
+                {
+                    weight.name.insert_str(0, &prefix);
+                }
+            }
             let Some(on_disk) = self.model_of(&weights) else {
                 continue;
             };
@@ -1219,11 +1242,12 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         let matched = match known {
             Some((_, matched)) => matched.clone(),
             None => {
-                if !context.has_tokens
-                    && let Some(reason) = self.encoder_error(&graph)
+                let is_speech_part = self.name_speech_part(&graph);
+                if (is_speech_part || !context.has_tokens)
+                    && let Some(reason) = self.encoder_error(&graph, is_speech_part)
                 {
                     // A part of a draft model isn't needed to trace the passes.
-                    if self.has_encoder_tensor(&graph.reads) {
+                    if is_speech_part || self.has_encoder_tensor(&graph.reads) {
                         if reason == Reason::NoFile && self.request_model_search() {
                             self.model_search.skipped_passes += 1;
                         } else {
@@ -1301,14 +1325,43 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         }
     }
 
-    /// Returns why a compute call without input tokens can't be reported. `None` if it's the encoder of
-    /// a draft model, or an encoder for images or audio in a separate file, and its tensors match the
+    /// Whether the graph belongs to a part of a speech model that the engine has loaded from the
+    /// mmproj file like a text model. If that file is known, this gives the tensors their names from
+    /// it. Otherwise they could be mistaken for those of the main model.
+    fn name_speech_part(&mut self, graph: &Graph) -> bool {
+        let reads = graph.reads.iter().map(|(id, _)| *id);
+        let weights = reads.clone().filter_map(|id| self.weights.get(id));
+        if !weights.clone().any(is_created_table) {
+            return false;
+        }
+        if let Some(prefix) = self.prefix_in_mmproj(weights) {
+            for id in reads {
+                self.weights.add_prefix(id, &prefix);
+            }
+        }
+        true
+    }
+
+    /// Returns the prefix that the names of these tensors have in an mmproj file.
+    fn prefix_in_mmproj<'w>(
+        &self,
+        weights: impl Iterator<Item = &'w Weight> + Clone,
+    ) -> Option<String> {
+        let mut models = self.files.models.iter();
+        models.find_map(|on_disk| find_prefix(weights.clone(), &on_disk.model))
+    }
+
+    /// Returns why a compute call can't be reported that has no input tokens or belongs to a part of a
+    /// speech model. `None` if it's the encoder of a draft model, or if its tensors match an mmproj
     /// file. An error doesn't affect the passes of the text model, so they don't count as lost.
-    fn encoder_error(&self, graph: &Graph) -> Option<Reason> {
+    fn encoder_error(&self, graph: &Graph, is_speech_part: bool) -> Option<Reason> {
         let Some((on_disk, reads)) = self.find_model(graph) else {
             return Some(Reason::NoFile);
         };
         let found = &self.files.models[on_disk];
+        if is_speech_part && !found.model.is_encoder() {
+            return Some(Reason::NoFile);
+        }
         let bad_file = |error: &str| {
             let path = found.path.display();
             Some(Reason::BadFile(format!("{path}: {error}")))
@@ -3996,7 +4049,7 @@ mod tests {
             data: heap.start,
             memory: Some(Memory::Cpu),
             is_repacked: false,
-            rows: 1,
+            rows: 2,
             experts: 1,
             buffer: Address::NONE,
         }
@@ -5840,6 +5893,66 @@ mod tests {
                 _ => None,
             });
         assert_eq!(lost.collect::<Vec<_>>(), [(Source::Encoders, 2)]);
+    }
+
+    /// The engine has loaded a part of the mmproj file like a text model. One of its tensors has the
+    /// same name and size as in the main model.
+    #[test]
+    fn part_of_a_speech_model_is_not_mistaken_for_the_main_model() {
+        const NAME: &str = "blk.0.attn_q.weight";
+        let dir = Directory::new("speech-part");
+        let [main, mmproj] = ["main.gguf", "mmproj.gguf"].map(|name| dir.0.join(name));
+        sparse_model_with(&main, &[(NAME, 64), ("token_embd.weight", 96)]);
+        sparse_file(
+            &mmproj,
+            Some("clip"),
+            &[("a.gen.prosody.blk.0.attn_q.weight", 64)],
+        );
+        let shell = Shell::new(&[]);
+        let weight = |name: &str, size_bytes, rows| Weight {
+            name: name.to_owned(),
+            size_bytes,
+            rows,
+            ..in_the_heap(shell.process())
+        };
+        let part = vec![weight("token_embd.weight", 32, 1), weight(NAME, 64, 2)];
+        let speech = Graph {
+            tokens: Some(90),
+            ..graph_reading(&[0, 1])
+        };
+        for named in [vec![main.clone()], vec![main, mmproj]] {
+            let files = Files::new(shell.process(), &named).unwrap();
+            let (search, searches) = channel();
+            let mut observations = Vec::new();
+            let reporter = Reporter::new(shell.process(), files, 0, |observation| {
+                observations.push(observation)
+            });
+            let mut reporter = reporter.with_search(search);
+            reporter.poll(|| 0);
+            assert_eq!(searches.try_iter().count(), 1);
+            let found = found_in(vec![part.clone()]);
+            reporter.handle(Message::SearchResult(found), 1000);
+            reporter.handle(weights_message(part.clone()), 2000);
+            reporter.handle(begin_message(1, 1, &speech), 2000);
+            drop(reporter);
+            let found = found_locations(&observations);
+            let graphs = reported_graphs(&observations);
+            if named.len() == 1 {
+                let no_file = SourceState::Unavailable(Reason::NoFile);
+                assert_eq!(source_changes(&observations), [(Source::Encoders, no_file)]);
+                assert_eq!((found.len(), graphs.len()), (0, 0));
+                continue;
+            }
+            let (speech_model, tensor) = (ModelId(2), TensorId(0));
+            assert_eq!(found[0].model, speech_model);
+            assert_eq!(found[0].tensors, [(tensor, Location::Copied)]);
+            assert_eq!((found.len(), graphs.len()), (1, 1));
+            assert_eq!(graphs[0].model, speech_model);
+            let reads = graphs[0].reads.iter();
+            let reads: Vec<_> = reads.map(|read| (read.tensor, read.location)).collect();
+            assert_eq!(reads, [(tensor, Location::Copied)]);
+            assert_eq!(reported_passes(&observations), [(1, 90, 1)]);
+        }
     }
 
     /// The file was replaced after the engine has copied the encoder from it.
