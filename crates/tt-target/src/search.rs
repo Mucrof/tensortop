@@ -17,7 +17,7 @@ use std::{
 };
 
 use crate::{
-    allocations::{Part, PartKind, split},
+    allocations::{HeapBlocks, Part, PartKind, split},
     buffer::{Buffer, BufferData},
     ggml::{Layout, USAGE_WEIGHTS},
     memory::{Address, Mapping, Mappings, Process},
@@ -233,6 +233,7 @@ impl Searcher<'_> {
             searcher: self,
             maps,
             wanted,
+            heap: None,
             buffers: HashMap::new(),
             found: BTreeMap::new(),
         };
@@ -294,6 +295,8 @@ struct TensorScan<'a> {
     maps: &'a Mappings,
     /// `None` to collect all weights.
     wanted: Option<Wanted>,
+    /// The heap of the main thread. `None` until a buffer struct was found in it.
+    heap: Option<HeapBlocks<'a>>,
     /// The buffers seen so far, or `None` for one that is not a live weight buffer.
     buffers: HashMap<Address, Option<BufferData>>,
     /// The tensors found in each buffer. A set, because the engine can have several copies of the
@@ -387,13 +390,14 @@ impl TensorScan<'_> {
         self.found.entry(at).or_default().insert(weight);
     }
 
-    /// Returns `None` for buffers without weights and for freed ones. The allocator usually
-    /// overwrites the function pointers in a freed struct. If it doesn't, the data is no longer
-    /// mapped, but other mappings can already be in its address range.
-    fn live_weight_buffer(&self, at: Address) -> Option<BufferData> {
+    /// Returns `None` for buffers without weights and for freed ones. The allocator often overwrites
+    /// the function pointers in a freed struct. If it doesn't, the data is no longer mapped, unless it
+    /// was on the heap as well. But other mappings can already be in its address range.
+    fn live_weight_buffer(&mut self, at: Address) -> Option<BufferData> {
         // ggml allocates these structs on the heap, so an address in a mapped file is stale. Reading
         // it could load a page of the model into RAM.
-        if self.maps.at(at)?.file.is_some() {
+        let mapping = self.maps.at(at)?;
+        if mapping.file.is_some() {
             return None;
         }
         let (process, layout) = (self.searcher.process, &self.searcher.layout);
@@ -414,7 +418,22 @@ impl TensorScan<'_> {
             let mappings = self.maps.containing(range);
             mappings.is_some_and(|mappings| mappings.iter().all(can_contain_data))
         });
-        is_mapped.then_some(data)
+        (is_mapped && !self.is_freed(at, mapping)).then_some(data)
+    }
+
+    /// Returns whether the allocator says that the struct at this address was freed. That's only known
+    /// for the heap of the main thread.
+    fn is_freed(&mut self, at: Address, mapping: &Mapping) -> bool {
+        if mapping.path != "[heap]" {
+            return false;
+        }
+        if self.heap.is_none() {
+            let (searcher, cancelled) = (self.searcher, self.searcher.cancelled);
+            let (process, page_bytes) = (searcher.process, searcher.page_bytes);
+            self.heap = HeapBlocks::new(process, mapping, page_bytes, cancelled).ok();
+        }
+        let in_use = self.heap.as_mut().and_then(|heap| heap.is_in_use(at));
+        in_use == Some(false)
     }
 }
 

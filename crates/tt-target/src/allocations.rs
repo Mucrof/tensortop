@@ -1,10 +1,16 @@
-//! Splits a mapping into the parts that the engine has allocated separately.
+//! Uses the headers of glibc's allocator to split a mapping into the parts that the engine has
+//! allocated separately, and to recognize memory that the engine has freed.
 //!
 //! The kernel merges neighboring anonymous mappings. So the tensor structs of an engine can be in
 //! the same mapping as gigabytes of tensor data, which would take too long to search. glibc stores
 //! the size of everything that it maps at its start, so such a mapping can be split again.
 
-use crate::memory::{Address, Mapping, Process};
+use std::{fs::File, io, sync::atomic::AtomicBool};
+
+use crate::{
+    memory::{Address, Mapping, Process},
+    query::resident_ranges,
+};
 
 /// Maximum size of the heap that glibc creates for a thread. Its address is a multiple of this.
 /// GLIBC(2.31, 2.43): malloc/arena.c HEAP_MAX_SIZE
@@ -13,6 +19,11 @@ const HEAP_BYTES: u64 = 64 << 20;
 /// default, llama.cpp's server saves up to 8 GiB of earlier prompts, each in a separate block.
 /// ENGINE(llama.cpp b13710): common/common.h common_params::cache_ram_mib
 const MAX_PARTS: usize = 10_000;
+/// Flags in the lowest bits of a block's size. The first one is set if the block before it is in use.
+/// GLIBC(2.31, 2.43): malloc/malloc.c PREV_INUSE, IS_MMAPPED, SIZE_BITS
+const PREVIOUS_IN_USE: u64 = 1;
+const IS_MMAPPED: u64 = 2;
+const FLAGS: u64 = 7;
 
 /// A part of a mapping.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -94,8 +105,6 @@ fn allocation(process: Process, at: Address, page_bytes: u64) -> Option<Part> {
     // the lowest bit of the offset is set if the block uses huge pages, and the size doesn't
     // include these two fields.
     // GLIBC(2.31, 2.43): malloc/malloc.c struct malloc_chunk, sysmalloc_mmap
-    const FLAGS: u64 = 7;
-    const IS_MMAPPED: u64 = 2;
     let (offset, size) = (word(0)?, word(1)?);
     if offset <= 1 && size & FLAGS == IS_MMAPPED {
         let bytes = size & !FLAGS;
@@ -126,12 +135,114 @@ fn allocation(process: Process, at: Address, page_bytes: u64) -> Option<Part> {
     })
 }
 
+/// Finds out which blocks of a heap are in use.
+///
+/// A freed block can keep its complete content. If the block before it is free as well, glibc merges
+/// the two and only changes the header of the first one. But there are no gaps in a heap, and every
+/// block begins with its size, so all blocks that still exist can be reached from the start. Each
+/// header also says whether the block before it is in use. A thread keeps some of the blocks that it
+/// has freed for its next allocations. They count as in use, but their first 16 bytes have changed.
+/// GLIBC(2.31, 2.43): malloc/malloc.c struct malloc_chunk, tcache_entry, _int_free
+pub struct HeapBlocks<'a> {
+    process: Process,
+    pagemap: File,
+    page_bytes: u64,
+    cancelled: &'a AtomicBool,
+    end: u64,
+    /// Addresses of some blocks, in ascending order. The search for a block starts at the last one
+    /// before it. Initially, this is only the first block of the heap.
+    known: Vec<u64>,
+    /// A piece of the heap that was read last, and its address.
+    piece: (u64, Vec<u8>),
+}
+
+impl<'a> HeapBlocks<'a> {
+    /// The mapping must be the heap of the main thread, because that one begins with a block.
+    pub fn new(
+        process: Process,
+        heap: &Mapping,
+        page_bytes: u64,
+        cancelled: &'a AtomicBool,
+    ) -> io::Result<HeapBlocks<'a>> {
+        Ok(HeapBlocks {
+            process,
+            pagemap: File::open(process.file("pagemap"))?,
+            page_bytes,
+            cancelled,
+            end: heap.end.0,
+            known: vec![heap.start.0],
+            piece: (0, Vec::new()),
+        })
+    }
+
+    /// Returns whether the block that `malloc` has returned at this address is still in use. Returns
+    /// `None` if that is unknown, because the blocks can't be followed up to this address. That
+    /// happens if the program has another allocator, or if a part of the heap is swapped out.
+    pub fn is_in_use(&mut self, memory: Address) -> Option<bool> {
+        const HEADER_BYTES: u64 = 16;
+        // The distance between two addresses in `known`.
+        const KNOWN_EVERY: u64 = 1 << 20;
+        let wanted = memory.0.checked_sub(HEADER_BYTES)?;
+        let before = self.known.partition_point(|block| *block <= wanted);
+        let mut block = *self.known.get(before.checked_sub(1)?)?;
+        while block < wanted {
+            block = self.after(block)?;
+            let last = self.known.last().copied().unwrap_or_default();
+            if block >= last.saturating_add(KNOWN_EVERY) {
+                self.known.push(block);
+            }
+        }
+        // The address is inside of a larger block now, or behind the last one.
+        if block > wanted {
+            return Some(false);
+        }
+        let next = self.after(block)?;
+        // The last block contains the free memory at the end of the heap.
+        Some(next != self.end && self.size(next)? & PREVIOUS_IN_USE != 0)
+    }
+
+    /// Returns the address of the block after this one.
+    fn after(&mut self, block: u64) -> Option<u64> {
+        // GLIBC(2.31, 2.43): malloc/malloc.c MINSIZE, MALLOC_ALIGNMENT
+        const MIN_BYTES: u64 = 32;
+        const ALIGNMENT: u64 = 16;
+        let bytes = self.size(block)? & !FLAGS;
+        let is_valid = bytes >= MIN_BYTES && bytes.is_multiple_of(ALIGNMENT);
+        let next = block.checked_add(bytes)?;
+        (is_valid && next <= self.end).then_some(next)
+    }
+
+    /// Returns the size of a block, which also contains the flags.
+    fn size(&mut self, block: u64) -> Option<u64> {
+        const PIECE_BYTES: u64 = 64 << 10;
+        let at = block.checked_add(8)?;
+        let in_piece = |(start, bytes): &(u64, Vec<u8>)| {
+            let offset = usize::try_from(at.checked_sub(*start)?).ok()?;
+            let size = bytes.get(offset..)?.first_chunk()?;
+            Some(u64::from_le_bytes(*size))
+        };
+        if let Some(size) = in_piece(&self.piece) {
+            return Some(size);
+        }
+        // Only read resident pages. Reading the others would swap them back in.
+        let start = at / self.page_bytes * self.page_bytes;
+        let range = (Address(start), PIECE_BYTES);
+        let resident = resident_ranges(&self.pagemap, range, self.page_bytes, self.cancelled);
+        let (0, bytes) = *resident.ok()?.first()? else {
+            return None;
+        };
+        let bytes = usize::try_from(bytes).ok()?;
+        self.piece = (start, self.process.read_up_to(Address(start), bytes).ok()?);
+        in_piece(&self.piece)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::thread;
+    use std::{ops::Range, thread};
 
     use super::*;
-    use crate::system::FreshMemory;
+    use crate::{files::tests::Shell, system::FreshMemory};
 
     const PAGE: u64 = 4096;
 
@@ -168,8 +279,8 @@ mod tests {
         assert_eq!(heap.kind, PartKind::Heap { previous });
     }
 
-    fn split_mapping(start: u64, bytes: u64, path: &str) -> Vec<Part> {
-        let mapping = Mapping {
+    fn mapping(start: u64, bytes: u64, path: &str) -> Mapping {
+        Mapping {
             start: Address(start),
             end: Address(start + bytes),
             writable: true,
@@ -177,8 +288,11 @@ mod tests {
             offset_bytes: 0,
             file: None,
             path: path.to_owned(),
-        };
-        split(Process::current(), &mapping, PAGE)
+        }
+    }
+
+    fn split_mapping(start: u64, bytes: u64, path: &str) -> Vec<Part> {
+        split(Process::current(), &mapping(start, bytes, path), PAGE)
     }
 
     fn split_memory(memory: &[u8]) -> Vec<Part> {
@@ -252,5 +366,134 @@ mod tests {
         let parts = split_memory(&memory);
         assert_eq!(parts.len(), MAX_PARTS + 1);
         assert_eq!(parts[MAX_PARTS].bytes, 10 * PAGE);
+    }
+
+    fn blocks(process: Process, heap: &Mapping) -> HeapBlocks<'static> {
+        static CANCELLED: AtomicBool = AtomicBool::new(false);
+        HeapBlocks::new(process, heap, PAGE, &CANCELLED).unwrap()
+    }
+
+    #[test]
+    fn block_is_in_use_until_it_is_freed_or_merged() {
+        const PAGES: usize = 1000;
+        let mut memory = FreshMemory::new(PAGES * 4096);
+        let start = address_of(&memory);
+        let heap = mapping(start, memory.len() as u64, "[heap]");
+        let mut write = |at: u64, size: u64| {
+            let at = usize::try_from(at).unwrap() + 8;
+            memory[at..at + 8].copy_from_slice(&size.to_le_bytes());
+        };
+        let is_in_use =
+            |at: u64| blocks(Process::current(), &heap).is_in_use(Address(start + at + 16));
+        let top = PAGES as u64 * PAGE - 0x1000;
+        // The block at 0x40 was merged with the one after it, whose old header still exists.
+        write(0, 0x40 | 1);
+        write(0x40, 0x120 | 1);
+        write(0xe0, 0x80 | 1);
+        write(0x160, 0x30);
+        // The next block is so large that most of it is skipped.
+        write(0x190, (top - 0x190) | 1);
+        write(top, 0x1000 | 1);
+        let expected = [
+            (0, Some(true)),
+            (0x20, Some(false)),
+            (0x40, Some(false)),
+            (0xe0, Some(false)),
+            (0x160, Some(true)),
+            (0x190, Some(true)),
+            (0x8000, Some(false)),
+            (top, Some(false)),
+        ];
+        for (at, expected) in expected {
+            assert_eq!(is_in_use(at), expected, "{at:#x}");
+        }
+        // The order of the questions doesn't matter.
+        let mut blocks = blocks(Process::current(), &heap);
+        for (at, expected) in expected.into_iter().rev().chain(expected) {
+            assert_eq!(
+                blocks.is_in_use(Address(start + at + 16)),
+                expected,
+                "{at:#x}"
+            );
+        }
+        assert_eq!(blocks.known, [start, start + top]);
+        assert_eq!(blocks.is_in_use(Address(start)), None);
+    }
+
+    #[test]
+    fn use_is_unknown_if_the_blocks_cannot_be_followed() {
+        let mut memory = FreshMemory::new(4 * 4096);
+        let start = address_of(&memory);
+        let heap = mapping(start, 4 * PAGE, "[heap]");
+        // The second page was never touched, like one that is swapped out.
+        for (size, is_known) in [
+            (0x80 | 1, true),
+            (2 * PAGE, true),
+            (0, false),
+            (0x10, false),
+            (0x88, false),
+            (PAGE, false),
+            (4 * PAGE + 0x10, false),
+            (u64::MAX, false),
+        ] {
+            memory[8..16].copy_from_slice(&size.to_le_bytes());
+            for at in [0x80, 2 * PAGE] {
+                let at = usize::try_from(at).unwrap();
+                memory[at + 8..at + 16].copy_from_slice(&(0x40_u64 | 1).to_le_bytes());
+            }
+            let mut blocks = blocks(Process::current(), &heap);
+            let in_use = blocks.is_in_use(Address(start + 16));
+            assert_eq!(in_use.is_some(), is_known, "{size:#x}");
+        }
+        let pagemap = File::open("/proc/self/pagemap").unwrap();
+        let range = (Address(start), 2 * PAGE);
+        let resident = resident_ranges(&pagemap, range, PAGE, &AtomicBool::new(false));
+        assert_eq!(resident.unwrap(), [(0, PAGE)]);
+    }
+
+    /// Like the first test, this one fails if the glibc of this system has another layout.
+    #[test]
+    fn whole_heap_of_a_program_can_be_followed() {
+        let shell = Shell::new(&[]);
+        let maps = shell.process().mappings().unwrap();
+        let heap = maps
+            .iter()
+            .find(|mapping| mapping.path == "[heap]")
+            .unwrap();
+        let mut blocks = blocks(shell.process(), heap);
+        let (mut block, mut count) = (heap.start.0, 0);
+        while block < heap.end.0 {
+            block = blocks.after(block).unwrap();
+            count += 1;
+        }
+        assert!(block == heap.end.0 && count > 10, "{count}");
+    }
+
+    /// Most of these blocks have the same content before and after they are freed.
+    #[test]
+    fn freed_blocks_with_unchanged_content_are_not_in_use() {
+        const CONTENT: [u8; 144] = [0x5a; 144];
+        const FREED: Range<usize> = 1..150;
+        let mut all: Vec<Box<[u8; 144]>> = (0..200).map(|_| Box::new(CONTENT)).collect();
+        all.sort_unstable_by_key(|block| address_of(&block[..]));
+        let addresses: Vec<u64> = all.iter().map(|block| address_of(&block[..])).collect();
+        // The heap of a thread begins with other data, so start at the first of these blocks.
+        let first = addresses[0] - 16;
+        let heap = mapping(first, (first + 1).next_multiple_of(HEAP_BYTES) - first, "");
+        let mut blocks = blocks(Process::current(), &heap);
+        for at in &addresses {
+            assert_eq!(blocks.is_in_use(Address(*at)), Some(true), "{at:#x}");
+        }
+        all.drain(FREED);
+        // Read the headers again.
+        blocks.piece = (0, Vec::new());
+        let mut unchanged = 0;
+        for at in &addresses[FREED] {
+            if Process::current().read(Address(*at)).unwrap() == CONTENT {
+                unchanged += 1;
+                assert_eq!(blocks.is_in_use(Address(*at)), Some(false), "{at:#x}");
+            }
+        }
+        assert!(unchanged > 100, "{unchanged}");
     }
 }
