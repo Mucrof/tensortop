@@ -1159,11 +1159,17 @@ impl ReferenceSession {
                 for (page, order) in self.pages(info, &interval.evicted) {
                     memory.pages.insert(page, (false, order));
                 }
+                let mut totals: BTreeMap<TensorId, (u64, u64)> = BTreeMap::new();
                 for table in &interval.tables {
-                    let max = self.own_page_bytes(info, table.tensor);
-                    let unlisted = memory.unlisted.entry(table.tensor).or_default();
-                    let more = unlisted.saturating_add(table.read_bytes);
-                    *unlisted = more.saturating_sub(table.evicted_bytes).min(max);
+                    let (read, evicted) = totals.entry(table.tensor).or_default();
+                    *read = read.saturating_add(table.read_bytes);
+                    *evicted = evicted.saturating_add(table.evicted_bytes);
+                }
+                for (tensor, (read, evicted)) in totals {
+                    let unlisted = memory.unlisted.entry(tensor).or_default();
+                    let more = *unlisted + read.min(MAX_INTERVAL_BYTES);
+                    let left = more.saturating_sub(evicted.min(MAX_INTERVAL_BYTES));
+                    *unlisted = left.min(self.own_page_bytes(info, tensor));
                 }
             }
         }

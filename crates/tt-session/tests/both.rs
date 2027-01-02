@@ -36,6 +36,29 @@ fn fast_and_slow_agree_on_all_recordings() {
     }
 }
 
+/// A damaged recording can contain more bytes than any disk could have read.
+#[test]
+fn fast_and_slow_agree_on_impossible_byte_counts() {
+    let mut changed = 0;
+    for recording in tt_fixtures::recordings() {
+        let mut both = Pair::new(usize::MAX, 1, recording.label.to_string());
+        for line in Reader::new(recording.text.as_bytes()).unwrap() {
+            let mut observation = line.unwrap();
+            if let Observation::Disk(interval) = &mut observation {
+                for table in &mut interval.tables {
+                    (table.read_bytes, table.evicted_bytes) = (u64::MAX, u64::MAX - 1);
+                    changed += 1;
+                }
+            }
+            assert!(both.observe(&observation));
+            for _ in 0..10 {
+                both.compare_random();
+            }
+        }
+    }
+    assert!(changed > 10, "only {changed} tables");
+}
+
 /// Passes random observations to both and compares them after each one. Returns the largest number
 /// of passes that were dropped for a single model.
 fn play(seed: u64, lines: usize, keep_bytes: usize) -> u64 {
