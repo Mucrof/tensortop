@@ -233,7 +233,7 @@ To see how the engine loads the model, let tensortop start it:
 | Command | Description |
 |---|---|
 | `tensortop` | List the running engines |
-| `tensortop model FILE` | Show the map of a model file |
+| `tensortop model FILE` | Show the map of a model file, or of the model in a llamafile |
 | `tensortop attach [ENGINE]` | Trace a running engine. `ENGINE` is a PID or a process name, and can be omitted if only one engine is running |
 | `tensortop run COMMAND` | Start an engine and trace it from the beginning. The engine runs as your user and gets no input from the terminal. When you press `q`, it is stopped together with everything that the command has started |
 | `tensortop show [ENGINE]` | Print one line per tensor: its size, how much of it is in RAM, and whether the engine reads it from the mapped file or from a copy |
@@ -284,7 +284,7 @@ guesses.
 
 | Engine | Tensors used | Experts used | In RAM | From disk |
 |---|---|---|---|---|
-| llama.cpp on the CPU with `--no-repack`, and KoboldCpp with `--usemmap` | yes | yes | yes | yes |
+| llama.cpp on the CPU with `--no-repack`, llamafile, and KoboldCpp with `--usemmap` | yes | yes | yes | yes |
 | llama.cpp on the CPU with default options (x86) | yes | yes | yes, but about three quarters of a 4-bit model are repacked copies | yes, for the rest |
 | ik_llama.cpp on the CPU | yes | yes | yes | yes, but with `-rtr` only while loading |
 | Ollama 0.30 or newer without a GPU, KoboldCpp without `--usemmap`, and LLamaSharp with its default `LoadMode` | yes | yes | yes, but almost everything is a copy | only while loading |
@@ -300,11 +300,13 @@ The rows without a GPU are tested with these programs:
 | llama.cpp | The official releases b13710, b13876, b13880 and b13885, and five older ones, the oldest of which is b4120 (November 2024). The packages of Homebrew, Nix, Arch Linux, Debian unstable and openSUSE Tumbleweed (1.2.0), conda-forge (b13842), Fedora 45 (b9840) and Ubuntu (b8681). Builds from source with GCC and clang, including a statically linked one |
 | ik_llama.cpp | Five commits, from 869557c8 (November 2025) to f68c64b (December 2026) |
 | Ollama, KoboldCpp, LLamaSharp | 0.40.26, 1.127.1, 1.1.2 |
+| llamafile | 0.10.0 to 0.10.7, with the model in a separate file or inside the llamafile |
 | Programs that behave like llama.cpp with default options | llama-cpp-python 0.3.38, node-llama-cpp 3.22.5, text-generation-webui 4.9, LocalAI 5.3.1, and the engines of Jan 0.8.8, Tabby 0.32.0, RamaLama 0.26.0 and Docker Model Runner 1.2.11 |
-| Programs in the last row of the table above | A statically linked llama.cpp without symbols, llamafile 0.10.7, the Python package of GPT4All (2.8.2) and a small test program |
+| Programs in the last row of the table above | A statically linked llama.cpp without symbols, the Python package of GPT4All (2.8.2) and a small test program |
 
-Versions of llama.cpp before b4111 and of ik_llama.cpp before 869557c8 have other
-data structures, so they belong in the last row as well.
+Versions of llama.cpp before b4111 and of ik_llama.cpp before 869557c8 have
+other data structures, so they belong in the last row as well. The same applies
+to llamafile 0.9.3, the last version before 0.10.0.
 
 The rows with a GPU have not been tested on a real one, only with a software
 driver for Vulkan, the four newest releases of llama.cpp in this list and small
@@ -317,11 +319,13 @@ Docker Model Runner in separate namespaces, but not with Docker. An engine that
 runs from an AppImage also works. If it is statically linked, it counts as an
 engine without symbols.
 
-A llamafile counts as an engine without symbols as well, because it stores them
-in a format that tensortop can't read. If its model is a separate file (`-m
-FILE`), tensortop shows it. It doesn't find a model inside the llamafile, or one
-that was loaded with `--no-mmap`. GPT4All is in the last row, because it loads
-several builds of ggml at once.
+On the CPU, a llamafile works like llama.cpp, whether the model is inside it or
+in a separate file. It wasn't tested with a GPU. If it contains several models,
+all of them are listed, also those that the engine hasn't loaded. `tensortop
+model` can show a model inside a llamafile as well. A split model inside a
+llamafile isn't supported.
+
+GPT4All is in the last row, because it loads several builds of ggml at once.
 
 We also compared the results with the pages of the model file that llama.cpp
 b13880 accesses, for small generated models of 179 of its 193 architectures. On
