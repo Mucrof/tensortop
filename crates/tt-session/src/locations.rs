@@ -66,6 +66,21 @@ impl ModelState {
         (locations, Amount::new(cached_original_bytes, may_be_more))
     }
 
+    /// Same as `locations`, but experts in the engine's expert cache count as in GPU memory. `cached`
+    /// contains one bit per expert. `None` if there's no difference.
+    pub(crate) fn locations_with_cache(
+        &self,
+        query: &Query,
+        cached: &[u64],
+        ram: Option<Line>,
+        access: &[u16],
+    ) -> Option<BytesByLocation> {
+        let (others, cached_bytes) = query.without_cached(&self.layout, cached)?;
+        let (mut locations, _) = self.locations(&others, ram, access);
+        locations.gpu.in_ram_bytes += cached_bytes;
+        Some(locations)
+    }
+
     /// Returns how many bytes of the file are in RAM, and for how many that's unknown.
     fn file_in_ram(&self, tensor: &TensorQuery, line: Option<Line>) -> (u64, u64) {
         let Some(line) = line else {

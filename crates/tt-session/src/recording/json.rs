@@ -14,7 +14,7 @@ use super::LineError;
 const MAX_DEPTH: u32 = 32;
 /// Maximum amount of memory for the entries of a list. This is enough for a line full of page runs,
 /// which are the longest lists in practice. The text of other entries can be much shorter than what
-/// they need in memory. For example, `[]` stands for an empty list of experts, which has 56 bytes.
+/// they need in memory. For example, `[]` stands for an empty list of experts, which has 80 bytes.
 pub(super) const MAX_LIST_BYTES: usize = 160 << 20;
 
 /// Position in the text of a line. Reading a value moves it past that value.
@@ -154,6 +154,15 @@ impl<'a> Json<'a> {
         Err(self.error("expected true or false"))
     }
 
+    pub(super) fn null(&mut self) -> Result<(), LineError> {
+        self.skip_whitespace();
+        if !self.rest().starts_with("null") {
+            return Err(self.error("expected null"));
+        }
+        self.position += 4;
+        Ok(())
+    }
+
     pub(super) fn string(&mut self) -> Result<Cow<'a, str>, LineError> {
         self.expect(b'"')?;
         let mut decoded = String::new();
@@ -251,10 +260,7 @@ impl<'a> Json<'a> {
             }
             Some(b'"') => self.string().map(|_| ()),
             Some(b't' | b'f') => self.boolean().map(|_| ()),
-            Some(b'n') if self.rest().starts_with("null") => {
-                self.position += 4;
-                Ok(())
-            }
+            Some(b'n') if self.rest().starts_with("null") => self.null(),
             _ => self.skip_number(),
         }
     }

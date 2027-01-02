@@ -777,6 +777,7 @@ impl Scene {
                 .map(|piece| self.model.piece_bytes(*piece))
                 .sum(),
             locations,
+            locations_with_cache: locations,
             unused_cache: if self.unused_cache_at_least {
                 Amount::AtLeast(sum.unused_cache_bytes)
             } else {

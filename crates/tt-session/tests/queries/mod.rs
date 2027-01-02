@@ -67,6 +67,7 @@ fn query_view(after: &ModelView, pieces: &[Piece]) {
     after.reads_after_pass(pieces);
     after.unattributed_reads_after_pass();
     after.unattributed_reads();
+    after.cache_lookups(pieces);
     after.folio_sizes();
     after.graph_match();
     let runs = [

@@ -280,7 +280,7 @@ impl Engine {
             evicted.extend(self.pages(layer, &dropped));
             experts.push(UsedExperts {
                 experts: used_experts,
-                incomplete: None,
+                ..UsedExperts::default()
             });
         }
         let interval = |calls: Vec<CallId>, at: u64, read, evicted| {

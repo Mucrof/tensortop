@@ -6,9 +6,10 @@ use tt_model::TensorTable;
 
 use super::VERSION;
 use crate::{
-    Access, AccessedWindow, ComputeGraph, DiskInterval, EngineInfo, FoundLocations, Location,
-    Machine, Observation, PageRun, PassBegan, PassEnded, PieceList, ProcessCounters, RamSnapshot,
-    Reason, Source, SourceState, Start, TableBytes, Target, UncheckedReason, UsedExperts,
+    Access, AccessedWindow, ComputeGraph, DiskInterval, EngineInfo, ExpertMask, FoundLocations,
+    Location, Machine, Observation, PageRun, PassBegan, PassEnded, PieceList, ProcessCounters,
+    RamSnapshot, Reason, Source, SourceState, Start, TableBytes, Target, UncheckedReason,
+    UsedExperts,
 };
 
 /// Returns the line for an observation, without a line break.
@@ -206,12 +207,31 @@ fn write_end(line: &mut Object, pass: &PassEnded) {
         line.number("ns", ns);
     }
     line.list("experts", &pass.experts, write_experts);
+    if pass.experts.iter().any(|experts| experts.cached.is_some()) {
+        line.list("cached", &pass.experts, |text, experts| {
+            match &experts.cached {
+                None => text.push_str("null"),
+                Some(cached) => push_expert_mask(text, cached),
+            }
+        });
+    }
     line.list("rows", &pass.rows, |text, table| {
         push(text, format_args!("[{},{}]", table.tensor.0, table.rows));
     });
     if let Some(text) = &pass.text {
         line.string("text", text);
     }
+}
+
+/// Writes a hexadecimal number in which bit N stands for expert N. The cache can contain most
+/// experts of a model, and lists of their numbers would be several times as long.
+fn push_expert_mask(text: &mut String, experts: &ExpertMask) {
+    let (highest, others) = experts.words().split_last().unwrap_or((&0, &[]));
+    push(text, format_args!("\"{highest:x}"));
+    for word in others.iter().rev() {
+        push(text, format_args!("{word:016x}"));
+    }
+    text.push('"');
 }
 
 fn write_experts(text: &mut String, experts: &UsedExperts) {

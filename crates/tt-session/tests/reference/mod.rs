@@ -3,16 +3,17 @@
 //! enough to be verified by reading it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::iter;
 
-use tt_model::{Model, Piece, TensorId};
+use tt_model::{Model, Piece, SetId, TensorId};
 
 use tt_session::{
-    Access, Accessed, AccessedWindow, Amount, BytesByLocation, BytesRead, CallId, ComputeGraph,
-    ContextId, DiskActivity, DiskInterval, Engine, EngineState, FoundLocations, GraphId,
-    GraphMatch, LoadState, Location, ModelId, Observation, PageRun, Pass, PassBegan, PassEnd,
-    PassEnded, PassKind, PassNumber, PieceList, ProcessCounters, RamSnapshot, Read, Reason,
-    Residency, Source, SourceState, Start, Stats, TableTraffic, Time, UnattributedReads,
-    UncheckedReason, Usage, UseCount, UsedExperts, WorkingSet,
+    Access, Accessed, AccessedWindow, Amount, BytesByLocation, BytesRead, CacheLookups, CallId,
+    ComputeGraph, ContextId, DiskActivity, DiskInterval, Engine, EngineState, ExpertMask,
+    FoundLocations, GraphId, GraphMatch, LoadState, Location, ModelId, Observation, PageRun, Pass,
+    PassBegan, PassEnd, PassEnded, PassKind, PassNumber, PieceList, ProcessCounters, RamSnapshot,
+    Read, Reason, Residency, Source, SourceState, Start, Stats, TableTraffic, Time,
+    UnattributedReads, UncheckedReason, Usage, UseCount, UsedExperts, WorkingSet,
 };
 
 const IDLE_TIMEOUT_NS: u64 = 3_000_000_000;
@@ -393,15 +394,13 @@ impl ReferenceSession {
             return Err("wrong number of expert lists".to_owned());
         }
         for (product, used_experts) in graph.selections.iter().zip(&pass.experts) {
-            let experts = expert_count(model, product.tensor);
-            let is_ascending = used_experts.experts.windows(2).all(|two| two[0] < two[1]);
-            if !is_ascending
-                || used_experts
-                    .experts
-                    .last()
-                    .is_some_and(|last| u64::from(*last) >= experts)
-            {
-                return Err("expert numbers are out of order or out of range".to_owned());
+            let count = expert_count(model, product.tensor);
+            let cached = used_experts.cached.as_ref().map(numbers);
+            for experts in iter::once(&used_experts.experts).chain(&cached) {
+                let is_ascending = experts.windows(2).all(|two| two[0] < two[1]);
+                if !is_ascending || experts.iter().any(|expert| u64::from(*expert) >= count) {
+                    return Err("expert numbers are out of order or out of range".to_owned());
+                }
             }
         }
         let by_row = graph
@@ -1521,6 +1520,75 @@ impl ReferenceSession {
         (&end.experts[nth], per_token)
     }
 
+    /// Returns the experts of a tensor that were in the engine's expert cache when it looked up those
+    /// that an ended pass uses. `None` if it didn't look them up, or if the result is unknown.
+    fn cached_experts(&self, index: usize, tensor: TensorId) -> Option<Vec<u32>> {
+        let begin = &self.begins[index].1;
+        let (_, end) = self.ends.get(&begin.call)?;
+        let graph = self.graph_of(begin);
+        let model = self.model(graph.model)?;
+        let is_bias = model.tensor(tensor)?.name.ends_with(".bias");
+        let set = |tensor| model.tensor(tensor)?.expert_set;
+        let set_of_tensor = set(tensor).filter(|_| !is_bias)?;
+        let mut selections = graph.selections.iter();
+        let nth = selections.position(|selection| set(selection.tensor) == Some(set_of_tensor))?;
+        end.experts[nth].cached.as_ref().map(numbers)
+    }
+
+    /// Returns the queried bytes of a tensor that were in the engine's expert cache.
+    fn cached_ranges(
+        &self,
+        model: &Model,
+        index: usize,
+        tensor: TensorId,
+        ranges: &[(u64, u64)],
+    ) -> Vec<(u64, u64)> {
+        let size = size_of(model, tensor).expect("the queried tensor exists");
+        let slice = size / expert_count(model, tensor);
+        let cached = self.cached_experts(index, tensor);
+        cached.map_or(Vec::new(), |experts| {
+            intersection(ranges, &slices(&experts, slice))
+        })
+    }
+
+    pub fn cache_lookups(&self, point: StatePoint, pieces: &[Piece]) -> Option<CacheLookups> {
+        let (model, index) = (self.model(point.model)?, point.pass?);
+        let mut lookups = CacheLookups::default();
+        let mut queried: BTreeSet<(SetId, u32)> = BTreeSet::new();
+        let (mut used, mut cached) = (queried.clone(), queried.clone());
+        for (tensor, ranges) in self.query_ranges(model, pieces) {
+            let Some(experts) = self.cached_experts(index, tensor) else {
+                continue;
+            };
+            let end = &self.ends[&self.begins[index].1.call].1;
+            let used_experts = self.used_experts(index, tensor, end).0;
+            if !self.are_experts_known(index, tensor).0 {
+                return None;
+            }
+            let in_cache = self.cached_ranges(model, index, tensor, &ranges);
+            lookups.cached_bytes += total_length(&in_cache);
+            let set = model.tensor(tensor)?.expert_set?;
+            let slice = size_of(model, tensor)? / expert_count(model, tensor);
+            let in_set = |experts: &[u32]| -> Vec<(SetId, u32)> {
+                experts.iter().map(|expert| (set, *expert)).collect()
+            };
+            let all: Vec<u32> = (0..model.expert_set(set)?.experts).collect();
+            let is_queried = |expert: &u32| overlap_length(&ranges, &slices(&[*expert], slice)) > 0;
+            queried.extend(in_set(&all).iter().filter(|(_, expert)| is_queried(expert)));
+            used.extend(in_set(&used_experts.experts));
+            cached.extend(in_set(&experts));
+        }
+        let number = |experts: &dyn Fn(&(SetId, u32)) -> bool| {
+            let number = queried.iter().filter(|expert| experts(expert)).count();
+            u64::try_from(number).expect("fits in u64")
+        };
+        lookups.experts = number(&|_| true);
+        lookups.used = number(&|expert| used.contains(expert));
+        lookups.hits = number(&|expert| used.contains(expert) && cached.contains(expert));
+        lookups.cached = number(&|expert| cached.contains(expert));
+        (!queried.is_empty()).then_some(lookups)
+    }
+
     fn usage(
         &self,
         model: &Model,
@@ -1621,7 +1689,7 @@ impl ReferenceSession {
                             more = true;
                             continue;
                         }
-                        parts.extend(self.known_ranges(info, *pass, *tensor, access, ranges));
+                        let found = self.known_ranges(info, *pass, *tensor, access, ranges);
                         more |= match access {
                             Access::Whole => false,
                             Access::Rows => !whole && self.rows(*pass, *tensor) > 0,
@@ -1631,6 +1699,12 @@ impl ReferenceSession {
                                 !all_known || (some && hidden_read > 0)
                             }
                         };
+                        // The engine didn't read these experts from the file.
+                        let cached = match access {
+                            Access::Experts => self.cached_ranges(info, *pass, *tensor, ranges),
+                            Access::Whole | Access::Rows => Vec::new(),
+                        };
+                        parts.extend(difference(&found, &cached));
                     }
                 }
                 let parts = merge(parts);
@@ -1671,14 +1745,17 @@ impl ReferenceSession {
         Some(sum)
     }
 
-    /// Returns whether all experts that an ended pass used of this tensor are known, and whether
-    /// any of them are.
+    /// Returns whether all experts that an ended pass used of this tensor are known, and whether any of
+    /// them are that weren't in the engine's expert cache.
     fn are_experts_known(&self, index: usize, tensor: TensorId) -> (bool, bool) {
         let begin = &self.begins[index].1;
         let (experts, per_token) = self.used_experts(index, tensor, &self.ends[&begin.call].1);
         let found = experts.experts.len();
         let is_complete_token = begin.tokens == 1 && per_token > 0 && found >= per_token;
-        (experts.incomplete.is_none() || is_complete_token, found > 0)
+        let cached = self.cached_experts(index, tensor);
+        let is_cached = |expert: &u32| cached.iter().flatten().any(|cached| cached == expert);
+        let from_file = experts.experts.iter().any(|expert| !is_cached(expert));
+        (experts.incomplete.is_none() || is_complete_token, from_file)
     }
 
     /// Returns the queried ranges that an ended pass is known to have read in this way. For rows,
@@ -1705,15 +1782,20 @@ impl ReferenceSession {
 
     // Queries.
 
-    pub fn stats(&self, point: StatePoint, pieces: &[Piece]) -> Stats {
+    /// Returns the location of the queried bytes, and how many bytes in the page cache aren't needed
+    /// because the engine reads a copy.
+    fn bytes_by_location(
+        &self,
+        point: StatePoint,
+        queried: &ByteRanges,
+    ) -> (BytesByLocation, Amount) {
         let model = self.model(point.model).expect("the model exists");
-        let queried = self.query_ranges(model, pieces);
         let memory = self.memory(point.model, point.ram_line);
         let mut locations = BytesByLocation::default();
         // Bytes in the page cache that aren't needed because the engine reads a copy, and bytes for
         // which this is unknown.
         let (mut unused_cache, mut possibly_unused_cache) = (0, 0);
-        for (tensor, ranges) in &queried {
+        for (tensor, ranges) in queried {
             let all = total_length(ranges);
             let known = |in_ram_bytes, unknown_bytes| Residency {
                 in_ram_bytes,
@@ -1763,6 +1845,46 @@ impl ReferenceSession {
                 possibly_unused_cache += unknown;
             }
         }
+        let unused_cache = match possibly_unused_cache {
+            0 => Amount::Exactly(unused_cache),
+            _ => Amount::AtLeast(unused_cache),
+        };
+        (locations, unused_cache)
+    }
+
+    /// Same as `bytes_by_location`, but experts in the engine's expert cache count as in GPU memory.
+    fn bytes_by_location_with_cache(
+        &self,
+        point: StatePoint,
+        queried: &ByteRanges,
+    ) -> BytesByLocation {
+        let model = self.model(point.model).expect("the model exists");
+        // The cache of an earlier load doesn't exist anymore.
+        let is_past = point.location_line <= self.lines;
+        let has_cache = |index: &usize| {
+            is_past || self.began_after_last_unload(point.model, &self.begins[*index].1)
+        };
+        let pass = point.pass.filter(has_cache);
+        let (mut others, mut cached_bytes) = (ByteRanges::new(), 0);
+        for (tensor, ranges) in queried {
+            let cached = pass.map_or(Vec::new(), |pass| {
+                self.cached_ranges(model, pass, *tensor, ranges)
+            });
+            cached_bytes += total_length(&cached);
+            let others_of_tensor = difference(ranges, &cached);
+            if !others_of_tensor.is_empty() {
+                others.insert(*tensor, others_of_tensor);
+            }
+        }
+        let (mut locations, _) = self.bytes_by_location(point, &others);
+        locations.gpu.in_ram_bytes += cached_bytes;
+        locations
+    }
+
+    pub fn stats(&self, point: StatePoint, pieces: &[Piece]) -> Stats {
+        let model = self.model(point.model).expect("the model exists");
+        let queried = self.query_ranges(model, pieces);
+        let (locations, unused_cache) = self.bytes_by_location(point, &queried);
         let used = point.pass.map_or(Usage::No, |pass| {
             self.usage(model, pass, &queried, ALL_LOCATIONS)
         });
@@ -1782,10 +1904,8 @@ impl ReferenceSession {
         Stats {
             size_bytes: queried.values().map(|ranges| total_length(ranges)).sum(),
             locations,
-            unused_cache: match possibly_unused_cache {
-                0 => Amount::Exactly(unused_cache),
-                _ => Amount::AtLeast(unused_cache),
-            },
+            locations_with_cache: self.bytes_by_location_with_cache(point, &queried),
+            unused_cache,
             used,
             disk: point.pass.and_then(|pass| {
                 let intervals: Vec<&DiskInterval> =
@@ -2740,6 +2860,14 @@ fn row_bytes(model: &Model, tensor: TensorId) -> u64 {
     tensor.range.len_bytes().checked_div(rows).unwrap_or(0)
 }
 
+/// Returns the numbers of these experts in ascending order.
+fn numbers(experts: &ExpertMask) -> Vec<u32> {
+    let words = experts.words().iter();
+    let bits = words.flat_map(|word| (0..64).map(move |bit| word >> bit & 1 == 1));
+    let experts = (0..).zip(bits).filter(|(_, is_contained)| *is_contained);
+    experts.map(|(expert, _)| expert).collect()
+}
+
 fn slices(experts: &[u32], slice: u64) -> Vec<(u64, u64)> {
     let one = |expert: &u32| (u64::from(*expert) * slice, (u64::from(*expert) + 1) * slice);
     merge(experts.iter().map(one).collect())
@@ -2761,6 +2889,18 @@ fn merge(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 
 fn total_length(ranges: &[(u64, u64)]) -> u64 {
     ranges.iter().map(|(start, end)| end - start).sum()
+}
+
+/// Returns the parts of the first ranges that aren't in the others.
+fn difference(one: &[(u64, u64)], other: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut left = one.to_vec();
+    for (start, end) in other {
+        let parts = left
+            .iter()
+            .flat_map(|(from, to)| [(*from, *start.min(to)), (*end.max(from), *to)]);
+        left = parts.filter(|(from, to)| from < to).collect();
+    }
+    left
 }
 
 /// Returns the intersection of two lists of ranges.

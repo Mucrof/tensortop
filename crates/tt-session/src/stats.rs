@@ -133,6 +133,21 @@ impl BytesByLocation {
     }
 }
 
+/// What a pass found in the engine's expert cache when it looked up its experts. An expert that the
+/// pass looked up twice counts once, with the result of the first lookup.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct CacheLookups {
+    /// Number of queried experts in the layers that look them up.
+    pub experts: u64,
+    /// How many of them the pass used.
+    pub used: u64,
+    /// How many of the used ones were in the cache.
+    pub hits: u64,
+    /// Number and size of all that were in the cache, used or not.
+    pub cached: u64,
+    pub cached_bytes: u64,
+}
+
 /// Whether a pass used something, that is, whether the engine ran an operation that reads it. This
 /// follows from the compute graph and the end event of the pass, and from those of its draft
 /// passes. Without an end event, a pass may have used anything in its graph.
@@ -155,9 +170,10 @@ pub struct DiskActivity {
     /// pieces, plus the `reread_bytes` of [`UnattributedReads`].
     pub read_bytes: u64,
     /// How many of these bytes were used from the file by the pass, by one of its draft passes, or by
-    /// another pass that ran in one of its intervals. For an embedding table, this is at most the
-    /// size of the rows that were looked up. It's a lower bound if one of the passes has no end
-    /// event, or if the experts or rows that it used aren't all known.
+    /// another pass that ran in one of its intervals. Doesn't include experts that the engine found in
+    /// its expert cache. For an embedding table, this is at most the size of the rows that were looked
+    /// up. It's a lower bound if one of the passes has no end event, or if the experts or rows that it
+    /// used aren't all known.
     pub used: Amount,
     pub evicted_bytes: u64,
     /// Some of the data may have been read for something else, or come from ZFS's own cache. See
@@ -227,6 +243,10 @@ pub struct Accessed {
 pub struct Stats {
     pub size_bytes: u64,
     pub locations: BytesByLocation,
+    /// The same, but experts that were in the engine's expert cache when this pass looked up its
+    /// experts count as in GPU memory. Equal to `locations` if there is no such cache, or if its
+    /// content is unknown.
+    pub locations_with_cache: BytesByLocation,
     /// Bytes of the file that are in RAM although the engine reads a copy instead. A lower bound if
     /// it's unknown for some of them whether they are in RAM or where the engine reads them.
     pub unused_cache: Amount,

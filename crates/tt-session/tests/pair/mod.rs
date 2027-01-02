@@ -113,6 +113,11 @@ impl Pair {
             graph.is_some_and(|graph| graph.uses_expert_cache),
             "{label}"
         );
+        assert_eq!(
+            fast.cache_lookups(pieces),
+            all.cache_lookups(slow, pieces),
+            "{label}"
+        );
         assert_eq!(fast.graph_match(), all.graph_match(slow), "{label}");
         assert_eq!(fast.folio_sizes(), all.folio_sizes(slow), "{label}");
         let stats = fast.stats(pieces);

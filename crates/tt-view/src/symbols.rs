@@ -467,6 +467,7 @@ mod tests {
         Stats {
             size_bytes: 100,
             locations,
+            locations_with_cache: locations,
             unused_cache: Amount::Exactly(0),
             used: Usage::No,
             disk: Some(DiskActivity::default()),

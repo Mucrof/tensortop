@@ -24,6 +24,9 @@ pub(crate) struct TensorLayout {
     pub experts: u64,
     /// Size of one expert.
     pub slice_bytes: u64,
+    /// Whether it contains the biases of experts. The engine's expert cache doesn't contain them.
+    // ENGINE(llama.cpp b13710): src/llama-moe-cache.cpp llama_moe_cache_layer_experts
+    pub is_bias: bool,
 }
 
 /// The experts that a layer chooses from. Each pass stores a bitmap with one bit per expert, for
@@ -117,6 +120,7 @@ impl ModelLayout {
                 set,
                 experts: u64::from(experts),
                 slice_bytes: size_bytes.checked_div(u64::from(experts)).unwrap_or(0),
+                is_bias: set.is_some() && tensor.name.ends_with(".bias"),
             })
         };
         let tensors = model
@@ -155,6 +159,15 @@ impl ModelLayout {
         let set = tensor.set.and_then(|set| self.sets.get(set));
         set.and_then(|set| experts.get(set.words.0..set.words.1))
             .unwrap_or(&[])
+    }
+
+    /// Same as `set_bits`, but for a bitmap of the experts in the engine's expert cache. Empty if the
+    /// cache doesn't contain this tensor.
+    pub(crate) fn cached_bits<'a>(&self, tensor: &TensorLayout, cached: &'a [u64]) -> &'a [u64] {
+        match tensor.is_bias {
+            true => &[],
+            false => self.set_bits(tensor, cached),
+        }
     }
 }
 
@@ -266,6 +279,39 @@ impl Query {
             });
         }
         Query(parts)
+    }
+
+    /// Returns a query without the bytes in the engine's expert cache, and the number of these bytes.
+    /// `cached` has one bit for each expert of the model. `None` if none of the bytes are in the cache.
+    pub(crate) fn without_cached(
+        &self,
+        layout: &ModelLayout,
+        cached: &[u64],
+    ) -> Option<(Query, u64)> {
+        let cached = |tensor: &TensorQuery| layout.cached_bits(tensor.layout, cached);
+        let bytes = |tensor: TensorQuery| expert_bytes(&tensor, cached(&tensor));
+        let cached_bytes = self.tensors(layout).map(bytes).sum();
+        if cached_bytes == 0 {
+            return None;
+        }
+        let mut parts = Vec::with_capacity(self.0.len());
+        for tensor in self.tensors(layout) {
+            let uncached: Vec<u64> = cached(&tensor).iter().map(|word| !word).collect();
+            if uncached.is_empty() {
+                parts.extend_from_slice(tensor.parts);
+                continue;
+            }
+            let slice = tensor.layout.slice_bytes.max(1);
+            for_each_expert_range(&tensor, &uncached, |start, end| {
+                parts.push(Part {
+                    tensor: tensor.index,
+                    start,
+                    end,
+                    experts: (start / slice, (end - 1) / slice),
+                });
+            });
+        }
+        Some((Query(parts), cached_bytes))
     }
 
     pub(crate) fn tensors<'a>(

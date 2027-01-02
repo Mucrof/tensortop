@@ -626,8 +626,8 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
         let missing_reason = self.expert_status.reason();
         let used_experts = |(product, bits): (&Selection, &ExpertBits)| match &missing_reason {
             Some(reason) => UsedExperts {
-                experts: Vec::new(),
                 incomplete: Some(reason.clone()),
+                ..UsedExperts::default()
             },
             None => bits.used_experts(product, &run.graph, run.has_lost_experts),
         };
@@ -793,7 +793,7 @@ impl ExpertBits {
             // ENGINE(llama.cpp b8681): src/llama-graph.cpp llm_graph_context, n_expert_used
             return UsedExperts {
                 experts: (0..used).collect(),
-                incomplete: None,
+                ..UsedExperts::default()
             };
         } else if self.tokens >= product.tokens || self.inputs >= expected_inputs {
             None
@@ -835,6 +835,7 @@ impl ExpertBits {
         UsedExperts {
             experts: experts.collect(),
             incomplete: missing_reason,
+            cached: None,
         }
     }
 }

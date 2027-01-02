@@ -1308,8 +1308,8 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
                     });
                     let reason = "expert tensors that are not in the model file".to_owned();
                     no_experts.push(UsedExperts {
-                        experts: Vec::new(),
                         incomplete: Some(Reason::UnknownLayout(reason)),
+                        ..UsedExperts::default()
                     });
                 }
             }
@@ -2671,7 +2671,7 @@ mod tests {
         };
         let used_experts = |experts: &[u32]| UsedExperts {
             experts: experts.to_vec(),
-            incomplete: None,
+            ..UsedExperts::default()
         };
         let experts = vec![used_experts(&[1, 4]), used_experts(&[2, 4])];
         let observations = observe(vec![
@@ -2886,11 +2886,11 @@ mod tests {
         };
         let used_experts = UsedExperts {
             experts: vec![1, 2, 4],
-            incomplete: None,
+            ..UsedExperts::default()
         };
         let on_gpu = UsedExperts {
-            experts: Vec::new(),
             incomplete: Some(Reason::ComputedOnGpu),
+            ..UsedExperts::default()
         };
         for graph in [graph(&[0, 1]), graph(&[0])] {
             let experts = [used_experts.clone(), on_gpu.clone()];
@@ -5229,7 +5229,7 @@ mod tests {
             };
             let used = UsedExperts {
                 experts: vec![experts - 1],
-                incomplete: None,
+                ..UsedExperts::default()
             };
             let observations = observe(vec![
                 weights_message(vec![gate.clone()]),

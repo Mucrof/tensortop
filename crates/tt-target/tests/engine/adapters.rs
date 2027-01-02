@@ -35,8 +35,8 @@ fn passes_with_adapters(
 
 fn unknown(reason: Reason) -> UsedExperts {
     UsedExperts {
-        experts: Vec::new(),
         incomplete: Some(reason),
+        ..UsedExperts::default()
     }
 }
 
@@ -49,7 +49,7 @@ fn root_adapters_of_each_pass_are_reported() {
     // Slot 0 is for tokens without an adapter.
     let known = |slots: &[u32]| UsedExperts {
         experts: slots.to_vec(),
-        incomplete: None,
+        ..UsedExperts::default()
     };
     let skipped = Reason::EngineLacks("adapter lookup in passes without logits".to_owned());
     let expected = [

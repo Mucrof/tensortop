@@ -5,12 +5,13 @@ use std::collections::BTreeMap;
 use crate::graph::{ALL_LOCATIONS, EXPERTS, Graph, ROWS, WHOLE, WITHOUT_GPU, location_bits};
 use crate::history::Line;
 use crate::layout::{
-    Query, TensorLayout, TensorQuery, expert_bytes, for_each_expert_range, total_ones,
+    Query, TensorLayout, TensorQuery, expert_bytes, for_each_expert_range, has_expert, total_ones,
 };
 use crate::model_state::ModelState;
+use crate::numbers::count;
 use crate::passes::{Entry, PassRecord, PassResult, Summary};
 use crate::ram::count_pages;
-use crate::{Amount, Location, PassNumber, Reason, Usage, UseCount, WorkingSet};
+use crate::{Amount, CacheLookups, Location, PassNumber, Reason, Usage, UseCount, WorkingSet};
 
 pub(crate) static NOT_ENDED: Reason = Reason::NotEnded;
 static ROWS_REVEAL_TEXT: Reason = Reason::RowsRevealText;
@@ -122,6 +123,48 @@ impl ModelState {
             (0, Some(reason)) => Usage::Unknown(reason.clone()),
             (bytes, uncertain_reason) => Usage::Yes(Amount::new(bytes, uncertain_reason.is_some())),
         }
+    }
+
+    /// Returns what a pass found in the engine's expert cache. `None` if it didn't look up any of these
+    /// experts, or if the result is unknown. Biases are ignored, because the cache has none.
+    pub(crate) fn cache_lookups(&self, pass: &PassRecord, query: &Query) -> Option<CacheLookups> {
+        let end = pass.end.as_ref()?;
+        let cached = end.cached.as_ref()?;
+        let was_looked_up = |set: &usize| has_expert(&cached.sets, count(*set));
+        // The queried experts of each set, one bit per expert.
+        let mut sets: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
+        let mut lookups = CacheLookups::default();
+        for tensor in query.tensors(&self.layout) {
+            let set = tensor.layout.set.filter(was_looked_up);
+            let Some(set) = set.filter(|_| !tensor.layout.is_bias) else {
+                continue;
+            };
+            if end.reason(Some(set)).is_some() {
+                return None;
+            }
+            let in_cache = self.layout.set_bits(tensor.layout, &cached.experts);
+            lookups.cached_bytes += expert_bytes(&tensor, in_cache);
+            let queried = sets.entry(set).or_insert_with(|| vec![0; in_cache.len()]);
+            let experts = tensor.parts.iter().map(|part| part.experts);
+            for expert in experts.flat_map(|(first, last)| first..=last) {
+                let word = usize::try_from(expert / 64).ok();
+                if let Some(word) = word.and_then(|word| queried.get_mut(word)) {
+                    *word |= 1 << (expert % 64);
+                }
+            }
+        }
+        for (set, queried) in &sets {
+            let words = self.layout.sets.get(*set)?.words;
+            let used = end.experts.get(words.0..words.1)?;
+            let in_cache = cached.experts.get(words.0..words.1)?;
+            for ((queried, used), in_cache) in queried.iter().zip(used).zip(in_cache) {
+                lookups.experts += u64::from(queried.count_ones());
+                lookups.used += u64::from((queried & used).count_ones());
+                lookups.hits += u64::from((queried & used & in_cache).count_ones());
+                lookups.cached += u64::from((queried & in_cache).count_ones());
+            }
+        }
+        (!sets.is_empty()).then_some(lookups)
     }
 
     /// Adds up what each of these passes used, except for what it read from GPU memory.

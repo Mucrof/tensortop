@@ -197,8 +197,8 @@ fn root_gpu_experts_in_gpu_memory_are_unknown() {
     let passes = trace[0].passes();
     assert_eq!(passes.len(), 10);
     let unknown = UsedExperts {
-        experts: Vec::new(),
         incomplete: Some(Reason::ComputedOnGpu),
+        ..UsedExperts::default()
     };
     for (prompt, passes) in prompts.into_iter().zip(passes.chunks(5)) {
         let mut tokens = prompt;

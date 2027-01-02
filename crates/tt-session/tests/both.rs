@@ -223,7 +223,7 @@ fn fast_and_slow_agree_on_main_context() {
 /// the slow implementation can't tell when that happens.
 #[test]
 fn fast_and_slow_agree_when_passes_are_dropped() {
-    let forgotten: u64 = (101..121).map(|seed| play(seed, 300, 40_000)).sum();
+    let forgotten: u64 = (101..121).map(|seed| play(seed, 300, 48_000)).sum();
     assert!(forgotten > 100, "only {forgotten} passes were dropped");
 }
 

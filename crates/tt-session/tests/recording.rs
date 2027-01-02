@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use queries::run_queries;
 use tt_session::recording::{ReadError, Reader, VERSION, Writer, from_line, to_line};
-use tt_session::{Observation, Session, Source, SourceState};
+use tt_session::{ExpertMask, Observation, Session, Source, SourceState};
 
 /// The observations of all fixture recordings.
 fn recordings() -> Vec<(String, Vec<Observation>)> {
@@ -152,6 +152,41 @@ fn damaged_lines_cause_no_panic() {
     );
 }
 
+/// Each expert set that the engine looks up has a number, whose bits are the experts that were in the
+/// expert cache.
+#[test]
+fn cached_experts_have_one_entry_per_expert_set() {
+    let pass = |cached: &str| {
+        let line = format!(r#"{{"pass":1,"ns":1,"experts":[[1,3],[2]]{cached},"rows":[]}}"#);
+        let read = from_line(&line).map(Option::unwrap);
+        if let Ok(observation) = &read {
+            assert_eq!(to_line(observation), line);
+        }
+        read.map(|observation| match observation {
+            Observation::PassEnded(pass) => pass.experts.into_iter().map(|e| e.cached).collect(),
+            other => panic!("{other:?}"),
+        })
+    };
+    let mask = |experts: &[u32]| Some(experts.iter().copied().collect::<ExpertMask>());
+    assert_eq!(pass(""), Ok(vec![None, None]));
+    let one_set = vec![mask(&[0, 1]), None];
+    assert_eq!(pass(r#","cached":["3",null]"#), Ok(one_set));
+    let empty = vec![mask(&[]), mask(&[1, 3, 4, 10, 67])];
+    assert_eq!(pass(r#","cached":["0","8000000000000041a"]"#), Ok(empty));
+    for wrong in [
+        r#"["3"]"#,
+        r#"["3",3]"#,
+        r#"["3",nul]"#,
+        r#"["3",""]"#,
+        r#"["3","g"]"#,
+        r#"["3","+3"]"#,
+        "null",
+    ] {
+        let result = pass(&format!(r#","cached":{wrong}"#));
+        assert!(result.is_err(), "{wrong}: {result:?}");
+    }
+}
+
 #[test]
 fn from_line_accepts_only_valid_lines() {
     // Each line with its expected result: the time in an `ended` line, `None` for an unknown kind
@@ -191,7 +226,7 @@ fn from_line_accepts_only_valid_lines() {
     }
 }
 
-/// This list takes 15 MB in a recording, but 280 MB in memory.
+/// This list takes 15 MB in a recording, but 400 MB in memory.
 #[test]
 fn list_that_needs_too_much_memory_is_rejected() {
     let experts = vec!["[]"; 5_000_000].join(",");

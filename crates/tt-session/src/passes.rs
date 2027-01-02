@@ -62,8 +62,20 @@ pub(crate) struct PassResult {
     pub experts: Box<[u64]>,
     /// The sets in which other experts may have been used as well.
     pub incomplete: Box<[IncompleteSets]>,
+    /// `None` if the pass didn't look up any experts in the engine's expert cache, or if the results
+    /// are unknown.
+    pub cached: Option<CachedExperts>,
     /// Number of rows looked up in each of the graph's `tables`.
     pub rows: Box<[u64]>,
+}
+
+/// What was in the engine's expert cache when a pass looked up its experts.
+#[derive(Debug)]
+pub(crate) struct CachedExperts {
+    /// One bit per expert, for all expert sets.
+    pub experts: Box<[u64]>,
+    /// One bit per expert set: whether the pass looked up its experts.
+    pub sets: Box<[u64]>,
 }
 
 /// A range of sets that are incomplete for the same reason.
@@ -92,10 +104,20 @@ impl PassRecord {
         std::iter::once(self.graph).chain(self.draft_graphs.iter().copied())
     }
 
+    /// The experts that were in the engine's expert cache when it looked up those of this pass, one bit
+    /// per expert. `None` if unknown.
+    pub(crate) fn cached_experts(&self) -> Option<&[u64]> {
+        Some(&self.end.as_ref()?.cached.as_ref()?.experts)
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         let pass = &self.pass;
         let end = self.end.as_ref().map_or(0, |end| {
-            size_of_val(&*end.experts) + size_of_val(&*end.incomplete) + size_of_val(&*end.rows)
+            let cached = end.cached.as_ref().map_or(0, |cached| {
+                size_of_val(&*cached.experts) + size_of_val(&*cached.sets)
+            });
+            let used = size_of_val(&*end.experts) + size_of_val(&*end.incomplete);
+            used + cached + size_of_val(&*end.rows)
         });
         let text = pass.text.as_ref().map_or(0, String::capacity);
         let shared = pass.disk_shared_with.capacity() * size_of::<PassNumber>();
@@ -500,6 +522,7 @@ mod tests {
                 line: number,
                 experts: [*used].into(),
                 incomplete: Box::default(),
+                cached: None,
                 rows: Box::default(),
             };
             passes.set_end(number, end, Some(1), None);

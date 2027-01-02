@@ -29,8 +29,8 @@ mod usage;
 
 pub use observation::{
     Access, AccessedWindow, CallId, ComputeGraph, ContextId, CopyRange, DiskInterval, EngineInfo,
-    ExpertSelection, FoundLocations, GraphId, Location, Machine, ModelId, Observation, PageRun,
-    PassBegan, PassEnded, PieceList, ProcessCounters, RamSnapshot, Read, Reason, Source,
+    ExpertMask, ExpertSelection, FoundLocations, GraphId, Location, Machine, ModelId, Observation,
+    PageRun, PassBegan, PassEnded, PieceList, ProcessCounters, RamSnapshot, Read, Reason, Source,
     SourceState, Start, TableBytes, TableRows, TableTraffic, Target, Time, UncheckedReason,
     UsedExperts,
 };
@@ -40,7 +40,7 @@ pub use session::{
     graph_entries,
 };
 pub use stats::{
-    Accessed, Amount, BytesByLocation, BytesRead, DiskActivity, Engine, EngineState, GraphMatch,
-    LoadState, Pass, PassEnd, PassKind, PassNumber, PredictedReads, Residency, Stats,
+    Accessed, Amount, BytesByLocation, BytesRead, CacheLookups, DiskActivity, Engine, EngineState,
+    GraphMatch, LoadState, Pass, PassEnd, PassKind, PassNumber, PredictedReads, Residency, Stats,
     UnattributedReads, Usage, UseCount, WindowSize, WorkingSet,
 };

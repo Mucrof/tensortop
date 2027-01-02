@@ -3,6 +3,8 @@
 
 use tt_model::{FileIndex, PageRange, PageSize, TensorId, TensorTable};
 
+use crate::numbers::{count, index};
+
 /// Nanoseconds since the start of the session, from a monotonic clock.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Debug)]
 pub struct Time(pub u64);
@@ -358,6 +360,54 @@ pub struct UsedExperts {
     pub experts: Vec<u32>,
     /// Why other experts may have been used as well. `None` if `experts` is complete.
     pub incomplete: Option<Reason>,
+    /// The experts of this set that were in the engine's expert cache when it looked up those that the
+    /// pass uses. It uploads the missing ones, or computes them on the CPU. The cache contains all
+    /// tensors of an expert except for its biases. `None` if the engine doesn't use the cache for this
+    /// set. If the content of the cache is unknown for any set, it's `None` for all of them.
+    pub cached: Option<ExpertMask>,
+}
+
+/// Some of the experts of a set, stored as one bit per expert. The cache can contain thousands of
+/// experts of a large model, and with lists of their numbers, a replay would take up to twice as long.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub struct ExpertMask(Vec<u64>);
+
+impl ExpertMask {
+    /// Bit N % 64 of word N / 64 stands for expert N.
+    pub fn from_words(mut words: Vec<u64>) -> ExpertMask {
+        // Masks with the same experts have to be equal.
+        while words.last() == Some(&0) {
+            words.pop();
+        }
+        ExpertMask(words)
+    }
+
+    /// The last word contains the highest expert, so it isn't 0.
+    pub fn words(&self) -> &[u64] {
+        &self.0
+    }
+
+    /// Returns the number after the highest expert. 0 if there are no experts.
+    pub(crate) fn end(&self) -> u64 {
+        let last = self.0.last();
+        last.map_or(0, |last| {
+            64 * count(self.0.len()) - u64::from(last.leading_zeros())
+        })
+    }
+}
+
+impl FromIterator<u32> for ExpertMask {
+    fn from_iter<I: IntoIterator<Item = u32>>(experts: I) -> ExpertMask {
+        let mut words = Vec::new();
+        for expert in experts {
+            let word = index(expert / 64);
+            if words.len() <= word {
+                words.resize(word + 1, 0);
+            }
+            words[word] |= 1 << (expert % 64);
+        }
+        ExpertMask(words)
+    }
 }
 
 /// Page cache activity and direct I/O for the model's files during one interval. Every interval of a

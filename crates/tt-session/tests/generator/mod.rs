@@ -250,6 +250,7 @@ impl Generator {
                 "blk.0.ffn_down_exps.weight",
                 vec![matrix[1], matrix[0], experts],
             ),
+            ("blk.0.ffn_down_exps.bias", vec![matrix[0], experts]),
             ("blk.1.attn_k.weight", vec![40, 1 + random.below(large)]),
             (
                 "blk.1.ffn_up_exps.weight",
@@ -263,7 +264,7 @@ impl Generator {
         if is_encoder {
             wanted.pop();
         }
-        let second = random.below(12);
+        let second = random.below(13);
         let mut files = [0, 0];
         let mut entries = Vec::new();
         for (nth, (name, shape)) in (0..).zip(wanted) {
@@ -438,6 +439,9 @@ impl Generator {
             .find(|model| model.id == graph.model)
             .unwrap();
         let mut experts = Vec::new();
+        // The expert cache contains one in this many experts.
+        let rarely_cached = *random.pick(&[1, 2, 9]);
+        let looks_up_experts = random.one_in(2);
         for product in &graph.selections {
             let set = model
                 .model
@@ -450,6 +454,10 @@ impl Generator {
             experts.push(UsedExperts {
                 experts: (0..all).filter(|_| random.one_in(rare)).collect(),
                 incomplete: random.one_in(4).then(|| random.pick(&REASONS).clone()),
+                cached: (looks_up_experts && !random.one_in(4)).then(|| {
+                    let cached = (0..all).filter(|_| random.one_in(rarely_cached));
+                    cached.collect()
+                }),
             });
         }
         let mut tables: Vec<TensorId> = Vec::new();
@@ -750,7 +758,7 @@ impl Generator {
                 1 => pass.at.0 = 0,
                 _ => pass.call.0 = pass.call.0.saturating_sub(1 + random.below(2)),
             },
-            Observation::PassEnded(end) => match random.below(5) {
+            Observation::PassEnded(end) => match random.below(6) {
                 0 => end.call.0 += 900,
                 1 => end.rows.clear(),
                 2 => end.experts.truncate(1),
@@ -758,6 +766,10 @@ impl Generator {
                     .experts
                     .iter_mut()
                     .for_each(|experts| experts.experts.push(69)),
+                4 => end
+                    .experts
+                    .iter_mut()
+                    .for_each(|experts| experts.cached = Some([69].into_iter().collect())),
                 _ => end.rows.extend(end.rows.clone()),
             },
             Observation::Disk(interval) => match random.below(4) {

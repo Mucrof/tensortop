@@ -12,8 +12,8 @@ use super::to_line::{source_word, unchecked_word};
 use super::{LineError, VERSION};
 use crate::{
     Access, AccessedWindow, CallId, ComputeGraph, ContextId, CopyRange, DiskInterval, EngineInfo,
-    ExpertSelection, FoundLocations, GraphId, Location, Machine, ModelId, Observation, PageRun,
-    PassBegan, PassEnded, PieceList, ProcessCounters, RamSnapshot, Read, Reason, Source,
+    ExpertMask, ExpertSelection, FoundLocations, GraphId, Location, Machine, ModelId, Observation,
+    PageRun, PassBegan, PassEnded, PieceList, ProcessCounters, RamSnapshot, Read, Reason, Source,
     SourceState, Start, TableBytes, TableRows, TableTraffic, Target, Time, UncheckedReason,
     UsedExperts,
 };
@@ -457,22 +457,32 @@ fn read_begin(json: &mut Json) -> Result<PassBegan> {
 
 fn read_end(json: &mut Json) -> Result<PassEnded> {
     let (mut call, mut took_ns, mut experts) = (None, None, None);
-    let (mut rows, mut text) = (None, None);
+    let (mut cached, mut rows, mut text) = (None, None, None);
     json.object(|json, key| {
         match key {
             "pass" => call = Some(CallId(json.number()?)),
             "ns" => took_ns = Some(json.number()?),
             "experts" => experts = Some(json.list(read_experts)?),
+            "cached" => cached = Some(json.list(read_cached_experts)?),
             "rows" => rows = Some(json.list(read_table_rows)?),
             "text" => text = Some(json.string()?.into_owned()),
             _ => json.skip()?,
         }
         Ok(())
     })?;
+    let mut experts: Vec<UsedExperts> = need(experts, "experts")?;
+    if let Some(cached) = cached {
+        if cached.len() != experts.len() {
+            return Err(json.error("\"cached\" and \"experts\" have a different number of entries"));
+        }
+        for (experts, cached) in experts.iter_mut().zip(cached) {
+            experts.cached = cached;
+        }
+    }
     Ok(PassEnded {
         call: need(call, "pass")?,
         duration_ns: took_ns,
-        experts: need(experts, "experts")?,
+        experts,
         rows: need(rows, "rows")?,
         text,
     })
@@ -484,7 +494,7 @@ fn read_experts(json: &mut Json) -> Result<UsedExperts> {
     if json.begins_with(b'[') {
         return Ok(UsedExperts {
             experts: json.list(Json::small)?,
-            incomplete: None,
+            ..UsedExperts::default()
         });
     }
     let mut experts = None;
@@ -497,7 +507,33 @@ fn read_experts(json: &mut Json) -> Result<UsedExperts> {
     Ok(UsedExperts {
         experts: need(experts, "seen")?,
         incomplete: Some(unavailable),
+        cached: None,
     })
+}
+
+/// Reads the experts of a set that were in the expert cache, or `null` if the engine doesn't use the
+/// cache for this set.
+fn read_cached_experts(json: &mut Json) -> Result<Option<ExpertMask>> {
+    if !json.begins_with(b'"') {
+        json.null()?;
+        return Ok(None);
+    }
+    let before = *json;
+    let number = json.string()?;
+    let invalid = || before.error("expected a hexadecimal number");
+    if number.is_empty() {
+        return Err(invalid());
+    }
+    let mut words = Vec::with_capacity(number.len().div_ceil(16));
+    for digits in number.as_bytes().rchunks(16) {
+        let mut word = 0;
+        for digit in digits {
+            let digit = char::from(*digit).to_digit(16).ok_or_else(invalid)?;
+            word = word << 4 | u64::from(digit);
+        }
+        words.push(word);
+    }
+    Ok(Some(ExpertMask::from_words(words)))
 }
 
 fn read_table_rows(json: &mut Json) -> Result<TableRows> {

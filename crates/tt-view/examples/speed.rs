@@ -276,7 +276,7 @@ impl Engine<'_> {
             evicted.extend(self.pages(set, &dropped));
             experts.push(UsedExperts {
                 experts: used_experts,
-                incomplete: None,
+                ..UsedExperts::default()
             });
         }
         (read, evicted, experts)

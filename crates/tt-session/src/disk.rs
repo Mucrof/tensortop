@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use crate::graph::{EXPERTS, Graph, ROWS, WHOLE, location_bits};
 use crate::history::Line;
 use crate::intervals::{Interval, PassId};
-use crate::layout::{Query, TensorQuery, expert_bytes, for_each_expert_range, total_ones};
+use crate::layout::{
+    Query, TensorLayout, TensorQuery, expert_bytes, for_each_expert_range, total_ones,
+};
 use crate::model_state::ModelState;
 use crate::passes::{PassRecord, PassResult};
 use crate::ram::RangeLookup;
@@ -291,6 +293,21 @@ impl ModelState {
         Some(sum)
     }
 
+    /// Returns the experts of this tensor's set that a pass used, without those that the engine found
+    /// in its expert cache.
+    fn experts_from_file<'a>(&self, tensor: &TensorLayout, end: &'a PassResult) -> Cow<'a, [u64]> {
+        let used = self.layout.set_bits(tensor, &end.experts);
+        let cached = end.cached.as_ref();
+        let cached = cached.map_or(&[][..], |cached| {
+            self.layout.cached_bits(tensor, &cached.experts)
+        });
+        if cached.is_empty() {
+            return Cow::Borrowed(used);
+        }
+        let words = used.iter().zip(cached);
+        words.map(|(used, cached)| used & !cached).collect()
+    }
+
     /// Returns how many of the bytes that were read in an interval were used by any of these passes.
     /// If there are several, it's unknown which of them caused a read.
     fn used_of_read(
@@ -317,12 +334,12 @@ impl ModelState {
             }
             if access & EXPERTS != 0 {
                 may_be_more |= end.reason(tensor.layout.set).is_some();
-                let pass_experts = self.layout.set_bits(tensor.layout, &end.experts);
+                let pass_experts = self.experts_from_file(tensor.layout, end);
                 if experts.is_empty() {
-                    experts = Cow::Borrowed(pass_experts);
+                    experts = pass_experts;
                     continue;
                 }
-                for (all, experts) in experts.to_mut().iter_mut().zip(pass_experts) {
+                for (all, experts) in experts.to_mut().iter_mut().zip(&*pass_experts) {
                     *all |= experts;
                 }
             }

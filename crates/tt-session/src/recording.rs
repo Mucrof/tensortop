@@ -137,6 +137,8 @@
 //! {"pass":1842,"ns":398200000,"experts":[[1,3]],"rows":[[0,1]],"text":" and"}
 //! {"begin":1843,"at":51640000000,"list":7,"tokens":2,"outputs":2}
 //! {"pass":1843,"ns":401000000,"experts":[{"seen":[1],"why":"lost","records":1}],"rows":[[0,2]]}
+//! {"begin":1844,"at":52050000000,"list":8,"tokens":1,"outputs":1}
+//! {"pass":1844,"ns":42000000,"experts":[[1,3]],"cached":["3"],"rows":[[0,1]]}
 //! ```
 //!
 //! Passes are numbered by compute call. All contexts of the engine share one counter, so the
@@ -156,11 +158,19 @@
 //!
 //! `experts` has one entry for each entry in `experts` of the graph: the numbers of the experts
 //! that were used, in ascending order. An empty list means that none was used. If some are unknown,
-//! the entry is the reason instead, together with the experts that were `seen`. `rows` has one
-//! entry `[tensor, number of rows]` for each embedding table that the graph reads by row, with the
-//! number of rows that were looked up. `text` is the text of the tokens in the pass. Its source is
-//! off by default, because the text can be private. If the key is missing, the text is unknown,
-//! which can happen even if the source works.
+//! the entry is the reason instead, together with the experts that were `seen`.
+//!
+//! `cached` is optional and also has one entry for each of these expert sets: a hexadecimal number
+//! in which bit N is set if expert N was in the engine's expert cache when the engine looked up the
+//! experts of this pass, or `null` if it doesn't use the cache for this set. If the pass used an
+//! expert whose bit isn't set, the engine uploaded that expert from main memory or computed it on the
+//! CPU. The cache doesn't contain biases. If the key is missing and the graph has
+//! `"expert_cache":true`, it's unknown which experts were in the cache.
+//!
+//! `rows` has one entry `[tensor, number of rows]` for each embedding table that the graph reads by
+//! row, with the number of rows that were looked up. `text` is the text of the tokens in the pass.
+//! Its source is off by default, because the text can be private. If the key is missing, the text
+//! is unknown, which can happen even if the source works.
 //!
 //! ## Memory and disk
 //!

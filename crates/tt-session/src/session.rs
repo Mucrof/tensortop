@@ -19,13 +19,13 @@ use crate::intervals::PassId;
 use crate::layout::{ModelLayout, Query, total_ones};
 use crate::model_state::{ContextState, ModelState, PassActivity};
 use crate::numbers::index;
-use crate::passes::{IncompleteSets, PassRecord, PassResult, Passes};
+use crate::passes::{CachedExperts, IncompleteSets, PassRecord, PassResult, Passes};
 use crate::run_usage::RunUsage;
 use crate::{
-    Accessed, AccessedWindow, Amount, BytesRead, CallId, ComputeGraph, ContextId, DiskActivity,
-    DiskInterval, Engine, EngineState, GraphId, GraphMatch, LoadState, ModelId, Observation, Pass,
-    PassBegan, PassEnd, PassEnded, PassKind, PassNumber, RamSnapshot, Source, SourceState, Start,
-    Stats, Time, UnattributedReads, Usage, UseCount, WorkingSet,
+    Accessed, AccessedWindow, Amount, BytesRead, CacheLookups, CallId, ComputeGraph, ContextId,
+    DiskActivity, DiskInterval, Engine, EngineState, ExpertMask, GraphId, GraphMatch, LoadState,
+    ModelId, Observation, Pass, PassBegan, PassEnd, PassEnded, PassKind, PassNumber, RamSnapshot,
+    Source, SourceState, Start, Stats, Time, UnattributedReads, Usage, UseCount, WorkingSet,
 };
 
 /// Error for an observation that contradicts earlier ones, such as the end of a pass that never
@@ -941,6 +941,7 @@ impl Session {
             pass: Some(number),
             ram: (ram >= model.history_start).then_some(ram),
             access: &pass.access,
+            cached: pass.cached_experts(),
         })
     }
 
@@ -997,11 +998,16 @@ impl Session {
     /// running.
     pub fn current(&self, model: ModelId) -> Option<ModelView<'_>> {
         let model = self.models.get(&model)?;
+        let passes = model.passes();
+        let last = passes.and_then(|passes| passes.last());
+        // The engine frees the cache when it unloads the model.
+        let has_cache = |last: &&PassRecord| model.is_current_load(last.pass.began);
         Some(ModelView {
             state: model,
-            pass: model.passes().and_then(|passes| passes.kept().next_back()),
+            pass: passes.and_then(|passes| passes.kept().next_back()),
             ram: Some(self.line),
             access: &model.access,
+            cached: last.filter(has_cache).and_then(PassRecord::cached_experts),
         })
     }
 }
@@ -1035,6 +1041,7 @@ fn convert_end(
         return Err("the experts do not match the compute graph");
     }
     let mut used_experts = vec![0u64; layout.words];
+    let mut cached: Option<CachedExperts> = None;
     let mut uncertain: Vec<IncompleteSets> = Vec::new();
     for ((set, per_token), experts) in graph.expert_sets.iter().zip(&event.experts) {
         let set_layout = layout
@@ -1043,18 +1050,18 @@ fn convert_end(
             .ok_or("the experts do not match the compute graph")?;
         let bits = used_experts.get_mut(set_layout.words.0..set_layout.words.1);
         let bits = bits.ok_or("the experts do not match the compute graph")?;
-        let is_ascending = experts.experts.windows(2).all(|two| two[0] < two[1]);
-        if !is_ascending
-            || experts
-                .experts
-                .last()
-                .is_some_and(|last| *last >= set_layout.experts)
-        {
-            return Err("invalid expert numbers");
-        }
-        for expert in &experts.experts {
-            if let Some(word) = bits.get_mut(index(expert / 64)) {
-                *word |= 1 << (expert % 64);
+        set_expert_bits(bits, &experts.experts, set_layout.experts)?;
+        if let Some(experts) = &experts.cached {
+            let cached = cached.get_or_insert_with(|| CachedExperts {
+                experts: vec![0; layout.words].into(),
+                sets: vec![0; layout.sets.len().div_ceil(64)].into(),
+            });
+            let words = set_layout.words.0..set_layout.words.1;
+            if let Some(bits) = cached.experts.get_mut(words) {
+                copy_expert_mask(bits, experts, set_layout.experts)?;
+            }
+            if let Some(word) = cached.sets.get_mut(set / 64) {
+                *word |= 1 << (set % 64);
             }
         }
         let Some(reason) = &experts.incomplete else {
@@ -1085,10 +1092,41 @@ fn convert_end(
         line,
         experts: used_experts.into(),
         incomplete: uncertain.into(),
+        cached,
         rows: rows
             .ok_or("the rows do not match the compute graph")?
             .into(),
     })
+}
+
+/// Sets the bits of these experts of a set. Fails unless the numbers are ascending and less than
+/// `count`.
+fn set_expert_bits(bits: &mut [u64], experts: &[u32], count: u32) -> Result<(), &'static str> {
+    let is_ascending = experts.windows(2).all(|two| two[0] < two[1]);
+    if !is_ascending || experts.last().is_some_and(|last| *last >= count) {
+        return Err("invalid expert numbers");
+    }
+    for expert in experts {
+        if let Some(word) = bits.get_mut(index(expert / 64)) {
+            *word |= 1 << (expert % 64);
+        }
+    }
+    Ok(())
+}
+
+/// Copies the bits of these experts of a set. Fails unless all numbers are less than `count`.
+fn copy_expert_mask(
+    bits: &mut [u64],
+    experts: &ExpertMask,
+    count: u32,
+) -> Result<(), &'static str> {
+    if experts.end() > u64::from(count) {
+        return Err("invalid expert numbers");
+    }
+    for (bits, word) in bits.iter_mut().zip(experts.words()) {
+        *bits = *word;
+    }
+    Ok(())
 }
 
 /// A model as it was after one pass. Queries are read-only, so looking back doesn't affect the
@@ -1102,6 +1140,9 @@ pub struct ModelView<'a> {
     ram: Option<Line>,
     /// How the engine reads each tensor, and from which location.
     access: &'a [u16],
+    /// One bit for each expert that was in the engine's expert cache when the pass looked up its
+    /// experts. `None` if that's unknown, or if the cache no longer exists.
+    cached: Option<&'a [u64]>,
 }
 
 impl<'a> ModelView<'a> {
@@ -1136,6 +1177,15 @@ impl<'a> ModelView<'a> {
     /// compute graph of this pass.
     pub fn uses_expert_cache(&self) -> bool {
         self.graph().is_some_and(|graph| graph.uses_expert_cache)
+    }
+
+    /// What this pass found in the expert cache when it looked up these experts. `None` if it didn't
+    /// look them up, or if the result is unknown. Draft passes aren't included, because llama.cpp only
+    /// creates the cache for the context of the main model.
+    // ENGINE(llama.cpp b13710): common/speculative.cpp `moe_cache_size = 0`
+    pub fn cache_lookups(&self, pieces: &[Piece]) -> Option<CacheLookups> {
+        self.state
+            .cache_lookups(self.pass_record()?, &self.query(pieces))
     }
 
     /// How many bytes the kernel reads at once if a page of the model files is missing. `None` if
@@ -1178,6 +1228,10 @@ impl<'a> ModelView<'a> {
     pub fn stats(&self, pieces: &[Piece]) -> Stats {
         let query = self.query(pieces);
         let (locations, unused_cache) = self.state.locations(&query, self.ram, self.access);
+        let with_cache = self.cached.and_then(|cached| {
+            self.state
+                .locations_with_cache(&query, cached, self.ram, self.access)
+        });
         let used = |pass| self.state.usage(pass, &query);
         Stats {
             size_bytes: query
@@ -1185,6 +1239,7 @@ impl<'a> ModelView<'a> {
                 .map(|tensor| tensor.bytes)
                 .sum(),
             locations,
+            locations_with_cache: with_cache.unwrap_or(locations),
             unused_cache,
             used: self.pass_record().map_or(Usage::No, used),
             disk: self.pass.and_then(|pass| self.state.disk(&[pass], &query)),

@@ -5,8 +5,9 @@
 use tt_model::{Piece, SetId, TensorId};
 use tt_session::recording::from_line;
 use tt_session::{
-    Accessed, Amount, BytesRead, DiskActivity, EngineState, LoadState, ModelId, ModelView, PassEnd,
-    PassKind, PassNumber, Reason, Session, Time, Usage, WindowSize,
+    Accessed, Amount, BytesByLocation, BytesRead, CacheLookups, DiskActivity, EngineState,
+    LoadState, ModelId, ModelView, PassEnd, PassKind, PassNumber, Reason, Residency, Session, Time,
+    Usage, WindowSize,
 };
 
 const START: &str = r#"{"tensortop":1,"version":"0.1.0","page":4096,"sources":{"tensors":"working","experts":"working","ram":"working","disk":"working"}}"#;
@@ -79,6 +80,118 @@ fn graph_locations_take_precedence_over_memory_search() {
             session.observe(observation.unwrap().unwrap()).is_err(),
             "{without}"
         );
+    }
+}
+
+/// A pass uses the experts 1 and 3, and finds 0 and 1 in the engine's expert cache. While it runs, the
+/// kernel reads all four experts from the disk and evicts them again.
+const PASS_WITH_CACHE: [&str; 4] = [
+    r#"{"ram":1,"at":500,"pages":[],"copies":[],"tables":[]}"#,
+    r#"{"begin":1,"at":1000,"list":7,"tokens":1,"outputs":1}"#,
+    r#"{"pass":1,"ns":1000,"experts":[[1,3]],"cached":["3"],"rows":[[0,1]]}"#,
+    r#"{"disk":[1],"at":3000,"model":1,"read":[[0,9,9,0]],"gone":[[0,9,9,0]],"tables":[]}"#,
+];
+const EXPERT_BYTES: u64 = 8192;
+
+fn expert(expert: u32) -> [Piece; 1] {
+    let set = SetId(0);
+    [Piece::Expert { set, expert }]
+}
+
+#[test]
+fn experts_in_the_expert_cache_count_as_gpu_memory_in_their_pass() {
+    let mut session = session_after(&[&[START, MODEL, GRAPH], &PASS_WITH_CACHE[..]].concat());
+    let now = session.current(THIS_PASS).unwrap();
+    let lookups = |pieces: &[Piece]| now.cache_lookups(pieces);
+    let expected = |experts, used, hits, cached| {
+        Some(CacheLookups {
+            experts,
+            used,
+            hits,
+            cached,
+            cached_bytes: cached * EXPERT_BYTES,
+        })
+    };
+    assert_eq!(lookups(&whole_model()), expected(4, 2, 1, 2));
+    assert_eq!(lookups(&expert(0)), expected(1, 0, 0, 1));
+    assert_eq!(lookups(&expert(1)), expected(1, 1, 1, 1));
+    assert_eq!(lookups(&expert(2)), expected(1, 0, 0, 0));
+    assert_eq!(lookups(&expert(3)), expected(1, 1, 0, 0));
+    assert_eq!(lookups(&[Piece::Tensor(TensorId(1))]), None);
+
+    let evicted = BytesByLocation {
+        file: Residency {
+            not_in_ram_bytes: EXPERT_BYTES,
+            ..Residency::default()
+        },
+        ..BytesByLocation::default()
+    };
+    let on_gpu = BytesByLocation {
+        gpu: Residency {
+            in_ram_bytes: EXPERT_BYTES,
+            ..Residency::default()
+        },
+        ..BytesByLocation::default()
+    };
+    // The engine didn't read the experts in the cache from the file.
+    for (number, with_cache, used) in [
+        (0, on_gpu, 0),
+        (1, on_gpu, 0),
+        (2, evicted, 0),
+        (3, evicted, EXPERT_BYTES),
+    ] {
+        let stats = now.stats(&expert(number));
+        assert_eq!(stats.locations, evicted, "{number}");
+        assert_eq!(stats.locations_with_cache, with_cache, "{number}");
+        let disk = stats.disk.unwrap();
+        assert_eq!(disk.read_bytes, EXPERT_BYTES, "{number}");
+        assert_eq!(disk.used, Amount::Exactly(used), "{number}");
+    }
+
+    // The cache is freed together with the model.
+    play(&mut session, r#"{"model_gone":1,"at":4000}"#);
+    let now = session.current(THIS_PASS).unwrap().stats(&expert(0));
+    assert_eq!(now.locations_with_cache, now.locations);
+    let after_pass = session.at_pass(THIS_PASS, PassNumber(1)).unwrap();
+    assert_eq!(after_pass.stats(&expert(0)).locations_with_cache, on_gpu);
+}
+
+/// Older recordings don't contain what was in the cache, and it can be unknown for some passes.
+#[test]
+fn unknown_content_of_the_expert_cache_is_not_counted_as_misses() {
+    let mut session = session_after(&[
+        START,
+        MODEL,
+        GRAPH,
+        r#"{"begin":1,"at":1000,"list":7,"tokens":1,"outputs":1}"#,
+        r#"{"pass":1,"ns":1000,"experts":[[1,3]],"rows":[[0,1]]}"#,
+    ]);
+    let now = session.current(THIS_PASS).unwrap();
+    assert_eq!(now.cache_lookups(&whole_model()), None);
+    let stats = now.stats(&expert(0));
+    assert_eq!(stats.locations_with_cache, stats.locations);
+
+    // Some of the used experts are unknown, so the number of misses is as well.
+    for line in [
+        r#"{"begin":2,"at":4000,"list":7,"tokens":2,"outputs":1}"#,
+        r#"{"pass":2,"ns":1000,"experts":[{"seen":[1],"why":"lost","records":1}],"cached":["3"],"rows":[[0,2]]}"#,
+    ] {
+        play(&mut session, line);
+    }
+    let now = session.current(THIS_PASS).unwrap();
+    assert_eq!(now.cache_lookups(&whole_model()), None);
+    let gpu = now.stats(&expert(0)).locations_with_cache.gpu;
+    assert_eq!(gpu.in_ram_bytes, EXPERT_BYTES);
+}
+
+/// The layer has four experts, so their numbers need four bits.
+#[test]
+fn cached_experts_that_the_layer_does_not_have_are_rejected() {
+    for (cached, is_valid) in [("f", true), ("10", false)] {
+        let mut session = session_after(&[START, MODEL, GRAPH, PASS_WITH_CACHE[1]]);
+        let end = PASS_WITH_CACHE[2].replace(r#"["3"]"#, &format!(r#"["{cached}"]"#));
+        let result = session.observe(from_line(&end).unwrap().unwrap());
+        assert_eq!(result.is_ok(), is_valid, "{cached}: {result:?}");
     }
 }
 

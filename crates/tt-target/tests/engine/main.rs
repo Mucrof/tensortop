@@ -264,7 +264,7 @@ fn experts_in_layer(model: &Routed, tokens: &[u32], layer: u32) -> UsedExperts {
     experts.dedup();
     UsedExperts {
         experts,
-        incomplete: None,
+        ..UsedExperts::default()
     }
 }
 
@@ -569,8 +569,8 @@ fn root_two_simultaneous_traces_report_the_same_passes() {
         assert!(lost <= 5, "{lost} of 50 passes were lost");
     }
     let nothing = UsedExperts {
-        experts: Vec::new(),
         incomplete: Some(Reason::Disabled),
+        ..UsedExperts::default()
     };
     for (_, first, first_end) in &passes[0] {
         // Both count the calls from the same starting point.
