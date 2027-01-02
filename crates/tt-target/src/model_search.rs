@@ -1,29 +1,31 @@
-//! Identifies the model of an engine by the content of its memory.
+//! Identifies the models of an engine by the content of its memory.
 //!
 //! An engine that has copied its model has the file neither mapped nor open. If the file was chosen
 //! in a window or is named in a configuration file, for example, it isn't on the command line either.
-//! Its path is usually still in the engine's memory, but so are the paths of files that the engine
-//! doesn't use. For this reason, a file only counts if the engine has loaded the tensors in it.
+//! The same is true for the encoder for images that `llama-server -hf` downloads together with a
+//! model. The path is usually still in the engine's memory, but so are the paths of files that the
+//! engine doesn't use. For this reason, a file only counts if the engine has loaded the tensors in it.
 
 use std::{
     borrow::Cow,
     cmp::Reverse,
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     ffi::OsStr,
     io::BufRead,
     iter,
     os::unix::ffi::OsStrExt,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 
-use tt_model::TensorId;
+use tt_model::{Model, TensorId, TensorTable};
 
 use crate::{
     buffer::Memory,
     files::{Files, ModelOnDisk},
-    memory::Process,
-    merged::{matches_file, tensors_in},
+    memory::{FileId, Process},
+    merged::{self, matches_file, tensors_in},
     raw_struct::Weight,
     search::{Scan, Searcher},
 };
@@ -56,11 +58,68 @@ const MAX_DURATION: Duration = Duration::from_secs(5);
 const COMPARED_TENSORS: usize = 8;
 const COMPARED_BYTES: u64 = 4096;
 
-/// Returns the models that the engine has loaded and whose paths are in its memory.
-pub fn find_models(searcher: &Searcher) -> Vec<ModelOnDisk> {
+/// The loaded models whose files are already known. A search ignores them. Comparing them as well
+/// could read evicted pages of their files from disk, and these reads would be reported as if the
+/// engine had caused them.
+#[derive(Default)]
+pub struct KnownModels {
+    models: Vec<Model>,
+    /// See [`ModelOnDisk::stat_ids`].
+    files: HashSet<FileId>,
+}
+
+impl KnownModels {
+    pub fn new<'a>(loaded: impl Iterator<Item = &'a ModelOnDisk>) -> KnownModels {
+        let mut known = KnownModels::default();
+        for on_disk in loaded {
+            known.models.push(on_disk.model.clone());
+            known.files.extend(on_disk.stat_ids().cloned());
+        }
+        known
+    }
+
+    /// Whether this buffer belongs to one of the models. Models never share a buffer, but two of
+    /// them can have a few tensors with the same name and size, so most of the tensors have to match.
+    fn own(&self, buffer: &[Weight]) -> bool {
+        self.models.iter().any(|model| {
+            let is_from_it = |weight: &&Weight| {
+                let tensors = tensors_in(weight, model);
+                let mut all = tensors.iter();
+                !tensors.is_empty()
+                    && all.all(|(tensor, part)| !merged::differs_from_file(part, model, *tensor))
+            };
+            buffer.iter().filter(is_from_it).count() * 2 > buffer.len()
+        })
+    }
+}
+
+/// A model that the engine has loaded and whose path is in its memory.
+#[derive(PartialEq, Debug)]
+pub struct LoadedModel {
+    /// Path as the engine sees it. For a split model, this is the path of the first part.
+    pub path: PathBuf,
+    /// See [`ModelOnDisk::stat_ids`].
+    pub files: Vec<FileId>,
+    pub table: TensorTable,
+}
+
+impl LoadedModel {
+    pub fn new(on_disk: &ModelOnDisk) -> LoadedModel {
+        LoadedModel {
+            path: on_disk.path.clone(),
+            files: on_disk.stat_ids().cloned().collect(),
+            table: on_disk.model.table().clone(),
+        }
+    }
+}
+
+/// Returns the models that the engine has loaded and whose paths are in its memory, except for the
+/// known ones.
+pub fn find_models(searcher: &Searcher, known: &KnownModels) -> Vec<LoadedModel> {
     let process = searcher.process;
     let maps = process.mappings().unwrap_or_default();
-    let buffers = searcher.all_tensors(&maps);
+    let mut buffers = searcher.all_tensors(&maps);
+    buffers.retain(|buffer| !known.own(buffer));
     // A router, for example, knows the paths of many models but loads none of them. Don't read the
     // files then.
     if buffers.is_empty() {
@@ -68,8 +127,15 @@ pub fn find_models(searcher: &Searcher) -> Vec<ModelOnDisk> {
     }
     let mut texts = TextScan::default();
     searcher.read_memory(&maps, &mut texts);
+    let is_cancelled = || searcher.cancelled.load(Ordering::Relaxed);
     let paths = texts.found.iter().flat_map(|text| paths_in(text));
-    loaded_models(process, &buffers, paths, MAX_DURATION)
+    let paths = paths.take_while(|_| !is_cancelled());
+    let models = loaded_models(process, &buffers, paths, &known.files, MAX_DURATION);
+    // One of the files that were not read could match better.
+    if is_cancelled() {
+        return Vec::new();
+    }
+    models.iter().map(LoadedModel::new).collect()
 }
 
 /// Returns the models at these paths whose tensors are in the engine's buffers. Returns none if this
@@ -78,11 +144,12 @@ fn loaded_models<'a>(
     process: Process,
     buffers: &[Vec<Weight>],
     paths: impl Iterator<Item = &'a Path>,
+    known: &HashSet<FileId>,
     max_duration: Duration,
 ) -> Vec<ModelOnDisk> {
     let started = Instant::now();
     let has_time = || started.elapsed() < max_duration;
-    let mut models = Files::read_models(process, paths.take_while(|_| has_time()));
+    let mut models = Files::read_models(process, paths.take_while(|_| has_time()), known);
     let compared = models.iter().take_while(|_| has_time());
     let matches = compared.map(|on_disk| Match::new(process, buffers, on_disk));
     let matches: Vec<Match> = matches.collect();
@@ -306,8 +373,8 @@ mod tests {
         let dir = env::current_exe().unwrap().with_file_name(name);
         fs::create_dir_all(&dir).unwrap();
         let file = tt_fixtures::routed(&dir, 6).unwrap().file;
-        let on_disk = Files::read_models(Process::current(), iter::once(file.as_path()));
-        let weights = on_disk[0].model.tensors().map(|(_, tensor)| Weight {
+        let on_disk = read(&file);
+        let weights = on_disk.model.tensors().map(|(_, tensor)| Weight {
             name: tensor.name.clone(),
             ty: tensor.ty.0,
             size_bytes: tensor.range.len_bytes(),
@@ -322,13 +389,18 @@ mod tests {
         (file, weights)
     }
 
+    fn read(file: &Path) -> ModelOnDisk {
+        let mut models = Files::read_models(Process::current(), iter::once(file), &HashSet::new());
+        models.remove(0)
+    }
+
     /// With a GPU, the embedding table can be the only tensor that stays in RAM, and it can be the
     /// only difference between two quantizations.
     #[test]
     fn file_with_another_version_of_a_tensor_is_rejected() {
         let process = Process::current();
         let (file, weights) = loaded_file("model-search");
-        let on_disk = &Files::read_models(process, iter::once(file.as_path()))[0];
+        let on_disk = &read(&file);
         let (table, others): (Vec<_>, Vec<_>) = weights
             .into_iter()
             .partition(|weight| weight.name == "token_embd.weight");
@@ -349,10 +421,37 @@ mod tests {
         let (file, weights) = loaded_file("model-search-time");
         let found = |max_duration| {
             let paths = iter::once(file.as_path());
-            let buffers = [weights.clone()];
-            loaded_models(Process::current(), &buffers, paths, max_duration).len()
+            let (buffers, known) = ([weights.clone()], HashSet::new());
+            loaded_models(Process::current(), &buffers, paths, &known, max_duration).len()
         };
         assert_eq!((found(Duration::MAX), found(Duration::ZERO)), (1, 0));
+    }
+
+    /// Otherwise the search could cause disk reads that are reported as those of the engine.
+    #[test]
+    fn known_model_is_not_read_again() {
+        let (file, weights) = loaded_file("model-search-known");
+        let known = KnownModels::new(iter::once(&read(&file)));
+        let paths = iter::once(file.as_path());
+        let process = Process::current();
+        assert!(Files::read_models(process, paths, &known.files).is_empty());
+        assert!(known.own(&weights));
+        // The engine can have created a few tensors itself.
+        let other = |weight: &Weight| Weight {
+            name: format!("{}.lora_a", weight.name),
+            ..weight.clone()
+        };
+        let with_others = [&weights[..], &[other(&weights[0]), other(&weights[1])]].concat();
+        assert!(known.own(&with_others));
+        // A draft model has the same names, but most of its tensors are smaller.
+        let smaller = |weight: &Weight| Weight {
+            size_bytes: weight.size_bytes / 2,
+            ..weight.clone()
+        };
+        let mut draft_model: Vec<Weight> = weights.iter().map(smaller).collect();
+        draft_model[0] = weights[0].clone();
+        assert!(!known.own(&draft_model));
+        assert!(!KnownModels::default().own(&weights));
     }
 
     /// Any user can run a process with such memory, and we scan all processes.

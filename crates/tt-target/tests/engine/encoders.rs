@@ -11,7 +11,8 @@ use tt_model::{Model, TensorId};
 use tt_session::{Location, ModelId, Observation, Pass, PassKind, UsedExperts};
 
 use crate::{
-    DELAY, build_library, engine, experts_in_layer, model, model_dir, pages::session, trace,
+    DELAY, build_library, engine, experts_in_layer, model, model_dir, pages::session,
+    trace_with_logs, wait_until,
 };
 
 /// A request with an input for one of the encoders after the first `before` tokens.
@@ -34,8 +35,14 @@ impl Request {
 }
 
 /// Lets the engine process a request with an image and one with audio. Compares the passes of both
-/// models with what they must have done.
-fn compare_with_encoders(routed: &Routed, encoders: &Encoders, server: &Server, at: Location) {
+/// models with what they must have done. `is_named` is whether the command line contains the file of
+/// the encoders. Otherwise it has to be found first, because the passes before that are only counted.
+fn compare_with_encoders(
+    (routed, encoders): &(Routed, Encoders),
+    server: &Server,
+    at: Location,
+    is_named: bool,
+) {
     const GENERATED: usize = 5;
     let image = Request {
         before: vec![3, 50],
@@ -47,7 +54,14 @@ fn compare_with_encoders(routed: &Routed, encoders: &Encoders, server: &Server, 
         media: Media::audio(),
         after: vec![1, 2, 20],
     };
-    let traces = trace(server, vec![engine(server)], || {
+    let is_encoder_found = |observation: &Observation| match observation {
+        Observation::ModelFound { table, .. } => Model::new(table.clone()).unwrap().is_encoder(),
+        _ => false,
+    };
+    let traces = trace_with_logs(server, vec![engine(server)], |logs| {
+        if !is_named {
+            wait_until(&logs[0], |all| all.iter().any(is_encoder_found));
+        }
         for Request {
             before,
             media,
@@ -157,33 +171,48 @@ fn compare_with_encoders(routed: &Routed, encoders: &Encoders, server: &Server, 
     assert_eq!(session.models(), [*text, *encoder]);
 }
 
-fn start(routed: &Routed, encoders: &Encoders, on_gpu: bool) -> Server {
-    let library = build_library(&routed.file);
-    let variables = [("LD_PRELOAD", library.to_str().unwrap()), DELAY];
-    let options = ["--mmproj", encoders.file.to_str().unwrap()];
-    // Which experts a GPU computes is unknown.
-    let gpu_options = [&options[..], &["--cpu-moe"]].concat();
-    let server = match on_gpu {
-        true => Server::start_on_gpu(&routed.file, &gpu_options, &variables),
-        false => Server::start(&routed.file, &options, &variables),
-    };
-    server.unwrap()
-}
-
 #[test]
 #[ignore = "needs root and the engine"]
 fn root_passes_of_encoders_are_reported() {
-    let (routed, encoders) = files("encoders");
-    let server = start(&routed, &encoders, false);
-    compare_with_encoders(&routed, &encoders, &server, Location::Copied);
+    let files = files("encoders");
+    let (routed, encoders) = &files;
+    let library = build_library(&routed.file);
+    let variables = [("LD_PRELOAD", library.to_str().unwrap()), DELAY];
+    let options = ["--mmproj", encoders.file.to_str().unwrap()];
+    let server = Server::start(&routed.file, &options, &variables).unwrap();
+    compare_with_encoders(&files, &server, Location::Copied, true);
 }
 
 #[test]
 #[ignore = "needs root and an engine with Vulkan"]
 fn root_gpu_passes_of_encoders_are_reported() {
-    let (routed, encoders) = files("gpu-encoders");
-    let server = start(&routed, &encoders, true);
-    compare_with_encoders(&routed, &encoders, &server, Location::Gpu);
+    let files = files("gpu-encoders");
+    let (routed, encoders) = &files;
+    let library = build_library(&routed.file);
+    let variables = [("LD_PRELOAD", library.to_str().unwrap()), DELAY];
+    // Which experts a GPU computes is unknown.
+    let options = ["--mmproj", encoders.file.to_str().unwrap(), "--cpu-moe"];
+    let server = Server::start_on_gpu(&routed.file, &options, &variables).unwrap();
+    compare_with_encoders(&files, &server, Location::Gpu, true);
+}
+
+/// `llama-server -hf`, for example, chooses the encoder itself. Its path is then only in the
+/// engine's memory. The search begins a second after the start, and takes some seconds on a slow
+/// machine.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_encoder_that_is_not_on_the_command_line_is_found() {
+    let files = files("unnamed-encoders");
+    let (routed, encoders) = &files;
+    let library = build_library(&routed.file);
+    // ENGINE(llama.cpp b13710): common/arg.cpp LLAMA_ARG_MMPROJ
+    let variables = [
+        ("LD_PRELOAD", library.to_str().unwrap()),
+        DELAY,
+        ("LLAMA_ARG_MMPROJ", encoders.file.to_str().unwrap()),
+    ];
+    let server = Server::start(&routed.file, &[], &variables).unwrap();
+    compare_with_encoders(&files, &server, Location::Copied, false);
 }
 
 fn files(test: &str) -> (Routed, Encoders) {

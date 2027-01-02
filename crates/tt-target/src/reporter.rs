@@ -35,6 +35,7 @@ use crate::{
     load_state::{Check, LoadTracker},
     memory::{Address, Mapping, Mappings, Process},
     merged::{differs_from_file, matches_file, merged_by_ollama, tensors_in},
+    model_search::{KnownModels, LoadedModel},
     ram::RamTracker,
     raw_struct::Weight,
     search::{SearchRequest, SearchResult, TensorKey},
@@ -51,6 +52,9 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// location of every tensor. Wait this long for it before falling back to a memory search.
 /// ENGINE(llama.cpp b13710): common/common.cpp common_init_from_params
 const WARM_UP_TIME: Duration = Duration::from_millis(500);
+/// How long the engine may take to load a second model after the first one, such as a draft model or
+/// an encoder for images. It can have the file open for only a moment.
+const NEXT_LOAD_TIME: Duration = Duration::from_secs(5);
 /// Number of searches without a result before giving up. The delay between them starts at one
 /// second and doubles each time.
 const MAX_FAILED_SEARCHES: u32 = 6;
@@ -130,6 +134,31 @@ struct PendingSearch {
     next_ns: u64,
     /// Number of searches that found nothing.
     failed: u32,
+}
+
+/// When to search for loaded models whose files are unknown.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum SearchTime {
+    /// A search takes a few tenths of a second of CPU time, so it can slow down an engine that is
+    /// computing.
+    WhenIdle,
+    /// Passes can't be shown until the file is found.
+    Now,
+}
+
+/// Searches for loaded models whose files are neither mapped, open nor on the command line.
+#[derive(Default)]
+struct ModelSearch {
+    /// `None` if there is no reason for another search.
+    next: Option<SearchTime>,
+    /// Set while a search is running: the value of `load_changes` when it was requested.
+    running: Option<u64>,
+    /// Whether the engine has used tensors that it didn't use before the last search. Only then can
+    /// another one find more.
+    has_new_tensors: bool,
+    /// Number of passes of encoders that were skipped because a search for their file is still to
+    /// come or running.
+    skipped_passes: u64,
 }
 
 /// What compute graphs have shown about a model since it was loaded.
@@ -250,6 +279,11 @@ pub struct Reporter<'a, T> {
     search_requests: Option<Sender<SearchRequest>>,
     /// Set while a search is running: the value of `load_changes` when it was requested.
     running_search: Option<u64>,
+    /// Sends requests to the thread that searches for models.
+    model_search_requests: Option<Sender<KnownModels>>,
+    model_search: ModelSearch,
+    /// Until then, the open files are checked as often as while a model is being loaded.
+    fast_until_ns: u64,
     /// `None` if accessed bits aren't checked.
     accesses: Option<AccessTracker>,
     /// Whether the disk source is available. It isn't if all models are on a RAM-backed file
@@ -304,6 +338,9 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             page_tracer: None,
             search_requests: None,
             running_search: None,
+            model_search_requests: None,
+            model_search: ModelSearch::default(),
+            fast_until_ns: 0,
             accesses: None,
             is_disk_available: false,
             passes: BTreeMap::new(),
@@ -329,6 +366,12 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         self
     }
 
+    /// Enables the search for loaded models whose files aren't found in another way.
+    pub fn with_model_search(mut self, search: Sender<KnownModels>) -> Reporter<'a, T> {
+        self.model_search_requests = Some(search);
+        self
+    }
+
     /// Enables the source for accessed tensors and experts.
     pub fn with_accessed_bits(mut self, accesses: AccessTracker) -> Reporter<'a, T> {
         self.accesses = Some(accesses);
@@ -345,6 +388,8 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         if !self.maps.is_empty() {
             self.update_load_states(now_ns);
         }
+        self.model_search.next = Some(SearchTime::WhenIdle);
+        self.fast_until_ns = now_ns.saturating_add(nanoseconds(NEXT_LOAD_TIME));
         if let Some(ram) = &mut self.ram {
             ram.query_all_pages(true, now_ns);
         }
@@ -367,10 +412,13 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
                 return CHECK_INTERVAL;
             }
             self.search_if_due(now_ns);
+            self.search_models_if_due(now_ns);
             self.report_ram(now_ns);
             self.update_access_checks();
         }
-        let pause = match self.is_loading() || !self.has_text_model() {
+        let may_load_soon =
+            self.is_loading() || !self.has_text_model() || now_ns < self.fast_until_ns;
+        let pause = match may_load_soon {
             true => FAST_CHECK_INTERVAL,
             false => CHECK_INTERVAL,
         };
@@ -476,6 +524,102 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         // Sending only fails during shutdown, when the receiver is gone.
         let _ = search.send(request);
         self.running_search = Some(self.load_changes);
+    }
+
+    /// Requests a search for loaded models whose files are unknown, if one is due.
+    fn search_models_if_due(&mut self, now_ns: u64) {
+        let is_due = match self.model_search.next {
+            None => false,
+            Some(SearchTime::WhenIdle) => {
+                self.running.is_empty() && self.idle_reason(now_ns) == Some(IdleReason::Idle)
+            }
+            // While the engine loads a model, it may still open its file.
+            Some(SearchTime::Now) => !self.is_loading(),
+        };
+        if !is_due || self.model_search.running.is_some() {
+            return;
+        }
+        let Some(requests) = &self.model_search_requests else {
+            return;
+        };
+        let known = self.loaded_models();
+        let known = KnownModels::new(known.map(|(on_disk, _)| &self.files.models[on_disk]));
+        // Sending only fails during shutdown, when the receiver is gone.
+        let _ = requests.send(known);
+        let search = &mut self.model_search;
+        (search.next, search.running) = (None, Some(self.load_changes));
+        search.has_new_tensors = false;
+    }
+
+    /// Requests a search because the engine uses a model whose file is unknown. Returns whether one
+    /// will run, or is running. It isn't repeated until the engine uses other tensors.
+    fn request_model_search(&mut self) -> bool {
+        if self.model_search_requests.is_none() {
+            return false;
+        }
+        let search = &mut self.model_search;
+        if mem::take(&mut search.has_new_tensors) {
+            search.next = Some(SearchTime::Now);
+        }
+        search.next.is_some() || search.running.is_some()
+    }
+
+    /// Adds the loaded models that a search has found.
+    fn handle_found_models(&mut self, found: &[LoadedModel], now_ns: u64) {
+        if self.model_search.running.take() != Some(self.load_changes) {
+            // A model was loaded or unloaded during the search, so the result can be stale.
+            self.model_search.next = Some(SearchTime::Now);
+            return;
+        }
+        let maps = self.process.mappings().unwrap_or_default();
+        // An exiting process loses its mappings first.
+        if maps.is_empty() {
+            return;
+        }
+        self.maps = maps;
+        self.files.add_found(found);
+        self.scan_files(now_ns);
+        let at = self.time(now_ns);
+        let found = found
+            .iter()
+            .filter_map(|model| self.files.position_of(model));
+        for on_disk in found.collect::<Vec<_>>() {
+            self.model_id(on_disk, at);
+            let load = self.models.get_mut(&on_disk).map(|model| &mut model.load);
+            match load {
+                // A check would assume that a copied model isn't loaded, because its file was found
+                // so late.
+                Some(load) if load.state() == LoadState::Loaded => load.set(LoadState::Loaded),
+                _ => self.report_load_state(on_disk, LoadState::Loaded, now_ns),
+            }
+        }
+        self.report_skipped_encoder_passes(at);
+    }
+
+    /// Reports the passes of encoders that were skipped during a search for their file, and whether
+    /// it was found.
+    fn report_skipped_encoder_passes(&mut self, at: Time) {
+        let is_encoder =
+            |(on_disk, _): (usize, &ReportedModel)| self.files.models[on_disk].model.is_encoder();
+        let has_encoder = self.loaded_models().any(is_encoder);
+        let no_file = SourceState::Unavailable(Reason::NoFile);
+        if has_encoder && self.encoder_state == no_file {
+            self.set_encoder_state(SourceState::Working, at);
+        }
+        if !has_encoder && self.model_search.next == Some(SearchTime::Now) {
+            return;
+        }
+        let count = mem::take(&mut self.model_search.skipped_passes);
+        match has_encoder {
+            _ if count == 0 => {}
+            true => self.report(Observation::Lost {
+                source: Source::Encoders,
+                count,
+                at,
+            }),
+            // This explains why the passes are missing, so they don't count as lost.
+            false => self.set_encoder_state(no_file, at),
+        }
     }
 
     /// Handles the result of a memory search.
@@ -706,7 +850,11 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             failed: 0,
         });
         reported.found = None;
-        if load_state != LoadState::Loaded {
+        if load_state == LoadState::Loaded {
+            self.fast_until_ns = at_ns.saturating_add(nanoseconds(NEXT_LOAD_TIME));
+            let next = &mut self.model_search.next;
+            *next = (*next).max(Some(SearchTime::WhenIdle));
+        } else {
             self.load_changes += 1;
             (reported.load_change, reported.load_changed_ns) = (self.load_changes, at_ns);
             self.drop_locations(on_disk);
@@ -814,6 +962,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
     /// Closes the channels to the other threads, so that they can finish.
     pub fn close_channels(&mut self) {
         self.search_requests = None;
+        self.model_search_requests = None;
         self.accesses = None;
         if let Some(ram) = &mut self.ram {
             ram.stop_queries();
@@ -879,6 +1028,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
                 }
             }
             Message::SearchResult(result) => self.handle_search_result(result, now_ns),
+            Message::ModelsFound(found) => self.handle_found_models(&found, now_ns),
             Message::CheckResult(result) => self.handle_check_result(result, now_ns),
             Message::IntervalsFlushed => {
                 let differed = self
@@ -1005,6 +1155,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         if changes.added.is_empty() {
             return;
         }
+        self.model_search.has_new_tensors = true;
         self.maps = self.process.mappings().unwrap_or_default();
         self.scan_files(now_ns);
         for weight in changes.added {
@@ -1073,7 +1224,11 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
                 {
                     // A part of a draft model isn't needed to trace the passes.
                     if self.has_encoder_tensor(&graph.reads) {
-                        self.set_encoder_state(SourceState::Unavailable(reason), at);
+                        if reason == Reason::NoFile && self.request_model_search() {
+                            self.model_search.skipped_passes += 1;
+                        } else {
+                            self.set_encoder_state(SourceState::Unavailable(reason), at);
+                        }
                     }
                     return;
                 }
@@ -1292,6 +1447,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         let Some((on_disk, own_reads)) = self.find_model(graph).filter(is_same) else {
             self.reject_models(graph, at_ns);
             self.report_missing_file(None, at);
+            self.request_model_search();
             return None;
         };
         if mem::take(&mut self.is_file_missing) {
@@ -1896,8 +2052,10 @@ mod tests {
     use std::{
         cell::{Cell, RefCell},
         fs::{self, File},
+        iter,
         os::unix::fs::MetadataExt,
         path::{Path, PathBuf},
+        slice,
         sync::{
             atomic::{AtomicUsize, Ordering},
             mpsc::channel,
@@ -3769,14 +3927,26 @@ mod tests {
     /// Like `sparse_model`, with these tensors one after the other. Sizes must be multiples of 32.
     /// Returns the file offset of the first tensor.
     fn sparse_model_with(path: &Path, tensors: &[(&str, u64)]) -> u64 {
+        sparse_file(path, None, tensors)
+    }
+
+    /// Like `sparse_model_with`, for a model with this architecture.
+    fn sparse_file(path: &Path, architecture: Option<&str>, tensors: &[(&str, u64)]) -> u64 {
+        const STRING: u32 = 8;
         let bytes = |number: usize| u64::try_from(number).unwrap().to_le_bytes();
+        let text = |text: &str| [&bytes(text.len())[..], text.as_bytes()].concat();
         let mut header = [&b"GGUF"[..], &3_u32.to_le_bytes()].concat();
-        // No metadata entries.
-        header.extend([bytes(tensors.len()), bytes(0)].concat());
+        header.extend(bytes(tensors.len()));
+        // The metadata has at most this entry.
+        header.extend(bytes(architecture.iter().len()));
+        if let Some(architecture) = architecture {
+            header.extend(text("general.architecture"));
+            header.extend(STRING.to_le_bytes());
+            header.extend(text(architecture));
+        }
         let mut all: u64 = 0;
         for (name, tensor_bytes) in tensors {
-            header.extend(bytes(name.len()));
-            header.extend(name.as_bytes());
+            header.extend(text(name));
             // One dimension, type F32.
             header.extend(1_u32.to_le_bytes());
             header.extend((tensor_bytes / 4).to_le_bytes());
@@ -4360,6 +4530,8 @@ mod tests {
         Computes(u64),
         /// The same, but the pass is skipped, because the events of a later one came first.
         ComputesTooLate(u64),
+        /// Does nothing for a while.
+        Waits(Duration),
         Ends,
     }
 
@@ -4409,6 +4581,7 @@ mod tests {
                     };
                     reporter.handle(began, now_ns.get());
                 }
+                Step::Waits(time) => now_ns.set(now_ns.get() + nanoseconds(*time)),
                 Step::Ends => shell.end(),
             }
             pause = reporter.poll(|| now_ns.get());
@@ -4423,13 +4596,14 @@ mod tests {
 
     #[test]
     fn model_is_loaded_once_its_file_stays_closed() {
-        use Step::{Closes, Opens};
-        let (changes, pause) = run_steps(
-            "load",
-            64,
-            &[Closes, Opens, Closes, Opens, Opens, Closes, Closes],
-        );
+        use Step::{Closes, Opens, Waits};
+        let mut steps = vec![Closes, Opens, Closes, Opens, Opens, Closes, Closes];
         let expected = [(1, "found", 0), (1, "loading", 50), (1, "loaded", 300)];
+        // The engine can load a draft model or an encoder next.
+        let (changes, pause) = run_steps("load", 64, &steps);
+        assert_eq!((changes, pause), (expected.to_vec(), FAST_CHECK_INTERVAL));
+        steps.push(Waits(NEXT_LOAD_TIME));
+        let (changes, pause) = run_steps("load", 64, &steps);
         assert_eq!((changes, pause), (expected.to_vec(), CHECK_INTERVAL));
     }
 
@@ -5489,6 +5663,183 @@ mod tests {
             };
             assert_eq!(found.tensors, [(TensorId(1), Location::Copied)]);
         }
+    }
+
+    /// A text model that was named by the user, and an encoder that the engine has loaded as well.
+    struct WithUnknownEncoder {
+        _dir: Directory,
+        shell: Shell,
+        text_model: PathBuf,
+        encoder: PathBuf,
+    }
+
+    impl WithUnknownEncoder {
+        fn new(name: &str) -> WithUnknownEncoder {
+            let dir = Directory::new(name);
+            let [text_model, encoder] = ["model.gguf", "mmproj.gguf"].map(|name| dir.0.join(name));
+            sparse_model(&text_model, 64);
+            let tensors = [("v.patch_embd.weight", 64), ("a.conv1d.1.weight", 32)];
+            sparse_file(&encoder, Some("clip"), &tensors);
+            WithUnknownEncoder {
+                shell: Shell::new(&[]),
+                _dir: dir,
+                text_model,
+                encoder,
+            }
+        }
+
+        fn reporter<'a>(
+            &self,
+            observations: &'a mut Vec<Observation>,
+            searches: Sender<KnownModels>,
+        ) -> Reporter<'a, impl FnMut(Observation) + use<'a>> {
+            let process = self.shell.process();
+            let files = Files::new(process, slice::from_ref(&self.text_model)).unwrap();
+            let reporter = Reporter::new(process, files, 0, |observation| {
+                observations.push(observation);
+            });
+            let mut reporter = reporter.with_model_search(searches);
+            reporter.start(start(&[]), 0);
+            reporter
+        }
+
+        /// The result of a search that has found the encoder.
+        fn found_encoder(&self) -> Message {
+            Message::ModelsFound(vec![LoadedModel::new(&self.read(&self.encoder))])
+        }
+
+        fn read(&self, path: &Path) -> ModelOnDisk {
+            let (process, path) = (self.shell.process(), iter::once(path));
+            Files::read_models(process, path, &HashSet::new()).remove(0)
+        }
+
+        /// One of the tensors of the encoder, in another buffer than those of the text model.
+        fn weight(&self, name: &str) -> Weight {
+            let encoder = self.read(&self.encoder);
+            let entries = &encoder.model.table().entries;
+            let entry = entries.iter().find(|entry| entry.name == name).unwrap();
+            Weight {
+                name: entry.name.clone(),
+                size_bytes: entry.size_bytes,
+                buffer: Address(1),
+                ..in_the_heap(self.shell.process())
+            }
+        }
+    }
+
+    /// `llama-server -hf`, for example, chooses the encoder itself, so its file isn't on the command
+    /// line.
+    #[test]
+    fn encoder_is_found_by_its_path_in_memory() {
+        const SECOND: u64 = 1_000_000_000;
+        let engine = WithUnknownEncoder::new("encoder-in-memory");
+        let (search, searches) = channel();
+        let mut observations = Vec::new();
+        let mut reporter = engine.reporter(&mut observations, search);
+        let text_weight = in_the_heap(engine.shell.process());
+        reporter.handle(weights_message(vec![text_weight]), SECOND);
+        reporter.handle(begin_message(1, 1, &graph_reading(&[0])), SECOND);
+        // The search would slow down the running pass.
+        reporter.poll(|| 5 * SECOND);
+        assert_eq!(searches.try_iter().count(), 0);
+        let ended = Message::Ended {
+            call: 1,
+            duration_ns: None,
+            experts: Vec::new(),
+            tokens: None,
+        };
+        reporter.handle(ended, 5 * SECOND);
+        for (second, requested) in [(6, 0), (7, 1)] {
+            reporter.poll(|| second * SECOND);
+            assert_eq!(searches.try_iter().count(), requested);
+        }
+        reporter.handle(engine.found_encoder(), 8 * SECOND);
+        reporter.poll(|| 9 * SECOND);
+        // It's loaded, although its file is neither mapped nor open.
+        assert_eq!(reporter.loaded_models().count(), 2);
+        let image_weight = engine.weight("v.patch_embd.weight");
+        reporter.handle(weights_message(vec![image_weight]), 10 * SECOND);
+        let image = without_tokens(&graph_reading(&[1]));
+        reporter.handle(begin_message(2, 1, &image), 10 * SECOND);
+        reporter.poll(|| 19 * SECOND);
+        assert_eq!(searches.try_iter().count(), 0);
+        drop(reporter);
+        let expected = [(1, "found", 0), (2, "found", 8 * SECOND)];
+        assert_eq!(load_changes(&observations), expected);
+        let graphs = reported_graphs(&observations);
+        let models: Vec<ModelId> = graphs.iter().map(|graph| graph.model).collect();
+        assert_eq!(models, [ModelId(1), ModelId(2)]);
+        assert_eq!(source_changes(&observations), []);
+    }
+
+    #[test]
+    fn model_search_is_repeated_if_a_model_was_loaded_meanwhile() {
+        const SECOND: u64 = 1_000_000_000;
+        let mut engine = WithUnknownEncoder::new("search-during-load");
+        let (search, searches) = channel();
+        let mut observations = Vec::new();
+        let mut reporter = engine.reporter(&mut observations, search);
+        reporter.poll(|| 2 * SECOND);
+        engine.shell.open(&[&engine.text_model]);
+        reporter.poll(|| 3 * SECOND);
+        assert!(reporter.is_loading());
+        reporter.handle(engine.found_encoder(), 3 * SECOND);
+        assert_eq!(reporter.loaded_models().count(), 0);
+        assert_eq!(searches.try_iter().count(), 1);
+        reporter.poll(|| 4 * SECOND);
+        assert_eq!(searches.try_iter().count(), 0);
+        engine.shell.open(&[]);
+        for second in 5..8 {
+            reporter.poll(|| second * SECOND);
+        }
+        assert_eq!(searches.try_iter().count(), 1);
+        reporter.handle(engine.found_encoder(), 8 * SECOND);
+        assert_eq!(reporter.loaded_models().count(), 2);
+    }
+
+    /// The path can be missing in the engine's memory, or the encoder was loaded after the search.
+    #[test]
+    fn unknown_encoder_is_reported_after_a_search() {
+        const SECOND: u64 = 1_000_000_000;
+        let engine = WithUnknownEncoder::new("encoder-not-in-memory");
+        let (search, searches) = channel();
+        let mut observations = Vec::new();
+        let mut reporter = engine.reporter(&mut observations, search);
+        let image = without_tokens(&graph_reading(&[0]));
+        let audio = without_tokens(&graph_reading(&[1]));
+        let image_weight = engine.weight("v.patch_embd.weight");
+        reporter.handle(weights_message(vec![image_weight]), SECOND);
+        reporter.handle(begin_message(1, 1, &image), SECOND);
+        reporter.poll(|| SECOND);
+        assert_eq!(searches.try_iter().count(), 1);
+        reporter.handle(Message::ModelsFound(Vec::new()), 2 * SECOND);
+        // The same tensors can't lead to another result.
+        reporter.handle(begin_message(2, 1, &image), 3 * SECOND);
+        reporter.poll(|| 4 * SECOND);
+        assert_eq!(searches.try_iter().count(), 0);
+        let audio_weight = engine.weight("a.conv1d.1.weight");
+        reporter.handle(weights_message(vec![audio_weight]), 5 * SECOND);
+        for call in [3, 4] {
+            reporter.handle(begin_message(call, 1, &audio), 5 * SECOND);
+        }
+        reporter.poll(|| 6 * SECOND);
+        assert_eq!(searches.try_iter().count(), 1);
+        reporter.handle(engine.found_encoder(), 7 * SECOND);
+        reporter.handle(begin_message(5, 1, &audio), 8 * SECOND);
+        drop(reporter);
+        let unknown = SourceState::Unavailable(Reason::NoFile);
+        let expected = [unknown, SourceState::Working];
+        let expected = expected.map(|state| (Source::Encoders, state));
+        assert_eq!(source_changes(&observations), expected);
+        assert_eq!(reported_passes(&observations), [(1, 0, 0)]);
+        // The passes during the search that was successful.
+        let lost = observations
+            .iter()
+            .filter_map(|observation| match observation {
+                Observation::Lost { source, count, .. } => Some((*source, *count)),
+                _ => None,
+            });
+        assert_eq!(lost.collect::<Vec<_>>(), [(Source::Encoders, 2)]);
     }
 
     /// The file was replaced after the engine has copied the encoder from it.

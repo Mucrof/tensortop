@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime};
 
 use pty::{TIMEOUT, Terminal, test_dir, wait_until};
 use rustix::pipe::fcntl_setpipe_size;
-use tt_fixtures::{Mapper, Routed, Server, is_ik_llama_cpp, lock_engine_search, routed};
+use tt_fixtures::{Mapper, Routed, Server, encoders, is_ik_llama_cpp, lock_engine_search, routed};
 use tt_model::Tensor;
 use tt_session::{CallId, Observation, PassEnded, PieceList};
 
@@ -891,6 +891,27 @@ fn root_show_prints_the_same_table_for_idle_and_busy_engines() {
             false => other_location,
         };
         assert_eq!(printed, expected_table(&model, location_of), "{options:?}");
+    }
+}
+
+/// The server gets the path of the encoder from an environment variable, so it's only in its memory.
+#[test]
+#[ignore = "needs root and the engine"]
+fn root_show_includes_an_encoder_that_is_not_on_the_command_line() {
+    let dir = test_dir("show-encoder");
+    let model = routed(&dir, 6).unwrap();
+    let encoders = encoders(&dir).unwrap();
+    let variables = [("LLAMA_ARG_MMPROJ", encoders.file.to_str().unwrap())];
+    let server = Server::start(&model.file, &[], &variables).unwrap();
+    let (printed, output_text) = show_output(&server);
+    assert_eq!(output_text, "");
+    for name in encoders.image_tensors.union(&encoders.audio_tensors) {
+        let is_it = |line: &&String| line.split(' ').next() == Some(name);
+        let line = printed.iter().find(is_it);
+        assert!(
+            line.is_some_and(|line| line.ends_with(" copied")),
+            "{name}: {line:?}"
+        );
     }
 }
 

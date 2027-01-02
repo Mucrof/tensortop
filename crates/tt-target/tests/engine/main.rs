@@ -34,6 +34,8 @@ use tt_session::{
 };
 use tt_target::{Engine, Error, StopSignal};
 
+use crate::next::MAX_WAIT;
+
 fn engine(server: &Server) -> Engine {
     Engine::open(server.pid(), &[], true).unwrap()
 }
@@ -80,10 +82,28 @@ fn wait_until_quiet(logs: &[Mutex<Vec<Observation>>]) -> Vec<usize> {
     }
 }
 
+/// Waits until the observations so far fulfill a condition.
+fn wait_until(log: &Mutex<Vec<Observation>>, reached: impl Fn(&[Observation]) -> bool) {
+    let started = Instant::now();
+    while !reached(&log.lock().unwrap()) {
+        assert!(started.elapsed() < MAX_WAIT, "no report");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Traces the engine with all of `engines` at the same time while `callback` runs. A short request
 /// comes first, because a pass of these small models takes less than a millisecond, which is too
 /// short to read the first compute graph or to catch the end of the first pass.
 fn trace(server: &Server, engines: Vec<Engine>, callback: impl FnOnce()) -> Vec<Trace> {
+    trace_with_logs(server, engines, |_| callback())
+}
+
+/// The same, but `callback` gets the observations of each engine so far.
+fn trace_with_logs(
+    server: &Server,
+    engines: Vec<Engine>,
+    callback: impl FnOnce(&[Mutex<Vec<Observation>>]),
+) -> Vec<Trace> {
     let no_searches = delay_engine_searches().unwrap();
     let stop = StopSignal::new().unwrap();
     let logs: Vec<Mutex<Vec<Observation>>> = engines.iter().map(|_| Mutex::default()).collect();
@@ -111,7 +131,7 @@ fn trace(server: &Server, engines: Vec<Engine>, callback: impl FnOnce()) -> Vec<
         }
         assert!(server.complete(&[1, 2, 3], 20).unwrap());
         let before = wait_until_quiet(&logs);
-        callback();
+        callback(&logs);
         // The end of the last pass may still be on its way.
         thread::sleep(Duration::from_millis(200));
         drop(end);

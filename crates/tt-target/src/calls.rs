@@ -49,6 +49,7 @@ use crate::{
     expert_probe::ExpertStatus,
     graph::{CacheUse, Graph, Selection, WeightChanges},
     memory::Address,
+    model_search::LoadedModel,
     query::RamResult,
     search::SearchResult,
 };
@@ -149,6 +150,8 @@ pub enum Message {
     },
     RamResult(RamResult),
     SearchResult(SearchResult),
+    /// The result of a search for models whose files were unknown.
+    ModelsFound(Vec<LoadedModel>),
     CheckResult(CheckResult),
     /// All intervals that had begun before the last `RamResult::Pages` have been sent.
     IntervalsFlushed,

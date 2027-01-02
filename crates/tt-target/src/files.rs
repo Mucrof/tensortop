@@ -25,6 +25,7 @@ use tt_probe::MappedFile;
 
 use crate::{
     memory::{FileId, Mapping, Mappings, Process},
+    model_search::LoadedModel,
     system::{self, FileMapping, fd_path, open_file, open_in_root},
 };
 
@@ -345,6 +346,11 @@ impl ModelOnDisk {
         parts.any(|part| files.contains(&part.stat_id))
     }
 
+    /// Returns the IDs of the files according to `stat`. `maps` can show another device.
+    pub fn stat_ids(&self) -> impl Iterator<Item = &FileId> {
+        self.parts.iter().map(|part| &part.stat_id)
+    }
+
     /// Returns our own mappings of the files, which exist until [`ModelOnDisk::release`].
     pub fn mappings(&self, page_bytes: u64) -> impl Iterator<Item = MappedFile> {
         self.parts.iter().filter_map(move |part| {
@@ -525,6 +531,9 @@ pub struct Files {
     header_budget: Cell<u64>,
     /// Whether the vocabularies were requested.
     pub needs_vocabulary: bool,
+    /// Paths of models that were found in the engine's memory. They are handled like those on its
+    /// command line.
+    paths_in_memory: Vec<PathBuf>,
     pub models: Vec<ModelOnDisk>,
 }
 
@@ -542,6 +551,7 @@ impl Files {
             errors: Vec::new(),
             header_budget: Cell::new(MAX_HEADER_BYTES),
             needs_vocabulary: false,
+            paths_in_memory: Vec::new(),
             models: Vec::new(),
         };
         for path in named {
@@ -569,16 +579,21 @@ impl Files {
         Ok(files)
     }
 
-    /// Returns the models at these paths, as the engine sees them. Other files are ignored.
+    /// Returns the models at these paths, as the engine sees them. Files that are known or that are
+    /// not models are ignored. `known` contains IDs as in [`ModelOnDisk::stat_ids`].
     pub fn read_models<'a>(
         process: Process,
         paths: impl Iterator<Item = &'a Path>,
+        known: &HashSet<FileId>,
     ) -> Vec<ModelOnDisk> {
         let Ok(mut files) = Files::new(process, &[]) else {
             return Vec::new();
         };
         for path in paths {
-            files.check_argument(path);
+            let metadata = files.open_by_path(path).and_then(|file| file.metadata());
+            if metadata.is_ok_and(|metadata| !known.contains(&stat_id(&metadata))) {
+                files.check_argument(path);
+            }
         }
         files.build_models();
         files.models
@@ -609,6 +624,29 @@ impl Files {
     /// Scans for new files. New models are added at the end of `models`.
     pub fn scan(&mut self, maps: &Mappings) {
         self.scan_with_limit(MAX_HEADER_BYTES, maps);
+    }
+
+    /// Remembers the paths of models that were found in the engine's memory, unless the models are
+    /// known. The next scan adds them.
+    pub fn add_found(&mut self, found: &[LoadedModel]) {
+        for model in found {
+            let path = &model.path;
+            if self.position_of(model).is_none() && !self.paths_in_memory.contains(path) {
+                self.paths_in_memory.push(path.clone());
+            }
+        }
+    }
+
+    /// Returns the index in `models` of a model that was found in the engine's memory. Its path can
+    /// differ, for example because of a symlink.
+    pub fn position_of(&self, found: &LoadedModel) -> Option<usize> {
+        let is_it = |known: &ModelOnDisk| {
+            // A llamafile can contain several models.
+            !known.is_outdated
+                && known.stat_ids().eq(&found.files)
+                && known.model.table().entries == found.table.entries
+        };
+        self.models.iter().position(is_it)
     }
 
     /// Whether the engine has opened or closed a file since the last scan.
@@ -681,6 +719,11 @@ impl Files {
         for path in paths.take(MAX_PATHS) {
             self.check_argument(Path::new(path));
         }
+        let paths = mem::take(&mut self.paths_in_memory);
+        for path in &paths {
+            self.check_argument(path);
+        }
+        self.paths_in_memory = paths;
         self.build_models();
         if self.models.len() > known {
             self.add_extra_files(&arguments, known);

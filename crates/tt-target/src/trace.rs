@@ -1,12 +1,13 @@
 //! Attaches the eBPF programs to an engine and reports what they observe.
 //!
-//! Up to five threads share the work:
+//! Up to six threads share the work:
 //!
 //! - The reader receives the events, copies compute graphs out of the engine and collects page
 //!   cache activity. It must copy a graph before the pass ends, even if the engine keeps all CPUs
 //!   busy, so it runs with real-time priority and does nothing that can wait.
 //! - The query thread checks which pages are resident. That can take a second for a large model.
 //! - The search thread scans the engine's memory for tensors while the engine is idle.
+//! - Another thread searches it for the paths of models that weren't found in another way.
 //! - If the user has enabled it, a thread checks and clears accessed bits.
 //! - The caller of [`Engine::trace`] does the rest: it attaches a probe to every new return
 //!   address of the compute function and of the function that waits for the GPU, looks up tensors in
@@ -44,6 +45,7 @@ use crate::{
     ggml::{LLAMA_CPP, Layout, tensor},
     graph::{Graph, GraphReader, WeightChanges},
     memory::{Address, Process},
+    model_search::find_models,
     probe_location::{self, ProbeLocation},
     query::{QueryRunner, RamResult},
     ram::RamTracker,
@@ -266,6 +268,7 @@ impl Engine {
         let (message_sender, messages) = mpsc::channel();
         let (queries, query_receiver) = mpsc::channel();
         let (search, searches) = mpsc::channel();
+        let (search_models, model_searches) = mpsc::channel();
         let (check, checks) = mpsc::channel();
         let (cancelled, is_loading) = (AtomicBool::new(false), AtomicBool::new(false));
         let (events, resets) = (programs.events()?, programs.resets());
@@ -278,6 +281,7 @@ impl Engine {
             let mut reporter = Reporter::new(process, files, now_ns(), report);
             if ggml.is_ok() {
                 reporter = reporter.with_search(search);
+                reporter = reporter.with_model_search(search_models);
             }
             if let Some(tracer) = &tracer {
                 reporter = reporter.with_ram(RamTracker::new(start.page, queries), tracer);
@@ -322,20 +326,28 @@ impl Engine {
                     }
                 })
             });
+            let new_searcher = |ggml: &Ggml| Searcher {
+                process,
+                layout: ggml.layout.clone(),
+                page_bytes,
+                max_bytes: MAX_SCAN_BYTES,
+                cancelled: &cancelled,
+            };
             let searcher = ggml.as_ref().ok().map(|ggml| {
-                let send = send.clone();
-                let searcher = Searcher {
-                    process,
-                    layout: ggml.layout.clone(),
-                    page_bytes,
-                    max_bytes: MAX_SCAN_BYTES,
-                    cancelled: &cancelled,
-                };
+                let (send, searcher) = (send.clone(), new_searcher(ggml));
                 scope.spawn(move || {
                     for request in searches {
                         if let Some(found) = searcher.search(request) {
                             send(Message::SearchResult(found));
                         }
+                    }
+                })
+            });
+            let model_searcher = ggml.as_ref().ok().map(|ggml| {
+                let (send, searcher) = (send.clone(), new_searcher(ggml));
+                scope.spawn(move || {
+                    for known in model_searches {
+                        send(Message::ModelsFound(find_models(&searcher, &known)));
                     }
                 })
             });
@@ -513,9 +525,10 @@ impl Engine {
                 .map_err(|_| Error::System("the event reader crashed".to_owned()));
             let query_result = runner.map_or(Ok(()), |runner| runner.join());
             query_result.map_err(|_| Error::System("the page query thread crashed".to_owned()))?;
-            let search_result = searcher.map_or(Ok(()), |searcher| searcher.join());
-            search_result
-                .map_err(|_| Error::System("the memory search thread crashed".to_owned()))?;
+            for searcher in [searcher, model_searcher].into_iter().flatten() {
+                let crashed = |_| Error::System("a memory search thread crashed".to_owned());
+                searcher.join().map_err(crashed)?;
+            }
             let check_result = checker.map_or(Ok(()), |checker| checker.join());
             check_result
                 .map_err(|_| Error::System("the thread for accessed bits crashed".to_owned()))?;

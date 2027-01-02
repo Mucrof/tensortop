@@ -3,7 +3,7 @@
 
 use std::{
     fs::{self, File},
-    io,
+    io, mem,
     path::PathBuf,
     sync::atomic::AtomicBool,
 };
@@ -18,7 +18,7 @@ use crate::{
     image::{Image, add_llamafile, add_symtab_functions, images},
     info,
     memory::{Address, Mapping, Mappings, Process, file_name},
-    model_search::find_models,
+    model_search::{KnownModels, find_models},
     probe_location::{self, ProbeLocation},
     search::{MAX_SCAN_BYTES, Searcher},
     system,
@@ -68,6 +68,8 @@ pub struct Engine {
     /// we can still report which parts of the file are in RAM and which are read from disk.
     pub(crate) ggml: Result<Ggml, Error>,
     pub(crate) files: Files,
+    /// Whether [`Engine::search_models`] was called.
+    has_searched: bool,
     /// Whether to trace which experts are used.
     pub(crate) traces_experts: bool,
     /// Whether to check which tensors and experts are accessed.
@@ -215,6 +217,7 @@ impl Engine {
             pidfd: end,
             ggml,
             files,
+            has_searched: false,
             traces_experts: true,
             checks_accessed_bits: false,
         })
@@ -223,18 +226,32 @@ impl Engine {
     /// Searches the engine's memory for its model, if no model was found in another way. This can
     /// take half a second. A model that is loaded later is found while the engine has the file open.
     pub fn search_model(&mut self) {
+        if self.files.models.is_empty() {
+            self.search_models();
+        }
+    }
+
+    /// Adds the models that the engine has loaded and whose files were not found in another way, such
+    /// as an encoder for images that isn't on the command line. [`Engine::trace`] does this as well,
+    /// but only after a second.
+    pub fn search_models(&mut self) {
         let (Ok(ggml), Some(page_bytes)) = (&self.ggml, system::page_bytes()) else {
             return;
         };
-        if self.files.models.is_empty() {
-            self.files.models = find_models(&Searcher {
-                process: self.process,
-                layout: ggml.layout.clone(),
-                page_bytes,
-                max_bytes: MAX_SCAN_BYTES,
-                cancelled: &AtomicBool::new(false),
-            });
+        if mem::replace(&mut self.has_searched, true) {
+            return;
         }
+        let searcher = Searcher {
+            process: self.process,
+            layout: ggml.layout.clone(),
+            page_bytes,
+            max_bytes: MAX_SCAN_BYTES,
+            cancelled: &AtomicBool::new(false),
+        };
+        let known = KnownModels::new(self.files.models.iter());
+        self.files.add_found(&find_models(&searcher, &known));
+        self.files
+            .scan(&self.process.mappings().unwrap_or_default());
     }
 
     /// Returns the model files of an engine whose passes can't be traced. Fails with the given

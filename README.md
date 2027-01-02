@@ -258,8 +258,9 @@ that is working. If a server unloads its model while it is idle and loads it
 again later, the map keeps its history.
 
 If an engine has copied the model to RAM instead of mapping the file, tensortop
-looks for the path of the file on the engine's command line and in its memory. If
-it says that it didn't find the model, pass the file with `--model FILE`.
+looks for the path of the file on the engine's command line and in its memory, for
+example if `llama-server -hf` has selected it. If it says that it didn't find the
+model or the encoder, pass the file with `--model FILE`.
 
 Recordings only contain text if you use `--text`. Keep them private in any case:
 part of a conversation can be reconstructed from the experts it used.

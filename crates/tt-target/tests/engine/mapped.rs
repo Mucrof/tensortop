@@ -4,9 +4,7 @@ use std::{
     collections::BTreeSet,
     ffi::OsStr,
     fs::{self, File},
-    sync::Mutex,
-    thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use tt_fixtures::{Mapper, Routed, engine_directory, lock_engine_search, server_command};
@@ -21,17 +19,8 @@ use crate::{
         assert_same_as_kernel, cached_bytes, drop_cached_pages, in_ram, reported_read_bytes,
         session,
     },
-    trace_until_exit,
+    trace_until_exit, wait_until,
 };
-
-/// Waits until the observations so far fulfill a condition.
-fn wait_until(log: &Mutex<Vec<Observation>>, reached: impl Fn(&[Observation]) -> bool) {
-    let started = Instant::now();
-    while !reached(&log.lock().unwrap()) {
-        assert!(started.elapsed() < Duration::from_secs(20), "no report");
-        thread::sleep(Duration::from_millis(5));
-    }
-}
 
 #[test]
 #[ignore = "needs root"]

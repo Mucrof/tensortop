@@ -23,7 +23,9 @@ use crate::replay::MAX_HISTORY_BYTES;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn show(which: &EngineArgs) -> anyhow::Result<ExitReason> {
-    let (pid, engine) = select_engine(which)?;
+    let (pid, mut engine) = select_engine(which)?;
+    // The table has to contain all models from the start.
+    engine.search_models();
     let stop = Arc::new(StopSignal::new().map_err(|error| anyhow!("{error}"))?);
     let (cancelled, detached) = finish_before_exit(&stop)?;
     let mut session = Session::new(MAX_HISTORY_BYTES);
