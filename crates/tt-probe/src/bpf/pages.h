@@ -63,10 +63,12 @@ struct tt_file_id {
 	__u64 dev;
 };
 
-/* Where the data of a file is in the "blocks" and "page_counts" maps. */
+/* A traced file, and where its data is in the "blocks" and "page_counts" maps. */
 struct tt_file {
 	__u64 first_block;
 	__u64 blocks;
+	__u64 first_page; /* page cache events of other pages are ignored */
+	__u64 end_page;   /* exclusive */
 	__u64 index;
 	__u64 mapping; /* address of the file's struct address_space, set by find_file */
 };

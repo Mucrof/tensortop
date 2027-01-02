@@ -59,6 +59,9 @@ const MAX_GROUPS: usize = 32;
 pub struct MappedFile {
     pub address: u64,
     pub pages: u64,
+    /// Page cache events are only reported for folios that have pages between these two. The second
+    /// one is exclusive. Reads with direct I/O are always reported.
+    pub traced: (u64, u64),
     /// Device number according to `stat`.
     pub device: u64,
 }
@@ -227,7 +230,7 @@ impl FileGroup {
         }
         let address = page.addr() as u64;
         if let Some(frame) = page_frame(address, size as u64) {
-            let _ = self.run_with_file("find_page_structs", [address, frame, 0, 0, 0, 0, 0, 0]);
+            let _ = self.run_with_file("find_page_structs", &[address, frame]);
         }
         // SAFETY: this is the mapping created above, and nothing refers to it.
         unsafe { libc::munmap(page, size) };
@@ -241,18 +244,18 @@ impl FileGroup {
         blocks: usize,
     ) -> Result<(), Error> {
         let number = self.files.len() as u64;
+        let (first_page, end_page) = file.traced;
         let words = [
             file.address,
             file.kernel_device(),
             first_block as u64,
             blocks as u64,
+            first_page,
+            end_page,
             number,
-            0,
-            0,
-            0,
         ];
         let [.., address_space, read_ahead_pages, file_system] =
-            self.run_with_file("find_file", words)?;
+            self.run_with_file("find_file", &words)?;
         self.files.push(TracedFile {
             mapping: Mutex::new(Some(file)),
             first_block,
@@ -265,8 +268,9 @@ impl FileGroup {
     }
 
     /// Runs a program that looks up a file by the address of our mapping, which is the first
-    /// argument. Returns the arguments with the changes by the program.
-    fn run_with_file(&self, name: &str, words: [u64; 8]) -> Result<[u64; 8], Error> {
+    /// argument. Missing arguments are 0. Returns all of them with the changes by the program.
+    fn run_with_file(&self, name: &str, words: &[u64]) -> Result<[u64; 10], Error> {
+        let words: [u64; 10] = array::from_fn(|at| words.get(at).copied().unwrap_or(0));
         // The lookup fails if another of our threads holds the lock of our address space, so retry.
         for _ in 0..100 {
             let mut arguments = words.map(u64::to_ne_bytes);
@@ -423,8 +427,8 @@ impl PageProbes {
             let mapping = file.mapping.lock();
             let mapping = mapping.unwrap_or_else(PoisonError::into_inner).take();
             if let Some(mapping) = mapping {
-                let words = [mapping.address, mapping.kernel_device(), 0, 0, 0, 0, 0, 0];
-                result = result.and(group.run_with_file("forget_file", words).map(|_| ()));
+                let words = [mapping.address, mapping.kernel_device()];
+                result = result.and(group.run_with_file("forget_file", &words).map(|_| ()));
             }
         }
         result

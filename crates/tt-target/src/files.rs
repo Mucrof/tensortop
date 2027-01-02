@@ -321,9 +321,11 @@ impl ModelOnDisk {
     /// Returns our own mappings of the files, which exist until [`ModelOnDisk::release`].
     pub fn mappings(&self, page_bytes: u64) -> impl Iterator<Item = MappedFile> {
         self.parts.iter().filter_map(move |part| {
+            let pages = part.size_bytes.div_ceil(page_bytes);
             Some(MappedFile {
                 address: part.mapping.as_ref()?.address().0,
-                pages: part.size_bytes.div_ceil(page_bytes),
+                pages,
+                traced: (0, pages),
                 device: part.device,
             })
         })

@@ -411,6 +411,7 @@ fn test_pages(
     let files = [MappedFile {
         address: mapped.address().0,
         pages: PAGES,
+        traced: (0, PAGES),
         device: metadata.dev(),
     }];
     let pages = programs.page_probes(own_process().0, page_bytes)?;

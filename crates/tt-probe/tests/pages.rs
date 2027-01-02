@@ -75,6 +75,7 @@ impl SparseFile {
         let mapping = MappedFile {
             address: start.addr() as u64,
             pages,
+            traced: (0, pages),
             device: file.metadata().unwrap().dev(),
         };
         let holes = SparseFile { file, mapping };
@@ -213,6 +214,14 @@ fn first_word(read: u64, evicted: u64) -> PageWord {
         folio_starts: read,
         direct: 0,
     }
+}
+
+/// Returns the pages whose bits are set in this word of a file.
+fn page_numbers(word: usize, bits: u64) -> impl Iterator<Item = u64> {
+    let first = u64::try_from(word).unwrap() * 64;
+    (0..64)
+        .filter(move |bit| bits >> bit & 1 == 1)
+        .map(move |bit| first + bit)
 }
 
 fn in_file(words: Vec<PageWord>, added: u64, added_by_others: u64) -> FileEvents {
@@ -412,6 +421,67 @@ fn root_files_added_later_are_traced() {
     result.unwrap();
 }
 
+/// A llamafile contains the program and can contain several models, which are traced separately.
+#[test]
+#[ignore = "needs root"]
+fn root_only_folios_with_traced_pages_are_recorded() {
+    let file = SparseFile::new("parts", 10_000);
+    let result = with_programs(|programs| {
+        let events = programs.events().unwrap();
+        let reader = events.reader(|_| {}).unwrap();
+        let pages = programs.page_probes(own_pid(), PAGE).unwrap();
+        for traced in [(70, 5000), (5000, 6000)] {
+            let model = MappedFile {
+                traced,
+                ..file.mapping
+            };
+            pages.add_files(&[model]).unwrap();
+        }
+        for page in [0, 69, 70, 4999, 5000, 5999, 6000, 9999] {
+            file.read(page, 1);
+        }
+        assert_eq!(pages.added_by_target(), 4);
+        pages.end_interval(1);
+        let interval = take(&reader, &pages).unwrap();
+        let recorded = |interval: &PageInterval, bits: fn(&PageWord) -> u64| -> Vec<Vec<u64>> {
+            let in_file = |file: &FileEvents| {
+                let words = file.words.iter();
+                let pages = words.flat_map(|word| page_numbers(word.index, bits(word)));
+                pages.collect()
+            };
+            interval.files.iter().map(in_file).collect()
+        };
+        let traced = [[70, 4999], [5000, 5999]];
+        assert_eq!(recorded(&interval, |word| word.read), traced);
+        assert!(interval.files.iter().all(|file| file.added == 2));
+
+        file.drop(0, 10_000);
+        pages.end_interval(2);
+        let interval = take(&reader, &pages).unwrap();
+        assert_eq!(recorded(&interval, |word| word.evicted), traced);
+
+        // If the file system supports large folios, page 70 is in the middle of one.
+        file.advise(0, 10_000, libc::POSIX_FADV_SEQUENTIAL);
+        (0..1000).for_each(|page| file.read(page, 1));
+        pages.end_interval(3);
+        let interval = take(&reader, &pages).unwrap();
+        let read = recorded(&interval, |word| word.read & !word.evicted);
+        let cached = pages.cached_pages(0, 0).unwrap();
+        let of_block = |words: [u64; 64]| {
+            let words = words.into_iter().enumerate();
+            words.flat_map(|(index, bits)| page_numbers(index, bits))
+        };
+        let first = of_block(cached.folio_starts).take_while(|page| *page <= 70);
+        let first = first.last().unwrap();
+        println!("the folio of page 70 begins at {first}");
+        let expected = of_block(cached.present).skip_while(|page| *page < first);
+        let read = read[0].iter().copied().take_while(|page| *page < 4096);
+        assert!(read.eq(expected));
+        assert_eq!(pages.lost_events().unwrap(), 0);
+    });
+    result.unwrap();
+}
+
 /// The engine can unload a model, and its file can then be overwritten with a larger one.
 #[test]
 #[ignore = "needs root"]
@@ -423,6 +493,7 @@ fn root_removed_files_are_no_longer_traced() {
         // The file had 4,096 pages at first.
         let smaller = MappedFile {
             pages: 4096,
+            traced: (0, 4096),
             ..removed.mapping
         };
         let pages = trace(programs, own_pid(), &[kept.mapping, smaller]);

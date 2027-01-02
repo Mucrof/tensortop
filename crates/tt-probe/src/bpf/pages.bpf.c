@@ -194,6 +194,8 @@ handle_event(struct trace_event_raw_mm_filemap_op_page_cache *ctx, bool added)
 		__sync_fetch_and_add(&state->missed_events, 1);
 		return 0;
 	}
+	if (index + (1ULL << order) <= file->first_page || index >= file->end_page)
+		return 0;
 	if (!begin_write(state, &interval))
 		return 0;
 	if (added)
@@ -392,6 +394,8 @@ static struct tt_file_id found_id;
 static __u64 found_mapping;
 static __u64 found_read_ahead;
 static __u64 found_file_system;
+/* The entry that find_file adds. There is no space for it on the stack. */
+static struct tt_file new_file;
 
 static long read_vma_file(struct task_struct *task, struct vm_area_struct *vma, void *ctx)
 {
@@ -429,25 +433,25 @@ static long read_vma_file(struct task_struct *task, struct vm_area_struct *vma, 
 SEC("syscall")
 int find_file(struct tt_find_file_args *args)
 {
-	/* A copy, because bpf_map_update_elem doesn't accept a pointer into the argument. */
-	struct tt_file file = args->file;
 	long error;
 
 	found_mapping = 0;
 	error = bpf_find_vma(bpf_get_current_task_btf(), args->address, read_vma_file, 0, 0);
 	if (error)
 		return error;
-	args->file.mapping = file.mapping = found_mapping;
+	args->file.mapping = found_mapping;
 	args->read_ahead = found_read_ahead;
 	args->file_system = found_file_system;
-	if (!file.mapping)
+	if (!found_mapping)
 		return 0;
-	error = bpf_map_update_elem(&files, &found_id, &file, BPF_NOEXIST);
+	/* A copy, because bpf_map_update_elem doesn't accept a pointer into the argument. */
+	new_file = args->file;
+	error = bpf_map_update_elem(&files, &found_id, &new_file, BPF_NOEXIST);
 	if (error || found_id.dev == args->device)
 		return error;
 	found_id.dev = args->device;
 	/* On overlayfs, two files can have the same numbers here, but no event contains them. */
-	return bpf_map_update_elem(&files, &found_id, &file, BPF_ANY);
+	return bpf_map_update_elem(&files, &found_id, &new_file, BPF_ANY);
 }
 
 /* Called by user space. Stops tracing the file that is mapped at this address. An event that is
