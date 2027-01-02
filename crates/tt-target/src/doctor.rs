@@ -216,6 +216,8 @@ const LAYOUT: EngineLayout = EngineLayout {
     strides: 48,
     data: 80,
     // Not used by the programs that are tested here.
+    name: 0,
+    tensor_distance: 0,
     operation: 0,
     none: 0,
     mul_mat_id: 0,
@@ -332,6 +334,7 @@ fn traced_events(programs: &Programs<'_>, on: &[(Probe, *const ())]) -> Result<V
                 format!("rows {ids:?}")
             }
             EventKind::Expert { matrix, inputs } => format!("expert {matrix} {inputs}"),
+            EventKind::SlotMap(map) => format!("slots {}", map.copy),
         });
     })?;
     let mut attached = Vec::new();

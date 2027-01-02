@@ -32,6 +32,10 @@ pub const USAGE_WEIGHTS: u32 = 1;
 /// ENGINE(llama.cpp b13710): ggml/include/ggml.h enum ggml_type
 pub const TYPE_I32: u32 = 26;
 
+/// Size of the header in front of each `ggml_tensor` in a `ggml_context`.
+/// ENGINE(llama.cpp b13710): ggml/src/ggml.c GGML_OBJECT_SIZE
+const OBJECT_BYTES: usize = 32;
+
 /// The properties of ggml that differ between llama.cpp and its forks.
 #[derive(PartialEq, Eq, Debug)]
 pub struct Variant {
@@ -115,11 +119,18 @@ pub static LLAMA_CPP: Variant = Variant {
         (Probe::Download, "ggml_backend_tensor_get_async"),
         (Probe::Upload, "ggml_backend_tensor_set_async"),
     ],
-    // llama_moe_cache::flush_uploads(ggml_backend *)
-    optional_expert_probes: &[(
-        Probe::Upload,
-        "_ZN15llama_moe_cache13flush_uploadsEP12ggml_backend",
-    )],
+    optional_expert_probes: &[
+        // llama_moe_cache::flush_uploads(ggml_backend *)
+        (
+            Probe::Upload,
+            "_ZN15llama_moe_cache13flush_uploadsEP12ggml_backend",
+        ),
+        // llama_moe_cache::copy(ggml_backend *, const ggml_tensor *, ggml_tensor *, ggml_cgraph *)
+        (
+            Probe::SlotMap,
+            "_ZN15llama_moe_cache4copyEP12ggml_backendPK11ggml_tensorPS2_P11ggml_cgraph",
+        ),
+    ],
     buffer_functions: [0, 8],
     view_accessors: &[
         // cmpq $0,0xe8(%rdi): checks whether view_src is null. Exported since b8074.
@@ -227,6 +238,14 @@ pub struct Layout {
     pub version: Option<String>,
 }
 
+impl Layout {
+    /// Distance between two `ggml_tensor` structs that the engine created one after the other in the
+    /// same `ggml_context`, if that only contains the structs and not their data.
+    pub fn tensor_distance(&self) -> usize {
+        OBJECT_BYTES + self.tensor_bytes
+    }
+}
+
 /// The `ggml_op` numbers that we need. They differ between versions.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Operations {
@@ -322,12 +341,10 @@ fn compare(process: Process, library: &Image, variant: &'static Variant) -> Resu
 
     // This is the size of the struct plus that of the `ggml_object` in front of it. The struct is
     // larger in builds with a longer `GGML_MAX_NAME`.
-    // ENGINE(llama.cpp b13710): ggml/src/ggml.c GGML_OBJECT_SIZE
-    const OBJECT: usize = 32;
     let tensor_bytes = match accessor("ggml_tensor_overhead") {
         Some(Accessor::Constant(bytes)) => usize::try_from(bytes)
             .ok()
-            .and_then(|b| b.checked_sub(OBJECT)),
+            .and_then(|b| b.checked_sub(OBJECT_BYTES)),
         _ => None,
     };
     let is_plausible = |b: &usize| variant.tensor_bytes.contains(b) && b.is_multiple_of(8);

@@ -169,6 +169,9 @@ pub struct EngineLayout {
     pub sizes: u32,
     pub strides: u32,
     pub data: u32,
+    pub name: u32,
+    /// Distance between two structs that were created one after the other in the same `ggml_context`.
+    pub tensor_distance: u32,
     /// `op`, and the numbers of `GGML_OP_NONE` and `GGML_OP_MUL_MAT_ID`.
     pub operation: u32,
     pub none: u32,
@@ -217,6 +220,9 @@ pub enum Probe {
     Upload,
     /// Entry of the function with which ik_llama.cpp multiplies a part of an expert's matrix.
     ExpertMatrix,
+    /// Entry of the function that looks up experts in the expert cache and uploads the missing ones. It
+    /// reports which ones were in the cache before.
+    SlotMap,
 }
 
 /// Where a program finds the value that the stack pointer had at the start of the probed function.
@@ -241,6 +247,7 @@ pub struct EventCounts {
     /// [`Probe::ExpertMatrix`] report are counted here too.
     pub lookups: u64,
     pub other_lookups: u64,
+    /// Includes the dropped events of [`Probe::SlotMap`].
     pub lost_lookups: u64,
 }
 
@@ -288,6 +295,8 @@ pub fn with_programs<R>(
         constants.ne_offset = layout.sizes;
         constants.nb_offset = layout.strides;
         constants.data_offset = layout.data;
+        constants.name_offset = layout.name;
+        constants.tensor_distance = layout.tensor_distance;
         constants.op_offset = layout.operation;
         constants.op_none = layout.none;
         constants.op_mul_mat_id = layout.mul_mat_id;
@@ -327,6 +336,7 @@ impl Programs<'_> {
             Probe::Download => (&all.on_download, "the probe on copies from the GPU"),
             Probe::Upload => (&all.on_upload, "the probe on copies to the GPU"),
             Probe::ExpertMatrix => (&all.on_expert_matrix, "the probe on the expert matrices"),
+            Probe::SlotMap => (&all.on_slot_map, "the probe on the expert cache"),
         };
         let options = UprobeOpts {
             cookie: u64::from(stack == EntryStack::R10),

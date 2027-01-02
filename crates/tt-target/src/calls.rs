@@ -41,13 +41,13 @@ use std::{
     sync::Arc,
 };
 
-use tt_probe::{Event, EventKind, PageInterval, RowIds, Scheduler};
-use tt_session::{Reason, Source, UsedExperts};
+use tt_probe::{Event, EventKind, PageInterval, RowIds, Scheduler, SlotMap};
+use tt_session::{ExpertMask, Reason, Source, UsedExperts};
 
 use crate::{
     accessed::CheckResult,
     expert_probe::ExpertStatus,
-    graph::{Graph, Selection, WeightChanges},
+    graph::{CacheUse, Graph, Selection, WeightChanges},
     memory::Address,
     query::RamResult,
     search::SearchResult,
@@ -67,6 +67,12 @@ pub const MAX_LAST_GRAPHS: usize = 256;
 /// the measured time of the pass can be too long by this gap. If it is more than this fraction of
 /// the time (5 %), the time counts as unknown.
 const MAX_GAP: u64 = 20;
+
+/// With `--moe-cache-cpu-share`, the matrices in the expert cache end with this many zero slots, or with
+/// one per chosen expert if that is less. The GPU reads them in place of the experts that the CPU
+/// computes.
+/// ENGINE(llama.cpp b13710, b13885): src/llama-moe-cache.cpp llama_moe_cache::impl::n_zero
+const MAX_ZERO_SLOTS: u32 = 64;
 
 /// If the engine hasn't started to wait for the GPU this long after a compute call has returned, it
 /// doesn't need the result.
@@ -311,6 +317,7 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
             }
             EventKind::RowLookup(ids) => self.handle_lookup(event.thread, &ids),
             EventKind::Expert { matrix, inputs } => self.handle_expert(Address(matrix), inputs),
+            EventKind::SlotMap(slots) => self.handle_slot_map(event.thread, &slots),
         }
     }
 
@@ -629,9 +636,18 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
                 incomplete: Some(reason.clone()),
                 ..UsedExperts::default()
             },
-            None => bits.used_experts(product, &run.graph, run.has_lost_experts),
+            None => UsedExperts {
+                cached: bits.cached_experts(product),
+                ..bits.used_experts(product, &run.graph, run.has_lost_experts)
+            },
         };
-        let experts = selections.map(used_experts).collect();
+        let mut experts: Vec<UsedExperts> = selections.map(used_experts).collect();
+        let is_unknown = |(selection, experts): (&Selection, &UsedExperts)| {
+            selection.cache != CacheUse::None && experts.cached.is_none()
+        };
+        if run.graph.selections.iter().zip(&experts).any(is_unknown) {
+            experts.iter_mut().for_each(|experts| experts.cached = None);
+        }
         let is_queued = run.is_queued.unwrap_or(run.graph.ends_on_gpu);
         let gap_ns = run.gap_ns.unwrap_or(0);
         let duration_ns = ended_ns.map(|at| at.saturating_sub(run.began_ns));
@@ -661,6 +677,32 @@ impl<'a, L: GraphSource, T: FnMut(Message)> Calls<'a, L, T> {
         }
         if run.graph.token_ids == Some(record) {
             run.token_ids.add(ids);
+        }
+    }
+
+    /// Handles the slot map of a layer before the engine looks up experts in its expert cache. The
+    /// scheduler does this on the thread that called the compute function.
+    /// ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_sched_compute_splits
+    fn handle_slot_map(&mut self, thread: u32, map: &SlotMap<'_>) {
+        let Some(run) = self.running.get_mut(&thread) else {
+            return;
+        };
+        let selections = &run.graph.selections;
+        let used_per_token = selections.iter().map(|selection| selection.used_per_token);
+        let zero_slots = match map.has_cpu_share {
+            true => used_per_token.max().unwrap_or(0).min(MAX_ZERO_SLOTS),
+            false => 0,
+        };
+        for (selection, experts) in selections.iter().zip(&mut run.experts) {
+            match selection.cache {
+                CacheUse::Lookup { slot_map, .. } if slot_map == Address(map.copy) => {
+                    // A few models compute a layer twice. The second time, the cache contains the
+                    // experts that the engine has just uploaded.
+                    let first = || (map.slots().collect(), zero_slots);
+                    experts.slots.get_or_insert_with(first);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -740,6 +782,9 @@ struct ExpertBits {
     lookup: Option<u32>,
     /// Some of the numbers can't be experts, so the struct layout is probably wrong.
     is_invalid: bool,
+    /// The slot of each expert in the expert cache before the engine looked them up, and the number of
+    /// zero slots.
+    slots: Option<(Vec<i32>, u32)>,
 }
 
 impl ExpertBits {
@@ -838,6 +883,32 @@ impl ExpertBits {
             cached: None,
         }
     }
+
+    /// Returns the experts that were in the expert cache when the engine looked them up. `None` if it
+    /// didn't look them up, or if that's unknown.
+    fn cached_experts(&self, selection: &Selection) -> Option<ExpertMask> {
+        let CacheUse::Lookup { slots, .. } = selection.cache else {
+            return None;
+        };
+        let (slot_of_each, zero_slots) = self.slots.as_ref()?;
+        let slots = slots.checked_sub(*zero_slots)?;
+        if u32::try_from(slot_of_each.len()) != Ok(selection.experts) {
+            return None;
+        }
+        let (mut cached, mut used_slots) = (Vec::new(), Vec::new());
+        for (expert, slot) in (0..).zip(slot_of_each) {
+            let slot = u32::try_from(*slot).ok()?;
+            if slot < slots {
+                cached.push(expert);
+                used_slots.push(slot);
+            }
+        }
+        // A slot contains a single expert. If not, the number of slots is wrong, and some of these
+        // experts aren't in the cache.
+        used_slots.sort_unstable();
+        let has_duplicates = used_slots.windows(2).any(|two| two[0] == two[1]);
+        (!has_duplicates).then(|| cached.into_iter().collect())
+    }
 }
 
 #[cfg(test)]
@@ -891,6 +962,7 @@ mod tests {
             matrices: Some((Address(MATRICES), MATRIX_BYTES)),
             uses_gpu: false,
             is_traceable: true,
+            cache: CacheUse::None,
         };
         Some(Graph {
             selections: (tokens > 0).then_some(selection).into_iter().collect(),
@@ -987,7 +1059,10 @@ mod tests {
             EventKind::Begin { scheduler, .. }
             | EventKind::Reset { scheduler }
             | EventKind::Wait { scheduler, .. } => *scheduler = new,
-            EventKind::Return { .. } | EventKind::RowLookup(_) | EventKind::Expert { .. } => {}
+            EventKind::Return { .. }
+            | EventKind::RowLookup(_)
+            | EventKind::Expert { .. }
+            | EventKind::SlotMap(_) => {}
         }
         event
     }
@@ -1268,6 +1343,80 @@ mod tests {
         let once = ["lost 2 expert lookups", "lost 2"];
         let again = ["lost 1 expert lookups", "lost 1"];
         assert_eq!(messages(Vec::new(), &events), [once, again].concat());
+    }
+
+    /// Where the graph of `cached_experts` has copies of the slot maps of its first two layers.
+    const SLOT_MAPS: [u64; 2] = [0x200, 0x300];
+
+    /// Returns the experts of each layer that were in the expert cache, for a call with these slot
+    /// maps. The model has three layers with four experts each, and every token uses two of them. The
+    /// matrices in the cache have three slots. The cache isn't used for the last layer.
+    fn cached_experts(has_cpu_share: bool, slot_maps: &[(u64, &[i32])]) -> Vec<Option<ExpertMask>> {
+        let mut graph = list(1).unwrap();
+        graph.selections[0].experts = 4;
+        for slot_map in SLOT_MAPS.map(Address) {
+            let cache = CacheUse::Lookup { slot_map, slots: 3 };
+            let uncached = graph.selections.last().unwrap().clone();
+            graph.selections.insert(0, Selection { cache, ..uncached });
+        }
+        graph.selections[..2].reverse();
+        let mut cached = None;
+        let expert_status = ExpertStatus::default();
+        let mut calls = Calls::new(Answers(vec![Some(graph)]), &expert_status, |message| {
+            if let Message::Ended { experts, .. } = message {
+                cached = Some(experts.into_iter().map(|e| e.cached).collect());
+            }
+        });
+        calls.handle_event(&begin(1));
+        for (copy, slots) in slot_maps {
+            let slots = raw(slots);
+            let slot_map = EventKind::SlotMap(SlotMap::new(*copy, has_cpu_share, &slots));
+            calls.handle_event(&event(1, STACK - 64, slot_map));
+        }
+        calls.handle_event(&back(1));
+        drop(calls);
+        cached.unwrap()
+    }
+
+    fn mask(experts: &[u32]) -> ExpertMask {
+        experts.iter().copied().collect()
+    }
+
+    #[test]
+    fn cached_experts_are_those_before_the_first_lookup() {
+        let [first, second] = SLOT_MAPS;
+        let slot_maps: [(u64, &[i32]); 4] = [
+            (first, &[2, 3, 0, 3]),
+            (second, &[3, 3, 3, 3]),
+            (first, &[2, 1, 0, 3]),
+            // Another input of the graph
+            (0x400, &[0, 1, 2, 3]),
+        ];
+        let expected = [Some(mask(&[0, 2])), Some(mask(&[])), None];
+        assert_eq!(cached_experts(false, &slot_maps), expected);
+    }
+
+    /// With `--moe-cache-cpu-share`, two of the three slots are zero slots.
+    #[test]
+    fn experts_in_zero_slots_are_not_cached() {
+        let [first, second] = SLOT_MAPS;
+        let slot_maps: [(u64, &[i32]); 2] = [(first, &[1, 0, 2, 1]), (second, &[1, 2, 1, 1])];
+        let expected = [Some(mask(&[1])), Some(mask(&[])), None];
+        assert_eq!(cached_experts(true, &slot_maps), expected);
+    }
+
+    /// If only the known layers were reported, the whole pass would seem to have found fewer experts in
+    /// the cache.
+    #[test]
+    fn cached_experts_are_unknown_if_one_slot_map_is_missing_or_invalid() {
+        let [first, second] = SLOT_MAPS;
+        let valid: (u64, &[i32]) = (first, &[2, 3, 0, 3]);
+        assert_eq!(cached_experts(false, &[valid]), [None, None, None]);
+        let invalid: [&[i32]; 4] = [&[], &[3, 3, 3], &[3, -1, 3, 3], &[1, 3, 1, 3]];
+        for invalid in invalid {
+            let slot_maps = [valid, (second, invalid)];
+            assert_eq!(cached_experts(false, &slot_maps), [None, None, None]);
+        }
     }
 
     /// ik_llama.cpp reports one expert at a time, from any compute thread.

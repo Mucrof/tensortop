@@ -98,6 +98,22 @@ pub struct Selection {
     /// Whether a probe can see which experts were chosen. That is the case if the CPU multiplies some
     /// of them, or if the engine has to upload them from main memory.
     pub is_traceable: bool,
+    pub cache: CacheUse,
+}
+
+/// How an operation uses the engine's expert cache.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum CacheUse {
+    #[default]
+    None,
+    /// Some of its experts can be in the cache. Which ones is unknown, because a GPU looks them up, or
+    /// because the graph doesn't look them up at all. In the second case, the CPU computes the experts
+    /// that the pass uses, or the engine uploads them and copies those in the cache from there.
+    Unknown,
+    /// The engine looks up the experts before it computes them. `slot_map` is the tensor in the graph that
+    /// gets a copy of the slot map, and `slots` is the number of experts in a matrix of the cache. With
+    /// `--moe-cache-cpu-share`, this includes the zero slots at its end.
+    Lookup { slot_map: Address, slots: u32 },
 }
 
 impl Selection {
@@ -264,6 +280,13 @@ struct KnownStructs {
 }
 
 impl KnownStructs {
+    /// Whether an earlier graph has looked up experts of this tensor in the expert cache.
+    fn was_cached(&self, weight: WeightId) -> bool {
+        let weight = &self.by_id[weight.0];
+        let bytes = weight.size_bytes.checked_div(u64::from(weight.experts));
+        bytes.is_some_and(|bytes| self.cached.contains_key(&(weight.name.clone(), bytes)))
+    }
+
     /// Forgets everything that isn't a weight. It is looked up again if a graph refers to it.
     fn forget_others(&mut self) {
         self.structs.retain(|_, known| known.weight.is_some());
@@ -683,7 +706,6 @@ impl GraphReader {
                     graph.has_unknown_experts |= access == Access::Experts;
                     continue;
                 };
-                graph.uses_expert_cache |= is_cached;
                 // Some graphs only read a few rows of a matrix, through a view. Gemma 3n reads the row
                 // of the padding token for images.
                 // ENGINE(llama.cpp b13710): src/models/gemma3n.cpp build_inp_per_layer
@@ -733,11 +755,14 @@ impl GraphReader {
                         // For passes with more than 32 tokens, the engine uploads the experts. It
                         // copies those that are in the cache from there.
                         // ENGINE(llama.cpp b13710): src/llama-moe-cache.cpp copy_experts
-                        let is_in_cache = |bytes| {
-                            let key = (stack.name.clone(), bytes);
-                            self.known_structs.cached.contains_key(&key)
+                        let cache = if is_cached {
+                            self.cache_use(block, node)
+                        } else if copy.is_some() && self.known_structs.was_cached(weight) {
+                            CacheUse::Unknown
+                        } else {
+                            CacheUse::None
                         };
-                        graph.uses_expert_cache |= copy.is_some() && bytes.is_some_and(is_in_cache);
+                        graph.uses_expert_cache |= cache != CacheUse::None;
                         let is_in_place = operation == operations.mul_mat_id && copy.is_none();
                         let matrices = stack.address().filter(|_| is_in_place).zip(bytes);
                         // The biases of the experts can be on another device than the matrices, and
@@ -761,6 +786,11 @@ impl GraphReader {
                             known.matrices = known.matrices.or(matrices);
                             known.uses_gpu |= uses_gpu;
                             known.is_traceable |= is_traceable;
+                            // With `--moe-cache-cpu-share`, the CPU computes some of the experts from
+                            // the original tensors.
+                            if known.cache == CacheUse::None {
+                                known.cache = cache;
+                            }
                             let new = ids.read_from.filter(|new| !known.ids.contains(new));
                             known.ids.extend(new);
                             continue;
@@ -781,12 +811,29 @@ impl GraphReader {
                             matrices,
                             uses_gpu,
                             is_traceable,
+                            cache,
                         });
                     }
                 }
             }
         }
         graph.rows = all_rows.into_iter().collect();
+        // The engine doesn't look up a layer if it computes more than 32 tokens, or so many that their
+        // experts could need more slots than the cache has for this group of layers. The last layer often
+        // computes fewer tokens than the others, so it can be the only one with a lookup. The cache can
+        // still contain experts of the others.
+        // ENGINE(llama.cpp b13710): src/llama-moe-cache.cpp llama_moe_cache::impl::get_slot_map
+        let has_lookup = |s: &&Selection| matches!(s.cache, CacheUse::Lookup { .. });
+        let looked_up = graph.selections.iter().filter(has_lookup);
+        if let Some(tokens) = looked_up.map(|selection| selection.tokens).max() {
+            for selection in &mut graph.selections {
+                let can_be_cached =
+                    selection.tokens > tokens || self.known_structs.was_cached(selection.weight);
+                if selection.cache == CacheUse::None && selection.is_traceable && can_be_cached {
+                    selection.cache = CacheUse::Unknown;
+                }
+            }
+        }
         // All layers of Granite Switch use the same choice, and the probe reports it in the last
         // one.
         for (_, node) in nodes {
@@ -913,6 +960,21 @@ impl GraphReader {
         self.known_structs.cached.insert(key, number);
         changes.added.push(weight);
         Some(number)
+    }
+
+    /// Returns how this multiplication uses the expert cache that contains its matrix.
+    fn cache_use(&self, block: &StructBlock<'_>, node: &RawTensor<'_>) -> CacheUse {
+        let matrix = block.struct_at(node.source(0));
+        let lookup = block.slot_lookup(node.source(2));
+        match matrix.zip(lookup) {
+            Some((matrix, lookup)) if lookup.operation() == self.layout.operations.get_rows => {
+                CacheUse::Lookup {
+                    slot_map: lookup.source(0),
+                    slots: to_u32(expert_cache::slots(matrix.name(), matrix.sizes()[2])),
+                }
+            }
+            _ => CacheUse::Unknown,
+        }
     }
 
     /// Finds out where the numbers of the chosen experts come from. `ids` is the operand of the
@@ -1703,6 +1765,7 @@ mod tests {
                 matrices: Some((DATA, 4 * 8 * 4)),
                 uses_gpu: false,
                 is_traceable: true,
+                cache: CacheUse::None,
             }],
             rows: vec![(id_of("table"), 5)],
             token_ids: Some(tokens),
@@ -1936,6 +1999,7 @@ mod tests {
             matrices: None,
             uses_gpu: true,
             is_traceable: true,
+            cache: CacheUse::None,
         };
         assert_eq!(first.selections, [selection]);
 
@@ -2182,6 +2246,18 @@ mod tests {
             node
         }
 
+        /// Adds a multiplication with experts whose result is in this buffer.
+        fn add_product(&mut self, buffer: Address, sources: &[Address]) {
+            let product = self.memory.add_tensor(&NewTensor {
+                operation: EXPERTS,
+                sizes: [1; 4],
+                buffer,
+                sources,
+                ..NewTensor::default()
+            });
+            self.nodes.push(product);
+        }
+
         /// Adds the lookup of the slots by the engine, and returns the slots.
         fn add_lookup(&mut self) -> Address {
             let name = "ffn_moe_topk-3 (reshaped)";
@@ -2189,6 +2265,14 @@ mod tests {
             let sources = [self.slot_map, self.vector];
             let slots = self.add("ffn_moe_slots-3", LOOK_UP, LOOKED_UP, &sources);
             self.add("", RESHAPE, IDS, &[slots])
+        }
+
+        /// What is expected for the cache if the graph contains this lookup.
+        fn lookup(&self) -> CacheUse {
+            CacheUse::Lookup {
+                slot_map: self.slot_map,
+                slots: 6,
+            }
         }
 
         fn read(&mut self) -> (Graph, Vec<Weight>) {
@@ -2205,7 +2289,7 @@ mod tests {
 
     /// What is expected for the experts of layer 3 if a GPU computes them. The engine downloads `ids`
     /// to upload the experts that aren't in the cache.
-    fn cached_selection(ids: Vec<Address>) -> Selection {
+    fn cached_selection(ids: Vec<Address>, cache: CacheUse) -> Selection {
         Selection {
             is_traceable: !ids.is_empty(),
             ids,
@@ -2217,6 +2301,7 @@ mod tests {
             tokens: 5,
             matrices: None,
             uses_gpu: true,
+            cache,
         }
     }
 
@@ -2239,7 +2324,8 @@ mod tests {
         };
         assert_eq!(added, [weight]);
         assert_eq!(graph.reads, [(WeightId(0), Access::Experts)]);
-        assert_eq!(graph.selections, [cached_selection(vec![new.vector])]);
+        let expected = cached_selection(vec![new.vector], new.lookup());
+        assert_eq!(graph.selections, [expected]);
         assert!(graph.uses_expert_cache && !graph.has_unknown_experts);
     }
 
@@ -2259,12 +2345,85 @@ mod tests {
         let leaves = [new.tokens, new.original];
         let long = new.memory.add_graph(&[new.chosen, product], &leaves);
         let mut graphs = graph_reader();
-        let mut uses_cache = |graph| graphs.read(graph, || true).0.unwrap().uses_expert_cache;
+        let mut use_of_cache = |graph| {
+            let graph = graphs.read(graph, || true).0.unwrap();
+            let cache = graph.selections[0].cache;
+            assert_eq!(graph.uses_expert_cache, cache != CacheUse::None);
+            cache
+        };
         // An engine without a cache uploads experts in the same way.
         assert_eq!(
-            [long, short, long].map(&mut uses_cache),
-            [false, true, true]
+            [long, short, long].map(&mut use_of_cache),
+            [CacheUse::None, new.lookup(), CacheUse::Unknown]
         );
+    }
+
+    #[test]
+    fn layer_with_more_tokens_than_a_lookup_can_have_experts_in_the_cache() {
+        for (tokens, is_uploaded, expected) in [
+            (9, false, CacheUse::Unknown),
+            (9, true, CacheUse::Unknown),
+            // The cache doesn't contain this layer, or the engine would look it up as well.
+            (5, false, CacheUse::None),
+            (5, true, CacheUse::None),
+        ] {
+            let mut new = CacheGraph::new();
+            let model = new.memory.add_buffer(1 << 20, USAGE_WEIGHTS);
+            let mut add_matrices = |name, buffer| {
+                new.memory.add_tensor(&NewTensor {
+                    name,
+                    sizes: MATRICES,
+                    buffer,
+                    ..NewTensor::default()
+                })
+            };
+            let original = add_matrices("blk.2.up_exps.weight", model);
+            let copy = add_matrices("Vulkan0#blk.2.up_exps.weight#0", new.gpu);
+            let (matrices, buffer) = match is_uploaded {
+                true => (copy, new.gpu),
+                false => (original, new.cpu),
+            };
+            let chosen = new.add("ffn_moe_topk-2", MULTIPLY, [3, tokens, 1, 1], &[new.tokens]);
+            new.add_product(buffer, &[matrices, new.tokens, chosen]);
+            let slots = new.add_lookup();
+            new.add("", EXPERTS, [1; 4], &[new.cached, new.tokens, slots]);
+            let graph = new.memory.add_graph(&new.nodes, &[new.tokens, original]);
+            let graph = graph_reader().read(graph, || true).0.unwrap();
+            let caches: Vec<CacheUse> = graph.selections.iter().map(|s| s.cache).collect();
+            let what = format!("{tokens} tokens, uploaded: {is_uploaded}");
+            assert_eq!(caches, [expected, new.lookup()], "{what}");
+        }
+    }
+
+    /// The layers with the same types share a cache, and another one can have more slots.
+    #[test]
+    fn layer_that_was_looked_up_earlier_can_have_experts_in_the_cache() {
+        let mut new = CacheGraph::new();
+        let slots = new.add_lookup();
+        let lookup_of_layer_3 = new.add("", EXPERTS, [1; 4], &[new.cached, new.tokens, slots]);
+        let first = new.memory.add_graph(&new.nodes, &[new.tokens]);
+        new.nodes.retain(|node| *node != lookup_of_layer_3);
+        new.add_product(new.cpu, &[new.original, new.tokens, new.chosen]);
+        let other_layer = new.memory.add_tensor(&NewTensor {
+            name: "moe_cache.blk.2.up_exps.weight",
+            sizes: [8, 4, 6, 1],
+            buffer: new.cache,
+            ..NewTensor::default()
+        });
+        new.add("", EXPERTS, [1; 4], &[other_layer, new.tokens, slots]);
+        let second = new
+            .memory
+            .add_graph(&new.nodes, &[new.tokens, new.original, other_layer]);
+        let mut graphs = graph_reader();
+        for (graph, expected) in [
+            (second, vec![CacheUse::None, new.lookup()]),
+            (first, vec![new.lookup()]),
+            (second, vec![CacheUse::Unknown, new.lookup()]),
+        ] {
+            let graph = graphs.read(graph, || true).0.unwrap();
+            let caches: Vec<CacheUse> = graph.selections.iter().map(|s| s.cache).collect();
+            assert_eq!(caches, expected);
+        }
     }
 
     /// Another version of the engine could give the matrices of the cache other names.
@@ -2306,7 +2465,8 @@ mod tests {
         let (graph, added) = new.read();
         let added: Vec<_> = added.iter().map(|w| (&*w.name, w.experts)).collect();
         assert_eq!(added, [("blk.3.up_exps.weight", 16)]);
-        assert_eq!(graph.selections, [cached_selection(Vec::new())]);
+        let expected = cached_selection(Vec::new(), CacheUse::Unknown);
+        assert_eq!(graph.selections, [expected]);
     }
 
     /// With CUDA, some layers keep their cache in the compute buffer. They share a matrix, whose name
@@ -2323,9 +2483,11 @@ mod tests {
         let shared = new.memory.add_tensor(&shared);
         let slots = new.add_lookup();
         new.add("", EXPERTS, [1; 4], &[shared, new.tokens, slots]);
-        let (_, added) = new.read();
+        let (graph, added) = new.read();
         let names: Vec<_> = added.iter().map(|weight| &*weight.name).collect();
         assert_eq!(names, ["blk.3.up_exps.weight"]);
+        // The last of the seven experts of this matrix is only padding.
+        assert_eq!(graph.selections[0].cache, new.lookup());
     }
 
     /// With `--moe-cache-cpu-share`, the CPU computes some of the experts that aren't in the cache.
@@ -2342,14 +2504,7 @@ mod tests {
         let on_cpu = new.add("", LOOK_UP, LOOKED_UP, &sources);
         let on_cpu = new.add("", RESHAPE, IDS, &[on_cpu]);
         new.add("", EXPERTS, [1; 4], &[new.cached, new.tokens, slots]);
-        let on_cpu = new.memory.add_tensor(&NewTensor {
-            operation: EXPERTS,
-            sizes: [1; 4],
-            buffer: new.cpu,
-            sources: &[new.original, new.tokens, on_cpu],
-            ..NewTensor::default()
-        });
-        new.nodes.push(on_cpu);
+        new.add_product(new.cpu, &[new.original, new.tokens, on_cpu]);
         let (graph, added) = new.read();
         let memory: Vec<_> = added.iter().map(|w| (&*w.name, w.memory)).collect();
         let name = "blk.3.up_exps.weight";
@@ -2358,7 +2513,7 @@ mod tests {
         let expected = Selection {
             weight: WeightId(1),
             matrices: Some((DATA, 8 * 4 * 4)),
-            ..cached_selection(vec![new.vector])
+            ..cached_selection(vec![new.vector], new.lookup())
         };
         assert_eq!(graph.selections, [expected]);
     }
@@ -2505,7 +2660,7 @@ mod tests {
         let expected = Selection {
             matrices: Some((DATA, 8 * 4 * 4)),
             uses_gpu: false,
-            ..cached_selection(vec![copied_ids, ids])
+            ..cached_selection(vec![copied_ids, ids], CacheUse::None)
         };
         assert_eq!(graph.selections, [expected]);
         assert!(!graph.has_unknown_experts);
@@ -2571,7 +2726,7 @@ mod tests {
             undivided_ids: Some((chosen, 2)),
             matrices: Some((DATA, 8 * 4 * 4)),
             uses_gpu: false,
-            ..cached_selection(vec![ids])
+            ..cached_selection(vec![ids], CacheUse::None)
         };
         assert_eq!(selection, expected);
         assert_eq!(selection.divisor(chosen), Some(2));

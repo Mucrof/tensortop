@@ -16,8 +16,9 @@
 #include "event.h"
 #include "intervals.h"
 
-/* A pass over one token sends two or three events of 96 bytes, including the ring buffer's header,
- * and one of 376 bytes per layer with experts. With a GPU, it sends about 14 more small events. A
+/* A pass over one token sends two or three events of 104 bytes, including the ring buffer's header,
+ * and one of 376 bytes per layer with experts. With a GPU, it sends about 14 more small events, and if
+ * the engine has an expert cache, one of 616 bytes per layer, or 4,200 for more than 128 experts. A
  * pass over 2,048 tokens with 8 experts each sends 8 events of 8,440 bytes per layer. User space sets
  * the size. */
 struct {
@@ -77,6 +78,9 @@ __u64 last_waited_call = 0;
  * the numbers of two operations, the amount of unread data at which the reader is woken up, and the
  * amount above which no more row lookups are sent. backends_offset is 0 if it's unknown. */
 const volatile __u32 src_offset = 0, ne_offset = 0, nb_offset = 0, data_offset = 0, op_offset = 0;
+const volatile __u32 name_offset = 0;
+/* Distance between two structs that the engine created one after the other in the same context. */
+const volatile __u32 tensor_distance = 0;
 const volatile __u32 nodes_offset = 0, n_nodes_offset = 0;
 const volatile __u32 n_backends_offset = 0, backends_offset = 0;
 const volatile __u32 op_none = 0, op_mul_mat_id = 0;
@@ -117,7 +121,7 @@ static __always_inline void fill_event(struct pt_regs *ctx, struct tt_event *e,
 	e->lost_lookups = (__u32)lost_lookups;
 	e->resets = (__u32)resets;
 	e->ended_interval = 0;
-	e->padding = 0;
+	e->has_cpu_share = 0;
 }
 
 static __always_inline struct tt_event *reserve_event(struct pt_regs *ctx, enum tt_event_kind kind)
@@ -377,7 +381,7 @@ static __always_inline void send_ids(struct tt_row_lookup *event, __s32 *ids, __
 	header->lost_lookups = (__u32)lost_lookups;
 	header->resets = (__u32)resets;
 	header->ended_interval = 0;
-	header->padding = 0;
+	header->has_cpu_share = 0;
 	event->lookup = lookup->index;
 	event->ids_per_token = lookup->ids_per_token;
 	event->n_tokens = lookup->n_tokens;
@@ -716,6 +720,98 @@ int on_expert_matrix(struct pt_regs *ctx)
 	e->object = PT_REGS_PARM6(ctx);
 	e->status = (__s32)PT_REGS_PARM2(ctx);
 	submit_lookup(e);
+	return 0;
+}
+
+struct small_slot_map {
+	struct tt_event event;
+	__s32 slots[TT_SMALL_SLOT_MAP];
+};
+
+struct large_slot_map {
+	struct tt_event event;
+	__s32 slots[TT_LARGE_SLOT_MAP];
+};
+
+/* Fills an event with a slot map and sends it. `max` is the size of `slots`. */
+static __always_inline void send_slot_map(struct pt_regs *ctx, struct tt_event *event, __s32 *slots,
+					  __u32 max, __u32 experts, __u64 data, bool has_cpu_share)
+{
+	fill_event(ctx, event, TT_SLOT_MAP);
+	event->object = PT_REGS_PARM4(ctx);
+	event->has_cpu_share = has_cpu_share;
+	barrier_var(experts);
+	if (experts <= max && !bpf_probe_read_user(slots, experts * sizeof(*slots), (void *)data))
+		event->status = (__s32)experts;
+	submit_lookup(event);
+}
+
+/* Whether the name of this ggml_tensor is "moe_cache.slot_map_cpu-LAYER". */
+static __always_inline bool is_cpu_slot_map(const void *tensor)
+{
+	const void *end = tensor + name_offset + sizeof("moe_cache.slot_") - 1;
+	char name[8];
+
+	return !bpf_probe_read_user(name, sizeof(name), end) &&
+	       !__builtin_memcmp(name, "map_cpu-", sizeof(name));
+}
+
+/*
+ * ENGINE(llama.cpp b13710, b13885): src/llama-moe-cache.cpp
+ * llama_moe_cache::copy(this, backend, source, copy, graph)
+ *
+ * If the engine has an expert cache, the graph of a short pass reads the slot of each chosen expert from
+ * the slot map of the layer, which is in main memory. The scheduler calls this function to copy it to the
+ * GPU. Before that, the function uploads the missing experts and enters their slots. So at its entry, the
+ * slot map still shows which experts were in the cache.
+ *
+ * The scheduler calls it for all weights in main memory that a GPU needs. Only the slot maps have a
+ * single integer per row.
+ *
+ * With --moe-cache-cpu-share, each layer has a second slot map, which the engine creates right after the
+ * first one. A graph that lets the CPU compute some of the missing experts reads the second one, but the
+ * slots are always in the first one. The option also changes the size of the matrices in the cache, so
+ * user space has to know about it even if the graph reads the first one.
+ */
+SEC("uprobe")
+int on_slot_map(struct pt_regs *ctx)
+{
+	void *map = (void *)PT_REGS_PARM3(ctx);
+	__u64 sizes[2], data;
+	struct small_slot_map *small;
+	struct large_slot_map *large;
+	bool has_cpu_share;
+	__u32 type;
+
+	/* The type is the first field.
+	 * ENGINE(llama.cpp b13710): ggml/include/ggml.h struct ggml_tensor */
+	if (bpf_probe_read_user(&type, sizeof(type), map) || type != GGML_TYPE_I32 ||
+	    bpf_probe_read_user(sizes, sizeof(sizes), map + ne_offset) || sizes[0] != 1 ||
+	    sizes[1] > TT_LARGE_SLOT_MAP)
+		return 0;
+	has_cpu_share = is_cpu_slot_map(map);
+	if (has_cpu_share)
+		map -= tensor_distance;
+	else
+		has_cpu_share = is_cpu_slot_map(map + tensor_distance);
+	if (bpf_probe_read_user(&data, sizeof(data), map + data_offset))
+		return 0;
+	if (sizes[1] <= TT_SMALL_SLOT_MAP) {
+		small = reserve_lookup(sizeof(*small));
+		if (small) {
+			send_slot_map(ctx, &small->event, small->slots, TT_SMALL_SLOT_MAP, sizes[1], data,
+				      has_cpu_share);
+			return 0;
+		}
+	} else {
+		large = reserve_lookup(sizeof(*large));
+		if (large) {
+			send_slot_map(ctx, &large->event, large->slots, TT_LARGE_SLOT_MAP, sizes[1], data,
+				      has_cpu_share);
+			return 0;
+		}
+	}
+	__sync_fetch_and_add(&lost_lookups, 1);
 	return 0;
 }
 

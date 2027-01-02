@@ -41,7 +41,7 @@ use crate::{
     engine::{Engine, Ggml},
     expert_probe::{ExpertProbes, ExpertStatus},
     files::ModelOnDisk,
-    ggml::{LLAMA_CPP, tensor},
+    ggml::{LLAMA_CPP, Layout, tensor},
     graph::{Graph, GraphReader, WeightChanges},
     memory::{Address, Process},
     probe_location::{self, ProbeLocation},
@@ -163,6 +163,7 @@ impl Engine {
         let layout = self.ggml.as_ref().ok().map(|ggml| &ggml.layout);
         let variant = layout.map_or(&LLAMA_CPP, |layout| layout.variant);
         let operations = layout.map(|layout| &layout.operations);
+        let tensor_distance = layout.map_or(0, Layout::tensor_distance);
         let n_backends = layout.and_then(|layout| layout.n_backends);
         let backends = layout.and_then(|layout| layout.backends);
         let layout = EngineLayout {
@@ -170,6 +171,8 @@ impl Engine {
             sizes: offset(tensor::SIZES)?,
             strides: offset(tensor::STRIDES)?,
             data: offset(variant.data)?,
+            name: offset(variant.name_at)?,
+            tensor_distance: offset(tensor_distance)?,
             operation: offset(tensor::OPERATION)?,
             none: operations.map_or(0, |operations| operations.none),
             mul_mat_id: operations.map_or(0, |operations| operations.mul_mat_id),

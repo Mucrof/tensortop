@@ -279,7 +279,8 @@ fn trace_a_known_model(options: &[&str], prompt: usize, written: usize) {
 }
 
 /// Lets the engine process a prompt and generate `written` tokens, and compares the observations
-/// with what the model must have done. Returns the observations.
+/// with what the model must have done, except for the content of the expert cache. Returns the
+/// observations.
 fn compare_with_known_routing(
     routed: &Routed,
     server: &Server,
@@ -313,7 +314,9 @@ fn compare_with_known_routing(
             "pass {i}"
         );
         let end = end.unwrap();
-        assert_eq!(end.experts, expected_experts(routed, tokens), "pass {i}");
+        let mut experts = end.experts.clone();
+        experts.iter_mut().for_each(|experts| experts.cached = None);
+        assert_eq!(experts, expected_experts(routed, tokens), "pass {i}");
         assert_eq!(end.text, None, "text wasn't requested");
         assert_eq!(end.rows.len(), 1, "pass {i}");
         assert_eq!(end.rows[0].rows, u64::from(begin.tokens), "pass {i}");

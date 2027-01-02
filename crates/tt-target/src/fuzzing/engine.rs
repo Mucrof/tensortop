@@ -10,7 +10,7 @@ use std::{
 };
 
 use tt_model::PageSize;
-use tt_probe::{Event, EventKind, FileEvents, PageInterval, PageWord, RowIds, Scheduler};
+use tt_probe::{Event, EventKind, FileEvents, PageInterval, PageWord, RowIds, Scheduler, SlotMap};
 use tt_session::{
     Access, Observation, Reason, Session, Source, SourceState, Start,
     recording::{from_line, to_line},
@@ -549,7 +549,7 @@ impl Engine {
     }
 
     /// Returns an event that the probes can send. `ids` is the memory for the row numbers of a
-    /// `GET_ROWS`.
+    /// `GET_ROWS` or for the slots of the expert cache.
     fn event<'a>(
         &self,
         number: u64,
@@ -559,7 +559,7 @@ impl Engine {
         let scheduler = input.pick(&SCHEDULERS);
         let interval = number / INTERVAL_EVENTS;
         let mut stack = STACK;
-        let kind = match input.below(10) {
+        let kind = match input.below(11) {
             0..=2 => EventKind::Begin {
                 scheduler,
                 graph: self.graph_address(input.below(GRAPH_COUNT)).0,
@@ -586,7 +586,8 @@ impl Engine {
                 scheduler,
                 returns_to: AFTER_WAIT,
             },
-            _ => EventKind::Reset { scheduler },
+            9 => EventKind::Reset { scheduler },
+            _ => EventKind::SlotMap(self.slot_map(input, ids)),
         };
         let thread = input.pick(&[1, 2]);
         // Both counters only grow.
@@ -605,6 +606,17 @@ impl Engine {
             lost_lookups,
             kind,
         }
+    }
+
+    /// Returns the slots of some experts in the expert cache. After the end of the input, none of them is
+    /// in the cache.
+    fn slot_map<'a>(&self, input: &mut Input<'_>, slots: &'a mut Vec<[u8; 4]>) -> SlotMap<'a> {
+        let copy = MODEL_TENSOR_COUNT + input.below(TENSOR_COUNT - MODEL_TENSOR_COUNT);
+        let has_cpu_share = input.below(4) == 3;
+        let experts = input.pick(&[16, 16, 4, 0]);
+        let slot = |_| input.pick(&[i32::MAX, 0, 1, 2, 3, 4, 5, 6, 7, 15, 16, -1]);
+        slots.extend((0..experts).map(slot).map(i32::to_le_bytes));
+        SlotMap::new(self.tensor_address(copy).0, has_cpu_share, slots)
     }
 
     /// Returns some of the rows that a `GET_ROWS` reads. Like the eBPF program, this gets their

@@ -9,11 +9,18 @@
 
 mod common;
 
-use std::{cell::RefCell, hint::black_box, thread};
+use std::{
+    cell::RefCell,
+    hint::black_box,
+    mem::offset_of,
+    sync::atomic::{AtomicI32, Ordering},
+    thread,
+};
 
 use common::{attach, attach_inside};
 use tt_probe::{
-    EngineLayout, EntryStack, Event, EventCounts, EventKind, Probe, RowIds, TokenIds, with_programs,
+    EngineLayout, EntryStack, Event, EventCounts, EventKind, Probe, Programs, RowIds, TokenIds,
+    with_programs,
 };
 
 /// Different from the real values, to catch hard-coded ones.
@@ -22,6 +29,8 @@ const LAYOUT: EngineLayout = EngineLayout {
     sizes: 8,
     strides: 72,
     data: 104,
+    name: 128,
+    tensor_distance: 192,
     operation: 112,
     none: 6,
     mul_mat_id: 7,
@@ -125,6 +134,50 @@ fn copy_cached_experts(ids: &Tensor, to: &[i32]) {
     black_box(flush_uploads(2, 1));
 }
 
+/// A `ggml_tensor` with a name, and the header that the engine puts in front of the next struct.
+#[repr(C)]
+struct NamedTensor {
+    tensor: Tensor,
+    name: [u8; 32],
+    next_header: [u64; 4],
+}
+
+const _: () = assert!(
+    offset_of!(NamedTensor, name) == LAYOUT.name as usize
+        && size_of::<NamedTensor>() == LAYOUT.tensor_distance as usize
+);
+
+impl NamedTensor {
+    fn new(name: &str, tensor: Tensor) -> NamedTensor {
+        let mut bytes = [0; 32];
+        bytes[..name.len()].copy_from_slice(name.as_bytes());
+        NamedTensor {
+            tensor,
+            name: bytes,
+            next_header: [0; 4],
+        }
+    }
+}
+
+/// The content of a slot map, with more entries than an event can have.
+static SLOTS: [AtomicI32; 1025] = [const { AtomicI32::new(0) }; 1025];
+
+/// Stands in for the function that looks up experts in the expert cache. Like the engine, it changes the
+/// slot map before it copies it.
+#[inline(never)]
+extern "C" fn look_up_slots(
+    cache: u64,
+    backend: u64,
+    slot_map: &Tensor,
+    copy: &Tensor,
+    graph: u64,
+) -> u64 {
+    for slot in &SLOTS {
+        slot.fetch_add(1, Ordering::Relaxed);
+    }
+    black_box(cache ^ backend ^ slot_map.address() ^ copy.address() ^ graph)
+}
+
 /// Stands in for `ggml_compute_params`. The first field is the index of the compute thread.
 #[repr(C)]
 struct Parameters {
@@ -216,6 +269,7 @@ fn describe(event: &Event<'_>) -> String {
         EventKind::Reset { scheduler } => format!("reset {}", scheduler.address),
         EventKind::Wait { scheduler, .. } => format!("wait {}", scheduler.address),
         EventKind::Expert { matrix, inputs } => format!("expert {matrix} with {inputs} inputs"),
+        EventKind::SlotMap(map) => format!("slots {:?}", map.slots().collect::<Vec<_>>()),
     }
 }
 
@@ -870,6 +924,85 @@ fn root_each_expert_matrix_is_reported_once() {
     ];
     assert_eq!(log.into_inner(), expected);
     assert_eq!(counts.unwrap().lookups, 4);
+}
+
+/// The engine changes a slot map when it looks up experts, so the event has to contain the slots from
+/// before.
+#[test]
+#[ignore = "needs root"]
+fn root_slots_before_a_lookup_in_the_expert_cache_are_reported() {
+    for (slot, expert) in SLOTS.iter().zip(0..) {
+        slot.store(3 * expert, Ordering::Relaxed);
+    }
+    let vector = |sizes| Tensor::new(sizes, 4, SLOTS.as_ptr() as u64).with_type(I32);
+    let invalid = [-1; 3];
+    let of_cpu = Tensor::new([1, 3], 4, invalid.as_ptr() as u64).with_type(I32);
+    let (usual, cpu) = ("moe_cache.slot_map-7", "moe_cache.slot_map_cpu-7");
+    // The expected number of slots, and whether the engine was started with `--moe-cache-cpu-share`.
+    let maps = [
+        (usual, vector([1, 3]), Some((3, false))),
+        (usual, vector([1, 128]), Some((128, false))),
+        (usual, vector([1, 129]), Some((129, false))),
+        (usual, vector([1, 1024]), Some((1024, false))),
+        (usual, vector([1, 3]).with_type(F32), None),
+        (usual, vector([2, 3]), None),
+        (usual, vector([1, 1025]), None),
+        // The address can't be read.
+        (
+            usual,
+            Tensor::new([1, 3], 4, 8).with_type(I32),
+            Some((0, false)),
+        ),
+        // The layer has a second slot map, and the slots are always in the first one.
+        (usual, vector([1, 3]), Some((3, true))),
+        (cpu, of_cpu, Some((3, true))),
+    ];
+    let expected_slots = maps.each_ref().map(|(_, _, expected)| *expected);
+    let maps = maps.map(|(name, tensor, _)| NamedTensor::new(name, tensor));
+    let copies = maps.each_ref().map(|_| Tensor::new([1, 3], 4, 0));
+    let look_up = |programs: &Programs<'_>| {
+        let attached = attach(programs, Probe::SlotMap, look_up_slots as *const () as u64);
+        for (map, copy) in maps.iter().zip(&copies) {
+            look_up_slots(1, 2, &map.tensor, copy, 3);
+        }
+        drop(attached);
+        programs.counts()
+    };
+
+    let received = RefCell::new(Vec::new());
+    let counts = with_programs(LAYOUT, TokenIds::Ignore, BUFFER_BYTES, |programs| {
+        let events = programs.events().unwrap();
+        let reader = events.reader(|event| match event.kind {
+            EventKind::SlotMap(map) => {
+                let slots: Vec<i32> = map.slots().collect();
+                received
+                    .borrow_mut()
+                    .push((map.copy, map.has_cpu_share, slots));
+            }
+            other => panic!("{other:?}"),
+        });
+        let reader = reader.unwrap();
+        let counts = look_up(programs);
+        reader.read().unwrap();
+        counts
+    });
+    assert_eq!(counts.unwrap(), EventCounts::default());
+    let mut expected = Vec::new();
+    for (earlier_lookups, (slots, copy)) in (0..).zip(expected_slots.iter().zip(&copies)) {
+        if let Some((experts, has_cpu_share)) = *slots {
+            let slots = (0..experts).map(|expert| 3 * expert + earlier_lookups);
+            expected.push((copy.address(), has_cpu_share, slots.collect()));
+        }
+    }
+    assert_eq!(received.into_inner(), expected);
+
+    // The large events don't fit into a buffer of one page.
+    let counts = with_programs(LAYOUT, TokenIds::Ignore, 4096, |programs| look_up(programs));
+    let expected = EventCounts {
+        lost_lookups: 2,
+        ..EventCounts::default()
+    };
+    assert_eq!(counts.unwrap(), expected);
 }
 
 #[test]

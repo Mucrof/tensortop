@@ -11,7 +11,7 @@ mod page_table;
 mod pages;
 mod shared;
 
-pub use event::{Event, EventKind, RowIds, Scheduler};
+pub use event::{Event, EventKind, RowIds, Scheduler, SlotMap};
 pub use load::{
     AttachedProbe, EngineLayout, EntryStack, Error, EventBuffer, EventCounts, EventReader, Probe,
     Programs, ResetCounter, TokenIds, detach_all, with_programs,

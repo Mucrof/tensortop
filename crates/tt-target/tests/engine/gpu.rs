@@ -4,7 +4,7 @@ use std::{mem, thread, time::Duration};
 
 use tt_fixtures::Server;
 use tt_model::{Model, TensorKind};
-use tt_session::{Access, CallId, Location, Observation, Reason, UsedExperts};
+use tt_session::{Access, CallId, ExpertMask, Location, Observation, Reason, UsedExperts};
 
 use crate::{
     NO_CHECKPOINTS, compare_with_known_routing, engine, expected_experts,
@@ -150,6 +150,74 @@ fn root_gpu_cached_experts_are_reported() {
                 assert_eq!(read.location, expected, "{test}: {:?}", read.tensor);
             }
         }
+        // For a prompt with more than 32 tokens, the engine doesn't look up the experts of all layers.
+        let is_known = trace.passes().into_iter().map(|(_, _, end)| {
+            let mut experts = end.unwrap().experts.iter();
+            experts.all(|experts| experts.cached.is_some())
+        });
+        let is_known: Vec<bool> = is_known.collect();
+        let expected: Vec<bool> = (0..20).map(|pass| pass > 0 || prompt.len() <= 32).collect();
+        assert_eq!(is_known, expected, "{test}");
+    }
+}
+
+/// A cache that is empty at first and has room for all experts contains exactly those that earlier
+/// passes have used.
+#[test]
+#[ignore = "needs root and an engine with Vulkan"]
+fn root_gpu_experts_of_earlier_passes_are_in_the_cache() {
+    let cache = ["--cpu-moe", "--no-warmup", "--moe-cache-mib", "4"];
+    // The engine then uses a second slot map for most passes. The CPU only computes experts once the
+    // cache is full, so that doesn't change which experts are in it.
+    let share = [&cache[..], &["--moe-cache-cpu-share", "0.5"]].concat();
+    // ENGINE(llama.cpp b13710): src/llama-moe-cache.cpp llama_moe_cache::impl::warmup
+    let empty_at_first = [("LLAMA_MOE_CACHE_WARMUP", "0")];
+    for options in [&cache[..], &share] {
+        let routed = model(&format!("gpu-cached-{}", options.len()));
+        let server = Server::start_on_gpu(&routed.file, options, &empty_at_first).unwrap();
+        let prompt: Vec<u32> = [3, 50, 101].into_iter().cycle().take(32).collect();
+        let trace = compare_with_known_routing(&routed, &server, &prompt, 20);
+
+        // When the server starts, it computes a pass with two tokens that have the number 0.
+        // ENGINE(llama.cpp b13710): common/common.cpp common_context_can_seq_rm
+        let at_start = expected_experts(&routed, &[0, 0]).into_iter();
+        let mut in_cache: Vec<Vec<u32>> = at_start.map(|used| used.experts).collect();
+        let mut before_each_pass = Vec::new();
+        // The first request is the one that `trace` sends before the test's own work.
+        for prompt in [vec![1, 2, 3], prompt] {
+            let mut tokens = prompt;
+            for _ in 0..20 {
+                before_each_pass.push(in_cache.clone());
+                for (layer, used) in in_cache.iter_mut().zip(expected_experts(&routed, &tokens)) {
+                    layer.extend(used.experts);
+                    layer.sort_unstable();
+                    layer.dedup();
+                }
+                tokens = vec![routed.next(tokens[tokens.len() - 1])];
+            }
+        }
+        let (mut passes, mut misses) = (0, 0);
+        for observation in &trace.all {
+            let Observation::PassEnded(end) = observation else {
+                continue;
+            };
+            let expected = &before_each_pass[usize::try_from(end.call.0).unwrap() - 1];
+            let mask = |experts: &Vec<u32>| Some(experts.iter().copied().collect::<ExpertMask>());
+            let masks: Vec<Option<ExpertMask>> = expected.iter().map(mask).collect();
+            let cached = end.experts.iter().map(|used| used.cached.clone());
+            assert_eq!(cached.collect::<Vec<_>>(), masks, "{:?}", end.call);
+            let is_miss = |(used, cached): (&UsedExperts, &Vec<u32>)| {
+                let mut experts = used.experts.iter();
+                experts.any(|expert| !cached.contains(expert))
+            };
+            misses += usize::from(end.experts.iter().zip(expected).any(is_miss));
+            passes += 1;
+        }
+        // The first passes can be missing, because tensortop has to read the graph first.
+        assert!(
+            passes > 30 && misses > 5,
+            "{misses} of {passes} passes with misses"
+        );
     }
 }
 

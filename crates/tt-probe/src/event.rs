@@ -14,10 +14,10 @@ pub struct Event<'a> {
     /// Stack pointer at the function entry, or right after the return.
     pub stack: u64,
     /// Number of events dropped so far because the buffer was full, not counting
-    /// [`EventKind::RowLookup`] and [`EventKind::Expert`].
+    /// [`EventKind::RowLookup`], [`EventKind::Expert`] and [`EventKind::SlotMap`].
     pub lost_events: u32,
     /// Number of lookups of expert IDs so far with a dropped event, plus the dropped
-    /// [`EventKind::Expert`] events.
+    /// [`EventKind::Expert`] and [`EventKind::SlotMap`] events.
     pub lost_lookups: u32,
     pub kind: EventKind<'a>,
 }
@@ -66,6 +66,37 @@ pub enum EventKind<'a> {
     /// ik_llama.cpp is about to multiply the matrix of an expert with the inputs that have chosen
     /// this expert. Every compute thread can send this.
     Expert { matrix: u64, inputs: u32 },
+    /// The engine is about to look up the chosen experts of a layer in its expert cache. It hasn't
+    /// uploaded the missing ones yet.
+    SlotMap(SlotMap<'a>),
+}
+
+/// The slot of each expert of a layer in the expert cache. The number of an expert that isn't in the
+/// cache is at least as high as the number of slots.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SlotMap<'a> {
+    /// Address of the `ggml_tensor` in the compute graph that gets a copy of these numbers.
+    pub copy: u64,
+    /// Whether the CPU may compute some of the experts that aren't in the cache
+    /// (`--moe-cache-cpu-share`). Their numbers are also at least as high as the number of slots.
+    pub has_cpu_share: bool,
+    slots: &'a [[u8; 4]],
+}
+
+impl<'a> SlotMap<'a> {
+    /// For tests.
+    pub fn new(copy: u64, has_cpu_share: bool, slots: &'a [[u8; 4]]) -> SlotMap<'a> {
+        SlotMap {
+            copy,
+            has_cpu_share,
+            slots,
+        }
+    }
+
+    /// Returns the slot of each expert. Empty if the engine's memory couldn't be read.
+    pub fn slots(&self) -> impl ExactSizeIterator<Item = i32> + use<'a> {
+        self.slots.iter().map(|slot| i32::from_le_bytes(*slot))
+    }
 }
 
 /// Row indices of a `GET_ROWS` for some of its tokens, or the IDs of their experts or LoRA adapters. An
@@ -149,7 +180,7 @@ impl Pod for tt_row_lookup {}
 
 /// Parses an event. Returns `None` if it is too short or its kind is unknown.
 pub(crate) fn read(bytes: &[u8]) -> Option<Event<'_>> {
-    let (e, _) = split_value::<tt_event>(bytes)?;
+    let (e, rest) = split_value::<tt_event>(bytes)?;
     let scheduler = Scheduler {
         address: e.scheduler,
         first_backend: e.first_backend,
@@ -190,6 +221,14 @@ pub(crate) fn read(bytes: &[u8]) -> Option<Event<'_>> {
             matrix: e.object,
             inputs: e.status.cast_unsigned(),
         },
+        tt_event_kind::TT_SLOT_MAP => {
+            let experts = usize::try_from(e.status).ok()?;
+            EventKind::SlotMap(SlotMap {
+                copy: e.object,
+                has_cpu_share: e.has_cpu_share != 0,
+                slots: rest.as_chunks().0.get(..experts)?,
+            })
+        }
         _ => return None,
     };
     Some(Event {

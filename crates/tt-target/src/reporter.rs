@@ -1211,6 +1211,10 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
                     .incomplete
                     .take()
                     .or_else(|| experts.incomplete.clone());
+                merged_entry.cached = merged_entry
+                    .cached
+                    .take()
+                    .or_else(|| experts.cached.clone());
             }
         }
         let rows = run.matched.rows.clone();
@@ -1863,7 +1867,7 @@ mod tests {
     use crate::{
         accessed::{CheckedWindow, PageAccess},
         files::tests::{Directory, Shell, cpu_time},
-        graph::Selection,
+        graph::{CacheUse, Selection},
         page_cache::QueriedPages,
         query::{RamQuery, RamResult},
         system::FileMapping,
@@ -2650,6 +2654,7 @@ mod tests {
             matrices: None,
             uses_gpu: false,
             is_traceable: true,
+            cache: CacheUse::None,
         };
         let accesses = [
             Access::Rows,
@@ -2797,6 +2802,7 @@ mod tests {
                 matrices: None,
                 uses_gpu: false,
                 is_traceable: true,
+                cache: CacheUse::None,
             }],
             ..graph_reading(&[])
         };
@@ -2833,6 +2839,7 @@ mod tests {
                 matrices: None,
                 uses_gpu: false,
                 is_traceable: true,
+                cache: CacheUse::None,
             };
             let graph = Graph {
                 reads: vec![(WeightId(0), Access::Experts)],
@@ -2872,6 +2879,7 @@ mod tests {
             matrices: None,
             uses_gpu: weight == 1,
             is_traceable: weight == 0,
+            cache: CacheUse::None,
         };
         // The copy can be in a buffer for weights or in the compute buffer. Only the first one counts
         // as a weight.
@@ -3976,6 +3984,7 @@ mod tests {
                 matrices: None,
                 uses_gpu: false,
                 is_traceable: true,
+                cache: CacheUse::None,
             }],
             reads: [(WeightId(2), Access::Whole)]
                 .into_iter()
@@ -5188,6 +5197,7 @@ mod tests {
                 matrices: None,
                 uses_gpu: false,
                 is_traceable: true,
+                cache: CacheUse::None,
             }],
             ..graph_reading(&[])
         }
@@ -5224,6 +5234,7 @@ mod tests {
                     matrices: None,
                     uses_gpu: false,
                     is_traceable: true,
+                    cache: CacheUse::None,
                 }],
                 ..graph_reading(&[])
             };
