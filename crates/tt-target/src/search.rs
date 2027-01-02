@@ -18,7 +18,7 @@ use std::{
 
 use crate::{
     allocations::{Part, PartKind, split},
-    buffer::{Buffer, BufferData, Memory},
+    buffer::{Buffer, BufferData},
     ggml::{Layout, USAGE_WEIGHTS},
     memory::{Address, Mapping, Mappings, Process},
     query::resident_ranges,
@@ -376,10 +376,6 @@ impl TensorScan<'_> {
         let Some(memory) = buffer.and_then(|buffer| buffer.memory_of(weight.data)) else {
             return;
         };
-        // The memory was freed, but the structs weren't overwritten yet.
-        if memory == Memory::Cpu && self.maps.at(weight.data).is_none() {
-            return;
-        }
         weight.memory = Some(memory);
         // Repacking a merged tensor doesn't change the structs of its views.
         if !tensor.view_of().is_none() {
@@ -391,8 +387,9 @@ impl TensorScan<'_> {
         self.found.entry(at).or_default().insert(weight);
     }
 
-    /// Returns `None` for buffers without weights and for freed ones, whose function pointers have
-    /// usually been overwritten.
+    /// Returns `None` for buffers without weights and for freed ones. The allocator usually
+    /// overwrites the function pointers in a freed struct. If it doesn't, the data is no longer
+    /// mapped, but other mappings can already be in its address range.
     fn live_weight_buffer(&self, at: Address) -> Option<BufferData> {
         // ggml allocates these structs on the heap, so an address in a mapped file is stale. Reading
         // it could load a page of the model into RAM.
@@ -404,10 +401,20 @@ impl TensorScan<'_> {
         let is_code = |at: Address| self.maps.at(at).is_some_and(|mapping| mapping.executable);
         let [free_buffer, get_base] = buffer.functions;
         let is_live = (free_buffer.is_none() || is_code(free_buffer)) && is_code(get_base);
-        match is_live && buffer.usage == USAGE_WEIGHTS {
-            true => buffer.data(process, layout).ok(),
-            false => None,
+        if !is_live || buffer.usage != USAGE_WEIGHTS {
+            return None;
         }
+        // Without `free_buffer`, the buffer doesn't own its data, which is in a mapped file. With
+        // `-thp`, ik_llama.cpp uses huge pages instead. They are listed with an inode as well.
+        // ENGINE(llama.cpp b13710): ggml/src/ggml-backend.cpp ggml_backend_cpu_buffer_from_ptr_i
+        // ENGINE(ik_llama.cpp 34eb4f67): src/llama-mmap.cpp
+        let can_contain_data = |mapping: &Mapping| !free_buffer.is_none() || mapping.file.is_some();
+        let data = buffer.data(process, layout).ok()?;
+        let is_mapped = data.cpu_range().is_none_or(|range| {
+            let mappings = self.maps.containing(range);
+            mappings.is_some_and(|mappings| mappings.iter().all(can_contain_data))
+        });
+        is_mapped.then_some(data)
     }
 }
 
@@ -543,7 +550,13 @@ pub mod tests {
         let _serial = SERIAL.lock();
         let cases: &[(&str, bool, Change)] = &[
             ("unchanged", true, |_, _| {}),
-            ("first function is null", true, |memory, at| {
+            ("buffer of a mapped file", true, |memory, at| {
+                // The code is in a mapping of the program's file.
+                memory.write_u64(at + BUFFER, 0);
+                memory.write_u64(at + BUFFER + CONTEXT, code());
+                memory.write_u64(at + LLAMA_CPP.data, code());
+            }),
+            ("other memory in place of the file", false, |memory, at| {
                 memory.write_u64(at + BUFFER, 0)
             }),
             ("first function is not code", false, |memory, at| {
@@ -564,6 +577,9 @@ pub mod tests {
             ("buffer no longer mapped", false, |memory, at| {
                 memory.write_u64(at + LLAMA_CPP.data, 16);
                 memory.write_u64(at + BUFFER + CONTEXT, 16);
+            }),
+            ("buffer partially mapped", false, |memory, at| {
+                memory.write_u64(at + BUFFER + SIZE, 1 << 47)
             }),
             ("data is null", false, |memory, at| {
                 memory.write_u64(at + LLAMA_CPP.data, 0)

@@ -3,6 +3,7 @@
 use std::{
     fs::{self, File},
     io::{self, Read},
+    ops::Range,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -153,6 +154,21 @@ impl Mappings {
         self.0[..after]
             .last()
             .filter(|mapping| mapping.contains(address))
+    }
+
+    /// Returns the mappings that contain this address range, or `None` if a part of it isn't mapped.
+    pub fn containing(&self, range: &Range<u64>) -> Option<&[Mapping]> {
+        let first = self
+            .0
+            .partition_point(|mapping| mapping.end.0 <= range.start);
+        let end = self
+            .0
+            .partition_point(|mapping| mapping.start.0 < range.end);
+        let found = self.0.get(first..end)?;
+        let is_complete = found.first()?.start.0 <= range.start
+            && found.last()?.end.0 >= range.end
+            && found.windows(2).all(|pair| pair[0].end == pair[1].start);
+        is_complete.then_some(found)
     }
 
     /// The mappings that contain the code of the program and its libraries.
@@ -454,6 +470,27 @@ mod tests {
             let found = (stat.has_exited, stat.waits_for_disk);
             assert_eq!(found, (has_exited, waits_for_disk), "{state}");
             assert_eq!((stat.used_ticks, stat.started_ticks), (56, 500));
+        }
+    }
+
+    #[test]
+    fn range_with_a_gap_is_not_mapped() {
+        let maps = Mappings::parse(
+            "1000-3000 r--p 00000000 00:00 0 \n\
+             3000-4000 rw-p 00000000 00:00 0 \n\
+             5000-6000 rw-p 00000000 00:00 0 \n",
+        );
+        let count = |range| maps.containing(&range).map(<[Mapping]>::len);
+        assert_eq!(count(0x1000..0x3000), Some(1));
+        assert_eq!(count(0x2fff..0x4000), Some(2));
+        assert_eq!(count(0x5000..0x5001), Some(1));
+        for range in [
+            0xfff..0x2000,
+            0x3000..0x4001,
+            0x3000..0x6000,
+            0x4000..0x5000,
+        ] {
+            assert_eq!(maps.containing(&range), None, "{range:x?}");
         }
     }
 

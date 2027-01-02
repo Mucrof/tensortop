@@ -95,6 +95,11 @@ impl BufferData {
         self.range.contains(&data.0)
     }
 
+    /// Returns the address range of the data, or `None` if it is in memory of a GPU.
+    pub fn cpu_range(&self) -> Option<&Range<u64>> {
+        (self.memory == Memory::Cpu).then_some(&self.range)
+    }
+
     /// Returns the kind of memory that contains a tensor of this buffer. Returns `None` if it is
     /// unknown, because the buffer belongs to a backend that we don't know. The tensors of the RPC
     /// backend, for example, are on another machine.
