@@ -87,7 +87,8 @@ pub enum Command {
 
         /// Stop after this number of passes
         ///
-        /// The exit status is 1 if the engine exits earlier.
+        /// Passes of encoders for images and audio don't count. The exit status
+        /// is 1 if the engine exits earlier.
         #[arg(long, value_name = "N", value_parser = pass_number, verbatim_doc_comment)]
         passes: Option<u64>,
 

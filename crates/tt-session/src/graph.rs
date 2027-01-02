@@ -2,11 +2,11 @@
 
 use std::collections::BTreeSet;
 
-use tt_model::Model;
+use tt_model::{Model, TensorId};
 
 use crate::layout::ModelLayout;
 use crate::numbers::index;
-use crate::{Access, ComputeGraph, GraphMatch, Location};
+use crate::{Access, ComputeGraph, GraphMatch, Location, PassKind};
 
 /// Bits for the ways of reading a tensor. Each way has one bit per location.
 pub(crate) const WHOLE: u16 = 0b11111;
@@ -55,6 +55,9 @@ pub(crate) struct Graph {
     /// if the location of a tensor is unknown, for example because it's on another machine.
     pub may_wait_for_gpu: bool,
     pub computes_logits: bool,
+    /// The kind of its passes if the model is an encoder. `None` for a text model, where the kind
+    /// depends on the tokens of each pass.
+    pub encoder_kind: Option<PassKind>,
 }
 
 impl Graph {
@@ -109,6 +112,19 @@ impl Graph {
             return Err("more tensors matched than read");
         }
         let layouts = read().filter_map(|(tensor, _): (usize, _)| layout.tensors.get(tensor));
+        let encoder_kind = model.is_encoder().then(|| {
+            let reads_any = |is_one: fn(&Model, TensorId) -> bool| {
+                let mut reads = graph.reads.iter();
+                reads.any(|read| is_one(model, read.tensor))
+            };
+            if reads_any(Model::is_audio_output_tensor) {
+                PassKind::AudioOutput
+            } else if reads_any(Model::is_audio_tensor) {
+                PassKind::Audio
+            } else {
+                PassKind::Image
+            }
+        });
         Ok(Graph {
             expert_sets,
             sets_without_gpu,
@@ -129,6 +145,7 @@ impl Graph {
                     .iter()
                     .any(|read| matches!(read.location, Location::Gpu | Location::Unknown)),
             computes_logits: graph.computes_logits,
+            encoder_kind,
             access,
         })
     }

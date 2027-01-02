@@ -12,6 +12,7 @@ use std::{fs::File, io, path::PathBuf};
 
 mod answers;
 mod archive;
+mod encoders;
 mod event;
 mod gguf;
 mod malformed;
@@ -23,6 +24,7 @@ mod routed;
 mod server;
 
 pub use archive::{ArchivedFile, archive, symbol_table};
+pub use encoders::{Encoders, Media, encoders};
 pub use malformed::{malformed_files, valid_file};
 pub use mapper::Mapper;
 pub use models::{model, models};

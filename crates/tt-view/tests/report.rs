@@ -699,6 +699,34 @@ fn models_without_passes_have_no_report() {
     }
 }
 
+/// An encoder reads the same tensors for each image, and never from the page cache. So its report
+/// doesn't contain the tables about disk reads and RAM.
+#[test]
+fn report_about_an_encoder_contains_its_passes() {
+    let text = r#"{"tensortop":1,"version":"0.1.0","page":4096,"sources":{"tensors":"working","experts":"working","ram":"working","disk":"working"}}
+{"model":1,"at":0,"name":"Encoders","architecture":"clip","experts_used":[],"value_experts_used":[],"files":[["mmproj.gguf",135168]],"tensors":[["v.blk.0.attn_q.weight",0,[128,128],0,4096,65536],["a.blk.0.attn_q.weight",0,[128,128],0,69632,65536]]}
+{"list":1,"model":1,"scheduler":1,"reads":[[0,"whole","copied"]],"experts":[],"matched":1}
+{"list":2,"model":1,"scheduler":1,"reads":[[1,"whole","copied"]],"experts":[],"matched":1}
+{"begin":1,"at":1000,"list":1,"tokens":0,"outputs":0}
+{"pass":1,"ns":1500000000,"experts":[],"rows":[]}
+{"begin":2,"at":3000000000,"list":1,"tokens":0,"outputs":0}
+{"pass":2,"ns":2500000000,"experts":[],"rows":[]}
+{"ram":1,"at":6000000000,"pages":[[0,1,32,0]],"copies":[[0,0,65536],[1,0,65536]],"tables":[]}
+{"begin":3,"at":9000000000,"list":2,"tokens":0,"outputs":0}
+{"pass":3,"ns":40000000,"experts":[],"rows":[]}
+"#;
+    // The file is also in the page cache, but its folio sizes don't matter for the copies.
+    let expected = " Encoders   128 KiB
+
+ recorded    by tensortop 0.1.0
+ images      2 passes, 2.0 s on average.
+ audio       1 pass, 0.040 s on average.
+ location    128 KiB copied to RAM.
+ in RAM      128 KiB (100 %) after the last pass.
+";
+    assert_eq!(reports_of(text), [expected]);
+}
+
 /// An engine that only computes embeddings, for example.
 #[test]
 fn report_without_generated_text_is_about_all_passes() {

@@ -107,14 +107,15 @@ pub(crate) struct ModelState {
     /// Line and time at which the model was last unloaded or started to load again. A pass that
     /// began before that can't be running anymore, and locations from earlier graphs are outdated.
     pub unloaded_at: (Line, Time),
-    /// All models that have been loaded at the same time as this one.
+    /// All models that have been loaded at the same time as this one and may be its draft model, or
+    /// the other way round. Encoders for images or audio have none.
     pub coexisting: BTreeSet<ModelId>,
     /// The session's pass counter when `load_state` last changed.
     pub pass_counter: u64,
     pub graphs: Vec<Graph>,
     pub contexts: Vec<ContextState>,
-    /// Index of the main context, whose passes count. `None` until a pass with input tokens has
-    /// begun.
+    /// Index of the main context, whose passes count. `None` until the first pass has begun. A
+    /// compute call that only prepares a pass doesn't count as one.
     pub main: Option<usize>,
     /// The draft passes since the last pass of the main context, each with its line, oldest first.
     /// They will be a part of the next one. Contains no more than [`MAX_DRAFT_PASSES`], so that the
@@ -391,8 +392,8 @@ impl ModelState {
         }
     }
 
-    /// Updates the main context when a pass of `context` begins. Isn't called for compute calls
-    /// without input tokens.
+    /// Updates the main context when a pass of `context` begins. Isn't called for a compute call
+    /// that only prepares a pass.
     ///
     /// An engine can create a new context for the same model and never use the old one again, as
     /// `llama-bench` does for every test. The passes of the new one would be mistaken for draft

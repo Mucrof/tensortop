@@ -92,6 +92,11 @@ them (MTP), the passes of that head count as a part of the pass that checks its
 tokens. A separate draft model has its own map, and `m` switches between the
 two. This also works with EAGLE3 and DFlash models.
 
+If a request contains an image or audio, llama.cpp first encodes it with a
+separate model (`--mmproj`). This encoder also has its own map and its own
+passes. If one of them takes several seconds, the title says ENCODING. The passes
+in which the text model then reads the result count as a part of the prompt.
+
 The engine needs no patch, no special build and no restart. Some views only work
 if the engine was started with certain options. See [Supported
 configurations](#supported-configurations).
@@ -439,11 +444,10 @@ kernel uses the same bits to decide which pages to evict.
   Ollama and a model of 0.8 GB, the first 20 % of the disk reads were missing.
   With very small models, the first passes can be missing too.
 - **No text with ik_llama.cpp.** `--text` isn't available there.
-- **Image encoders are not traced.** If a request contains an image, llama.cpp
-  first encodes it with a separate model (`--mmproj`). tensortop shows where the
-  tensors of this model are, but not when it runs or which of them it uses. The
-  passes in which the text model reads the encoded image count as a part of the
-  prompt.
+- **No encoder passes with Ollama's older model format.** In this format, the
+  encoder for images is in the same file as the text model, and its tensors have
+  other names than in llama.cpp. tensortop shows the passes of the text model and
+  a message that those of the encoder can't be traced.
 - **Parallel requests are not separated.** A server can process several requests
   in one pass. The map is correct for the pass, but not for a single request. If
   the pass contains a prompt, the report also counts the generated tokens of the

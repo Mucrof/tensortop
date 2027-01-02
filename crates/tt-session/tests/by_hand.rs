@@ -1376,6 +1376,165 @@ fn image_encoder_does_not_replace_the_unloaded_text_model() {
     assert_eq!(session.models(), [ModelId(2)]);
 }
 
+/// A file with the encoders for images and audio, and with a model that generates audio.
+const MODEL_OF_ENCODERS: &str = r#"{"model":2,"at":0,"name":"Encoders","architecture":"clip","experts_used":[],"value_experts_used":[],"files":[["mmproj.gguf",200000]],"tensors":[["v.blk.0.ln1.weight",0,[16384],0,4096,65536],["a.blk.0.ln1.weight",0,[16384],0,69632,65536],["mm.a.fc.weight",0,[8192],0,135168,32768],["a.gen.wav.head.weight",0,[4096],0,167936,16384]]}"#;
+const IMAGE: &str =
+    r#"{"list":8,"model":2,"scheduler":2,"reads":[[0,"whole","copied"]],"experts":[],"matched":1}"#;
+
+/// The engine unloads its models after some time without requests. On a GPU, it can't be detected
+/// that the encoder is gone as well.
+#[test]
+fn encoder_with_passes_does_not_hide_that_the_text_model_was_unloaded() {
+    let passes = [
+        START,
+        MODEL,
+        MODEL_OF_ENCODERS,
+        GRAPH,
+        IMAGE,
+        r#"{"begin":1,"at":1000,"list":8,"tokens":0,"outputs":0}"#,
+        r#"{"pass":1,"ns":500,"experts":[],"rows":[]}"#,
+    ];
+    let unload = r#"{"model_gone":1,"at":5000000000}"#;
+    let now = r#"{"alive":10000000000,"cpu":0,"read":0,"swap":0}"#;
+    let state_after = |lines: &[&str]| {
+        let engine = session_after(&[&passes[..], lines].concat()).engine();
+        (engine.state, engine.since)
+    };
+    let unloaded = (EngineState::NoModel, Time(5_000_000_000));
+    assert_eq!(state_after(&[now]), (EngineState::Idle, Time(1_500)));
+    assert_eq!(state_after(&[unload, now]), unloaded);
+    // The same if the end of the pass is missing. The CPU time doesn't show whether a GPU still
+    // computes it.
+    let on_gpu = IMAGE.replace("copied", "gpu");
+    let begin = passes[5];
+    let lines = [START, MODEL, MODEL_OF_ENCODERS, &on_gpu, begin, unload, now];
+    let engine = session_after(&lines).engine();
+    assert_eq!((engine.state, engine.since), unloaded);
+    // A program without a text model can still use the encoder after it has unloaded another model.
+    let next = r#"{"begin":2,"at":6000000000,"list":8,"tokens":0,"outputs":0}"#;
+    let end = r#"{"pass":2,"ns":500,"experts":[],"rows":[]}"#;
+    let idle = (EngineState::Idle, Time(6_000_000_500));
+    assert_eq!(state_after(&[unload, next, end, now]), idle);
+}
+
+/// A request contains an image and a recording, and the answer is spoken. The encoders are in the same
+/// file, which is larger than the text model, and each of them has its own scheduler.
+#[test]
+fn passes_of_encoders_are_listed_but_are_not_drafts() {
+    const ENCODER: ModelId = ModelId(2);
+    const AUDIO: &str = r#"{"list":9,"model":2,"scheduler":3,"reads":[[1,"whole","copied"],[2,"whole","copied"]],"experts":[],"matched":2}"#;
+    const SPEECH: &str = r#"{"list":10,"model":2,"scheduler":4,"reads":[[3,"whole","copied"]],"experts":[],"matched":1}"#;
+    let models = [START, MODEL, MODEL_OF_ENCODERS, GRAPH, IMAGE, AUDIO, SPEECH];
+    let mut session = session_after(&models);
+    for (line, state) in [
+        (
+            r#"{"alive":900,"cpu":0,"read":0,"swap":0}"#,
+            EngineState::Waiting,
+        ),
+        // The text before the image
+        (
+            r#"{"begin":1,"at":1000,"list":7,"tokens":16,"outputs":0}"#,
+            EngineState::Live,
+        ),
+        (
+            r#"{"pass":1,"ns":1000,"experts":[[0,2]],"rows":[[0,9]]}"#,
+            EngineState::Live,
+        ),
+        (
+            r#"{"begin":2,"at":3000,"list":8,"tokens":0,"outputs":0}"#,
+            EngineState::Live,
+        ),
+        (
+            r#"{"alive":4000003000,"cpu":9000000000,"read":0,"swap":0}"#,
+            EngineState::Encoding,
+        ),
+        (
+            r#"{"pass":2,"ns":5000000000,"experts":[],"rows":[]}"#,
+            EngineState::Live,
+        ),
+        // The image, the recording, and the last token of the prompt
+        (
+            r#"{"begin":3,"at":5000004000,"list":7,"tokens":16,"outputs":0}"#,
+            EngineState::Live,
+        ),
+        (
+            r#"{"begin":4,"at":5000005000,"list":9,"tokens":0,"outputs":0}"#,
+            EngineState::Live,
+        ),
+        (
+            r#"{"pass":4,"ns":500,"experts":[],"rows":[]}"#,
+            EngineState::Live,
+        ),
+        (
+            r#"{"begin":5,"at":5000006000,"list":7,"tokens":1,"outputs":1}"#,
+            EngineState::Live,
+        ),
+        (
+            r#"{"begin":6,"at":5000007000,"list":7,"tokens":1,"outputs":1}"#,
+            EngineState::Live,
+        ),
+        (
+            r#"{"alive":9000000000,"cpu":18000000000,"read":0,"swap":0}"#,
+            EngineState::Working,
+        ),
+        (
+            r#"{"pass":6,"ns":4000000000,"experts":[[0,2]],"rows":[[0,1]]}"#,
+            EngineState::Live,
+        ),
+        // Some models that generate audio have input tokens. This isn't encoding.
+        (
+            r#"{"begin":7,"at":9000010000,"list":10,"tokens":3,"outputs":0}"#,
+            EngineState::Live,
+        ),
+        (
+            r#"{"alive":13000010000,"cpu":27000000000,"read":0,"swap":0}"#,
+            EngineState::Working,
+        ),
+    ] {
+        play(&mut session, line);
+        assert_eq!(session.engine().state, state, "{line}");
+    }
+    let passes = |model| {
+        let passes = session.passes(model);
+        let passes = passes.map(|pass| (pass.number.0, pass.call.0, pass.kind, pass.draft_passes));
+        passes.collect::<Vec<_>>()
+    };
+    assert_eq!(
+        passes(THIS_PASS),
+        [
+            (1, 1, PassKind::Prompt, 0),
+            (2, 3, PassKind::Prompt, 0),
+            // It would generate text if this were a draft model.
+            (3, 5, PassKind::Prompt, 0),
+            (4, 6, PassKind::Generating, 0),
+        ]
+    );
+    assert_eq!(
+        passes(ENCODER),
+        [
+            (1, 2, PassKind::Image, 0),
+            (2, 4, PassKind::Audio, 0),
+            (3, 7, PassKind::AudioOutput, 0),
+        ]
+    );
+    assert_eq!(session.models(), [THIS_PASS, ENCODER]);
+    assert_eq!(session.passes_left_out(ENCODER), 0);
+
+    // Each pass of the encoder only used its own part of the file.
+    let used = |pass, tensor| {
+        let after = session.at_pass(ENCODER, PassNumber(pass)).unwrap();
+        after.usage(&[Piece::Tensor(TensorId(tensor))])
+    };
+    assert_eq!(used(1, 0), Usage::Yes(Amount::Exactly(65536)));
+    assert_eq!(used(1, 1), Usage::No);
+    assert_eq!(used(2, 0), Usage::No);
+    assert_eq!(used(2, 2), Usage::Yes(Amount::Exactly(32768)));
+    let latest = session.current(ENCODER).unwrap();
+    assert_eq!(latest.window(PassKind::Audio, 64).passes(), 1);
+    assert_eq!(latest.window(PassKind::Generating, 64).passes(), 0);
+    assert_eq!(latest.prompt().passes(), 0);
+}
+
 /// The engine doesn't need the CPU while it waits for a GPU or for another machine. The locations of
 /// the tensors don't always show that: with unified memory, a GPU reads them from anonymous memory.
 #[test]

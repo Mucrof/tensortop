@@ -17,7 +17,7 @@ use tt_session::recording::Writer;
 use tt_session::{CallId, Observation, Source, SourceState};
 use tt_target::StopSignal;
 use tt_view::terminal::ExitReason;
-use tt_view::{no_accesses_message, no_tensors_message, recording_messages};
+use tt_view::{no_accesses_message, no_encoders_message, no_tensors_message, recording_messages};
 
 use crate::engines::{Until, reason, select_for_tracing, trace, tracing_error};
 use crate::message;
@@ -158,6 +158,11 @@ pub fn record(
                     state: SourceState::Unavailable(reason),
                     ..
                 } => message::print_message(&no_accesses_message(reason)),
+                Observation::SourceChanged {
+                    source: Source::Encoders,
+                    state: SourceState::Unavailable(reason),
+                    ..
+                } => message::print_message(&no_encoders_message(reason)),
                 Observation::Lost { count, .. } => lost_events = lost_events.saturating_add(*count),
                 _ => {}
             }
@@ -230,7 +235,8 @@ struct PassLimit {
     /// The last pass that ended. Its final disk reads are reported after its end, and this is reset
     /// to `None` once they have been recorded.
     last_ended: Option<CallId>,
-    /// The compute calls without input tokens that haven't ended. They don't count as passes.
+    /// The compute calls without input tokens that haven't ended, for example those of an encoder for
+    /// images. They don't count, so that the limit is the number of passes of the text model.
     without_tokens: BTreeSet<CallId>,
 }
 

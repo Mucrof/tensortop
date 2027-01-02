@@ -1,6 +1,6 @@
 //! Compares the answers of a session with those of the reference implementation.
 
-use tt_model::Piece;
+use tt_model::{Model, Piece};
 use tt_session::{
     ModelId, ModelView, Observation, Pass, PassKind, PassNumber, PredictedReads, Session,
     WindowSize,
@@ -137,10 +137,11 @@ impl Pair {
             "{label}"
         );
         let window = |kind, passes| (fast.window(kind, passes), all.window(slow, kind, passes));
+        let [common, rare] = pass_kinds(fast.model());
         let runs = [
-            window(PassKind::Generating, 4),
-            window(PassKind::Generating, 64),
-            window(PassKind::Prompt, 64),
+            window(common, 4),
+            window(common, 64),
+            window(rare, 64),
             (fast.prompt(), all.prompt(slow)),
         ];
         for (fast, indices) in runs {
@@ -185,11 +186,13 @@ impl Pair {
     pub fn compare_run_usage(&mut self) -> u32 {
         let mut partial = 0;
         for model in self.model.model_numbers().collect::<Vec<_>>() {
+            let fast = self.fast.current(model).unwrap();
+            let [common, rare] = pass_kinds(fast.model());
             let kind = match self.random.one_in(4) {
-                true => PassKind::Prompt,
-                false => PassKind::Generating,
+                true => rare,
+                false => common,
             };
-            let fast = self.fast.current(model).unwrap().window(kind, u32::MAX);
+            let fast = fast.window(kind, u32::MAX);
             let (fast_run, slow) = (fast.run_usage(), self.model.current(model).unwrap());
             let all = self.model.window(slow, kind, u32::MAX);
             let run = self.model.complete_passes(&all);
@@ -302,5 +305,13 @@ impl Pair {
             self.model.reads_by_time(model, slice_ns, count),
             "{label}"
         );
+    }
+}
+
+/// Returns two kinds of passes that this model can have, the more common one first.
+fn pass_kinds(model: &Model) -> [PassKind; 2] {
+    match model.is_encoder() {
+        true => [PassKind::Image, PassKind::AudioOutput],
+        false => [PassKind::Generating, PassKind::Prompt],
     }
 }

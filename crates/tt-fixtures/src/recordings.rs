@@ -86,7 +86,9 @@ struct Header {
 }
 
 /// The sources, in the order in which they are reported.
-const SOURCES: [&str; 6] = ["tensors", "experts", "ram", "disk", "accessed", "text"];
+const SOURCES: [&str; 7] = [
+    "tensors", "experts", "encoders", "ram", "disk", "accessed", "text",
+];
 
 impl Header {
     /// A header without date and machine. All sources that are on by default work.
@@ -116,7 +118,7 @@ impl Header {
             .map(|(source, state)| format!(r#""{source}":{}"#, crate::event::state_text(state)))
             .collect();
         format!(
-            r#"{{"tensortop":3,"version":"0.1.0",{}"made_up":true,"page":4096,"sources":{{{}}}}}"#,
+            r#"{{"tensortop":4,"version":"0.1.0",{}"made_up":true,"page":4096,"sources":{{{}}}}}"#,
             self.json_fields,
             sources.join(",")
         )

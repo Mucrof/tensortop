@@ -14,16 +14,18 @@ use std::path::{Path, PathBuf};
 
 use crate::gguf::{self, Type, Value};
 
-const WIDTH: u64 = 128;
+pub(crate) const WIDTH: u64 = 128;
 const EXPERT_WIDTH: u64 = 64;
 const HEADS: u32 = 4;
 const EXPERTS: u32 = 16;
 const TOKENS: u32 = 128;
 /// The first `KINDS` dimensions of the embedding encode the token modulo `KINDS`.
-const KINDS: u32 = 16;
+pub(crate) const KINDS: u32 = 16;
 /// Stands for a token that a DFlash draft model has to predict. The main model never generates it.
 pub const MASK_TOKEN: u32 = TOKENS - 4;
 const ALIGNMENT: u32 = 4096;
+/// Number in the embedding of a token that stands for its kind.
+pub(crate) const STRENGTH: f32 = 8.0;
 /// In Qwen 3.5, every fourth layer has attention. The others have a recurrent network instead, which
 /// begins with a convolution over this number of tokens.
 const ATTENTION_INTERVAL: u32 = 4;
@@ -167,7 +169,8 @@ impl DraftModel {
         ];
         let tensors = tensors.map(|(name, shape, data)| (name.to_owned(), shape, Type::F32, data));
         let file = dir.join(format!("{}.gguf", self.architecture));
-        fs::write(&file, file_bytes(self.architecture, &keys, &tensors)?)?;
+        let bytes = file_bytes(self.architecture, &keys, &vocabulary(), &tensors)?;
+        fs::write(&file, bytes)?;
         Ok(file)
     }
 }
@@ -217,7 +220,7 @@ fn second_expert(token: u32, layer: u32) -> u32 {
 }
 
 /// Builds a matrix in row-major order from a function of row and column.
-fn matrix(columns: u64, rows: u64, number: impl Fn(u64, u64) -> f32) -> Vec<f32> {
+pub(crate) fn matrix(columns: u64, rows: u64, number: impl Fn(u64, u64) -> f32) -> Vec<f32> {
     let row = |row| (0..columns).map(move |column| (row, column));
     (0..rows)
         .flat_map(row)
@@ -225,7 +228,7 @@ fn matrix(columns: u64, rows: u64, number: impl Fn(u64, u64) -> f32) -> Vec<f32>
         .collect()
 }
 
-fn f32_bytes(values: &[f32]) -> Vec<u8> {
+pub(crate) fn f32_bytes(values: &[f32]) -> Vec<u8> {
     values
         .iter()
         .flat_map(|number| number.to_le_bytes())
@@ -266,12 +269,12 @@ fn output_dimension(layer: u32) -> u64 {
     u64::from(KINDS + EXPERTS * layer)
 }
 
-fn one_if(is_it: bool) -> f32 {
+pub(crate) fn one_if(is_it: bool) -> f32 {
     if is_it { 1.0 } else { 0.0 }
 }
 
 /// Name, shape, type and data of a tensor.
-type Tensor = (String, Vec<u64>, Type, Vec<u8>);
+pub(crate) type Tensor = (String, Vec<u64>, Type, Vec<u8>);
 
 // ENGINE(llama.cpp b13710): src/models/qwen3moe.cpp, src/models/openai-moe.cpp,
 // src/models/qwen35moe.cpp load_arch_tensors
@@ -282,7 +285,7 @@ fn tensors(layers: u32, architecture: Architecture) -> Vec<Tensor> {
     let end = output_dimension(layers);
 
     let embeddings = matrix(WIDTH, TOKENS.into(), |t, at| {
-        8.0 * one_if(at == t % u64::from(KINDS))
+        STRENGTH * one_if(at == t % u64::from(KINDS))
     });
     let embeddings = f32_bytes(&embeddings);
     let output = |t: u64, at: u64| {
@@ -498,45 +501,64 @@ fn bytes(layers: u32, architecture: Architecture, tensors: &[Tensor]) -> io::Res
             ("ssm.group_count", Value::u32(HEADS)),
         ],
     });
-    file_bytes(name, &keys, tensors)
+    file_bytes(name, &keys, &vocabulary(), tensors)
 }
 
-fn number(number: u64) -> Value {
+pub(crate) fn number(number: u64) -> Value {
     Value::u32(u32::try_from(number).unwrap_or(0))
 }
 
-/// Returns a model file with these tensors and the vocabulary. The names in `keys` don't include
-/// the architecture, which is added as a prefix.
-fn file_bytes(
-    architecture: &str,
-    keys: &[(&str, Value)],
-    tensors: &[Tensor],
-) -> io::Result<Vec<u8>> {
-    let tokens: Vec<Value> = (0..TOKENS)
-        .map(|t| Value::string(&format!("tok_{t}")))
-        .collect();
-    let general = [
-        ("general.architecture", Value::string(architecture)),
-        ("general.alignment", Value::u32(ALIGNMENT)),
-    ];
-    let vocabulary = [
-        // The vocabulary can't tokenize text, so requests have to contain token IDs.
+/// Text of a token.
+pub(crate) fn token_text(token: u32) -> String {
+    format!("tok_{token}")
+}
+
+/// Returns the keys that describe the vocabulary.
+fn vocabulary() -> Vec<(&'static str, Value)> {
+    let tokens = (0..TOKENS).map(|token| Value::string(&token_text(token)));
+    // The engine only finds tokens of this type in a text if their parts aren't tokens as well.
+    // ENGINE(llama.cpp b13710): include/llama.h LLAMA_TOKEN_TYPE_USER_DEFINED
+    let user_defined = (0..TOKENS).map(|_| Value::i32(4));
+    vec![
         ("tokenizer.ggml.model", Value::string("llama")),
-        ("tokenizer.ggml.tokens", Value::array(&tokens)),
+        (
+            "tokenizer.ggml.tokens",
+            Value::array(&tokens.collect::<Vec<_>>()),
+        ),
+        (
+            "tokenizer.ggml.token_type",
+            Value::array(&user_defined.collect::<Vec<_>>()),
+        ),
+        // Otherwise the engine adds a token at the beginning of a text.
+        ("tokenizer.ggml.add_bos_token", Value::bool(false)),
         // The model never generates these tokens. By default, 0 to 2 would be the special ones.
         ("tokenizer.ggml.unknown_token_id", Value::u32(TOKENS - 3)),
         ("tokenizer.ggml.bos_token_id", Value::u32(TOKENS - 2)),
         ("tokenizer.ggml.eos_token_id", Value::u32(TOKENS - 1)),
         ("tokenizer.ggml.mask_token_id", Value::u32(MASK_TOKEN)),
+    ]
+}
+
+/// Returns a model file with these tensors. The names in `keys` don't include the architecture,
+/// which is added as a prefix. Those in `other_keys` are complete.
+pub(crate) fn file_bytes(
+    architecture: &str,
+    keys: &[(&str, Value)],
+    other_keys: &[(&str, Value)],
+    tensors: &[Tensor],
+) -> io::Result<Vec<u8>> {
+    let general = [
+        ("general.architecture", Value::string(architecture)),
+        ("general.alignment", Value::u32(ALIGNMENT)),
     ];
-    let unchanged = |(name, value): (&str, Value)| (name.to_owned(), value);
+    let unchanged = |(name, value): &(&str, Value)| ((*name).to_owned(), value.clone());
     let with_prefix =
         |(name, value): &(&str, Value)| (format!("{architecture}.{name}"), value.clone());
     let keys: Vec<(String, Value)> = general
+        .iter()
         .map(unchanged)
-        .into_iter()
         .chain(keys.iter().map(with_prefix))
-        .chain(vocabulary.map(unchanged))
+        .chain(other_keys.iter().map(unchanged))
         .collect();
     let count = |count: usize| u64::try_from(count).map_err(io::Error::other);
     let mut file = gguf::header(gguf::VERSION, count(tensors.len())?, count(keys.len())?);

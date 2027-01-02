@@ -1,7 +1,7 @@
 //! A tensor, and the byte ranges of its expert slices and rows.
 
 use crate::kind::{TensorName, kind};
-use crate::ollama::renamed;
+use crate::ollama::{renamed, without_encoder};
 use crate::tensor_type::rows;
 use crate::{ByteRange, ReadPattern, SetId, TableEntry, TensorKind, TensorType};
 
@@ -36,7 +36,8 @@ impl Tensor {
         is_tied_output: bool,
     ) -> Tensor {
         let renamed = renamed(architecture, &entry.name);
-        let name = TensorName::parse(renamed.as_ref().unwrap_or(&entry.name));
+        let name = renamed.as_ref().unwrap_or(&entry.name);
+        let name = TensorName::parse(without_encoder(architecture, name));
         let shape = without_ones(&entry.shape);
         let kind = kind(name, &shape, architecture);
         let size = range.len_bytes();

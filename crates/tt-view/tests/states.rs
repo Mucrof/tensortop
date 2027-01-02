@@ -49,6 +49,13 @@ fn draw_rows(scene: &Scene, settings: &mut ViewSettings, width: u16, height: u16
     ))
 }
 
+/// Returns the text of a page if the window is high enough for all of it.
+fn page_text(scene: &Scene, page: Page) -> String {
+    let mut settings = ViewSettings::default();
+    settings.page = page;
+    draw_rows(scene, &mut settings, 80, 60).join("\n")
+}
+
 /// Returns the label at the right end of the title and the message above the key hints.
 fn status(scene: &Scene) -> (String, String) {
     let rows = drawn(scene);
@@ -93,7 +100,7 @@ fn every_engine_state_has_a_label_and_a_message() {
         (
             scenes::no_passes(),
             "NO PASSES",
-            "The engine is busy, but no pass was detected. It may be loading a model.",
+            "No pass was detected. The engine may be loading a model or encoding an image.",
         ),
         (
             scenes::no_model(),
@@ -153,38 +160,158 @@ fn every_engine_state_has_a_label_and_a_message() {
     assert!(legend.starts_with("█ used"), "{legend}");
 }
 
-/// The passes of an encoder for images are ignored, so no page may say that it wasn't used.
+const ABOUT_ENCODER: &str = "This multimodal projector only runs for images or audio.";
+
+/// Most requests contain no image. The message about that replaces the request to send one.
 #[test]
-fn encoder_is_shown_as_not_traced() {
-    let message = "This is an encoder for images or audio. Its passes are not traced.";
+fn encoder_without_passes_is_explained() {
     let mut scene = scenes::image_encoder();
     for state in [EngineState::Live, EngineState::Waiting, EngineState::Idle] {
         scene.state(state, 60);
         let rows = drawn(&scene);
-        assert!(rows[1].starts_with(" passes      not traced "), "{rows:#?}");
+        assert!(rows[1].starts_with(" pass        none yet "), "{rows:#?}");
         let text = rows.join("\n");
-        assert_eq!(text.matches(message).count(), 1, "{text}");
-        assert!(!text.contains("request"), "{text}");
+        assert_eq!(text.matches(ABOUT_ENCODER).count(), 1, "{text}");
+        assert!(!text.contains("Send a request"), "{text}");
     }
-    for (page, unknown) in [
-        (Page::Layer, " ?  "),
-        (Page::Tensor, " used        unknown"),
-        (Page::Passes, message),
-    ] {
+    for page in [Page::Layer, Page::Tensor, Page::Passes] {
         let mut settings = ViewSettings::default();
         settings.page = page;
         let text = draw_rows(&scene, &mut settings, 80, 40).join("\n");
-        assert!(text.contains(unknown), "{text}");
-        assert!(text.contains(message), "{text}");
+        assert!(text.contains(ABOUT_ENCODER), "{text}");
+    }
+}
+
+/// Most passes of an encoder have no tokens, so they are named after what it computes.
+#[test]
+fn passes_of_an_encoder_have_no_tokens_and_no_text() {
+    let audio = PassParams {
+        tokens: 0,
+        kind: PassKind::Audio,
+        duration_ns: 1_300_000_000,
+        ..ONE_TOKEN
+    };
+    let mut scene = scenes::encoded_images().run(1, audio);
+    // The text of the other model is recorded.
+    scene.sources.insert(Source::Text, SourceState::Working);
+    let rows = drawn(&scene);
+    assert!(
+        rows[1].starts_with(" pass 3      1.3 s    audio          used "),
+        "{rows:#?}"
+    );
+    let text = rows.join("\n");
+    assert!(text.contains(ABOUT_ENCODER), "{text}");
+    assert!(!text.contains("[?]") && !text.contains("token"), "{text}");
+
+    let mut settings = ViewSettings::default();
+    settings.page = Page::Passes;
+    let rows = draw_rows(&scene, &mut settings, 80, 24);
+    let list: Vec<&str> = rows[3..6].iter().map(|row| row[..25].trim_end()).collect();
+    assert_eq!(
+        list,
+        [
+            ">      3     1.3 s  audio",
+            "       2     1.3 s  image",
+            "       1     1.3 s  image"
+        ]
+    );
+}
+
+/// An image can take much longer than the text around it, especially without a GPU.
+#[test]
+fn title_shows_that_an_image_is_being_encoded() {
+    let mut scene = scenes::encoded_images();
+    scene.latest().end = PassEnd::Running;
+    scene.state(EngineState::Encoding, 9);
+    let text = drawn(&scene).join("\n");
+    for expected in [
+        "  ENCODING 9 s\n",
+        " This pass is still running, so its numbers are incomplete.\n",
+    ] {
+        assert!(text.contains(expected), "{text}");
     }
 
-    // The page of the text model, while the engine computes for several seconds without a pass.
+    // The page of the text model shows its last pass in the meantime.
     let mut scene = scenes::low_memory();
-    scene.has_encoder = true;
-    scene.state(EngineState::NoPasses, 9);
-    let text = drawn(&scene).join("\n");
-    let message = "The engine is busy without a pass. It may be encoding an image or audio.";
-    assert!(text.contains(message), "{text}");
+    scene.state(EngineState::Encoding, 9);
+    assert_eq!(
+        status(&scene),
+        (
+            "ENCODING 9 s".to_owned(),
+            "The engine is encoding an image or audio.".to_owned()
+        )
+    );
+    // The other way round, the page of the encoder shows its last pass.
+    scene.state(EngineState::Working, 9);
+    assert_eq!(
+        status(&scene),
+        (
+            "WORKING 9 s".to_owned(),
+            "The engine is computing another pass.".to_owned()
+        )
+    );
+}
+
+/// The file of an encoder is only found if the engine has it open, if it's on the command line, or if
+/// its path is in the engine's memory.
+#[test]
+fn unknown_encoder_is_mentioned() {
+    let mut scene = scenes::low_memory();
+    let line = " encoders      ";
+    assert!(!page_text(&scene, Page::Sources).contains(line));
+    let missing = SourceState::Unavailable(Reason::NoFile);
+    scene.sources.insert(Source::Encoders, missing.clone());
+    let text = page_text(&scene, Page::Sources);
+    let state = " encoders       no   The model file was not found.";
+    assert!(text.contains(state), "{text}");
+    for (origin, message) in [
+        (
+            Origin::Live,
+            "The encoder's file (mmproj) was not found. Pass its path with --model.",
+        ),
+        (
+            Origin::Recording,
+            "Passes for images and audio are unknown: the model file was not found.",
+        ),
+    ] {
+        scene.origin = origin;
+        let text = page_text(&scene, Page::Map);
+        assert!(text.contains(message), "{text}");
+    }
+    // One message is enough if nothing can be traced.
+    scene.sources.insert(Source::Tensors, missing);
+    let text = page_text(&scene, Page::Map);
+    assert!(!text.contains("images"), "{text}");
+    assert!(!page_text(&scene, Page::Sources).contains(line));
+}
+
+/// "No passes yet" would be wrong if the recording was made by a version that ignored them.
+#[test]
+fn passes_of_encoders_are_unknown_in_older_recordings() {
+    let mut scene = scenes::image_encoder();
+    scene.origin = Origin::Recording;
+    scene.state(EngineState::Waiting, 9);
+    let missing = "This recording doesn't contain the passes for images and audio.";
+    for (state, first, expected) in [
+        (
+            SourceState::Working,
+            " pass        none yet ",
+            ABOUT_ENCODER,
+        ),
+        (SourceState::Off, " passes      not traced ", missing),
+    ] {
+        scene.sources.insert(Source::Encoders, state.clone());
+        for page in [Page::Map, Page::Passes] {
+            let text = page_text(&scene, page);
+            assert!(text.contains(expected), "{text}");
+            let says_none = text.contains("none yet") || text.contains("No passes yet");
+            assert_eq!(says_none, state == SourceState::Working, "{text}");
+        }
+        assert!(page_text(&scene, Page::Map).contains(first));
+    }
+    let text = page_text(&scene, Page::Sources);
+    let state = " encoders       off  This recording was made by a version of tensortop";
+    assert!(text.contains(state), "{text}");
 }
 
 /// Some programs start an engine for every model and stop it when it hasn't been used for a while.
@@ -596,7 +723,7 @@ fn untraceable_engine_is_not_shown_as_unused() {
     for (scene, first, rate) in [
         (
             scenes::file_only(),
-            " passes      can't be traced ",
+            " passes      not traced ",
             "465 MiB/s, ",
         ),
         (

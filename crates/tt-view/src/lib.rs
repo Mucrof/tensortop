@@ -49,4 +49,4 @@ pub use live::{Page, ViewSettings, draw};
 pub use notes::Notes;
 pub use screen::{Action, ColorSupport, FileScreen, Key, Origin, Screen};
 pub use sessions::Sessions;
-pub use state::{no_accesses_message, no_tensors_message, recording_messages};
+pub use state::{no_accesses_message, no_encoders_message, no_tensors_message, recording_messages};

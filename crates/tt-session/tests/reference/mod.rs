@@ -366,7 +366,7 @@ impl ReferenceSession {
 
     fn check_begin(&self, pass: &PassBegan) -> Result<(), String> {
         let (_, graph) = self.graphs.get(&pass.graph).ok_or("unknown graph")?;
-        let context = (graph.model, graph.context);
+        let context = self.context_of_graph(graph);
         if self.begins.iter().any(|(_, other)| other.call == pass.call) {
             return Err("the call has already begun".to_owned());
         }
@@ -583,7 +583,7 @@ impl ReferenceSession {
             .collect()
     }
 
-    /// Returns whether this is an image encoder, which has no passes.
+    /// Returns whether this is an encoder for images or audio.
     fn is_encoder(&self, model: ModelId) -> bool {
         self.models[&model].1.table().architecture == "clip"
     }
@@ -627,7 +627,7 @@ impl ReferenceSession {
 
     fn max_graph_bytes(&self, context: ContextOfModel) -> u64 {
         let graphs = self.graphs.values().map(|(_, graph)| graph);
-        let graphs = graphs.filter(|graph| (graph.model, graph.context) == context);
+        let graphs = graphs.filter(|graph| self.context_of_graph(graph) == context);
         graphs
             .map(|graph| self.read_bytes(graph))
             .max()
@@ -639,12 +639,12 @@ impl ReferenceSession {
     fn rank(&self, model: ModelId) -> Option<(std::cmp::Reverse<u64>, usize)> {
         let first_line = |context: ContextOfModel| {
             let graphs = self.graphs.values();
-            let matching = graphs.filter(|(_, graph)| (graph.model, graph.context) == context);
+            let matching = graphs.filter(|(_, graph)| self.context_of_graph(graph) == context);
             matching.map(|(line, _)| *line).min()
         };
         let graphs = self.graphs.values().map(|(_, graph)| graph);
         let contexts = graphs.filter(|graph| graph.model == model);
-        let contexts = contexts.map(|graph| (graph.model, graph.context));
+        let contexts = contexts.map(|graph| self.context_of_graph(graph));
         contexts
             .filter_map(|context| {
                 let max = self.max_graph_bytes(context);
@@ -657,9 +657,21 @@ impl ReferenceSession {
         &self.graphs[&begin.graph].1
     }
 
+    /// All passes of an encoder are in one list, no matter which context they use.
+    fn context_of_graph(&self, graph: &ComputeGraph) -> ContextOfModel {
+        match self.is_encoder(graph.model) {
+            true => (graph.model, ContextId(0)),
+            false => (graph.model, graph.context),
+        }
+    }
+
     fn context_of(&self, begin: &PassBegan) -> ContextOfModel {
-        let graph = self.graph_of(begin);
-        (graph.model, graph.context)
+        self.context_of_graph(self.graph_of(begin))
+    }
+
+    /// Whether this is a pass of a text model with input tokens.
+    fn has_tokens(&self, begin: &PassBegan) -> bool {
+        begin.tokens > 0 && !self.is_encoder(self.graph_of(begin).model)
     }
 
     /// Returns the passes of a context as indices into `begins`.
@@ -678,9 +690,13 @@ impl ReferenceSession {
     /// Decides whether the context of the latest pass becomes the main one. This happens if it
     /// has run too many passes since the last pass of the main context, because then that one is
     /// probably no longer used. The limit depends on how much of the model each of them reads. A
-    /// compute call without input tokens doesn't count.
+    /// compute call without input tokens doesn't count, unless the model is an encoder.
     fn update_main_context(&mut self) {
-        let Some((line, begin)) = self.begins.last().filter(|(_, begin)| begin.tokens > 0) else {
+        let can_be_main = |begin: &PassBegan| {
+            self.has_tokens(begin) || self.is_encoder(self.graph_of(begin).model)
+        };
+        let last = self.begins.last();
+        let Some((line, begin)) = last.filter(|(_, begin)| can_be_main(begin)) else {
             return;
         };
         let this = self.context_of(begin);
@@ -691,7 +707,7 @@ impl ReferenceSession {
         let back = self.begins.iter().rev().map(|(_, begin)| begin);
         let without_main = back.take_while(|begin| self.context_of(begin) != main);
         let own = without_main.filter(|begin| self.context_of(begin) == this);
-        let passes = own.filter(|begin| begin.tokens > 0).count();
+        let passes = own.filter(|begin| self.has_tokens(begin)).count();
         let (own_bytes, main_bytes) = (self.max_graph_bytes(this), self.max_graph_bytes(main));
         let harmless = match () {
             () if own_bytes > main_bytes => 0,
@@ -797,7 +813,7 @@ impl ReferenceSession {
         let is_left_out = |(index, (_, begin)): &(usize, &(usize, PassBegan))| {
             let context = self.context_of(begin);
             let is_other = context.0 == model && context != main && !only_drafts(context);
-            is_other && begin.tokens > 0 && !drafts.contains(index)
+            is_other && self.has_tokens(begin) && !drafts.contains(index)
         };
         self.begins.iter().enumerate().filter(is_left_out).count()
     }
@@ -829,11 +845,11 @@ impl ReferenceSession {
             },
             tokens: begin.tokens,
             outputs: begin.outputs,
-            draft_passes: if self.is_draft(graph.model) {
+            draft_passes: if self.is_draft(graph.model) || self.is_encoder(graph.model) {
                 0
             } else {
                 let mut others = self.passes_since_previous(indices[nth]);
-                others.retain(|index| self.begins[*index].1.tokens > 0);
+                others.retain(|index| self.has_tokens(&self.begins[*index].1));
                 others.len().try_into().unwrap_or(u32::MAX)
             },
             disk_shared_with: shared.into_iter().collect(),
@@ -841,18 +857,34 @@ impl ReferenceSession {
         }
     }
 
-    /// Returns whether the engine reads more of another model that was loaded at the same time.
+    /// Returns whether the engine reads more of another text model that was loaded at the same time.
     fn is_draft(&self, model: ModelId) -> bool {
-        self.models.keys().any(|other| {
-            let ranks = self.rank(*other).zip(self.rank(model));
-            ranks.is_some_and(|(other, this)| other < this)
-                && self.were_loaded_together(*other, model)
-        })
+        let others = self.models.keys().filter(|other| !self.is_encoder(**other));
+        !self.is_encoder(model)
+            && others.clone().any(|other| {
+                let ranks = self.rank(*other).zip(self.rank(model));
+                ranks.is_some_and(|(other, this)| other < this)
+                    && self.were_loaded_together(*other, model)
+            })
     }
 
     fn kind(&self, index: usize) -> PassKind {
         let begin = &self.begins[index].1;
         let graph = self.graph_of(begin);
+        if self.is_encoder(graph.model) {
+            let model = &self.models[&graph.model].1;
+            let names = graph
+                .reads
+                .iter()
+                .filter_map(|read| model.tensor(read.tensor));
+            let names: Vec<&str> = names.map(|tensor| tensor.name.as_str()).collect();
+            let has = |prefix: &str| names.iter().any(|name| name.starts_with(prefix));
+            return match (has("a.gen."), has("a.") || has("mm.a.")) {
+                (true, _) => PassKind::AudioOutput,
+                (false, true) => PassKind::Audio,
+                (false, false) => PassKind::Image,
+            };
+        }
         let is_generating = match self.is_draft(graph.model) {
             true => {
                 let continues_text = || graph.computes_logits && self.draft_continues_text(index);
@@ -882,7 +914,7 @@ impl ReferenceSession {
         let context = self.context_of(this);
         let before = self.begins[..index].iter().map(|(_, before)| before);
         let mut before =
-            before.filter(|before| before.tokens > 0 && self.context_of(before) == context);
+            before.filter(|before| self.has_tokens(before) && self.context_of(before) == context);
         let most_tokens = before.clone().map(|before| before.tokens).max();
         let is_full = |last: &PassBegan| Some(last.tokens) == most_tokens;
         let ends_full_pass = |last: &PassBegan| last.outputs == 0 && is_full(last);
@@ -901,7 +933,7 @@ impl ReferenceSession {
         let mut model = self.graph_of(this).model;
         let mut run = 1;
         for (index, (_, begin)) in self.begins[..=index].iter().enumerate().rev() {
-            if begin.tokens == 0 {
+            if !self.has_tokens(begin) {
                 continue;
             }
             if self.graph_of(begin).model != model {
@@ -2194,7 +2226,7 @@ impl ReferenceSession {
                 continue;
             }
             let ends_before = !prompt.is_empty() && begin.outputs > 0;
-            if self.kind(index) == PassKind::Generating || ends_before {
+            if self.kind(index) != PassKind::Prompt || ends_before {
                 break;
             }
             prompt.push(index);
@@ -2315,7 +2347,7 @@ impl ReferenceSession {
         let end = self.ends.get(&begin.call);
         if end.is_none() {
             let is_last =
-                self.passes_of_context((graph.model, graph.context)).last() == Some(&index);
+                self.passes_of_context(self.context_of_graph(graph)).last() == Some(&index);
             if is_last && !self.is_abandoned(begin) {
                 return true;
             }
@@ -2738,9 +2770,24 @@ impl ReferenceSession {
             });
             last_activity.max()
         };
+        // If no text model is left, the engine has unloaded its encoders as well, even if only the
+        // unload of the text model was noticed.
+        let mut text_models = loaded.iter().filter(|(model, _)| !self.is_encoder(**model));
+        let has_text_model = text_models.clone().next().is_some();
+        let last_unload = self.models_in_state(LoadState::Unloaded);
+        let last_unload = last_unload.values().max().copied();
+        let was_active_since_unload = |model: &&ModelId| {
+            let last_activity = activity_at(**model, self.lines);
+            last_unload.is_none_or(|unload| last_activity > Some(unload.0))
+        };
+        let active: Vec<&ModelId> = loaded
+            .keys()
+            .filter(|model| has_text_model || was_active_since_unload(model))
+            .collect();
         // Time since which passes of this model have followed each other without a long pause.
         // `None` if the last one was too long ago.
-        let since = |model: &ModelId| {
+        let since = |model: &&ModelId| {
+            let model = *model;
             let last = activity_at(*model, self.lines)?;
             let is_late = self.now.0.saturating_sub(last) < IDLE_TIMEOUT_NS;
             let of_model = begins
@@ -2754,50 +2801,55 @@ impl ReferenceSession {
             });
             first.filter(|_| is_late).map(|(_, begin)| begin.at.0)
         };
-        if let Some(since) = loaded.keys().filter_map(since).min() {
+        if let Some(since) = active.iter().filter_map(since).min() {
             return (EngineState::Live, since);
         }
         let is_open = |begin: &PassBegan| {
             let graph = self.graph_of(begin);
             let last = self
-                .passes_of_context((graph.model, graph.context))
+                .passes_of_context(self.context_of_graph(graph))
                 .last()
                 .copied();
             let is_last = last.is_some_and(|last| self.begins[last].1.call == begin.call);
             is_last && !self.ends.contains_key(&begin.call)
         };
+        let is_active = |begin: &PassBegan| active.contains(&&self.graph_of(begin).model);
         let open: Vec<&(usize, PassBegan)> = begins
             .iter()
-            .filter(|(_, begin)| is_open(begin))
+            .filter(|(_, begin)| is_open(begin) && is_active(begin))
             .copied()
             .collect();
         let running = open.iter().filter(|(_, begin)| !self.is_abandoned(begin));
-        if let Some(start) = running.map(|(_, begin)| begin.at.0).max() {
-            return (EngineState::Working, start);
+        let running = running.map(|(line, begin)| {
+            let index = self.begins.iter().position(|(other, _)| other == line);
+            let kind = self.kind(index.expect("it's in the list"));
+            (
+                begin.at.0,
+                [PassKind::Image, PassKind::Audio].contains(&kind),
+            )
+        });
+        match running.max() {
+            Some((start, true)) => return (EngineState::Encoding, start),
+            Some((start, false)) => return (EngineState::Working, start),
+            None => {}
         }
         if let Some(since) = self.models_in_state(LoadState::Loading).values().min() {
             return (EngineState::Loading, since.0);
         }
-        let last_activity = loaded
-            .keys()
-            .filter_map(|model| activity_at(*model, self.lines))
+        let last_activity = active
+            .iter()
+            .filter_map(|model| activity_at(**model, self.lines))
             .max();
-        if !open.is_empty() {
-            let last_activity = last_activity.expect("an open pass has begun");
+        if let Some(last_activity) = last_activity.filter(|_| !open.is_empty()) {
             return (EngineState::Idle, last_activity.max(self.last_active()));
         }
         // This is the state unless the process has been using the CPU for some time.
-        let text_models = loaded.iter().filter(|(model, _)| !self.is_encoder(**model));
         let (state, since) = if let Some(last_activity) = last_activity {
             (EngineState::Idle, last_activity)
-        } else if let Some(first) = text_models.map(|(_, since)| since).min() {
+        } else if let Some(first) = text_models.by_ref().map(|(_, since)| since).min() {
             (EngineState::Waiting, first.0)
         } else {
-            let unloaded = self.models_in_state(LoadState::Unloaded);
-            (
-                EngineState::NoModel,
-                unloaded.values().max().map_or(0, |last| last.0),
-            )
+            (EngineState::NoModel, last_unload.map_or(0, |last| last.0))
         };
         let computing = self.start_of_last_series(|(_, _, computes, _)| *computes);
         let busy = computing.map(|from| from.max(since));

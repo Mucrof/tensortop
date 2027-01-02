@@ -13,7 +13,7 @@ use tt_session::{
 
 use crate::canvas::wrap;
 use crate::format::{
-    bytes, bytes_in_unit_of, count, enumerate, number_in_unit_of, percent, plural, rate,
+    bytes, bytes_in_unit_of, count, duration, enumerate, number_in_unit_of, percent, plural, rate,
     unit_name_of,
 };
 use crate::frame_data::all_tensors;
@@ -75,6 +75,11 @@ fn report(session: &Session, start: &Start, id: ModelId) -> Option<String> {
         size_without_gpu: usage.size_bytes(None),
         all,
     };
+    if report.is_encoder() {
+        // The rest is about the RAM that the experts and the page cache need. An encoder is dense, and
+        // the engine has copied it.
+        return Some(format!("{}\n", report.context().trim_end()));
+    }
     let lengths = window_lengths(usage.passes());
     let [small, large] = FOLIO_SIZES.map(Some);
     let sizes = in_parallel([None, small, large], |folio| {
@@ -124,6 +129,13 @@ impl<'a> Report<'a> {
         self.model.window(self.kind, u32::MAX)
     }
 
+    /// Whether the model is an encoder for images or audio. llama.cpp never maps its file. It copies
+    /// the tensors to anonymous memory or to the GPU.
+    // ENGINE(llama.cpp b13710): tools/mtmd/mtmd-model.cpp load_tensors
+    fn is_encoder(&self) -> bool {
+        self.model.model().is_encoder()
+    }
+
     /// Size of the tensors that are only on the GPU.
     fn gpu_bytes(&self) -> u64 {
         self.stats.size_bytes.saturating_sub(self.size_without_gpu)
@@ -158,16 +170,26 @@ impl<'a> Report<'a> {
             );
             text += &labeled("left out", &message);
         }
-        let is_prompt = |pass: &&Pass| pass.kind == PassKind::Prompt;
-        let (prompts, generating): (Vec<&Pass>, Vec<&Pass>) =
-            passes.into_iter().partition(is_prompt);
-        if !prompts.is_empty() {
-            text += &labeled("prompts", &self.prompts(&prompts));
+        for (label, kind) in [
+            ("prompts", PassKind::Prompt),
+            ("generated", PassKind::Generating),
+            ("images", PassKind::Image),
+            ("audio", PassKind::Audio),
+            ("audio out", PassKind::AudioOutput),
+        ] {
+            let passes = passes.iter().copied();
+            let passes: Vec<&Pass> = passes.filter(|pass| pass.kind == kind).collect();
+            let value = match kind {
+                _ if passes.is_empty() => continue,
+                PassKind::Prompt => self.prompts(&passes),
+                PassKind::Generating => generation_text(&passes),
+                PassKind::Image | PassKind::Audio | PassKind::AudioOutput => encoder_text(&passes),
+            };
+            text += &labeled(label, &value);
         }
-        if !generating.is_empty() {
-            text += &labeled("generated", &generation_text(&generating));
+        if !self.is_encoder() {
+            text += &labeled("from disk", &self.disk_reads());
         }
-        text += &labeled("from disk", &self.disk_reads());
         if let Some(locations) = locations(&self.stats) {
             text += &labeled("location", &locations);
         }
@@ -219,7 +241,7 @@ impl<'a> Report<'a> {
         };
         let prompts = match self.kind {
             PassKind::Generating => self.prompt_reads(),
-            PassKind::Prompt => None,
+            _ => None,
         };
         let reads = if read_bytes > 0 {
             // A few pages can be less than one byte per pass.
@@ -319,7 +341,7 @@ impl<'a> Report<'a> {
         let mut text = heading("Disk reads by kind of tensor");
         let averaged = match self.kind {
             PassKind::Generating => "the passes that generated text",
-            PassKind::Prompt => "all passes",
+            _ => "all passes",
         };
         let without_gpu = match self.gpu_bytes() {
             0 => "",
@@ -366,9 +388,13 @@ impl<'a> Report<'a> {
             format!("{} ({percent})", bytes(*size))
         });
         let folios: Vec<String> = folios.collect();
+        // The file can be in the page cache although the engine only uses copies.
+        let uses_file = locations.file.bytes() + locations.unknown.bytes() > 0;
         let folios = match folios.as_slice() {
-            [] => String::new(),
-            sizes => format!(" Most common folio sizes: {}.", enumerate(sizes)),
+            sizes @ [_, ..] if uses_file => {
+                format!(" Most common folio sizes: {}.", enumerate(sizes))
+            }
+            _ => String::new(),
         };
         let in_ram = part_of(in_ram_bytes, total_bytes);
         format!("{bound}{in_ram} after the last pass.{folios}")
@@ -516,7 +542,7 @@ impl<'a> Report<'a> {
         if usage.passes() <= MIN_PASSES {
             let passes = match self.kind {
                 PassKind::Generating => "passes that generate text",
-                PassKind::Prompt => "passes",
+                _ => "passes",
             };
             return text
                 + &paragraph(&format!(
@@ -644,13 +670,7 @@ fn generation_text(passes: &[&Pass]) -> String {
             format!(" (incl. drafts from {draft_text})")
         }
     };
-    let (mut timed_passes, mut total_ns) = (0, 0_u64);
-    for pass in passes {
-        if let PassEnd::Completed { ns: Some(ns) } = pass.end {
-            timed_passes += 1;
-            total_ns = total_ns.saturating_add(ns);
-        }
-    }
+    let (timed_passes, total_ns) = total_time(passes);
     let has_one_token = |pass: &&Pass| pass.tokens == 1 && pass.draft_passes == 0;
     let unit = match passes.iter().all(has_one_token) {
         true => "tokens/s",
@@ -662,6 +682,26 @@ fn generation_text(passes: &[&Pass]) -> String {
     let tokens = passes.iter().map(|pass| u64::from(pass.outputs)).sum();
     let (tokens, passes) = (plural(tokens, "token", "tokens"), passes_text(passes));
     format!("{tokens}{drafts} in {passes}{}.", speed.unwrap_or_default())
+}
+
+/// `3 passes, 0.13 s on average.` This isn't the number of images: one can be split into several
+/// parts, and a pass can encode several at once.
+fn encoder_text(passes: &[&Pass]) -> String {
+    let (timed_passes, total_ns) = total_time(passes);
+    let average = total_ns.checked_div(timed_passes).map(duration);
+    let average = average.map(|average| format!(", {average} on average"));
+    format!("{}{}.", passes_text(passes), average.unwrap_or_default())
+}
+
+/// Returns the number of passes whose duration is known, and their total duration.
+fn total_time(passes: &[&Pass]) -> (u64, u64) {
+    let times = passes.iter().filter_map(|pass| match pass.end {
+        PassEnd::Completed { ns } => ns,
+        PassEnd::Running | PassEnd::Missing => None,
+    });
+    times.fold((0, 0), |(passes, total_ns), ns| {
+        (passes + 1, total_ns.saturating_add(ns))
+    })
 }
 
 /// `57 tokens`

@@ -69,10 +69,11 @@ pub(crate) fn draw_page(canvas: &mut Canvas, frame: &FrameData, settings: &ViewS
         }
         return;
     };
+    let shows_text = text::is_shown(settings, frame.sources) && text::is_known(frame.sources);
     let list = PassList {
         shown: model,
         model_bytes: model_bytes(model),
-        show_text: text::is_shown(settings, frame.sources) && text::is_known(frame.sources),
+        show_text: shows_text && model.has_text(),
         rows: rows(model),
     };
     // Above the list are the title and the column headings, and below it are an empty row, the
@@ -255,10 +256,13 @@ fn disk_percent(from_disk: Amount, used: Amount) -> String {
     }
 }
 
-/// `1`, `4 (3 draft passes)`, `512 (prompt)`
+/// `1`, `4 (3 draft passes)`, `512 (prompt)`, or `image` for a pass of an encoder
 fn tokens_text(pass: &Pass) -> String {
     let tokens = count(pass.tokens.into());
     match (pass.kind, pass.draft_passes) {
+        (PassKind::Image, _) => "image".to_owned(),
+        (PassKind::Audio, _) => "audio".to_owned(),
+        (PassKind::AudioOutput, _) => "audio output".to_owned(),
         (PassKind::Prompt, _) => format!("{tokens} (prompt)"),
         (PassKind::Generating, 0) => tokens,
         (PassKind::Generating, draft_passes) => {

@@ -14,7 +14,7 @@ const MIB: u64 = 1 << 20;
 
 /// All scenes in this file. Unused in the example, which refers to each of them by name.
 #[allow(dead_code)]
-pub const ALL: [fn() -> Scene; 36] = [
+pub const ALL: [fn() -> Scene; 37] = [
     low_memory,
     text,
     lost_text,
@@ -28,6 +28,7 @@ pub const ALL: [fn() -> Scene; 36] = [
     prompt,
     draft_model,
     image_encoder,
+    encoded_images,
     shared_interval,
     shared_interval_without_end,
     waiting,
@@ -231,9 +232,21 @@ pub fn image_encoder() -> Scene {
     let all: Vec<_> = model.tensors().map(|(id, _)| id).collect();
     let mut scene = Scene::new(model, 0).with_location(Location::Copied, &all);
     scene.position = (2, 2);
-    scene.has_encoder = true;
+    // Only the context of the text model has one.
+    scene.cache_bytes = None;
     scene.state(EngineState::Live, 60);
     scene
+}
+
+/// The same after two images.
+pub fn encoded_images() -> Scene {
+    let image = PassParams {
+        tokens: 0,
+        kind: PassKind::Image,
+        duration_ns: 1_300_000_000,
+        ..ONE_TOKEN
+    };
+    image_encoder().run(2, image)
 }
 
 /// Two passes ended within the same interval, so their disk reads can't be told apart.

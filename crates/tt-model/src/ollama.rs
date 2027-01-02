@@ -72,12 +72,23 @@ pub(crate) fn renamed(architecture: &str, name: &str) -> Option<String> {
     Some(format!("{}{new}", &name[..name.len() - general.len()]))
 }
 
-/// Whether a tensor with this name belongs to an encoder.
-pub(crate) fn has_encoder_name(name: &str) -> bool {
+/// Returns whether a tensor with this name in the engine belongs to an encoder for images or audio. In
+/// Ollama's older format, the encoder can be in the same file as the text model.
+pub fn is_encoder_tensor(name: &str) -> bool {
     ENCODER_PARTS.iter().any(|start| name.starts_with(start))
+}
+
+/// Removes the letter for the encoder from the name of a tensor in one of its layers, for example from
+/// `v.blk.0.attn_q.weight`. If the file contains an encoder for images and one for audio, their layers
+/// with the same number count as one layer.
+// ENGINE(llama.cpp b13710): tools/mtmd/mtmd-impl.h TN_ATTN_Q
+pub(crate) fn without_encoder<'a>(architecture: &str, name: &'a str) -> &'a str {
+    let rest = name.strip_prefix("v.").or_else(|| name.strip_prefix("a."));
+    let rest = rest.filter(|rest| architecture == ENCODER && rest.starts_with("blk."));
+    rest.unwrap_or(name)
 }
 
 /// Whether the tensor belongs to an encoder or an MTP layer in the file of a text model.
 pub(crate) fn is_outside_text_model(architecture: &str, name: &str) -> bool {
-    architecture != ENCODER && (has_encoder_name(name) || name.starts_with("mtp."))
+    architecture != ENCODER && (is_encoder_tensor(name) || name.starts_with("mtp."))
 }

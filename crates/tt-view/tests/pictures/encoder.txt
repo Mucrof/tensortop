@@ -1,0 +1,55 @@
+ tensortop   llama-server 4711   mmproj-gemma-3-4b-it-f16   811 MiB        LIVE
+ pass 2      1.3 s    image          used 809 MiB 100 %    in RAM 809 MiB 100 %
+ from disk   0         809 MiB of the file is cached, but only the copy is used
+ last 2 passes    used 809 MiB 100 %  need 809 MiB 100 %
+     n qkvo ffn    in RAM    from disk  location
+   0 █ ████ ██     100 %     0          29 MiB copied
+   1 █ ████ ██     100 %     0          29 MiB copied
+   2 █ ████ ██     100 %     0          29 MiB copied
+   3 █ ████ ██     100 %     0          29 MiB copied
+   4 █ ████ ██     100 %     0          29 MiB copied
+   5 █ ████ ██     100 %     0          29 MiB copied
+   6 █ ████ ██     100 %     0          29 MiB copied
+   7 █ ████ ██     100 %     0          29 MiB copied
+   8 █ ████ ██     100 %     0          29 MiB copied
+   9 █ ████ ██     100 %     0          29 MiB copied
+  10 █ ████ ██     100 %     0          29 MiB copied
+  11 █ ████ ██     100 %     0          29 MiB copied
+  12 █ ████ ██     100 %     0          29 MiB copied
+  13 █ ████ ██     100 %     0          29 MiB copied
+ end █
+ █ used
+ This multimodal projector only runs for images or audio.
+ Model 2 of 2. Press m to switch.
+ space pause   ←→ pass   w window   m next model   ? help   q quit
+--------------------------------------------------------------------------------
+ aaaaaaaaa   ............ ....   bbbbbbbbbbbbbbbbbbbbbbbb   ... ...        bbbb
+ aaaa .      ... .    .....          aaaa ... ... ... .    cc ccc ... ... ... .
+ dddd dddd   .         ... ... .. eee eeee .. ....... ... .... ccc cccc .. ....
+ aaaa a aaaaaa    aaaa ... ... ... .  aaaa ... ... ... .
+     a aaaa aaa    aa aaa    aaaa aaaa  aaaaaaaa
+   . c cccc cc     ... .     .          .. ... cccccc
+   . c cccc cc     ... .     .          .. ... cccccc
+   . c cccc cc     ... .     .          .. ... cccccc
+   . c cccc cc     ... .     .          .. ... cccccc
+   . c cccc cc     ... .     .          .. ... cccccc
+   . c cccc cc     ... .     .          .. ... cccccc
+   . c cccc cc     ... .     .          .. ... cccccc
+   . c cccc cc     ... .     .          .. ... cccccc
+   . c cccc cc     ... .     .          .. ... cccccc
+   . c cccc cc     ... .     .          .. ... cccccc
+  .. c cccc cc     ... .     .          .. ... cccccc
+  .. c cccc cc     ... .     .          .. ... cccccc
+  .. c cccc cc     ... .     .          .. ... cccccc
+  .. c cccc cc     ... .     .          .. ... cccccc
+ ... c
+ . aaaa
+ .... .......... ......... .... .... ... ...... .. ......
+ ..... . .. .. ..... . .. .......
+ bbbbb aaaaa   bb aaaa   b aaaaaa   b aaaa aaaaa   b aaaa   b aaaa
+--------------------------------------------------------------------------------
+a: faint
+b: bold
+c: LightMagenta
+d: LightYellow
+e: LightBlue

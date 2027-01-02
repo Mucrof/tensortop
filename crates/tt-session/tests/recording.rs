@@ -299,14 +299,14 @@ fn earlier_format_versions_are_accepted_and_later_ones_rejected() {
             r#"{{"tensortop":{version},"version":"0.1.0","page":4096,"sources":{{}}}}"#
         ))
     };
-    assert_eq!(VERSION, 3);
-    for version in [1, 2, 3] {
+    assert_eq!(VERSION, 4);
+    for version in [1, 2, 3, 4] {
         assert!(head(version).is_ok(), "{version}");
     }
-    for version in [0, 4] {
+    for version in [0, 5] {
         let reason = head(version).unwrap_err().to_string();
         let wanted = format!(
-            "the recording has format version {version}, but only versions 1 to 3 are supported"
+            "the recording has format version {version}, but only versions 1 to 4 are supported"
         );
         assert_eq!(reason, wanted);
     }

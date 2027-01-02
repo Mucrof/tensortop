@@ -196,7 +196,13 @@ impl Scene {
         let experts = model.expert_sets().iter();
         let experts =
             experts.map(|set| vec![Expert::default(); usize::try_from(set.experts).unwrap()]);
-        let working = [Source::Tensors, Source::Experts, Source::Ram, Source::Disk];
+        let working = [
+            Source::Tensors,
+            Source::Experts,
+            Source::Encoders,
+            Source::Ram,
+            Source::Disk,
+        ];
         Scene {
             origin: Origin::Live,
             start: start(),
@@ -215,7 +221,7 @@ impl Scene {
             awaits_next: false,
             has_next: false,
             position: (1, 1),
-            has_encoder: false,
+            has_encoder: model.is_encoder(),
             load_state: Some(LoadState::Loaded),
             kept: None,
             passes_left_out: 0,
@@ -690,10 +696,15 @@ impl Scene {
             .find(|simulated| simulated.pass.number == pass)
     }
 
+    /// Returns the last passes that generated text, or those of an encoder that did the same as the
+    /// latest one.
     fn window(&self) -> impl Iterator<Item = &SimulatedPass> {
+        let kind = self.passes.last().map(|pass| pass.pass.kind);
+        let kind = kind.filter(|kind| *kind != PassKind::Prompt);
+        let kind = kind.unwrap_or(PassKind::Generating);
         let passes = self.passes.iter().rev();
-        let generating = passes.filter(|pass| pass.pass.kind == PassKind::Generating);
-        generating.take(WINDOW)
+        let same = passes.filter(move |pass| pass.pass.kind == kind);
+        same.take(WINDOW)
     }
 
     fn range_usage<'a>(&self, passes: impl Iterator<Item = &'a SimulatedPass>) -> RangeUsage {

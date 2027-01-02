@@ -371,6 +371,7 @@ pub(super) fn source_word(source: Source) -> &'static str {
     match source {
         Source::Tensors => "tensors",
         Source::Experts => "experts",
+        Source::Encoders => "encoders",
         Source::Ram => "ram",
         Source::Disk => "disk",
         Source::Accessed => "accessed",

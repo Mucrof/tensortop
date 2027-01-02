@@ -15,7 +15,8 @@ pub struct Time(pub u64);
 pub struct ModelId(pub u32);
 
 /// Identifies a llama.cpp context, which has the KV cache and the compute graphs of a model. A
-/// draft model or a multi-token prediction head has a separate context.
+/// draft model or a multi-token prediction head has a separate context. An encoder for images or audio
+/// has no llama.cpp context. Its number then stands for the scheduler that computes its graphs.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct ContextId(pub u32);
 
@@ -135,6 +136,8 @@ pub enum Source {
     Tensors,
     /// Which experts are used.
     Experts,
+    /// Passes of encoders for images and audio, whose model is in a separate file.
+    Encoders,
     /// Which pages are in RAM.
     Ram,
     /// Which pages are read from disk and evicted.
@@ -319,8 +322,9 @@ pub struct PassBegan {
     pub call: CallId,
     pub at: Time,
     pub graph: GraphId,
-    /// Number of input tokens. 0 if the call only prepares the next pass over the model, as the
-    /// encoder of a draft model does. The graph of such a call has a separate context number.
+    /// Number of input tokens. An encoder for images or audio usually has none. In any other model, a
+    /// call without tokens only prepares the next pass, as the encoder of a draft model does, and its
+    /// graph has a separate context number.
     pub tokens: u32,
     /// Number of tokens that request logits. Equal to `tokens` in a pass that generates text. At most
     /// 1 if the number is unknown, or if the engine computes something else, such as an embedding.

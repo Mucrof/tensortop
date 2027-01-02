@@ -61,7 +61,7 @@ pub struct ShownModel<'a> {
     pub position: Option<usize>,
     /// Number of models that the user can switch between.
     pub model_count: usize,
-    /// Whether one of these models contains an encoder for images or audio.
+    /// Whether one of these models is an encoder for images or audio.
     pub has_encoder: bool,
     /// `None` if there hasn't been a pass yet.
     pub pass: Option<&'a Pass>,
@@ -69,7 +69,7 @@ pub struct ShownModel<'a> {
     pub available_passes: Option<(PassNumber, PassNumber)>,
     /// Number of passes that can't be shown, because they used another llama.cpp context.
     pub passes_left_out: u64,
-    /// The last generating passes up to this one.
+    /// The last generating passes up to this one. For an encoder, the last ones of the same kind.
     pub window: RangeUsage,
     /// The passes that processed the same prompt, up to this one. `None` if this pass generates
     /// text.
@@ -295,8 +295,12 @@ impl<'a> ShownModel<'a> {
             used: run.working_set(&all),
         };
         let pass = after.pass();
-        let reads_prompt = pass.is_some_and(|pass| pass.kind == PassKind::Prompt);
-        let window = after.window(PassKind::Generating, WINDOW);
+        let kind = pass.map_or(PassKind::Generating, |pass| pass.kind);
+        let (reads_prompt, window_kind) = match kind {
+            PassKind::Prompt => (true, PassKind::Generating),
+            kind => (false, kind),
+        };
+        let window = after.window(window_kind, WINDOW);
         let mut kept = session.passes(id).map(|pass| pass.number);
         let oldest = kept.next();
         let newest = kept.next_back().or(oldest);
@@ -314,9 +318,9 @@ impl<'a> ShownModel<'a> {
             };
             Stats { disk, ..stats }
         };
-        let has_encoder = |id: &ModelId| {
+        let is_encoder = |id: &ModelId| {
             let model = session.current(*id).map(|now| now.model());
-            model.is_some_and(Model::has_encoder)
+            model.is_some_and(Model::is_encoder)
         };
         let tensors = session.sources().get(&Source::Tensors);
         let is_untraceable = !has_pass && matches!(tensors, Some(SourceState::Unavailable(_)));
@@ -327,7 +331,7 @@ impl<'a> ShownModel<'a> {
             load_state: session.load_state(id).unwrap_or(LoadState::Unloaded),
             position: index.map(|index| index + 1),
             model_count: models.len(),
-            has_encoder: models.iter().any(has_encoder),
+            has_encoder: models.iter().any(is_encoder),
             pass,
             available_passes: oldest.zip(newest),
             passes_left_out: session.passes_left_out(id),
@@ -367,6 +371,11 @@ impl<'a> ShownModel<'a> {
             (None, Some(_)) => UsageSource::AccessedBits,
             (None, None) => UsageSource::None,
         }
+    }
+
+    /// Whether the passes of this model process tokens, which have a text.
+    pub(crate) fn has_text(&self) -> bool {
+        !self.model.is_encoder()
     }
 
     /// Whether the user can switch to another model.

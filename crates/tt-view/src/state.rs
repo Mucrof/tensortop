@@ -33,6 +33,7 @@ pub(crate) fn label(frame: &FrameData) -> String {
         EngineState::Waiting => "WAITING".to_owned(),
         EngineState::Live => "LIVE".to_owned(),
         EngineState::Working => format!("WORKING {lasts}"),
+        EngineState::Encoding => format!("ENCODING {lasts}"),
         EngineState::Idle => format!("IDLE {lasts}"),
         EngineState::NoPasses => "NO PASSES".to_owned(),
         EngineState::NoModel => "NO MODEL".to_owned(),
@@ -69,11 +70,24 @@ fn is_detached(frame: &FrameData) -> bool {
     frame.is_finished && frame.engine.state != EngineState::Ended
 }
 
-/// Whether the passes of this engine can't be traced. The pages about its model then only show how
-/// much of the file is in RAM and what is read from disk.
+/// Whether the passes of the shown model aren't traced. The pages about it then only show how much of
+/// the file is in RAM and what is read from disk.
 pub(crate) fn passes_are_unavailable(frame: &FrameData) -> bool {
+    let has_no_pass = |shown: &ShownModel| shown.pass.is_none();
+    frame.model.as_ref().is_some_and(has_no_pass)
+        && (no_tensors_reason(frame).is_some()
+            || shows_encoder(frame) && !encoders_are_traced(frame))
+}
+
+/// Whether the pages are about an encoder for images or audio.
+fn shows_encoder(frame: &FrameData) -> bool {
     let model = frame.model.as_ref();
-    model.is_some_and(|shown| shown.pass.is_none()) && no_tensors_reason(frame).is_some()
+    model.is_some_and(|shown| shown.model.is_encoder())
+}
+
+/// Recordings by earlier versions don't contain the passes of encoders.
+fn encoders_are_traced(frame: &FrameData) -> bool {
+    frame.sources.get(&Source::Encoders) == Some(&SourceState::Working)
 }
 
 /// Whether the pages show what the CPU accessed, because the passes can't be traced.
@@ -90,24 +104,40 @@ fn no_tensors_reason<'a>(frame: &'a FrameData) -> Option<&'a Reason> {
     }
 }
 
-/// Whether the pages are about an encoder for images or audio. Its passes aren't traced, although
-/// those of the text model may be.
-pub(crate) fn shows_encoder(frame: &FrameData) -> bool {
-    let model = frame.model.as_ref();
-    model.is_some_and(|shown| shown.model.is_encoder())
+/// Returns a message if the pages are about an encoder, because its file can have any name.
+fn encoder_message(frame: &FrameData) -> Option<&'static str> {
+    shows_encoder(frame).then(|| match frame.sources.get(&Source::Encoders) {
+        None | Some(SourceState::Off) => {
+            "This recording doesn't contain the passes for images and audio."
+        }
+        Some(_) => "This multimodal projector only runs for images or audio.",
+    })
 }
 
-const ENCODER: &str = "This is an encoder for images or audio. Its passes are not traced.";
+/// Explains why the passes of an encoder for images or audio are missing.
+pub fn no_encoders_message(reason: &Reason) -> String {
+    match reason {
+        // The user can fix this one.
+        Reason::NoFile => {
+            "The encoder's file (mmproj) was not found. Pass its path with --model.".to_owned()
+        }
+        reason => format!("{NO_ENCODERS}: {}.", reason_text(reason)),
+    }
+}
 
 /// Replaces the list of passes if there is none.
 pub(crate) fn no_passes_message(frame: &FrameData) -> String {
-    match no_tensors_reason(frame) {
-        _ if shows_encoder(frame) => ENCODER.to_owned(),
-        Some(reason) => format!(
+    match (no_tensors_reason(frame), encoder_message(frame)) {
+        (Some(reason), _) => format!(
             "The passes of this engine can't be traced: {}.",
             reason_text(reason)
         ),
-        None => "No passes yet.".to_owned(),
+        (None, Some(message)) => match frame.sources.get(&Source::Encoders) {
+            Some(SourceState::Working) => format!("No passes yet. {message}"),
+            Some(SourceState::Unavailable(reason)) => no_encoders_message(reason),
+            None | Some(SourceState::Off) => message.to_owned(),
+        },
+        (None, None) => "No passes yet.".to_owned(),
     }
 }
 
@@ -131,6 +161,7 @@ const UNCERTAIN_WITHOUT_PASS: &str =
     "Some of these reads may be for other programs, or ZFS cache hits.";
 
 const NO_TENSORS: &str = "Tensor usage is unavailable";
+const NO_ENCODERS: &str = "Passes for images and audio are unknown";
 const NO_ACCESSES: &str = "Accessed tensors are unknown";
 
 /// Explains why tensor usage can't be observed, for commands that have no screen.
@@ -223,8 +254,8 @@ pub(crate) fn page_messages(frame: &FrameData, findings: Option<PageFindings>) -
     }
     let model = frame.model.as_ref();
     let passes = model.map(|shown| shown.window.passes);
-    if shows_encoder(frame) {
-        lines.push(ENCODER.to_owned());
+    if let Some(message) = encoder_message(frame) {
+        lines.push(message.to_owned());
     } else if passes == Some(0)
         && findings
             .as_ref()
@@ -307,7 +338,7 @@ pub(crate) fn model_messages(
     let used = shown
         .pass
         .is_some_and(|pass| matches!(pass.end, PassEnd::Completed { .. }));
-    if dense && used {
+    if dense && used && shown.has_text() {
         lines.push("This model is dense, so every token uses all of its layers.".to_owned());
     }
     lines
@@ -374,15 +405,22 @@ fn source_messages(frame: &FrameData) -> Vec<String> {
     };
     let [ram, disk, accessed] = [Source::Ram, Source::Disk, Source::Accessed].map(reason);
     let say = |message: &str, reason| with_reason(frame, message, reason);
+    // If nothing can be traced, there's another message about that.
+    let encoders = reason(Source::Encoders).filter(|_| no_tensors_reason(frame).is_none());
+    let encoders = encoders.map(|reason| match reason {
+        Reason::NoFile if frame.origin == Origin::Live => no_encoders_message(reason),
+        reason => say(NO_ENCODERS, reason),
+    });
     // Only if the user has enabled this source. Otherwise it's off.
     let accessed = accessed.map(|reason| say(NO_ACCESSES, reason));
     if let Some(reason) = ram.filter(|_| ram == disk) {
         let both = say("RAM usage and disk reads are unknown", reason);
-        return [both].into_iter().chain(accessed).collect();
+        return encoders.into_iter().chain([both]).chain(accessed).collect();
     }
     let ram = ram.map(|reason| say("RAM usage is unknown", reason));
     let disk = disk.map(|reason| say("Disk reads are unknown", reason));
-    ram.into_iter().chain(disk).chain(accessed).collect()
+    let all = encoders.into_iter().chain(ram).chain(disk);
+    all.chain(accessed).collect()
 }
 
 fn history_message(shown: &ShownModel) -> String {
@@ -431,18 +469,23 @@ fn engine_message(frame: &FrameData) -> Option<String> {
                 Some(message) => message,
                 None => "Waiting for a request. The map shows the last pass.".to_owned(),
             },
-            None if shows_encoder(frame) => return None,
+            // There's another message about this.
+            None if encoder_message(frame).is_some() => return None,
             None if recorded => "No passes yet.".to_owned(),
             None => "Attached. Send a request to the engine to see its passes.".to_owned(),
         },
-        EngineState::Working => {
+        EngineState::Working | EngineState::Encoding
+            if pass.is_some_and(|pass| pass.end == PassEnd::Running) =>
+        {
             "This pass is still running, so its numbers are incomplete.".to_owned()
         }
-        EngineState::NoPasses if shown.is_some_and(|shown| shown.has_encoder) => {
-            "The engine is busy without a pass. It may be encoding an image or audio.".to_owned()
-        }
+        // The shown pass is over, or the model hasn't had one yet.
+        EngineState::Encoding => "The engine is encoding an image or audio.".to_owned(),
+        EngineState::Working => "The engine is computing another pass.".to_owned(),
+        // For example, the encoder in a model file by Ollama can't always be traced.
         EngineState::NoPasses => {
-            "The engine is busy, but no pass was detected. It may be loading a model.".to_owned()
+            "No pass was detected. The engine may be loading a model or encoding an image."
+                .to_owned()
         }
         EngineState::NoModel => {
             let target = frame.start.and_then(|start| start.target.as_ref());

@@ -287,7 +287,8 @@ fn draw_map_page(
     let room = canvas.height().saturating_sub(head.rows() + 3);
     let mut text_rows = to_column(wrap_all(&common_messages(frame), window).len());
     // There's no text before the first pass. Its row is used for the message about that.
-    let shows_text = shown.pass.is_some() && text::is_shown(settings, frame.sources);
+    let has_text = shown.pass.is_some() && shown.has_text();
+    let shows_text = has_text && text::is_shown(settings, frame.sources);
     if text_rows > 0 && shows_text {
         text_rows += 1;
     }
@@ -397,7 +398,8 @@ pub(crate) fn hints(
         hints.push(hint("p", "passes", 4));
     }
     let shows_text = text::is_shown(settings, frame.sources);
-    if has_passes && on_map && (shows_text || text::is_known(frame.sources)) {
+    let has_text = has_passes && model.is_some_and(ShownModel::has_text);
+    if has_text && on_map && (shows_text || text::is_known(frame.sources)) {
         let other = if shows_text { "hide text" } else { "text" };
         hints.push(hint("t", other, 5));
     }

@@ -4,6 +4,7 @@
 
 mod adapters;
 mod drafts;
+mod encoders;
 mod files;
 mod gpu;
 mod idle;
@@ -218,7 +219,8 @@ fn model_dir(name: &str) -> PathBuf {
 }
 
 /// Delays each pass of an engine that builds a new graph for most of them. With such small models, a
-/// pass would otherwise be over before tensortop has read its graph.
+/// pass would otherwise be over before tensortop has read its graph. This has no effect on llama.cpp
+/// from Ubuntu's packages, because their libraries are linked with `-Bsymbolic-functions`.
 const DELAY: (&str, &str) = ("DELAY_MS", "5");
 
 /// Starts the engine with a preloaded library that does something in the middle of every pass,

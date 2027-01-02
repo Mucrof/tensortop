@@ -18,7 +18,7 @@ use crate::live::{MIN_SIZE, ViewSettings, draw_detail_header, hints};
 use crate::map::{Map, SELECTION_MARK};
 use crate::map_cells::MapCells;
 use crate::map_text::{UnknownLocation, accessed_amount, in_ram, location_names};
-use crate::state::{PageFindings, page_messages, passes_are_unavailable, shows_encoder};
+use crate::state::{PageFindings, page_messages, passes_are_unavailable};
 use crate::{ColorSupport, legend};
 
 /// Alignment of a column. `Left` is the position where the text starts, `Right` is the position
@@ -154,7 +154,7 @@ pub(crate) fn draw_page(
         width,
     };
     let unnamed = UnknownLocation::new(frame, shown, &total);
-    let passes_unavailable = passes_are_unavailable(frame) || shows_encoder(frame);
+    let passes_unavailable = passes_are_unavailable(frame);
     let mut columns = LIVE_COLUMNS;
     if shown.accessed.is_some() {
         columns[3] = ACCESSED_COLUMN;

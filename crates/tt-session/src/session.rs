@@ -47,9 +47,10 @@ impl From<&str> for InvalidObservation {
     }
 }
 
-const SOURCES: [Source; 6] = [
+const SOURCES: [Source; 7] = [
     Source::Tensors,
     Source::Experts,
+    Source::Encoders,
     Source::Ram,
     Source::Disk,
     Source::Accessed,
@@ -360,9 +361,16 @@ impl Session {
     /// Records that a new or reloaded model is present at the same time as the other models that
     /// haven't been unloaded.
     fn record_coexisting(&mut self, id: ModelId) {
+        // An encoder for images or audio is never a draft model, even if the engine reads more of it
+        // than of the text model.
+        let is_encoder = |model: &ModelState| model.model.is_encoder();
+        if self.models.get(&id).is_some_and(is_encoder) {
+            return;
+        }
         let mut loaded = BTreeSet::new();
         for (other, model) in &mut self.models {
-            if *other != id && model.load_state != LoadState::Unloaded {
+            let is_loaded = model.load_state != LoadState::Unloaded;
+            if *other != id && is_loaded && !is_encoder(model) {
                 model.coexisting.insert(id);
                 loaded.insert(*other);
             }
@@ -379,9 +387,8 @@ impl Session {
             .ok_or("unknown model")?;
         let graph = Graph::new(recorded, &model.model, &model.layout)?;
         if let Some(known) = self.graphs.get(&recorded.graph) {
-            let context = model.contexts.get(known.context);
             let is_same = known.model == recorded.model
-                && context.is_some_and(|context| context.context == recorded.context)
+                && find_context(model, recorded.context) == Some(known.context)
                 && model.graphs.get(known.graph) == Some(&graph);
             return match is_same {
                 true => Ok(()),
@@ -485,6 +492,7 @@ impl Session {
         model.use_graph(at.graph);
         let graph = model.graphs.get(at.graph);
         let computes_logits = graph.is_none_or(|graph| graph.computes_logits);
+        let encoder_kind = graph.and_then(|graph| graph.encoder_kind);
         let access = Arc::clone(&model.access);
         // If only the model and the clone above refer to it, no earlier pass shares it.
         let is_new = Arc::strong_count(&access) == 2;
@@ -498,11 +506,16 @@ impl Session {
                 .passes
                 .change(before, |pass| pass.pass.end = PassEnd::Missing);
         }
-        let others = u32::try_from(self.passes_begun - begun_before).unwrap_or(u32::MAX);
+        let others = match encoder_kind {
+            // The passes of the text model between two images aren't draft passes.
+            Some(_) => 0,
+            None => u32::try_from(self.passes_begun - begun_before).unwrap_or(u32::MAX),
+        };
         // A compute call without input tokens, such as the encoder of a draft model, only prepares
         // the next pass. So it's a part of that pass, but doesn't count as a draft pass, and its
-        // context doesn't become the main one.
-        let has_tokens = event.tokens > 0;
+        // context doesn't become the main one. Most passes of an encoder for images or audio have no
+        // tokens either. They don't count as draft passes of the text model, but they are listed.
+        let has_tokens = event.tokens > 0 && encoder_kind.is_none();
         let has_all_outputs = computes_logits && event.outputs >= event.tokens;
         // If a single token of a long prompt is left for the last pass, it requests logits, like a
         // generated token. With parallel requests, a generated token can also follow a part of a
@@ -525,10 +538,11 @@ impl Session {
             true => PassKind::Generating,
             false => PassKind::Prompt,
         };
-        let kind = kind_if(generates);
+        let kind = encoder_kind.unwrap_or(kind_if(generates));
         // Some draft models request no logits for the whole prompt. Their next pass is a draft.
         // ENGINE(llama.cpp b13710): common/speculative.cpp common_speculative_impl_draft_mtp::process
         let draft_kind = kind_if(has_all_outputs || computes_logits && continues_text);
+        let draft_kind = encoder_kind.unwrap_or(draft_kind);
         self.passes_begun += u64::from(has_tokens);
         context.separate_passes += u64::from(has_tokens);
         context.pass_counter = Some(self.passes_begun);
@@ -571,7 +585,7 @@ impl Session {
             // The locations in the graph of this pass are from before the unload.
             model.forget_locations(line);
         }
-        if has_tokens {
+        if has_tokens || encoder_kind.is_some() {
             model.update_main(at.context);
         }
         model.assign_drafts(at.context);
@@ -829,8 +843,9 @@ impl Session {
     }
 
     /// The models that are loaded or loading, starting with the one of which the engine reads the
-    /// most. If there are none, the ones that were unloaded last. An image encoder has no passes, so
-    /// it comes last, and the unloaded models are also returned if nothing else is loaded.
+    /// most. If there are none, the ones that were unloaded last. An encoder for images or audio only
+    /// works for a text model, so it comes last, and the unloaded models are also returned if nothing
+    /// else is loaded.
     pub fn models(&self) -> Vec<ModelId> {
         let mut shown: Vec<(&ModelId, &ModelState)> = self.models.iter().collect();
         let is_unloaded = |model: &ModelState| model.load_state == LoadState::Unloaded;
@@ -1017,13 +1032,20 @@ pub fn graph_entries(tensors: usize) -> usize {
     tensors.max(MIN_GRAPH_ENTRIES)
 }
 
+/// Returns the index of a known context in its model.
+fn find_context(model: &ModelState, context: ContextId) -> Option<usize> {
+    let mut contexts = model.contexts.iter();
+    // A file can contain an encoder for images and one for audio. Up to b12260, llama.cpp creates a
+    // scheduler for each of them, so they look like two contexts. Their passes are kept in one list,
+    // because none of them is a draft pass.
+    // ENGINE(llama.cpp b8681): tools/mtmd/clip.cpp clip_init
+    let is_same = |state: &ContextState| state.context == context || model.model.is_encoder();
+    contexts.position(is_same)
+}
+
 /// Returns the index of a context in its model. Adds the context if it's new.
 fn context_index(model: &mut ModelState, line: Line, context: ContextId) -> usize {
-    let known = model
-        .contexts
-        .iter()
-        .position(|context_state| context_state.context == context);
-    known.unwrap_or_else(|| {
+    find_context(model, context).unwrap_or_else(|| {
         model.contexts.push(ContextState::new(context, line));
         model.contexts.len() - 1
     })
@@ -1276,7 +1298,7 @@ impl<'a> ModelView<'a> {
             // Only the last pass of a prompt requests logits. If an earlier pass requested some, it
             // was the end of the previous prompt.
             let is_another = !passes.is_empty() && pass.outputs > 0;
-            if pass.kind == PassKind::Generating || is_another {
+            if pass.kind != PassKind::Prompt || is_another {
                 break;
             }
             passes.push(number);

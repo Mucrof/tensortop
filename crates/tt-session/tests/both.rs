@@ -140,7 +140,7 @@ fn fast_and_slow_agree_on_run_usage() {
 #[test]
 fn fast_and_slow_agree_on_run_usage_with_a_gpu() {
     let (mut partial, mut only_rows) = (0, 0);
-    for seed in 430..450 {
+    for seed in 430..460 {
         // The first tensor is the embedding table.
         for every in [2, 3, u32::MAX] {
             let mut both = play_run(seed, |tensor| tensor.0 % every != 0);

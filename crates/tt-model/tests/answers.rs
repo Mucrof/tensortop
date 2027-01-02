@@ -4,7 +4,10 @@
 // helper functions.
 #![allow(clippy::unwrap_used)]
 
-use tt_model::{FileIndex, Model, ModelFile, ReadPattern, TableEntry, TensorTable, TensorType};
+use tt_model::{
+    AttentionPart, FileIndex, Model, ModelFile, ReadPattern, TableEntry, TensorKind, TensorTable,
+    TensorType, is_encoder_tensor,
+};
 
 const F32: u32 = 0;
 const F16: u32 = 1;
@@ -324,13 +327,42 @@ fn encoder_is_only_used_if_the_file_contains_nothing_else() {
         let model = model(architecture, &[output, encoder[0], encoder[1]]);
         let is_encoder = architecture == "clip";
         assert_eq!(model.is_encoder(), is_encoder);
-        assert_eq!(model.is_encoder_tensor("output.weight"), is_encoder);
-        assert!(names.iter().all(|name| model.is_encoder_tensor(name)));
         assert_eq!(
             model.one_token_reads().total_bytes(),
             96 * 256 + encoder_bytes
         );
     }
+    assert!(names.into_iter().all(is_encoder_tensor));
+    assert!(!is_encoder_tensor("output.weight"));
+}
+
+/// A file can contain an encoder for images and one for audio.
+#[test]
+fn encoders_have_layers_in_their_own_file() {
+    let tensors: [TensorSpec; 5] = [
+        ("v.patch_embd.weight", F32, &[16, 16, 3, 64]),
+        ("v.blk.0.attn_out.weight", F32, &[64, 64]),
+        ("v.blk.1.ffn_up.weight", F32, &[64, 64]),
+        ("a.blk.1.ffn_up.weight", F32, &[64, 64]),
+        ("mm.a.mlp.1.weight", F32, &[64, 64]),
+    ];
+    let layers_of = |architecture| {
+        let model = model(architecture, &tensors);
+        let layers = model.layers().iter().map(|layer| {
+            let tensors = layer.tensors.iter().map(|id| id.0);
+            (layer.number, tensors.collect::<Vec<_>>())
+        });
+        let output = model.find("v.blk.0.attn_out.weight").unwrap();
+        let kind = model.tensor(output).unwrap().kind;
+        (layers.collect::<Vec<_>>(), kind)
+    };
+    let output = TensorKind::Attention(AttentionPart::Output);
+    assert_eq!(
+        layers_of("clip"),
+        (vec![(0, vec![1]), (1, vec![2, 3])], output)
+    );
+    // The layers of the text model have the same numbers.
+    assert_eq!(layers_of("gemma4"), (vec![], TensorKind::Other));
 }
 
 /// A table can also come from a recording, which is untrusted input like a model file.

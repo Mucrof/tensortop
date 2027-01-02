@@ -162,6 +162,7 @@ fn activity(state: EngineState) -> EngineActivity {
         EngineState::Waiting => EngineActivity::Waiting,
         EngineState::Live => EngineActivity::Live,
         EngineState::Working => EngineActivity::Working,
+        EngineState::Encoding => panic!("the recording has no encoder"),
         EngineState::Idle => EngineActivity::Idle,
         EngineState::NoPasses => EngineActivity::NoPasses,
         EngineState::NoModel => EngineActivity::NoModel,
@@ -286,6 +287,7 @@ fn key(source: Source) -> String {
     let key = match source {
         Source::Tensors => "tensors",
         Source::Experts => "experts",
+        Source::Encoders => "encoders",
         Source::Ram => "ram",
         Source::Disk => "disk",
         Source::Accessed => "accessed",

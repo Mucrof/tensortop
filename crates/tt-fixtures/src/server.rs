@@ -14,6 +14,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::{encoders::Media, routed::token_text};
+
+/// Stands for an image or for audio in the text of a request. By default, the current server uses a
+/// random text.
+// ENGINE(llama.cpp b13710): tools/server/server-common.cpp get_media_marker
+const MEDIA_MARKER: &str = "<__media__>";
+
 /// A running llama-server with two compute threads and one slot. The process is killed on drop, so
 /// it also ends when a test fails.
 #[derive(Debug)]
@@ -26,6 +33,22 @@ pub struct Server {
 #[derive(Clone, Copy, Debug)]
 pub struct Client {
     port: u16,
+}
+
+/// Encodes bytes as text, as the server expects images and audio.
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let encode = |group: &[u8]| {
+        let bits = (0..3).fold(0_u32, |bits, at| {
+            bits << 8 | u32::from(group.get(at).copied().unwrap_or(0))
+        });
+        // Each group of three bytes becomes four digits. Those without any input are replaced by "=".
+        let digits = [18, 12, 6, 0].map(|shift| char::from(DIGITS[(bits >> shift & 63) as usize]));
+        let used = group.len() + 1;
+        let padding = ["", "=", "=="][4 - used];
+        digits[..used].iter().collect::<String>() + padding
+    };
+    bytes.chunks(3).map(encode).collect()
 }
 
 /// Returns the directory with the engine for the tests, which is set in `TENSORTOP_ENGINE_DIR`.
@@ -183,6 +206,7 @@ impl Server {
         let mut program = Command::new(program);
         program
             .args(options)
+            .env("LLAMA_MEDIA_MARKER", MEDIA_MARKER)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -302,6 +326,25 @@ impl Client {
     pub fn complete_with(&self, model: &str, prompt: &[u32], tokens: usize) -> Result<bool> {
         let body = format!(
             r#"{{"model":"{model}","prompt":{prompt:?},"n_predict":{tokens},"temperature":0,"cache_prompt":false,"ignore_eos":true}}"#
+        );
+        let answer = self.request("POST /completion", &body)?;
+        Ok(answer.starts_with("HTTP/1.1 200 "))
+    }
+
+    /// Like [`Client::complete`], for a prompt that contains an image or audio after the first
+    /// `before` tokens. The server has to be started with `--mmproj`.
+    pub fn complete_with_media(
+        &self,
+        before: &[u32],
+        media: &Media,
+        after: &[u32],
+        tokens: usize,
+    ) -> Result<bool> {
+        let text = |tokens: &[u32]| tokens.iter().copied().map(token_text).collect::<String>();
+        let (before, after) = (text(before), text(after));
+        let data = base64(&media.bytes);
+        let body = format!(
+            r#"{{"prompt":{{"prompt_string":"{before}{MEDIA_MARKER}{after}","multimodal_data":["{data}"]}},"n_predict":{tokens},"temperature":0,"cache_prompt":false,"ignore_eos":true}}"#
         );
         let answer = self.request("POST /completion", &body)?;
         Ok(answer.starts_with("HTTP/1.1 200 "))

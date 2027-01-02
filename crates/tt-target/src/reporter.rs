@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use tt_model::{SetId, TensorId};
+use tt_model::{SetId, TensorId, is_encoder_tensor};
 use tt_probe::PageInterval;
 use tt_session::{
     Access, CallId, ComputeGraph, ContextId, DiskInterval, ExpertSelection, FoundLocations,
@@ -82,9 +82,9 @@ struct MatchedGraph {
     no_experts: Vec<UsedExperts>,
 }
 
-/// Identifies a context of llama.cpp. Its compute calls without input tokens are treated like those
-/// of another context, because they aren't passes: they prepare the input for one, as the encoder of
-/// a draft model does.
+/// Identifies a context of llama.cpp, or the scheduler of an encoder for images or audio. The compute
+/// calls of a context that have no input tokens are treated like those of another context, because
+/// they aren't passes: they prepare the input for one, as the encoder of a draft model does.
 /// ENGINE(llama.cpp b13710): common/speculative.cpp common_speculative_impl_draft_eagle3,
 /// common_speculative_impl_draft_dflash
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -241,6 +241,8 @@ pub struct Reporter<'a, T> {
     /// The tensor source is reported as unavailable, because the engine uses a model whose file is
     /// unknown.
     is_file_missing: bool,
+    /// Whether the passes of encoders for images and audio can be traced, as reported last.
+    encoder_state: SourceState,
     /// `None` if page cache tracing is unavailable or was stopped.
     ram: Option<RamTracker>,
     page_tracer: Option<&'a dyn PageTracer>,
@@ -297,6 +299,7 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             last_calls: HashMap::new(),
             has_misplaced_tensor: false,
             is_file_missing: false,
+            encoder_state: SourceState::Working,
             ram: None,
             page_tracer: None,
             search_requests: None,
@@ -433,13 +436,17 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
     /// Requests a memory search if it is due for a loaded model whose tensor locations no compute
     /// graph has shown yet.
     fn search_if_due(&mut self, now_ns: u64) {
-        let is_due = |model: &ReportedModel| {
+        let is_due = |(on_disk, model): (usize, &ReportedModel)| {
             let graph_info = &model.graph_info;
-            let is_needed = graph_info.graphs.is_empty() || graph_info.lacks_originals;
+            // A graph of an encoder doesn't show all locations. The encoders for images and for audio
+            // can be in the same file, and some models don't use the last layer of their encoder.
+            let is_incomplete =
+                graph_info.lacks_originals || self.files.models[on_disk].model.is_encoder();
+            let is_needed = graph_info.graphs.is_empty() || is_incomplete;
             let search = model.search.filter(|_| is_needed);
             search.is_some_and(|search| search.next_ns <= now_ns)
         };
-        let is_wanted = self.loaded_models().any(|(_, model)| is_due(model));
+        let is_wanted = self.loaded_models().any(is_due);
         let Some(search) = &self.search_requests else {
             return;
         };
@@ -1060,9 +1067,21 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
             .filter(|(last, _)| Arc::ptr_eq(last, &graph));
         let matched = match known {
             Some((_, matched)) => matched.clone(),
-            None if !context.has_tokens && !self.prepares_pass(&graph) => return,
             None => {
+                if !context.has_tokens
+                    && let Some(reason) = self.encoder_error(&graph)
+                {
+                    // A part of a draft model isn't needed to trace the passes.
+                    if self.has_encoder_tensor(&graph.reads) {
+                        self.set_encoder_state(SourceState::Unavailable(reason), at);
+                    }
+                    return;
+                }
                 let matched = self.match_graph(context, &graph, at_ns, now_ns);
+                let model = matched.as_ref().map(|matched| matched.model_index);
+                if model.is_some_and(|on_disk| self.files.models[on_disk].model.is_encoder()) {
+                    self.set_encoder_state(SourceState::Working, at);
+                }
                 if self.last_graphs.len() >= MAX_LAST_GRAPHS {
                     self.last_graphs.clear();
                 }
@@ -1127,17 +1146,44 @@ impl<'a, T: FnMut(Observation)> Reporter<'a, T> {
         }
     }
 
-    /// Returns whether a compute call without input tokens prepares a pass of its model. Encoders
-    /// for images and audio aren't traced: they are usually in a separate file, which never has a
-    /// pass. A graph that doesn't match any file isn't an error here, because it isn't needed to
-    /// trace the passes.
-    fn prepares_pass(&self, graph: &Graph) -> bool {
-        self.find_model(graph).is_some_and(|(on_disk, reads)| {
-            let found = &self.files.models[on_disk];
-            let mut weights = reads.iter().filter_map(|(id, _)| self.weights.get(*id));
-            let is_encoder = weights.any(|weight| found.model.is_encoder_tensor(&weight.name));
-            !is_encoder && self.find_misplaced(&reads, found).is_none()
-        })
+    /// Returns why a compute call without input tokens can't be reported. `None` if it's the encoder of
+    /// a draft model, or an encoder for images or audio in a separate file, and its tensors match the
+    /// file. An error doesn't affect the passes of the text model, so they don't count as lost.
+    fn encoder_error(&self, graph: &Graph) -> Option<Reason> {
+        let Some((on_disk, reads)) = self.find_model(graph) else {
+            return Some(Reason::NoFile);
+        };
+        let found = &self.files.models[on_disk];
+        let bad_file = |error: &str| {
+            let path = found.path.display();
+            Some(Reason::BadFile(format!("{path}: {error}")))
+        };
+        // In Ollama's older format, the encoder for images is in the same file as the text model.
+        if !found.model.is_encoder() && self.has_encoder_tensor(&reads) {
+            return bad_file("most tensors of its encoder have other names in the engine");
+        }
+        if !self.other_versions(on_disk, &reads).is_empty() {
+            return bad_file("its tensors differ from those in the engine");
+        }
+        let misplaced = self.find_misplaced(&reads, found)?;
+        let reason = format!("wrong file offset of {misplaced}");
+        Some(Reason::UnknownLayout(reason))
+    }
+
+    /// Whether an encoder for images or audio reads these tensors, judging by their names.
+    fn has_encoder_tensor(&self, reads: &[(WeightId, Access)]) -> bool {
+        let mut weights = reads.iter().filter_map(|(id, _)| self.weights.get(*id));
+        weights.any(|weight| is_encoder_tensor(&weight.name))
+    }
+
+    /// Reports whether the passes of encoders for images and audio can be traced, if that has
+    /// changed.
+    fn set_encoder_state(&mut self, state: SourceState, at: Time) {
+        if self.encoder_state != state {
+            self.encoder_state = state.clone();
+            let source = Source::Encoders;
+            self.report(Observation::SourceChanged { source, state, at });
+        }
     }
 
     /// Remembers the model of a pass for the intervals that will refer to it. Without page cache
@@ -5393,8 +5439,84 @@ mod tests {
         }
     }
 
+    /// An engine that has copied an encoder from a file with two tensors, and a file with this
+    /// architecture.
+    fn engine_with_encoder(path: &Path, architecture: &str) -> (Shell, Files, [Weight; 2]) {
+        let tensors = [("v.blk.0.ln1.weight", 32), ("a.blk.0.ln1.weight", 64)];
+        sparse_model_with(path, &tensors);
+        let shell = Shell::new(&[]);
+        let files = Files::new(shell.process(), &[path.to_owned()]).unwrap();
+        let in_engine = in_the_heap(shell.process());
+        let weights = tensors.map(|(name, size_bytes)| Weight {
+            name: name.to_owned(),
+            size_bytes,
+            rows: 1,
+            ..in_engine.clone()
+        });
+        (shell, with_architecture(files, architecture), weights)
+    }
+
+    /// If the requests only contain images, no graph names the tensors that encode audio.
     #[test]
-    fn call_without_tokens_is_ignored_if_it_prepares_no_pass() {
+    fn memory_is_searched_for_the_tensors_that_an_encoder_has_not_used() {
+        let dir = Directory::new("unused-encoder");
+        let text = graph_reading(&[0]);
+        for (architecture, graph, count) in
+            [("llama", &text, 0), ("clip", &without_tokens(&text), 1)]
+        {
+            let path = dir.0.join(architecture);
+            let (shell, files, [image, audio]) = engine_with_encoder(&path, architecture);
+            let mut observations = Vec::new();
+            let (search, searches) = channel();
+            let reporter = Reporter::new(shell.process(), files, 0, |observation| {
+                observations.push(observation)
+            });
+            let mut reporter = reporter.with_search(search);
+            reporter.handle(weights_message(vec![image.clone()]), 1000);
+            reporter.handle(begin_message(1, 1, graph), 1000);
+            reporter.poll(|| 1_000_000_000);
+            assert_eq!(searches.try_iter().count(), count, "{architecture}");
+            if count == 0 {
+                continue;
+            }
+            let found = found_in(vec![vec![image, audio]]);
+            reporter.handle(Message::SearchResult(found), 1_500_000_000);
+            reporter.poll(|| 9_000_000_000);
+            assert_eq!(searches.try_iter().count(), 0);
+            drop(reporter);
+            let [found] = &found_locations(&observations)[..] else {
+                panic!("{observations:?}");
+            };
+            assert_eq!(found.tensors, [(TensorId(1), Location::Copied)]);
+        }
+    }
+
+    /// The file was replaced after the engine has copied the encoder from it.
+    #[test]
+    fn passes_of_an_encoder_from_a_replaced_file_are_not_lost() {
+        let dir = Directory::new("replaced-encoder");
+        let path = dir.0.join("mmproj.gguf");
+        let (shell, files, [image, audio]) = engine_with_encoder(&path, "clip");
+        let other = Weight {
+            size_bytes: 96,
+            ..audio
+        };
+        let encoder = without_tokens(&graph_reading(&[0, 1]));
+        let messages = vec![
+            weights_message(vec![image, other]),
+            begin_message(1, 1, &encoder),
+            begin_message(2, 1, &encoder),
+        ];
+        let observations = observe_in(shell.process(), files, messages);
+        let error = "its tensors differ from those in the engine";
+        let reason = Reason::BadFile(format!("{}: {error}", path.display()));
+        let state = SourceState::Unavailable(reason);
+        assert_eq!(source_changes(&observations), [(Source::Encoders, state)]);
+        assert_eq!(observations.len(), 1, "{observations:?}");
+    }
+
+    #[test]
+    fn call_without_tokens_is_only_reported_if_its_tensors_are_known() {
         let model = TestModel::new("dense", "images");
         let name = "blk.0.attn_q.weight";
         let encoder = without_tokens(&graph_reading(&[0]));
@@ -5405,29 +5527,45 @@ mod tests {
             )
         };
         let files = || Files::new(Process::current(), &model.generated.files).unwrap();
-        assert_eq!(
-            reported_passes(&observe(files(), model.weight(name))),
-            [(1, 0, 0)]
-        );
-        // The encoder for images is in a separate file, or in the same file as the text model.
-        let images = with_architecture(files(), "clip");
-        assert_eq!(observe(images, model.weight(name)), []);
+        // A part of a draft model, or an encoder for images
+        for files in [files(), with_architecture(files(), "clip")] {
+            let observations = observe(files, model.weight(name));
+            assert_eq!(reported_passes(&observations), [(1, 0, 0)]);
+        }
+        let error = |observations: Vec<Observation>| {
+            assert_eq!(observations.len(), 1, "{observations:?}");
+            match source_changes(&observations).remove(0) {
+                (Source::Encoders, SourceState::Unavailable(reason)) => reason,
+                change => panic!("{change:?}"),
+            }
+        };
+        // The encoder for images is in the same file as the text model, and most of its tensors have
+        // other names in the engine.
         let combined = TestModel::new("ollama-format", "images");
         let files_of = |model: &TestModel| Files::new(Process::current(), &model.generated.files);
-        for (name, passes) in [(name, vec![(1, 0, 0)]), ("v.blk.0.attn_k.weight", vec![])] {
-            let observations = observe(files_of(&combined).unwrap(), combined.weight(name));
-            assert_eq!(reported_passes(&observations), passes, "{name}");
-        }
-        // The file of the tensor is unknown, or the tensor is at the wrong offset in it.
-        let unknown = Weight {
-            name: "v.blk.0.attn_q.weight".to_owned(),
-            ..model.weight(name)
+        let of_text_model = observe(files_of(&combined).unwrap(), combined.weight(name));
+        assert_eq!(reported_passes(&of_text_model), [(1, 0, 0)]);
+        let weight = combined.weight("v.blk.0.attn_k.weight");
+        let reason = error(observe(files_of(&combined).unwrap(), weight));
+        assert!(
+            matches!(&reason, Reason::BadFile(text) if text.contains("other names")),
+            "{reason:?}"
+        );
+        let other = |name: &str| Weight {
+            name: name.to_owned(),
+            ..in_the_heap(Process::current())
         };
-        assert_eq!(observe(files(), unknown), []);
+        assert_eq!(
+            error(observe(files(), other("v.class_embd"))),
+            Reason::NoFile
+        );
+        // An unknown part of a draft model, or a tensor that is at the wrong offset in the file
         let misplaced = Weight {
             data: model.weight(name).data.plus(4096),
             ..model.weight(name)
         };
-        assert_eq!(observe(files(), misplaced), []);
+        for weight in [other("fc.weight"), misplaced] {
+            assert_eq!(observe(files(), weight), []);
+        }
     }
 }

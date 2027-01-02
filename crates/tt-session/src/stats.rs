@@ -8,6 +8,8 @@ use crate::{CallId, Location, ModelId, Reason, Time};
 /// tokens for it, as a multi-token prediction head does. Their draft passes are a part of the next
 /// pass that counts: queries about what a pass used or read from disk include them.
 ///
+/// An encoder for images or audio has no draft passes, so all of its passes count.
+///
 /// If the engine creates a new context for the same model and abandons the old one, the new one
 /// becomes the main context. From then on, all of its passes count and those of the old one don't.
 /// This happens
@@ -25,6 +27,14 @@ pub enum PassKind {
     Generating,
     /// Processes a prompt. This includes a pass with only the last token of a longer prompt.
     Prompt,
+    /// An encoder computes the embeddings of one or more images. The text model then processes them
+    /// in separate passes, as a part of the prompt.
+    Image,
+    /// The same for audio.
+    Audio,
+    /// A model in the same file as the encoders generates audio, for example speech. Its input is the
+    /// output of the text model.
+    AudioOutput,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -55,7 +65,7 @@ pub struct Pass {
     pub outputs: u32,
     /// Number of draft passes that began since the previous pass, which is the last one on the same
     /// context or on the main context at that time. Also counts the passes of a draft model,
-    /// although they aren't a part of this pass. 0 for a pass of a draft model.
+    /// although they aren't a part of this pass. 0 for a pass of a draft model or an encoder.
     pub draft_passes: u32,
     /// Other passes that share an interval with this one, so their disk reads can't be told apart.
     pub disk_shared_with: Vec<PassNumber>,
@@ -335,6 +345,8 @@ pub enum EngineState {
     /// A pass has been running for more than a few seconds, and the process uses the CPU, the disk
     /// or a GPU.
     Working,
+    /// The same for a pass that encodes an image or audio.
+    Encoding,
     /// The last pass is over, and no new one has begun for a few seconds. If its end was missed,
     /// the pass counts as over once the process has been inactive for a few seconds.
     Idle,

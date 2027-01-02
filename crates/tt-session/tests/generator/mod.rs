@@ -259,10 +259,12 @@ impl Generator {
             ("blk.2.nextn.eh_proj.weight", vec![30, 1 + random.below(60)]),
             ("output.weight", vec![16, 8 + random.below(60)]),
         ];
-        // In a real recording, an image encoder has no passes.
         let is_encoder = random.one_in(3);
         if is_encoder {
             wanted.pop();
+            // A graph without these tensors encodes an image.
+            wanted[4].0 = "a.blk.1.attn_k.weight";
+            wanted[6].0 = "a.gen.wav.head.weight";
         }
         let second = random.below(13);
         let mut files = [0, 0];

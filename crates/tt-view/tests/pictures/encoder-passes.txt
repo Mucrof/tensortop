@@ -1,0 +1,14 @@
+
+    pass      time  tokens                    used of model  from disk  of used
+>      2     1.3 s  image                  809 MiB    100 %          0      0 %
+       1     1.3 s  image                  809 MiB    100 %          0      0 %
+
+--------------------------------------------------------------------------------
+
+    aaaa      aaaa  aaaaaa                    aaaa aa aaaaa  aaaa aaaa  aa aaaa
+b      b     bbb b  bbbbb                  bbb bbb    bbb b          b      b b
+       .     ... .  .....                  ... ...    ... .          .      . .
+
+--------------------------------------------------------------------------------
+a: faint
+b: bold

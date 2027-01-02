@@ -2,7 +2,7 @@
 
 use crate::model_state::{ModelState, PassActivity};
 use crate::passes::PassRecord;
-use crate::{EngineState, LoadState, ProcessCounters, Time};
+use crate::{EngineState, LoadState, Pass, PassKind, ProcessCounters, Time};
 
 /// Timeout for all activity checks. An engine that hasn't started a pass for this long counts as
 /// idle.
@@ -100,7 +100,18 @@ pub(crate) fn engine_state<'a>(
         let models = models.clone();
         models.filter(move |model| model.load_state == load_state)
     };
-    let loaded = || models_in(LoadState::Loaded);
+    let last_unload = models_in(LoadState::Unloaded);
+    let last_unload = last_unload.map(|model| model.state_since.0).max();
+    let has_text_model = models_in(LoadState::Loaded).any(|model| !model.model.is_encoder());
+    // It can't always be detected that the engine has unloaded an encoder. If it has unloaded another
+    // model since the last pass of the encoder, and no text model is left, both are gone.
+    let is_gone = |activity: PassActivity| {
+        !has_text_model && last_unload.is_some_and(|unload| unload >= activity.last_event)
+    };
+    let loaded = || {
+        let loaded = models_in(LoadState::Loaded);
+        loaded.filter(|model| !model.pass_activity.is_some_and(is_gone))
+    };
     let activities = || loaded().filter_map(|model| model.pass_activity);
     let is_late =
         |activity: &PassActivity| now.0.saturating_sub(activity.last_event) < IDLE_TIMEOUT_NS;
@@ -121,8 +132,14 @@ pub(crate) fn engine_state<'a>(
         })
     };
     let running = open().filter(|(model, pass)| !pulse.is_abandoned(pass, model));
-    if let Some(start) = running.map(|(_, pass)| pass.pass.began.0).max() {
-        return (EngineState::Working, start);
+    let encodes = |pass: &Pass| matches!(pass.kind, PassKind::Image | PassKind::Audio);
+    let running = running.map(|(_, pass)| (pass.pass.began.0, encodes(&pass.pass)));
+    if let Some((start, encodes)) = running.max() {
+        let state = match encodes {
+            true => EngineState::Encoding,
+            false => EngineState::Working,
+        };
+        return (state, start);
     }
     // Loading uses the CPU and the disk as well, so check for it before looking at the counters.
     if let Some(since) = models_in(LoadState::Loading)
@@ -135,12 +152,9 @@ pub(crate) fn engine_state<'a>(
     if let Some(last) = last.filter(|_| open().next().is_some()) {
         return (EngineState::Idle, last.max(pulse.last_active));
     }
-    // An image encoder has no passes, so there is no first one to wait for.
+    // An encoder for images or audio only runs if a request contains some.
     let first_load = loaded().filter(|model| !model.model.is_encoder());
     let first_load = first_load.map(|model| model.state_since.0).min();
-    let last_unload = models_in(LoadState::Unloaded)
-        .map(|model| model.state_since.0)
-        .max();
     let (idle_state, since) = match (last, first_load) {
         (Some(last), _) => (EngineState::Idle, last),
         (None, Some(loaded)) => (EngineState::Waiting, loaded),

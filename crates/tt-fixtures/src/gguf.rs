@@ -136,6 +136,13 @@ impl Value {
         }
     }
 
+    pub(crate) fn bool(value: bool) -> Value {
+        Value {
+            type_number: 7,
+            bytes: vec![value.into()],
+        }
+    }
+
     pub(crate) fn string(value: &str) -> Value {
         Value {
             type_number: Value::TEXT,

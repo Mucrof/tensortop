@@ -107,8 +107,8 @@ fn answer_can_change_when_next_pass_of_shared_interval_ends() {
 fn final_state_covers_only_loaded_model() {
     let models = recording("models");
     assert_eq!(models.models, [3]);
-    let sources =
-        ["tensors", "experts", "ram", "disk"].map(|source| (source, ExpectedSourceState::Working));
+    let sources = ["tensors", "experts", "encoders", "ram", "disk"]
+        .map(|source| (source, ExpectedSourceState::Working));
     let others = [
         ("accessed", ExpectedSourceState::Off),
         ("text", ExpectedSourceState::Working),

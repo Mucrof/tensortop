@@ -245,7 +245,7 @@ pub(crate) fn kind(name: TensorName, shape: &[u64], architecture: &str) -> Tenso
                 "attn_q" => AttentionPart::Query,
                 "attn_k" => AttentionPart::Key,
                 "attn_v" => AttentionPart::Value,
-                "attn_output" | "attn_o" => AttentionPart::Output,
+                "attn_output" | "attn_o" | "attn_out" => AttentionPart::Output,
                 _ => AttentionPart::Other,
             })
         }

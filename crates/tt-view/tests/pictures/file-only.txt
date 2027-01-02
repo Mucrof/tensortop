@@ -1,11 +1,11 @@
  tensortop   llama-server 4711   OLMoE-1B-7B Q4_K_M   3.92 GiB        FILE ONLY
- passes      can't be traced                               in RAM 2.07 GiB 53 %
+ passes      not traced                                    in RAM 2.07 GiB 53 %
  from disk   465 MiB/s, 15.4 GiB in the last 60 s   ▅▂▆▇▄▃▂▄▄▂▆▅▃▄█▇▃▂▄▂▆▄▄▄█▆█
      n qkvo 0       8       16      24      32      40      48      56    63
    0 · ···· ································································
 --------------------------------------------------------------------------------
  aaaaaaaaa   ............ ....   bbbbbbbbbbb bbbbbb   .... ...        bbbb bbbb
- aaaaaa      ..... .. ......                               cc ccc .... ... .. .
+ aaaaaa      ... ......                                    cc ccc .... ... .. .
  dddd dddd   ... ...... .... ... .. ... .... .. .   ddddddddddddddddddddddddddd
      a aaaa a       a       aa      aa      aa      aa      aa      aa    aa
    . c cccc cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc

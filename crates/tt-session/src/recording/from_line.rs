@@ -741,9 +741,10 @@ fn read_target_exited(json: &mut Json) -> Result<Observation> {
 }
 
 fn source_named(word: &str) -> Option<Source> {
-    const ALL: [Source; 6] = [
+    const ALL: [Source; 7] = [
         Source::Tensors,
         Source::Experts,
+        Source::Encoders,
         Source::Ram,
         Source::Disk,
         Source::Accessed,

@@ -53,7 +53,7 @@ pub(crate) struct Header<'a> {
     /// If the engine reads the whole model from GPU memory, a line about the memory of this machine
     /// replaces the lines about the disk and the last passes.
     pub machine: Option<&'a Machine>,
-    /// The passes of this engine can't be traced.
+    /// The passes of this model aren't traced.
     pub passes_unavailable: bool,
     /// Facts about all tensors, taken together.
     pub total: &'a Stats,
@@ -121,8 +121,7 @@ impl Header<'_> {
         }
         let Some(pass) = self.shown.pass else {
             let (name, no_value) = match self.passes_unavailable {
-                _ if self.shown.model.is_encoder() => ("passes", "not traced"),
-                true => ("passes", "can't be traced"),
+                true => ("passes", "not traced"),
                 false => ("pass", "none yet"),
             };
             let no_value = Segment::at(VALUE_COLUMN, [Line::from(no_value)]);
@@ -403,8 +402,14 @@ fn workload(pass: &Pass) -> Vec<String> {
         PassEnd::Completed { ns } => rate(1, ns?).map(|rate| format!("{rate} {unit}")),
         PassEnd::Running | PassEnd::Missing => None,
     };
-    if pass.kind == PassKind::Prompt {
-        return vec![plural(pass.tokens.into(), "prompt token", "prompt tokens")];
+    match pass.kind {
+        PassKind::Generating => {}
+        PassKind::Prompt => {
+            return vec![plural(pass.tokens.into(), "prompt token", "prompt tokens")];
+        }
+        PassKind::Image => return vec!["image".to_owned()],
+        PassKind::Audio => return vec!["audio".to_owned()],
+        PassKind::AudioOutput => return vec!["audio output".to_owned()],
     }
     if pass.tokens == 1 && pass.draft_passes == 0 {
         return vec![rate_text("tokens/s").unwrap_or(tokens)];

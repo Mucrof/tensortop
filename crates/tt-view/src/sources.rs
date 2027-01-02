@@ -19,9 +19,10 @@ use crate::state::{common_messages, passes_are_unavailable, read_ahead_text, rea
 const STATE_COLUMN: u16 = 16;
 const TEXT_COLUMN: u16 = 21;
 
-pub(crate) const SOURCES: [(Source, &str); 6] = [
+pub(crate) const SOURCES: [(Source, &str); 7] = [
     (Source::Tensors, "used tensors"),
     (Source::Experts, "used experts"),
+    (Source::Encoders, "encoders"),
     (Source::Ram, "in RAM"),
     (Source::Disk, "from disk"),
     (Source::Accessed, "accessed"),
@@ -53,10 +54,14 @@ pub(crate) fn draw_page(canvas: &mut Canvas, frame: &FrameData) {
         .model
         .as_ref()
         .map(|shown| (shown.stats)(&all_tensors(shown.model)));
+    let has_encoder = frame.model.as_ref().is_some_and(|shown| shown.has_encoder);
     for (source, name) in SOURCES {
         let Some(state) = frame.sources.get(&source) else {
             continue;
         };
+        if source == Source::Encoders && !has_encoder && !matters_without_encoder(frame, state) {
+            continue;
+        }
         let (state, more) = match state {
             SourceState::Working => ("yes", source_text(source, frame, total.as_ref())),
             SourceState::Off => ("off", off_text(source, frame).to_owned()),
@@ -115,7 +120,17 @@ impl PageWriter<'_> {
     }
 }
 
+/// Whether the state of the source for encoders is of interest even if the engine has no known one:
+/// if it has used one whose file wasn't found.
+fn matters_without_encoder(frame: &FrameData, state: &SourceState) -> bool {
+    matches!(state, SourceState::Unavailable(_))
+        && frame.sources.get(&Source::Tensors) != Some(state)
+}
+
 fn off_text(source: Source, frame: &FrameData) -> &'static str {
+    if source == Source::Encoders {
+        return "This recording was made by a version of tensortop that didn't trace them.";
+    }
     let would_help = source == Source::Accessed && passes_are_unavailable(frame);
     match would_help && frame.origin == Origin::Live {
         true => "Not enabled. --accessed-bits shows which tensors this engine accesses.",
@@ -143,6 +158,7 @@ fn source_text(source: Source, frame: &FrameData, stats: Option<&Stats>) -> Stri
             }
         }
         Source::Experts => experts_text(frame.model.as_ref()),
+        Source::Encoders => "From the compute graphs for images and audio.".to_owned(),
         Source::Ram => match stats.and_then(locations) {
             Some(locations) => locations,
             None => "From the page cache of the kernel.".to_owned(),

@@ -134,6 +134,7 @@ fn views_match_the_stored_pictures() {
     let unchanged: fn(&mut ViewSettings) = |_| {};
     let of16 = ColorSupport::Ansi16;
     let (low, copies, deepseek) = (scenes::low_memory(), scenes::repacked(), scenes::deepseek());
+    let encoder = scenes::encoded_images();
     let gpu = map(&scenes::on_the_gpu(), of16, unchanged);
     let half_rows = map(&deepseek, ColorSupport::Ansi256, |settings| {
         settings.half_rows = true
@@ -191,6 +192,12 @@ fn views_match_the_stored_pictures() {
         ),
         ("no-experts", map(&scenes::dense(), of16, unchanged), 4..=8),
         ("adapters", map(&scenes::adapters(), of16, unchanged), 4..=8),
+        ("encoder", map(&encoder, of16, unchanged), 0..=23),
+        (
+            "encoder-passes",
+            map(&encoder, of16, |settings| settings.page = Page::Passes),
+            1..=5,
+        ),
         ("file-only", file_only.clone(), 0..=4),
         ("file-only-below-the-map", file_only, 10..=23),
         ("accessed", map(&accessed, of16, unchanged), 0..=5),

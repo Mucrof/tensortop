@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use crate::error::escape_name;
 use crate::header::check_count;
 use crate::kind::{ExpertFamily, TensorName, family, has_tied_output, is_mtp_tensor, never_loaded};
-use crate::ollama::{ENCODER, has_encoder_name, is_outside_text_model};
+use crate::ollama::{ENCODER, is_outside_text_model};
 use crate::{
     ByteRange, Error, ModelFile, ReadPattern, SetId, Tensor, TensorId, TensorKind, TensorTable,
 };
@@ -170,23 +170,28 @@ impl Model {
         self.tensors.get(usize::try_from(id.0).ok()?)
     }
 
-    /// Whether the model is only an encoder for images or audio (an mmproj file). Its results are
-    /// the input of a text model in another file.
+    /// Whether this is an mmproj file. It contains encoders for images or audio, whose results are the
+    /// input of a text model in another file. It can also contain a model that generates audio from
+    /// the output of the text model.
     // ENGINE(llama.cpp b13710): gguf-py/gguf/constants.py MODEL_ARCH.MMPROJ
     pub fn is_encoder(&self) -> bool {
         self.table.architecture == ENCODER
     }
 
-    /// Whether a tensor with this name in the engine belongs to an encoder for images or audio. In
-    /// Ollama's older format, the encoder can be in the same file as the text model.
-    pub fn is_encoder_tensor(&self, name: &str) -> bool {
-        self.is_encoder() || has_encoder_name(name)
+    /// Whether the tensor of an mmproj file processes audio. The same file can also contain an encoder
+    /// for images, which the engine computes separately.
+    // ENGINE(llama.cpp b13710): tools/mtmd/mtmd-impl.h TN_CONV1D, TN_MM_AUDIO_MLP
+    pub fn is_audio_tensor(&self, id: TensorId) -> bool {
+        let is_audio = |name: &str| name.starts_with("a.") || name.starts_with("mm.a.");
+        self.tensor(id).is_some_and(|tensor| is_audio(&tensor.name))
     }
 
-    /// Whether the model is or contains an encoder for images or audio.
-    pub fn has_encoder(&self) -> bool {
-        let mut names = self.tensors.iter().map(|tensor| tensor.name.as_str());
-        names.any(|name| self.is_encoder_tensor(name))
+    /// Whether the tensor of an mmproj file generates audio, for example speech. Such a file doesn't
+    /// have to contain an encoder.
+    // ENGINE(llama.cpp b13710): tools/mtmd/mtmd-impl.h TN_A_GEN_CODE_HEAD, TN_A_GEN_WAV_PRE_CONV
+    pub fn is_audio_output_tensor(&self, id: TensorId) -> bool {
+        self.tensor(id)
+            .is_some_and(|tensor| tensor.name.starts_with("a.gen."))
     }
 
     /// Finds a tensor by its name in the file or in the engine.

@@ -390,8 +390,9 @@ impl Engine {
             let on_compute = on_compute.transpose()?;
             let tensors = limitation.map_or(SourceState::Working, SourceState::Unavailable);
             start.sources = vec![
-                (Source::Tensors, tensors),
+                (Source::Tensors, tensors.clone()),
                 (Source::Experts, rows_state(experts)),
+                (Source::Encoders, tensors),
                 (Source::Ram, ram),
                 (Source::Disk, disk),
                 (Source::Accessed, accessed),
