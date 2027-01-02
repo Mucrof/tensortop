@@ -120,6 +120,10 @@ impl Recording {
 const PASSES: usize = 100;
 const MIN_PASS_ENDS: usize = 50;
 
+/// The pass over these 255 tokens takes about 12 ms. On a busy machine, a debug build of tensortop needs
+/// several milliseconds to read the first compute graph, and would lose the pass of a short prompt.
+const LONG_PROMPT: &[u32] = [[4, 5, 6]; 85].as_flattened();
+
 /// Returns the ends of all recorded passes, in the order in which they ended.
 fn pass_ends(recorded: &[Observation]) -> Vec<&PassEnded> {
     fn end(observation: &Observation) -> Option<&PassEnded> {
@@ -207,7 +211,7 @@ fn root_recording_is_complete_after_a_signal_or_engine_exit() {
         let dir = test_dir(&format!("record_{signal}"));
         let (_, server) = engine(&dir);
         let recording = Recording::start(&dir, &[&server.pid().to_string()]);
-        assert!(server.complete(&[1, 2, 3], PASSES).unwrap());
+        assert!(server.complete(LONG_PROMPT, PASSES).unwrap());
         thread::sleep(Duration::from_millis(200));
         recording.signal(signal);
         let (status, output_text) = recording.wait_for_exit();
@@ -231,7 +235,7 @@ fn root_recording_is_complete_after_a_signal_or_engine_exit() {
         let (_, server) = engine(&dir);
         let pid = server.pid().to_string();
         let recording = Recording::start(&dir, &[options, &[&pid]].concat());
-        assert!(server.complete(&[1, 2, 3], 40).unwrap());
+        assert!(server.complete(LONG_PROMPT, 40).unwrap());
         drop(server);
         let (ended, output_text) = recording.wait_for_exit();
         assert_eq!(ended.code(), Some(status), "{output_text}");
