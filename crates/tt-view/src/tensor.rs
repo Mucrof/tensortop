@@ -6,7 +6,7 @@ use std::slice;
 use ratatui::style::Style;
 use ratatui::text::Line;
 use tt_model::{Model, PageSize, Piece, ReadPattern, Tensor, TensorId, TensorKind};
-use tt_session::{Accessed, Amount, BytesByLocation, Stats, Usage};
+use tt_session::{Accessed, Amount, BytesByLocation, CacheLookups, Stats, Usage};
 
 use crate::canvas::{BOLD, Canvas, DIM, Segment, truncate};
 use crate::footer::{Footer, common_hints, tensor_hints};
@@ -89,6 +89,8 @@ pub(crate) fn draw_page(
         }
         None => ("used", usage_text(shown, id, &stats.used)),
     };
+    let in_cache = (shown.cache_lookups)(&[Piece::Tensor(id)]);
+    let in_cache = in_cache.map(|lookups| cache_text(&lookups, stats.size_bytes));
     let mut entries = file_values(model, tensor);
     entries.extend([
         (
@@ -96,6 +98,9 @@ pub(crate) fn draw_page(
             location_text(&stats.locations, unnamed, colors),
         ),
         ("in RAM", Line::from(amount_in_ram(&stats))),
+    ]);
+    entries.extend(in_cache.map(|text| ("cached", Line::from(text))));
+    entries.extend([
         (use_label, Line::from(used)),
         (
             "from disk",
@@ -268,6 +273,16 @@ fn amount_in_ram(stats: &Stats) -> String {
         }
         None => "unknown".to_owned(),
     }
+}
+
+/// `21 MiB 29 % in the expert cache, with 6 of the 8 used experts`
+fn cache_text(lookups: &CacheLookups, size_bytes: u64) -> String {
+    format!(
+        "{} in the expert cache, with {} of the {} used experts",
+        format::bytes_and_percent(lookups.cached_bytes, size_bytes),
+        lookups.hits,
+        lookups.used
+    )
 }
 
 /// `9.0 MiB 13 % in this pass, and by 64 of the last 64 passes`

@@ -1168,6 +1168,55 @@ fn empty_session_can_be_drawn() {
     }
 }
 
+/// A pass uses the experts 1 and 3. The experts 0 and 1 are in the engine's expert cache. Expert 0 is
+/// the only one whose original isn't in RAM.
+#[test]
+fn experts_in_the_expert_cache_are_shown_in_gpu_memory() {
+    let draw = |cached: &str| {
+        let pass = format!(r#"{{"pass":1,"ns":1000,"experts":[[1,3]]{cached},"rows":[]}}"#);
+        let mut session = empty_session();
+        for line in [
+            r#"{"tensortop":1,"version":"0.1.0","page":4096,"sources":{"tensors":"working","experts":"working","ram":"working"}}"#,
+            r#"{"model":1,"at":0,"name":"Tiny","architecture":"llama","experts_used":[2],"value_experts_used":[],"files":[["m",36864]],"tensors":[["blk.0.ffn_gate_inp.weight",0,[64,4],0,0,1024],["blk.0.ffn_up_exps.weight",0,[64,32,4],0,4096,32768]]}"#,
+            r#"{"list":7,"model":1,"scheduler":1,"reads":[[0,"whole","gpu"],[1,"experts","file"]],"experts":[[1,2]],"matched":2,"expert_cache":true}"#,
+            r#"{"ram":1,"at":500,"pages":[[0,3,6,0]],"copies":[],"tables":[]}"#,
+            r#"{"begin":1,"at":1000,"list":7,"tokens":1,"outputs":1}"#,
+            &pass,
+        ] {
+            session.observe(from_line(line).unwrap().unwrap()).unwrap();
+        }
+        // With 16 colors, the brightness of a color doesn't depend on the symbol.
+        let buffer = Screen::new(ColorSupport::Ansi16, Origin::Live).draw_frame(&session, 80, 24);
+        let rows = rows(&buffer);
+        let layer = rows.iter().position(|row| row.starts_with("   0 "));
+        let cells = buffer.content.chunks(80).nth(layer.unwrap()).unwrap();
+        // The router is in front of the experts.
+        let router = cells[5..].iter().position(|cell| cell.symbol() != " ");
+        let gpu = cells[5 + router.unwrap()].fg;
+        let end = rows[layer.unwrap()].chars().count();
+        let experts = cells[end - 4..end].iter();
+        let experts = experts.map(|cell| (cell.symbol().to_owned(), cell.fg == gpu));
+        // A message can have two rows.
+        let words: Vec<&str> = rows.iter().flat_map(|row| row.split_whitespace()).collect();
+        (experts.collect::<Vec<_>>(), words.join(" "))
+    };
+    let expected =
+        |experts: [(&str, bool); 4]| experts.map(|(symbol, gpu)| (symbol.to_owned(), gpu));
+
+    let (experts, text) = draw(r#","cached":["3"]"#);
+    let message = "Expert cache: 1 of 2 used experts were in it (50 %). It holds 16 KiB.";
+    assert!(text.contains(message), "{text}");
+    let shown = [("·", true), ("█", true), ("·", false), ("█", false)];
+    assert_eq!(experts, expected(shown), "{text}");
+
+    // Recordings of earlier versions don't contain what was in the cache.
+    let (experts, text) = draw("");
+    let message = "Used experts that aren't in RAM can be in the engine's expert cache.";
+    assert!(text.contains(message), "{text}");
+    let shown = [(" ", false), ("█", false), ("·", false), ("█", false)];
+    assert_eq!(experts, expected(shown), "{text}");
+}
+
 /// The embedding table has 16 KiB, attn_output 16 KiB and each expert 4 KiB. The other three tensors
 /// have 1 KiB together, and two of them share a page.
 #[test]

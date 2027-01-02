@@ -3,13 +3,13 @@
 
 use tt_model::{Model, Piece};
 use tt_session::{
-    Accessed, EngineState, LoadState, Pass, PassEnd, PassNumber, Reason, Session, Source,
-    SourceState, Stats,
+    Accessed, CacheLookups, EngineState, LoadState, Pass, PassEnd, PassNumber, Reason, Session,
+    Source, SourceState, Stats,
 };
 
 use crate::Origin;
 use crate::canvas::display_width;
-use crate::format::{self, bytes, count, escape, plural};
+use crate::format::{self, bytes, count, escape, percent, plural};
 use crate::frame_data::{FrameData, ShownModel, all_tensors};
 use crate::layout::has_adapters;
 use crate::live::MIN_SIZE;
@@ -289,9 +289,12 @@ pub(crate) fn model_messages(
         let hint = key_hint(frame, "m to switch");
         lines.push(format!("Model {index} of {several}.{hint}"));
     }
-    if shown.uses_expert_cache {
-        let message = "Used experts that aren't in RAM can be in the engine's expert cache.";
-        lines.push(message.to_owned());
+    match (shown.cache_lookups)(&all_tensors(shown.model)) {
+        Some(lookups) => lines.push(cache_text(&lookups)),
+        None if shown.uses_expert_cache => lines.push(
+            "Used experts that aren't in RAM can be in the engine's expert cache.".to_owned(),
+        ),
+        None => {}
     }
     if total.disk.is_some_and(|disk| disk.read_bytes > 0) {
         let read_ahead_bytes = shown.read_ahead_bytes;
@@ -308,6 +311,18 @@ pub(crate) fn model_messages(
         lines.push("This model is dense, so every token uses all of its layers.".to_owned());
     }
     lines
+}
+
+/// Returns how many of the used experts of a pass were in the engine's expert cache, and the size of
+/// all experts in it.
+fn cache_text(lookups: &CacheLookups) -> String {
+    let used = plural(lookups.used, "used expert was", "used experts were");
+    format!(
+        "Expert cache: {} of {used} in it ({}). It holds {}.",
+        count(lookups.hits),
+        percent(lookups.hits, lookups.used),
+        bytes(lookups.cached_bytes)
+    )
 }
 
 /// Explains accesses that are missing or unknown, so that these tensors don't look unused. The

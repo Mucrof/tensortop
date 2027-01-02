@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use ratatui::text::Line;
 use tt_model::{Model, Piece, Tensor, TensorId};
-use tt_session::{Amount, UseCount};
+use tt_session::{Amount, CacheLookups, UseCount};
 
 use crate::canvas::{BOLD, Canvas, DIM, PLAIN, display_width, scroll_offset, to_column, truncate};
 use crate::file;
@@ -127,6 +127,9 @@ pub(crate) fn draw_page(
         shows_use_counts: has_pass,
     };
     let mut messages = page_messages(frame, Some(findings));
+    let pieces: Vec<Piece> = all.iter().map(|id| Piece::Tensor(*id)).collect();
+    let in_cache = (shown.cache_lookups)(&pieces);
+    messages.extend(in_cache.map(|lookups| cache_text(&lookups)));
     messages.extend(
         layout
             .columns
@@ -201,6 +204,18 @@ pub(crate) fn draw_page(
         row = map.end();
     }
     footer.draw(canvas, row, width);
+}
+
+/// Returns how many of the experts of this layer the pass found in the engine's expert cache.
+fn cache_text(lookups: &CacheLookups) -> String {
+    format!(
+        "Expert cache: {} of {} used experts were in it, and {} of all {} ({}).",
+        lookups.hits,
+        lookups.used,
+        lookups.cached,
+        lookups.experts,
+        bytes(lookups.cached_bytes)
+    )
 }
 
 fn type_name(tensor: &Tensor) -> Line<'static> {

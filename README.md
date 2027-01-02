@@ -394,13 +394,17 @@ kernel uses the same bits to decide which pages to evict.
   the used experts to the GPU. It's enough if one of the three matrices of each
   expert is in RAM, for example with `--override-tensor
   "ffn_(up|down)_exps=CPU"`.
-- **The contents of llama.cpp's expert cache are unknown.** With
-  `--moe-cache-mib`, the engine keeps copies of some experts in GPU memory, and
-  recent versions can keep more of them in RAM (`--moe-cache-host-mib`).
-  tensortop shows which experts a pass uses, but not which of them are in this
-  cache. "In RAM" refers to the tensors from which the engine fills it. With
-  CUDA or ROCm, the GPU can look up the experts of a short pass itself. They are
-  then unknown, unless the engine runs with `LLAMA_MOE_CACHE_IN_GRAPH=0`.
+- **The contents of llama.cpp's expert cache are only known for short passes.**
+  With `--moe-cache-mib`, the engine keeps copies of some experts in GPU memory.
+  For passes of up to 32 tokens, which includes text generation, tensortop shows
+  which experts were in this cache. In longer ones, and if the cache has too few
+  slots for the experts of all tokens, the engine doesn't look up every layer.
+  The totals such as "in RAM" describe the tensors from which the engine fills
+  the cache, not the cache itself. With CUDA or ROCm, the GPU can look up the
+  experts of a short pass itself. Both the used and the cached ones are then
+  unknown, unless the engine runs with `LLAMA_MOE_CACHE_IN_GRAPH=0`. Recent
+  versions can also keep experts in a second cache in RAM
+  (`--moe-cache-host-mib`), which tensortop doesn't show.
 - **No times for the parts of a long prompt on a GPU.** llama.cpp splits a long
   prompt into several passes and hands them to the GPU without waiting in
   between, so tensortop can't see when the GPU finishes each of them. The first
@@ -471,7 +475,8 @@ above takes 53 ms when it is completely in RAM. Tracing made no measurable
 difference, most likely less than 0.7 %. The overhead per pass is about the same
 on a faster machine, so its share is larger there. For a model with 48 MoE
 layers it was 0.46 ms per pass, most of it for tracing the experts.
-`--no-experts` reduces that to 0.1 ms.
+`--no-experts` reduces that to 0.1 ms. If the engine uses its expert cache,
+reading the contents adds about 0.01 ms per MoE layer.
 
 These numbers are for llama.cpp. In ik_llama.cpp, every thread calls the traced
 function once per expert, so tracing the experts costs more: with 24 MoE layers

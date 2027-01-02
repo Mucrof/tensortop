@@ -431,9 +431,8 @@ impl<'a> Report<'a> {
         }
         if self.model.uses_expert_cache() {
             text += &paragraph(
-                "llama.cpp keeps some experts in its expert cache on the GPU, but it's unknown \
-                 which ones. The numbers include all used experts, as if the engine read each of \
-                 them from RAM.",
+                "llama.cpp keeps copies of some experts in its expert cache on the GPU. The numbers \
+                 include all used experts, as if the engine read each of them from RAM.",
             );
         }
         let unit = unit_name_of(total_bytes);

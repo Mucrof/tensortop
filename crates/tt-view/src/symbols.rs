@@ -326,10 +326,12 @@ fn is_enough_of_file(bytes: u64, stats: &Stats) -> bool {
     stats.locations.file.bytes() > 0 && is_enough(bytes, stats)
 }
 
-/// Returns the symbol that shows how much of these pieces is in RAM.
+/// Returns the symbol that shows how much of these pieces is in RAM. That includes GPU memory, so an
+/// expert in the engine's expert cache counts even if the original isn't in RAM.
 pub(crate) fn ram_symbol(pieces: &[Stats]) -> Symbol {
     let sum = |bytes: fn(&Residency) -> u64| {
-        let locations = pieces.iter().flat_map(|stats| stats.locations.all());
+        let pieces = pieces.iter();
+        let locations = pieces.flat_map(|stats| stats.locations_with_cache.all());
         locations.map(|(_, at)| bytes(&at)).sum::<u64>()
     };
     let in_ram = sum(|at| at.in_ram_bytes);
@@ -353,10 +355,12 @@ pub(crate) fn ram_symbol(pieces: &[Stats]) -> Symbol {
     }
 }
 
-/// Returns the location of most of the bytes.
+/// Returns the location of most of the bytes. For an expert in the engine's expert cache, that's GPU
+/// memory, because the GPU computes with this copy.
 pub(crate) fn main_location(pieces: &[Stats]) -> DataLocation {
     let sum = |bytes: fn(&BytesByLocation) -> u64| {
-        pieces.iter().map(|f| bytes(&f.locations)).sum::<u64>()
+        let pieces = pieces.iter();
+        pieces.map(|f| bytes(&f.locations_with_cache)).sum::<u64>()
     };
     let locations = [
         (
@@ -644,6 +648,25 @@ mod tests {
         }
     }
 
+    /// The engine has a copy of an expert in its expert cache, and the original was evicted.
+    #[test]
+    fn expert_in_the_expert_cache_is_shown_like_gpu_memory() {
+        let cached = Stats {
+            locations_with_cache: BytesByLocation {
+                gpu: known(100),
+                ..BytesByLocation::default()
+            },
+            ..in_ram(0)
+        };
+        for (what, stats, symbol) in [
+            ("used", cached.clone().used(), '█'),
+            ("used recently", cached.clone().last_used(9), '▒'),
+            ("not used", cached, '·'),
+        ] {
+            assert_eq!(drawn(&[stats]), (symbol, DataLocation::Gpu), "{what}");
+        }
+    }
+
     /// The engine reads 30 of the 100 bytes from the file. The others are repacked.
     #[test]
     fn read_ahead_is_relative_to_the_bytes_in_the_file() {
@@ -772,8 +795,8 @@ mod tests {
             // Read-ahead of the file next to a tensor that the engine reads from a copy.
             (
                 vec![Stats {
-                    locations: copied(0),
-                    ..of_file(100)
+                    disk: of_file(100).disk,
+                    ..at(copied(0))
                 }],
                 Symbol::InRam,
                 DataLocation::Copy,

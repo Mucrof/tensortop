@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 
 use tt_model::{Model, Piece};
 use tt_session::{
-    Accessed, Amount, BytesRead, CallId, DiskActivity, Engine, EngineState, GraphMatch, LoadState,
-    ModelId, ModelView, Pass, PassEnd, PassKind, PassNumber, PassRange, Session, Source,
-    SourceState, Start, Stats, UnattributedReads, Usage, UseCount, WorkingSet,
+    Accessed, Amount, BytesRead, CacheLookups, CallId, DiskActivity, Engine, EngineState,
+    GraphMatch, LoadState, ModelId, ModelView, Pass, PassEnd, PassKind, PassNumber, PassRange,
+    Session, Source, SourceState, Start, Stats, UnattributedReads, Usage, UseCount, WorkingSet,
 };
 
 use crate::Origin;
@@ -78,6 +78,9 @@ pub struct ShownModel<'a> {
     /// Whether the engine computes with copies of the experts in its expert cache. The locations are
     /// those of the originals.
     pub uses_expert_cache: bool,
+    /// What the shown pass found in this cache. `None` if it didn't look up any of these experts, or if
+    /// the result is unknown.
+    pub cache_lookups: PieceQuery<'a, Option<CacheLookups>>,
     /// How many bytes the kernel reads at once if a page of the model files is missing. `None` if
     /// unknown.
     pub read_ahead_bytes: Option<u64>,
@@ -332,6 +335,7 @@ impl<'a> ShownModel<'a> {
             prompt: reads_prompt.then(|| total(after.prompt())),
             cache_bytes: after.cache_bytes(),
             uses_expert_cache: after.uses_expert_cache(),
+            cache_lookups: Box::new(move |pieces| after.cache_lookups(pieces)),
             read_ahead_bytes: after.read_ahead_bytes(),
             graph_match: after.graph_match(),
             stats: Box::new(stats),

@@ -184,6 +184,11 @@ fn views_match_the_stored_pictures() {
             map(&scenes::experts_on_the_cpu(), of16, unchanged),
             1..=6,
         ),
+        (
+            "expert-cache",
+            map(&scenes::expert_cache(), of16, unchanged),
+            1..=6,
+        ),
         ("no-experts", map(&scenes::dense(), of16, unchanged), 4..=8),
         ("adapters", map(&scenes::adapters(), of16, unchanged), 4..=8),
         ("file-only", file_only.clone(), 0..=4),

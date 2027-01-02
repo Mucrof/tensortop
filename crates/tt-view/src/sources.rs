@@ -142,23 +142,7 @@ fn source_text(source: Source, frame: &FrameData, stats: Option<&Stats>) -> Stri
                 None => format!("From the compute graph{name}."),
             }
         }
-        Source::Experts => match frame.model.as_ref().and_then(no_experts_text) {
-            Some(reason) => reason,
-            None => {
-                let text = "Read from the engine while it computes each layer.";
-                match &frame.model {
-                    Some(shown) if shown.uses_expert_cache => {
-                        format!("{text} It's unknown which ones are in its expert cache.")
-                    }
-                    Some(shown) if has_adapters(shown.model) => {
-                        "The model has no experts, but LoRA adapters. Which of them a pass uses is \
-                         read from the engine while it computes the last layer."
-                            .to_owned()
-                    }
-                    _ => text.to_owned(),
-                }
-            }
-        },
+        Source::Experts => experts_text(frame.model.as_ref()),
         Source::Ram => match stats.and_then(locations) {
             Some(locations) => locations,
             None => "From the page cache of the kernel.".to_owned(),
@@ -186,6 +170,29 @@ fn source_text(source: Source, frame: &FrameData, stats: Option<&Stats>) -> Stri
         Source::Accessed if passes_are_unavailable(frame) => accessed_text(frame, stats),
         Source::Accessed => "Checked, but not shown: the compute graph is more precise.".to_owned(),
         Source::Text => "The input tokens of each pass.".to_owned(),
+    }
+}
+
+/// Describes how the chosen experts are read, or why none are shown.
+fn experts_text(shown: Option<&ShownModel<'_>>) -> String {
+    if let Some(reason) = shown.and_then(no_experts_text) {
+        return reason;
+    }
+    let text = "Read from the engine while it computes each layer.";
+    match shown {
+        Some(shown) if shown.uses_expert_cache => {
+            let cache = match (shown.cache_lookups)(&all_tensors(shown.model)) {
+                Some(_) => "The contents of its expert cache are read before each lookup.",
+                None => "It's unknown which ones are in its expert cache.",
+            };
+            format!("{text} {cache}")
+        }
+        Some(shown) if has_adapters(shown.model) => {
+            "The model has no experts, but LoRA adapters. Which of them a pass uses is read from \
+             the engine while it computes the last layer."
+                .to_owned()
+        }
+        _ => text.to_owned(),
     }
 }
 

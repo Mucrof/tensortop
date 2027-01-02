@@ -1,0 +1,19 @@
+ pass 150    0.090 s  11 tokens/s    used 3.34 GiB 6 %     in RAM 59 %  GPU 3 %
+ from disk   233 MiB, 199 MiB of it used   ▄▂▂▄▃▅▄▃▂▄▂▅▄▄▄▂▃▃▃▄▆▇▅▆█▆▆▅▆▅▆█▇▆█▅
+ last 64 passes   used 34.7 GiB 59 %  need 35.1 GiB 60 %       KV cache 123 MiB
+     n qkvo 0       16      32      48      64      80      96      112  127
+   0 █ ████ ·-··- ▒---█-█-·----- ·▒·- ▒-▒-··----▒ ··--- -- ▒█·-- ▒--··-█-·-▒
+   1 █ ████ -  --·-·--▒·---▒-··--- -·-··▒-·▒--█ ··--█-█-·▒···▒●-- -- · - · -
+--------------------------------------------------------------------------------
+ aaaa ...    ..... .  .. ........    aaaa .... ... . .     bb bbb .. .  ccc . .
+ dddd dddd   ... .... ... ... .. .. ....   dddddddddddddddddddddddddddddddddddd
+ aaaa aa aaaaaa   aaaa .... ... .. .  aaaa .... ... .. .       aa aaaaa ... ...
+     a aaaa a       aa      aa      aa      aa      aa      aa      aaa  aaa
+   . c cccc bcbbb cbbbcccbbbbbcc bcbb cccbbbcbbbc bbcce cb cbcbc cccbbcccbbc
+   . c cccc c  bbbbcbccbccccbbccce cbcbbcbbcbbc bbcccecbbcbbbcdce cb c b c c
+--------------------------------------------------------------------------------
+a: faint
+b: LightBlue
+c: Green
+d: LightYellow
+e: DarkGray

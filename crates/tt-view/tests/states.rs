@@ -11,7 +11,10 @@ mod synthetic;
 
 use std::collections::HashSet;
 
-use ratatui::{buffer::Buffer, style::Color};
+use ratatui::{
+    buffer::{Buffer, Cell},
+    style::Color,
+};
 use synthetic::{ONE_TOKEN, PassParams, Scene, models, scenes};
 use tt_session::{EngineState, Location, PassEnd, PassKind, Reason, Source, SourceState};
 use tt_view::{ColorSupport, Origin, Page, ViewSettings, draw, recording_messages};
@@ -756,6 +759,61 @@ fn expert_cache_is_explained() {
         "Start the engine with --cpu-moe to see it. This changes the speed.",
     ];
     assert_eq!(messages(&scene)[..2], computed_on_gpu);
+}
+
+/// The model has 36 layers with 128 experts each, of which a token uses four. The cache has room for 40
+/// experts of each layer. All other tensors of a layer are in GPU memory and have five cells.
+#[test]
+fn experts_found_in_the_expert_cache_are_counted() {
+    let scene = scenes::expert_cache();
+    let mut settings = ViewSettings::default();
+    // In a window of this width, each expert has its own cell. With 16 colors, the brightness of a
+    // color doesn't depend on the symbol.
+    let (width, colors) = (160, ColorSupport::Ansi16);
+    let buffer = draw(&scene.frame_data(), &mut settings, colors, width, 60);
+    let text = rows(&buffer);
+    let legend = "█ in GPU memory";
+    let row = text.iter().position(|row| row.contains(legend)).unwrap();
+    let (before, _) = text[row].split_once(legend).unwrap();
+    let gpu = buffer.content[row * usize::from(width) + before.chars().count()].fg;
+    let first = text.iter().position(|row| row.starts_with("   0 "));
+    let layers = buffer
+        .content
+        .chunks(usize::from(width))
+        .skip(first.unwrap());
+    let layers: Vec<&[Cell]> = layers.take(36).collect();
+    let count = |layers: &[&[Cell]], is_in_gpu: bool, symbols: &str| {
+        let cells = layers.iter().flat_map(|row| &row[5..]);
+        let cells = cells.filter(|cell| (cell.fg == gpu) == is_in_gpu);
+        cells.filter(|cell| symbols.contains(cell.symbol())).count()
+    };
+
+    let hits = count(&layers, true, "█") - 36 * 5;
+    let misses = count(&layers, false, "█●");
+    assert!(hits > 0 && misses > 0);
+    assert_eq!(hits + misses, 36 * 4);
+    assert_eq!(count(&layers, true, "█▒·"), 36 * (5 + 40));
+    let percent = (100.0 * hits as f64 / 144.0).round();
+    let message = format!(
+        "Expert cache: {hits} of 144 used experts were in it ({percent} %). It holds 17.7 GiB."
+    );
+    assert!(text.iter().any(|row| row.trim() == message), "{text:#?}");
+    let text = sources_text(&scene);
+    let known = "The contents of its expert cache are read before each lookup.";
+    assert!(text.contains(known), "{text}");
+
+    // The pages of a layer and of one of its tensors, which has a third of the bytes.
+    let layer = (0..36).find(|layer| count(&layers[*layer..=*layer], false, "█●") == 1);
+    settings.page = Page::Layer;
+    settings.selected_layer = layer;
+    settings.selected_tensor = 9;
+    let text = draw_rows(&scene, &mut settings, 80, 24).join("\n");
+    let message = "Expert cache: 3 of 4 used experts were in it, and 40 of all 128 (504 MiB).";
+    assert!(text.contains(message), "{text}");
+    settings.page = Page::Tensor;
+    let text = draw_rows(&scene, &mut settings, 80, 24).join("\n");
+    let row = "cached      168 MiB 31 % in the expert cache, with 3 of the 4 used experts";
+    assert!(text.contains(row), "{text}");
 }
 
 /// Granite Switch has LoRA adapters, which are selected like experts.

@@ -11,9 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tt_model::{Model, PageSize, Piece, ReadPattern, SetId, Tensor, TensorId};
 use tt_session::{
-    Accessed, Amount, BytesByLocation, BytesRead, CallId, DiskActivity, Engine, EngineInfo,
-    EngineState, GraphMatch, LoadState, Location, Machine, ModelId, Pass, PassEnd, PassKind,
-    PassNumber, Reason, Residency, Source, SourceState, Start, Stats, Target, Time,
+    Accessed, Amount, BytesByLocation, BytesRead, CacheLookups, CallId, DiskActivity, Engine,
+    EngineInfo, EngineState, GraphMatch, LoadState, Location, Machine, ModelId, Pass, PassEnd,
+    PassKind, PassNumber, Reason, Residency, Source, SourceState, Start, Stats, Target, Time,
     UnattributedReads, Usage, UseCount, WorkingSet,
 };
 use tt_view::{DiskReads, FrameData, Origin, PieceQuery, RangeUsage, ShownModel, all_tensors};
@@ -83,6 +83,26 @@ struct Checks {
     experts: Vec<Vec<Check>>,
 }
 
+/// A simulated expert cache in GPU memory. Each expert set has the same number of slots.
+struct ExpertCache {
+    slots: usize,
+    /// The experts of each set that are in the cache, least recently used first.
+    experts: Vec<Vec<u32>>,
+    /// The same before the latest pass.
+    found: Vec<BTreeSet<u32>>,
+}
+
+impl ExpertCache {
+    /// Uploads the used experts of a set that are missing, and evicts others if there are too many.
+    fn look_up(&mut self, set: usize, used: &BTreeSet<u32>) {
+        let experts = &mut self.experts[set];
+        self.found[set] = experts.iter().copied().collect();
+        experts.retain(|expert| !used.contains(expert));
+        experts.extend(used);
+        experts.drain(..experts.len().saturating_sub(self.slots));
+    }
+}
+
 /// A simulated pass and its results.
 struct SimulatedPass {
     pass: Pass,
@@ -117,7 +137,9 @@ pub struct Scene {
     /// Number of passes that used another llama.cpp context.
     pub passes_left_out: u64,
     pub cache_bytes: Option<u64>,
+    /// Whether the engine has an expert cache. Without a simulated one, its content is unknown.
     pub uses_expert_cache: bool,
+    expert_cache: Option<ExpertCache>,
     pub read_ahead_bytes: Option<u64>,
     /// Why it's unknown which experts were used. `None` if it's known.
     pub experts_hidden: Option<Reason>,
@@ -199,6 +221,7 @@ impl Scene {
             passes_left_out: 0,
             cache_bytes: Some(123 << 20),
             uses_expert_cache: false,
+            expert_cache: None,
             read_ahead_bytes: Some(128 << 10),
             experts_hidden: None,
             disk_uncertain: false,
@@ -317,6 +340,17 @@ impl Scene {
         self
     }
 
+    /// Adds an expert cache with room for this many experts of each set. It's empty at first.
+    pub fn with_expert_cache(mut self, slots: usize) -> Scene {
+        self.uses_expert_cache = true;
+        self.expert_cache = Some(ExpertCache {
+            slots,
+            experts: vec![Vec::new(); self.experts.len()],
+            found: vec![BTreeSet::new(); self.experts.len()],
+        });
+        self
+    }
+
     /// Enables the text source.
     pub fn with_text(mut self) -> Scene {
         self.sources.insert(Source::Text, SourceState::Working);
@@ -358,6 +392,9 @@ impl Scene {
         let mut used = Vec::new();
         for set in 0..self.experts.len() {
             let experts = self.choose(set, like);
+            if let Some(cache) = &mut self.expert_cache {
+                cache.look_up(set, &experts);
+            }
             self.read_experts(set, number, &experts);
             used.push(experts);
         }
@@ -438,7 +475,12 @@ impl Scene {
         }
         for number in used {
             let index = usize::try_from(*number).unwrap();
+            let is_hit = self.is_cached(set, *number);
             let expert = &mut self.experts[set][index];
+            if is_hit {
+                expert.last_use = Some(pass);
+                continue;
+            }
             let missing = if in_file {
                 PARTS_PER_EXPERT - expert.parts_in_ram
             } else {
@@ -464,6 +506,12 @@ impl Scene {
                 next.last_touch = pass;
             }
         }
+    }
+
+    /// Whether the latest pass found an expert in the expert cache.
+    fn is_cached(&self, set: usize, expert: u32) -> bool {
+        let cache = self.expert_cache.as_ref();
+        cache.is_some_and(|cache| cache.found[set].contains(&expert))
     }
 
     /// Evicts the least recently used experts until the rest fits into RAM. Experts that this pass
@@ -510,6 +558,16 @@ impl Scene {
 
     fn location(&self, id: TensorId) -> Location {
         self.locations[usize::try_from(id.0).unwrap()]
+    }
+
+    /// Returns where an expert of a tensor counts in this sum.
+    fn expert_location(&self, sum: &Sum, id: TensorId, expert: u32) -> Location {
+        let set = self.model.tensor(id).unwrap().expert_set.unwrap();
+        let is_cached = self.is_cached(usize::try_from(set.0).unwrap(), expert);
+        match sum.counts_cache && is_cached {
+            true => Location::Gpu,
+            false => self.location(id),
+        }
     }
 
     /// Returns the latest pass, so that a test can modify it.
@@ -579,6 +637,7 @@ impl Scene {
             prompt: prompt.map(|pass| self.range_usage(pass)),
             cache_bytes: self.cache_bytes,
             uses_expert_cache: self.uses_expert_cache,
+            cache_lookups: Box::new(|pieces| self.cache_lookups(pieces)),
             read_ahead_bytes: self.read_ahead_bytes,
             graph_match: latest.map(|_| GraphMatch {
                 tensors: 190,
@@ -732,6 +791,51 @@ impl Scene {
         Accessed { table_bytes, ..sum }
     }
 
+    fn cache_lookups(&self, pieces: &[Piece]) -> Option<CacheLookups> {
+        let latest = self.passes.last()?;
+        self.expert_cache.as_ref()?;
+        let (mut queried, mut cached_bytes) = (BTreeSet::new(), 0);
+        for piece in pieces {
+            let (set, experts, bytes) = match *piece {
+                Piece::Expert { set, expert } => {
+                    (set, expert..expert + 1, self.model.piece_bytes(*piece))
+                }
+                Piece::Tensor(id) => {
+                    let Some(set) = self.model.tensor(id).unwrap().expert_set else {
+                        continue;
+                    };
+                    let experts = self.model.expert_set(set).unwrap().experts;
+                    (set, 0..experts, self.slice_bytes(id))
+                }
+                _ => unreachable!("only queried for whole tensors and experts"),
+            };
+            let set = usize::try_from(set.0).unwrap();
+            for expert in experts {
+                queried.insert((set, expert));
+                cached_bytes += if self.is_cached(set, expert) {
+                    bytes
+                } else {
+                    0
+                };
+            }
+        }
+        if queried.is_empty() || self.experts_hidden.is_some() {
+            return None;
+        }
+        let number = |experts: &dyn Fn(&(usize, u32)) -> bool| {
+            u64::try_from(queried.iter().filter(|expert| experts(expert)).count()).unwrap()
+        };
+        let is_used = |(set, expert): &(usize, u32)| latest.experts[*set].contains(expert);
+        let is_cached = |(set, expert): &(usize, u32)| self.is_cached(*set, *expert);
+        Some(CacheLookups {
+            experts: number(&|_| true),
+            used: number(&is_used),
+            hits: number(&|expert| is_used(expert) && is_cached(expert)),
+            cached: number(&is_cached),
+            cached_bytes,
+        })
+    }
+
     fn is_piece_used(&self, pass: &SimulatedPass, piece: Piece) -> bool {
         match piece {
             Piece::Expert { set, expert } => {
@@ -742,11 +846,19 @@ impl Scene {
         }
     }
 
-    fn stats(&self, pieces: &[Piece]) -> Stats {
-        let mut sum = Sum::default();
+    fn sum(&self, pieces: &[Piece], counts_cache: bool) -> Sum {
+        let mut sum = Sum {
+            counts_cache,
+            ..Sum::default()
+        };
         for piece in pieces {
             self.add(&mut sum, *piece);
         }
+        sum
+    }
+
+    fn stats(&self, pieces: &[Piece]) -> Stats {
+        let sum = self.sum(pieces, false);
         let works = |source| self.sources.get(&source) == Some(&SourceState::Working);
         let broken_off = |pass: &SimulatedPass| pass.pass.end == PassEnd::Missing;
         let unknown = sum.unknown.map(|_| {
@@ -763,21 +875,23 @@ impl Scene {
         };
         let is_untraced = self.passes.is_empty() && !self.reads_by_second.is_empty();
         let has_reads = !self.passes.is_empty() || is_untraced;
-        let mut locations = if works(Source::Ram) {
-            sum.locations
-        } else {
-            without_ram(sum.locations)
+        let known = |locations| match works(Source::Ram) {
+            true => locations,
+            false => without_ram(locations),
         };
+        let mut locations = known(sum.locations);
         if is_untraced {
             locations.assumed_file_bytes = locations.file.bytes();
         }
+        let cache = self.expert_cache.as_ref();
+        let with_cache = cache.map(|_| known(self.sum(pieces, true).locations));
         Stats {
             size_bytes: pieces
                 .iter()
                 .map(|piece| self.model.piece_bytes(*piece))
                 .sum(),
             locations,
-            locations_with_cache: locations,
+            locations_with_cache: with_cache.unwrap_or(locations),
             unused_cache: if self.unused_cache_at_least {
                 Amount::AtLeast(sum.unused_cache_bytes)
             } else {
@@ -851,12 +965,13 @@ impl Scene {
     /// Adds a byte range within one expert. The parts of an expert that are in RAM are always the
     /// first ones.
     fn add_bytes(&self, sum: &mut Sum, id: TensorId, (start, end): (u64, u64)) {
-        if self.location(id) != Location::File {
-            return sum.add_outside_file(self.location(id), end - start);
-        }
         let bytes = self.slice_bytes(id);
         let (number, first) = (start / bytes, start / bytes * bytes);
         assert!(end <= first + bytes, "the range spans two experts");
+        let location = self.expert_location(sum, id, u32::try_from(number).unwrap());
+        if location != Location::File {
+            return sum.add_outside_file(location, end - start);
+        }
         let set = self.model.tensor(id).unwrap().expert_set.unwrap();
         let experts = &self.experts[usize::try_from(set.0).unwrap()];
         let expert = &experts[usize::try_from(number).unwrap()];
@@ -888,16 +1003,18 @@ impl Scene {
         let latest = self.passes.last().map(|pass| pass.pass.number.0);
         let is_hidden = self.experts_hidden.is_some();
         let used = !is_hidden && latest.is_some() && expert.last_use == latest;
-        if self.location(id) == Location::File {
+        let location = self.expert_location(sum, id, number);
+        if location == Location::File {
             let in_ram_bytes = bytes / PARTS_PER_EXPERT * expert.parts_in_ram;
             sum.locations.file.in_ram_bytes += in_ram_bytes;
             sum.locations.file.not_in_ram_bytes += bytes - in_ram_bytes;
             let read_bytes = bytes / PARTS_PER_EXPERT * expert.parts_read;
             sum.disk.read_bytes += read_bytes;
             sum.disk.evicted_bytes += bytes / PARTS_PER_EXPERT * expert.parts_evicted;
-            sum.used_from_disk_bytes += if used { read_bytes } else { 0 };
+            let is_cached = self.is_cached(usize::try_from(set.0).unwrap(), number);
+            sum.used_from_disk_bytes += if used && !is_cached { read_bytes } else { 0 };
         } else {
-            sum.add_outside_file(self.location(id), bytes);
+            sum.add_outside_file(location, bytes);
         }
         sum.used_bytes += if used { bytes } else { 0 };
         if !is_hidden {
@@ -964,6 +1081,8 @@ fn without_ram(locations: BytesByLocation) -> BytesByLocation {
 /// Running total over several pieces.
 #[derive(Default)]
 struct Sum {
+    /// Whether experts in the expert cache count as in GPU memory.
+    counts_cache: bool,
     locations: BytesByLocation,
     unused_cache_bytes: u64,
     used_bytes: u64,

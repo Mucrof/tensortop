@@ -14,7 +14,7 @@ const MIB: u64 = 1 << 20;
 
 /// All scenes in this file. Unused in the example, which refers to each of them by name.
 #[allow(dead_code)]
-pub const ALL: [fn() -> Scene; 35] = [
+pub const ALL: [fn() -> Scene; 36] = [
     low_memory,
     text,
     lost_text,
@@ -23,6 +23,7 @@ pub const ALL: [fn() -> Scene; 35] = [
     adapters,
     on_the_gpu,
     experts_on_the_cpu,
+    expert_cache,
     deepseek,
     prompt,
     draft_model,
@@ -148,6 +149,22 @@ pub fn on_the_gpu() -> Scene {
 
 /// Everything runs on the GPU except the experts, which the engine reads from the file.
 pub fn experts_on_the_cpu() -> Scene {
+    experts_in_the_file().run(150, WITH_GPU)
+}
+
+/// The same, but the engine has an expert cache in GPU memory, and the GPU computes the experts too.
+pub fn expert_cache() -> Scene {
+    experts_in_the_file()
+        .with_expert_cache(40)
+        .run(150, WITH_GPU)
+}
+
+const WITH_GPU: PassParams = PassParams {
+    duration_ns: 90_000_000,
+    ..ONE_TOKEN
+};
+
+fn experts_in_the_file() -> Scene {
     let model = models::gpt_oss();
     let table = model.find("token_embd.weight").unwrap();
     let rest: Vec<_> = model
@@ -160,13 +177,7 @@ pub fn experts_on_the_cpu() -> Scene {
         .with_location(Location::Gpu, &rest)
         .with_location(Location::Copied, &[table]);
     strix_halo(&mut scene);
-    scene.run(
-        150,
-        PassParams {
-            duration_ns: 90_000_000,
-            ..ONE_TOKEN
-        },
-    )
+    scene
 }
 
 fn strix_halo(scene: &mut Scene) {
