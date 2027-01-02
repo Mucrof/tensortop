@@ -883,8 +883,11 @@ impl Files {
     /// Adds a file named on the command line, if it's a model. An engine that has copied its model
     /// has the file neither mapped nor open.
     fn check_argument(&mut self, path: &Path) {
+        // A file that was changed right before its header was read is newer than its version in
+        // `checked`.
         if self.header_budget.get() > 0
             && let Ok(file) = self.open_in_engine_root(path)
+            && !self.was_used(&file)
             && let Ok(metadata) = file.metadata()
         {
             self.check_version((path.to_owned(), stat_id(&metadata)), false, file);
@@ -2022,6 +2025,30 @@ pub mod tests {
             (models(&files), files.models[0].is_outdated),
             (vec!["dense"], false)
         );
+    }
+
+    /// Reading the file again could load its first page back into RAM after the kernel has evicted
+    /// it.
+    #[test]
+    fn model_that_changed_during_a_scan_is_not_read_by_the_next_one() {
+        let dir = Directory::new("changed");
+        let path = dir.0.join("served.gguf");
+        replace_file(&path, &dir, "dense");
+        let shell = Shell::new(&["-m", path.to_str().unwrap()]);
+        let mut files = shell.files(&[]);
+        let earlier = FileVersion {
+            size_bytes: 1,
+            changed: (0, 0),
+        };
+        files.checked = [(
+            (path, files.models[0].parts[0].stat_id.clone()),
+            Some(earlier),
+        )]
+        .into();
+        files.scan(&Mappings::default());
+        assert_eq!(models(&files), ["dense"]);
+        // A scan that reads the file stores its current version.
+        assert_eq!(files.checked.values().collect::<Vec<_>>(), [&Some(earlier)]);
     }
 
     /// Copying a large model takes longer than the time between two scans.
