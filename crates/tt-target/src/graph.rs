@@ -455,7 +455,7 @@ impl GraphReader {
         let cache_bytes = self.cache_bytes(block, &nodes);
         let ends_on_gpu = last.is_some_and(|(_, node)| is_on_gpu(node, &results));
         changes.removed = self.remove_unloaded();
-        self.forget_replaced(leaves, changes)?;
+        self.forget_replaced(&nodes, leaves, changes)?;
         let copies = Copies::default();
         let (mut graph, unknown) = self.reads(block, &nodes, &results, &copies, changes);
         if !unknown.is_empty() {
@@ -1281,15 +1281,18 @@ impl GraphReader {
     /// addresses. If a weight has changed, its model was unloaded, and everything is looked up again.
     /// `remove_unloaded` can miss this, because the allocator doesn't always change freed memory.
     ///
-    /// All these structs are leafs of the graph, because they don't have an operation.
+    /// All these structs are leafs of the graph, because they don't have an operation. So if a node is
+    /// at the address of a weight, the weight is gone as well.
     /// ENGINE(llama.cpp b8681, b13710): ggml/src/ggml.c ggml_visit_parents_graph
     /// ENGINE(ik_llama.cpp 34eb4f67): ggml/src/ggml.c ggml_visit_parents
     fn forget_replaced(
         &mut self,
+        nodes: &[Node<'_>],
         leaves: &[Address],
         changes: &mut WeightChanges,
     ) -> Result<(), String> {
-        let known = |at: &Address| Some((*at, self.known_structs.structs.get(at)?));
+        let structs = &self.known_structs.structs;
+        let known = |at: &Address| Some((*at, structs.get(at)?));
         let known: Vec<(Address, &KnownStruct)> = leaves.iter().filter_map(known).collect();
         let addresses: Vec<Address> = known.iter().map(|(at, _)| *at).collect();
         let ranges = struct_ranges(&addresses, self.layout.tensor_bytes);
@@ -1301,8 +1304,16 @@ impl GraphReader {
         let is_replaced = |(at, known): &&(Address, &KnownStruct)| {
             now.bytes_at(*at).is_none_or(|now| known.bytes != now)
         };
-        let replaced = known.iter().filter(is_replaced);
-        let replaced: Vec<Option<WeightId>> = replaced.map(|(_, known)| known.weight).collect();
+        let replaced = known.iter().filter(is_replaced).map(|(_, known)| *known);
+        // A view of a weight is a part of the graph, so another operation can be at its address in the
+        // next graph.
+        let is_weight = |known: &&KnownStruct| {
+            let tensor = RawTensor::new(&known.bytes, self.layout.variant);
+            known.weight.is_some() && tensor.view_of().is_none()
+        };
+        let overwritten = nodes.iter().filter_map(|(at, _)| structs.get(at));
+        let replaced = replaced.chain(overwritten.filter(is_weight));
+        let replaced: Vec<Option<WeightId>> = replaced.map(|known| known.weight).collect();
         let removed: Vec<WeightId> = replaced.iter().copied().flatten().collect();
         if !removed.is_empty() {
             self.known_structs = KnownStructs::default();
@@ -3463,6 +3474,45 @@ mod tests {
         assert_eq!(changes.removed, [WeightId(1)]);
         let added: Vec<&str> = changes.added.iter().map(|w| &*w.name).collect();
         assert_eq!(added, ["c.weight"]);
+    }
+
+    /// The struct of an operation is at the address of another weight than the one that was sampled. A
+    /// tensor that refers to it would count as the old weight.
+    #[test]
+    fn model_is_gone_if_an_operation_is_at_the_address_of_a_weight() {
+        fn product(sources: &[Address]) -> NewTensor<'_> {
+            NewTensor {
+                operation: MULTIPLY,
+                sizes: [1; 4],
+                sources,
+                ..NewTensor::default()
+            }
+        }
+        let mut memory = TestMemory::new();
+        let buffer = memory.add_buffer(1 << 20, USAGE_WEIGHTS);
+        let new = |name| NewTensor {
+            name,
+            sizes: [8, 4, 1, 1],
+            buffer,
+            ..NewTensor::default()
+        };
+        let sampled = memory.add_tensor(&new("a.weight"));
+        let start = memory.used;
+        let other = memory.add_tensor(&new("b.weight"));
+        let node = memory.add_tensor(&product(&[sampled, other]));
+        let first = memory.add_graph(&[node], &[sampled, other]);
+        let mut graphs = graph_reader();
+        assert_eq!(graphs.read(first, || true).1.added.len(), 2);
+
+        let end = std::mem::replace(&mut memory.used, start);
+        assert_eq!(memory.add_tensor(&product(&[sampled, sampled])), other);
+        memory.used = end;
+        let second = memory.add_graph(&[other], &[sampled]);
+        let (graph, changes) = graphs.read(second, || true);
+        assert_eq!(graph.unwrap().reads, [(WeightId(0), Access::Whole)]);
+        assert_eq!(changes.removed, [WeightId(1)]);
+        let added: Vec<&str> = changes.added.iter().map(|w| &*w.name).collect();
+        assert_eq!(added, ["a.weight"]);
     }
 
     /// The structs of a weight and its buffer are at the addresses of a graph input and its buffer.
