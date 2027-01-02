@@ -614,6 +614,33 @@ fn only_rows_are_read_from_ram_if_everything_else_is_on_the_gpu() {
     assert!(unwrapped(&report).ends_with(expected), "{report}");
 }
 
+/// "At least 0" would say nothing.
+#[test]
+fn nothing_is_said_about_prompts_that_only_read_from_the_gpu() {
+    let report = report_with_gpu(&["token_embd", "ffn_down_exps", "output"]);
+    assert!(report.contains(" prompts     "), "{report}");
+    assert!(!report.contains("A prompt used"), "{report}");
+}
+
+/// The folios of 2 MiB that contain tensors need more RAM than those of 256 KiB. The largest cache in
+/// the table has to hold all of them.
+#[test]
+fn last_predicted_reads_are_those_of_a_cache_for_the_whole_model() {
+    let session = session_with_changes(&recording("long").text, |observation| {
+        if let Observation::ModelFound { table, .. } = observation {
+            // This tensor is in the middle of the second folio of 2 MiB, and the others are in the
+            // first one.
+            let last = table.entries.last_mut().unwrap();
+            last.offset_bytes = 3 << 20;
+            table.files[0].size_bytes = last.offset_bytes + last.size_bytes;
+        }
+    });
+    let report = &reports(&session)[0];
+    let last_row: Vec<&str> = report.lines().last().unwrap().split_whitespace().collect();
+    // They have 3.02 MiB, and the table has one row for every 0.5 MiB.
+    assert_eq!(last_row, ["3.5", "MiB", "0", "0", "0"], "{report}");
+}
+
 #[test]
 fn experts_in_the_expert_cache_are_mentioned() {
     let session = session_with_changes(&recording("long").text, |observation| {
