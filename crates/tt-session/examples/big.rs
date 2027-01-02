@@ -106,6 +106,7 @@ fn table(size: &Size) -> TensorTable {
         files: vec![ModelFile {
             name: "big.gguf".to_owned(),
             size_bytes: end,
+            model_start: 0,
         }],
         entries,
         experts_used: vec![size.used_per_token],

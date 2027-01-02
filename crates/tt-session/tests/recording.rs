@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use queries::run_queries;
+use tt_model::Model;
 use tt_session::recording::{ReadError, Reader, VERSION, Writer, from_line, to_line};
 use tt_session::{ExpertMask, Observation, Session, Source, SourceState};
 
@@ -42,6 +43,17 @@ fn observations_round_trip_through_lines() {
             assert_eq!(from_line(&line), Ok(Some(observation)), "{label}: {line}");
         }
     }
+}
+
+#[test]
+fn size_of_a_model_in_a_llamafile_does_not_include_the_program() {
+    let line = r#"{"model":1,"at":0,"name":"Tiny","architecture":"llama","experts_used":[],"value_experts_used":[],"files":[["tiny.gguf",12288,8192]],"tensors":[["output.weight",0,[512],0,8192,2048]]}"#;
+    let observation = from_line(line).unwrap().unwrap();
+    assert_eq!(to_line(&observation), line);
+    let Observation::ModelFound { table, .. } = observation else {
+        panic!("{observation:?}");
+    };
+    assert_eq!(Model::new(table).unwrap().size_bytes(), 4096);
 }
 
 /// A file whose content can be inspected while it's being written.

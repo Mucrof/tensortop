@@ -1,6 +1,6 @@
 //! Finds the engine's model files: first those that it has mapped or open, then those named on its
 //! command line. Paths are resolved the way the engine sees them, because it may run in a
-//! container.
+//! container. A model can also be inside a llamafile, which is the program itself in most cases.
 //!
 //! The parts of a split model are recognized by their metadata, so they can have any name. Standard
 //! names are only needed to find parts that the engine has neither mapped nor open.
@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use tt_model::{FileIndex, Model, TableEntry, TensorId, Vocabulary};
+use tt_model::{FileIndex, GgufData, Model, TableEntry, TensorId, Vocabulary, zip};
 use tt_probe::MappedFile;
 
 use crate::{
@@ -86,12 +86,20 @@ struct FilePart {
     /// [`ModelOnDisk::release`].
     mapping: Option<FileMapping>,
     size_bytes: u64,
+    /// Where the model is in the file.
+    data: GgufData,
     /// The file is on a RAM-based file system, so it's never read from disk.
     is_in_memory: bool,
 }
 
+/// A mapping can begin this far ahead of the data that the program has asked for. llamafile rounds
+/// the offset down to the allocation granularity of Windows.
+/// ENGINE(llamafile 0.10.7): llamafile/llamafile.c llamafile_open_zip
+const MAPPING_ALIGNMENT: u64 = 64 << 10;
+
 impl FilePart {
-    fn new(file: File, version: FileVersion, size_bytes: u64) -> io::Result<FilePart> {
+    fn new(file: File, version: FileVersion, data: &GgufData) -> io::Result<FilePart> {
+        let size_bytes = version.size_bytes;
         let bytes = usize::try_from(size_bytes).map_err(|_| io::ErrorKind::OutOfMemory)?;
         let mapped = FileMapping::new(&file, bytes)?;
         let metadata = file.metadata()?;
@@ -102,9 +110,20 @@ impl FilePart {
             version,
             mapping: Some(mapped),
             size_bytes,
+            data: data.clone(),
             is_in_memory: system::is_in_memory(&file),
             file: Some(file),
         })
+    }
+
+    /// Whether the engine has mapped the model here. As long as a llamafile runs, it has also mapped
+    /// the whole archive inside it. That mapping begins at the first file of the archive, and says
+    /// nothing about which models are loaded.
+    fn is_mapped_at(&self, mapping: &Mapping) -> bool {
+        let (start, model) = (mapping.offset_bytes, &self.data.bytes);
+        mapping.file.as_ref() == Some(&self.id)
+            && start < model.end
+            && start.saturating_add(MAPPING_ALIGNMENT) > model.start
     }
 
     /// Returns the current version of the file, and whether it was deleted.
@@ -223,8 +242,11 @@ impl ModelOnDisk {
     /// another file by now.
     fn read_vocabulary(&mut self) -> Result<(), String> {
         // The first file contains the vocabulary.
-        let parsed = match self.parts.first().and_then(|part| part.file.as_ref()) {
-            Some(file) => Vocabulary::from_file(file).map_err(|error| error.to_string()),
+        let first = self.parts.first();
+        let parsed = match first.and_then(|part| Some((part.file.as_ref()?, &part.data))) {
+            Some((file, data)) => {
+                Vocabulary::from_data(data, file).map_err(|error| error.to_string())
+            }
             None => Err("too many files are open".to_owned()),
         };
         let vocabulary = parsed.map_err(|reason| format!("{}: {reason}", self.path.display()))?;
@@ -285,9 +307,14 @@ impl ModelOnDisk {
 
     /// Returns the index of the model's file that is mapped here.
     pub fn file_at(&self, mapping: &Mapping) -> Option<usize> {
-        let id = mapping.file.as_ref()?;
         let mut parts = self.current_parts().iter();
-        parts.position(|part| part.id == *id)
+        parts.position(|part| part.is_mapped_at(mapping))
+    }
+
+    /// Whether both models are in the same llamafile.
+    pub fn shares_file_with(&self, other: &ModelOnDisk) -> bool {
+        let mut parts = self.parts.iter();
+        parts.any(|part| other.parts.iter().any(|other| other.id == part.id))
     }
 
     /// Returns the IDs of the files in `maps`. They are `None` if the files are outdated.
@@ -321,11 +348,11 @@ impl ModelOnDisk {
     /// Returns our own mappings of the files, which exist until [`ModelOnDisk::release`].
     pub fn mappings(&self, page_bytes: u64) -> impl Iterator<Item = MappedFile> {
         self.parts.iter().filter_map(move |part| {
-            let pages = part.size_bytes.div_ceil(page_bytes);
+            let model = &part.data.bytes;
             Some(MappedFile {
                 address: part.mapping.as_ref()?.address().0,
-                pages,
-                traced: (0, pages),
+                pages: part.size_bytes.div_ceil(page_bytes),
+                traced: (model.start / page_bytes, model.end.div_ceil(page_bytes)),
                 device: part.device,
             })
         })
@@ -449,17 +476,19 @@ fn open_files(process: Process) -> impl Iterator<Item = (FileId, PathBuf)> {
     })
 }
 
-fn has_gguf_magic(file: &File) -> bool {
+/// Whether this is a model file, or a llamafile, which can contain one.
+fn has_model_magic(file: &File) -> bool {
     let mut start = [0; 4];
-    file.read_exact_at(&mut start, 0).is_ok() && start == *b"GGUF"
+    let is_gguf = file.read_exact_at(&mut start, 0).is_ok() && start == *b"GGUF";
+    is_gguf || zip::is_llamafile(file) == Ok(true)
 }
 
-/// Whether this is a model file, or a file without content that can become one. Some download
-/// programs create the file with its final size before they write to it.
+/// Whether this can contain a model, now or later. Some download programs create the file with its
+/// final size before they write to it, so it begins with zeros.
 fn may_be_model(file: &File) -> bool {
     let mut start = [0; 4];
     // The rest stays zero if the file is shorter.
-    file.read_at(&mut start, 0).is_ok() && (start == *b"GGUF" || start == [0; 4])
+    file.read_at(&mut start, 0).is_ok() && start == [0; 4] || has_model_magic(file)
 }
 
 struct FileError {
@@ -517,17 +546,23 @@ impl Files {
         };
         for path in named {
             let file = open_file(path).map_err(|error| open_error(&error));
-            let unassigned = file.and_then(|file| files.read_header(path, file, true));
-            let is_model = |unassigned: UnassignedFile| match unassigned.header.is_adapter() {
-                true => Err("it is a LoRA adapter, not a model".to_owned()),
-                false => Ok(unassigned),
+            let found = file.and_then(|file| files.read_headers(path, &file, true));
+            let with_models = |found: Vec<UnassignedFile>| {
+                if found.is_empty() {
+                    return Err("this llamafile contains no model".to_owned());
+                }
+                let models = found.into_iter().filter(|file| !file.header.is_adapter());
+                let models: Vec<UnassignedFile> = models.collect();
+                match models.is_empty() {
+                    true => Err("it is a LoRA adapter, not a model".to_owned()),
+                    false => Ok(models),
+                }
             };
-            let unassigned = unassigned.and_then(is_model);
-            let unassigned =
-                unassigned.map_err(|reason| format!("{}: {reason}", path.display()))?;
+            let models = found.and_then(with_models);
+            let models = models.map_err(|reason| format!("{}: {reason}", path.display()))?;
             // The user may name the same file twice, even under different names.
-            if !files.contains(&unassigned.part.id) {
-                files.add_part(unassigned);
+            if !models.iter().any(|file| files.contains(&file.part.id)) {
+                models.into_iter().for_each(|file| files.add_part(file));
             }
         }
         files.build_models();
@@ -704,9 +739,13 @@ impl Files {
     /// Returns whether a changed file has other tensors than before, or `None` if the limit for
     /// this scan has been reached.
     fn has_new_content(&self, model: &ModelOnDisk, part: usize) -> Option<bool> {
-        let file = model.parts[part].file.as_ref()?;
+        let (file, known) = (model.parts[part].file.as_ref()?, &model.parts[part].data);
         let index = FileIndex(u32::try_from(part).ok()?);
-        let header = self.read_with_limit(OsStr::new(""), file, false).ok()?;
+        let found = self.find_models(&known.name, file).unwrap_or_default();
+        let Some(data) = found.iter().find(|data| *data == known) else {
+            return Some(true);
+        };
+        let header = self.read_with_limit(data, file, false).ok()?;
         Some(!header.is_ok_and(|header| header.matches(model.model.table(), index)))
     }
 
@@ -789,7 +828,7 @@ impl Files {
         // to another file by now, so compare the IDs.
         let by_path = || {
             let file = self.open_by_path(&path).ok();
-            let file = file.filter(has_gguf_magic)?;
+            let file = file.filter(has_model_magic)?;
             (maps_id(&file).ok()? == *id).then_some(file)
         };
         match open_file(link).ok().or_else(by_path) {
@@ -828,7 +867,7 @@ impl Files {
             // An earlier error was about another version.
             self.errors
                 .retain(|error| error.path.as_ref() != Some(&path));
-            self.add_file(&path, deleted, file);
+            self.add_file(&path, deleted, &file);
         }
     }
 
@@ -846,42 +885,65 @@ impl Files {
         Ok(file)
     }
 
-    /// Reads the header of a file. The outer error is returned if the limit for this scan has been
+    /// Returns where the models are in a file: the whole file, or those inside a llamafile.
+    fn find_models(&self, name: &OsStr, file: &File) -> Result<Vec<GgufData>, String> {
+        let found = GgufData::find(name, file).map_err(|error| error.to_string())?;
+        if found.first().is_none_or(|data| data.bytes.start > 0) {
+            self.charge(zip::MAX_DIRECTORY_BYTES);
+        }
+        Ok(found)
+    }
+
+    /// Reads the header of a model. The outer error is returned if the limit for this scan has been
     /// reached.
     fn read_with_limit(
         &self,
-        name: &OsStr,
+        data: &GgufData,
         file: &File,
         named: bool,
     ) -> Result<Result<tt_model::Part, tt_model::Error>, String> {
         if self.header_budget.get() == 0 && !named {
             return Err(TOO_MANY.to_owned());
         }
-        let header = tt_model::Part::read(name, file);
+        let header = tt_model::Part::read(data, file);
         // The position shows how much was read, even if the header is broken.
-        let read_bytes = { file }.stream_position().unwrap_or(u64::MAX);
+        let position = { file }.stream_position().unwrap_or(u64::MAX);
+        let read_bytes = position.saturating_sub(data.bytes.start);
         self.charge(read_bytes.max(MIN_HEADER_BYTES));
         Ok(header)
     }
 
-    fn read_header(&self, path: &Path, file: File, named: bool) -> Result<UnassignedFile, String> {
+    /// Reads the headers of the models in a file. There is one, unless it's a llamafile.
+    fn read_headers(
+        &self,
+        path: &Path,
+        file: &File,
+        named: bool,
+    ) -> Result<Vec<UnassignedFile>, String> {
         let text = |error: io::Error| error.to_string();
         // If the file changes while its header is being read, the version differs in the next scan.
         let version = FileVersion::new(&file.metadata().map_err(text)?);
-        let name = path.file_name().unwrap_or_default();
-        let header = self.read_with_limit(name, &file, named)?;
-        let header = header.map_err(|error| error.to_string())?;
-        let part = FilePart::new(file, version, header.size_bytes()).map_err(text)?;
-        Ok(UnassignedFile::new(path, header, part, named))
+        let found = self.find_models(path.file_name().unwrap_or_default(), file)?;
+        let read = |data: &GgufData| {
+            let header = self.read_with_limit(data, file, named)?;
+            let header = header.map_err(|error| error.to_string())?;
+            let part = FilePart::new(file.try_clone().map_err(text)?, version, data);
+            let part = part.map_err(text)?;
+            Ok(UnassignedFile::new(path, header, part, named))
+        };
+        found.iter().map(read).collect()
     }
 
-    fn add_file(&mut self, path: &Path, deleted: bool, file: File) {
-        if !has_gguf_magic(&file) || maps_id(&file).is_ok_and(|id| self.contains(&id)) {
+    fn add_file(&mut self, path: &Path, deleted: bool, file: &File) {
+        if !has_model_magic(file) || maps_id(file).is_ok_and(|id| self.contains(&id)) {
             return;
         }
-        match self.read_header(path, file, false) {
-            Ok(file) if file.header.is_adapter() => {}
-            Ok(file) => self.add_part(UnassignedFile { deleted, ..file }),
+        match self.read_headers(path, file, false) {
+            Ok(files) => {
+                for file in files.into_iter().filter(|file| !file.header.is_adapter()) {
+                    self.add_part(UnassignedFile { deleted, ..file });
+                }
+            }
             Err(reason) => self.errors.push(FileError {
                 path: Some(path.to_owned()),
                 by_user: false,
@@ -1068,9 +1130,9 @@ impl Files {
             true => Err("it belongs to the previous model at this path".to_owned()),
             false => Ok(file),
         });
-        let other = file.and_then(|file| self.read_header(&path, file, one.by_user));
-        let reason = match other {
-            Ok(other)
+        let found = file.and_then(|file| self.read_headers(&path, &file, one.by_user));
+        let reason = match found.map(|mut found| found.pop()) {
+            Ok(Some(other))
                 if other.header.index() == number && other.header.count() == one.header.count() =>
             {
                 let is_our_path = one.is_our_path;
@@ -1138,6 +1200,8 @@ pub mod tests {
         slice,
         time::Duration,
     };
+
+    use tt_fixtures::{ArchivedFile, archive};
 
     use super::*;
 
@@ -1283,7 +1347,7 @@ pub mod tests {
             .find(|mapping| Path::new(&mapping.path) == own)
             .unwrap();
         assert_eq!(maps_id(&File::open(&own).unwrap()).ok(), mapped.file);
-        assert!(!has_gguf_magic(&open_file(&own).unwrap()));
+        assert!(!may_be_model(&open_file(&own).unwrap()));
         assert!(open_file(Path::new("/dev/zero")).is_err());
     }
 
@@ -1734,6 +1798,103 @@ pub mod tests {
             .find(|mapping| mapping.path == "[stack]")
             .unwrap();
         assert_eq!(files.model_at(memory), None);
+    }
+
+    /// Writes a llamafile with these models inside, which have the names of their labels. Returns
+    /// where each begins. The archive begins with another file, as in a real one.
+    fn write_llamafile(path: &Path, dir: &Directory, labels: &[&str]) -> Vec<u64> {
+        let read = |label: &&str| {
+            let model = tt_fixtures::model(&dir.0, label).unwrap();
+            (format!("{label}.gguf"), fs::read(&model.files[0]).unwrap())
+        };
+        let models: Vec<(String, Vec<u8>)> = labels.iter().map(read).collect();
+        let symbols = vec![0; 1 << 17];
+        let mut files = vec![ArchivedFile::stored(".symtab.amd64", &symbols)];
+        files.extend(
+            models
+                .iter()
+                .map(|(name, data)| ArchivedFile::stored(name, data)),
+        );
+        let (bytes, starts) = archive(b"MZqFpD='", &files, true);
+        fs::write(path, bytes).unwrap();
+        let starts = starts.into_iter().skip(1);
+        starts.map(|start| start.try_into().unwrap()).collect()
+    }
+
+    #[test]
+    fn models_in_a_llamafile_are_found_at_their_own_mappings() {
+        let dir = Directory::new("llamafile");
+        let path = dir.0.join("some.llamafile");
+        let starts = write_llamafile(&path, &dir, &["dense", "adapter", "padded"]);
+        // The loader of a llamafile gets its path as an argument.
+        let shell = Shell::new(&[path.to_str().unwrap(), "--server"]);
+        let mut files = shell.files(&[]);
+        assert_eq!(models(&files), ["dense", "padded"]);
+        assert_eq!(paths(&files), [&path, &path]);
+        assert!(files.models[0].shares_file_with(&files.models[1]));
+        files.read_vocabularies().unwrap();
+        for on_disk in &files.models {
+            let vocabulary = on_disk.vocabulary.as_ref().unwrap();
+            assert_eq!(vocabulary.get(20), Some(&b"token 20"[..]));
+        }
+
+        let mapped = FileMapping::new(&File::open(&path).unwrap(), 1).unwrap();
+        let maps = Process::current().mappings().unwrap();
+        let mapping = maps.at(mapped.address()).unwrap();
+        let model_at = |offset_bytes| {
+            let mapping = Mapping {
+                offset_bytes,
+                ..mapping.clone()
+            };
+            files.model_at(&mapping)
+        };
+        // The program, and the archive with all models.
+        assert_eq!([0, starts[0] - (1 << 17)].map(model_at), [None; 2]);
+        assert_eq!([starts[0], starts[0] - 4096].map(model_at), [Some(0); 2]);
+        assert_eq!([starts[1], starts[2]].map(model_at), [None, Some(1)]);
+
+        let file_pages = fs::metadata(&path).unwrap().len().div_ceil(4096);
+        for (on_disk, start) in files.models.iter().zip([starts[0], starts[2]]) {
+            let traced = on_disk.mappings(4096).next().unwrap();
+            let first = start / 4096;
+            let pages = on_disk.model.size_bytes().div_ceil(4096);
+            let expected = (file_pages, (first, first + pages));
+            assert_eq!((traced.pages, traced.traced), expected);
+        }
+    }
+
+    #[test]
+    fn llamafile_without_a_model_is_only_an_error_if_the_user_names_it() {
+        let dir = Directory::new("no-model");
+        let path = dir.0.join("some.llamafile");
+        write_llamafile(&path, &dir, &[]);
+        let separate = tt_fixtures::model(&dir.0, "dense").unwrap().files[0].clone();
+        let [program, model] = [&path, &separate].map(|path| path.to_str().unwrap());
+        let files = Shell::new(&[program, "-m", model]).files(&[]);
+        assert_eq!((models(&files), files.error()), (vec!["dense"], None));
+        let refused = Files::new(Process::current(), slice::from_ref(&path)).err();
+        let expected = format!("{program}: this llamafile contains no model");
+        assert_eq!(refused.unwrap(), expected);
+    }
+
+    #[test]
+    fn overwritten_model_in_a_llamafile_is_a_separate_model() {
+        let dir = Directory::new("rewritten");
+        let path = dir.0.join("some.llamafile");
+        write_llamafile(&path, &dir, &["dense"]);
+        let shell = Shell::new(&[path.to_str().unwrap()]);
+        let mut files = shell.files(&[]);
+        for (label, expected) in [
+            ("dense", vec!["dense"]),
+            ("padded", vec!["dense", "padded"]),
+        ] {
+            // The timestamp only changes once per tick of the kernel's clock.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            write_llamafile(&path, &dir, &[label]);
+            files.scan(&Mappings::default());
+            assert_eq!(models(&files), expected);
+            assert_eq!(files.models[0].is_outdated, label == "padded");
+        }
     }
 
     /// Replaces the file at this path with another model, like an update does.

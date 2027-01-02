@@ -42,6 +42,7 @@ fn table_of(architecture: &str, tensors: &[TensorSpec]) -> TensorTable {
         files: vec![ModelFile {
             name: "model.gguf".to_owned(),
             size_bytes: end,
+            model_start: 0,
         }],
         entries,
         experts_used: Vec::new(),
@@ -336,13 +337,14 @@ fn encoder_is_only_used_if_the_file_contains_nothing_else() {
 #[test]
 fn inconsistent_tables_are_rejected() {
     type Change = fn(&mut TensorTable);
-    let changes: [(Change, &str); 7] = [
+    let changes: [(Change, &str); 8] = [
         (|table| table.entries[1].file = FileIndex(1), "unknown file"),
         (|table| table.entries[1].size_bytes += 1, "past the end"),
         (
             |table| table.entries[1].offset_bytes = u64::MAX,
             "past the end",
         ),
+        (|table| table.files[0].model_start = 1, "before the model"),
         (|table| table.entries[0].size_bytes += 1, "overlap"),
         (|table| table.entries.swap(0, 1), "comes after"),
         (

@@ -6,12 +6,14 @@
 
 mod common;
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::bytes::{TensorInfo, array, entry, header, string_entry, u32_entry, write_sparse};
-use tt_model::{Model, Part, join_parts};
+use tt_fixtures::{ArchivedFile, archive};
+use tt_model::{GgufData, Model, ModelFile, Part, Vocabulary, join_parts};
 
 const F32: u32 = 0;
 /// Not the number of any tensor type.
@@ -123,8 +125,9 @@ fn renamed_part_is_rejected_with_the_expected_name_ending() {
 
 /// Reads a part from an open file.
 fn part(path: &Path) -> Part {
-    let part = Part::read(path.file_name().unwrap(), &File::open(path).unwrap());
-    part.unwrap_or_else(|error| panic!("{path:?}: {error}"))
+    let file = File::open(path).unwrap();
+    let data = GgufData::find(path.file_name().unwrap(), &file).unwrap();
+    Part::read(&data[0], &file).unwrap_or_else(|error| panic!("{path:?}: {error}"))
 }
 
 #[test]
@@ -178,6 +181,112 @@ fn lora_adapters_and_control_vectors_are_detected() {
     for (metadata, expected) in table {
         write(&path, &metadata, &ONE_TENSOR, 256);
         assert_eq!(part(&path).is_adapter(), expected);
+    }
+}
+
+/// Writes a llamafile with these files inside. Returns where the data of each begins.
+fn write_llamafile(path: &Path, files: &[ArchivedFile]) -> Vec<u64> {
+    let (bytes, starts) = archive(b"MZqFpD='", files, true);
+    std::fs::write(path, bytes).unwrap();
+    let starts = starts
+        .into_iter()
+        .map(|start| u64::try_from(start).unwrap());
+    starts.collect()
+}
+
+/// Returns a model file with one tensor, which has the name of the architecture.
+fn model_of(architecture: &str) -> Vec<u8> {
+    let metadata = [string_entry("general.architecture", architecture)];
+    let mut bytes = header(&metadata, &[(architecture, &[64], F32, 0)]);
+    bytes.extend([0; 256]);
+    bytes
+}
+
+/// Everything except for the offsets is the same as in a separate file, also the size of the model.
+#[test]
+fn model_in_a_llamafile_is_read_with_its_offsets_in_that_file() {
+    let directory = common::directory("inside");
+    for generated in common::models()
+        .iter()
+        .filter(|generated| generated.files.len() == 1)
+    {
+        let separate = open(&generated.files[0]).unwrap();
+        let data = std::fs::read(&generated.files[0]).unwrap();
+        let path = directory.join("the.llamafile");
+        let files = [
+            ArchivedFile::stored(".args", b"-m\n/zip/model.GGUF"),
+            ArchivedFile::stored("models/model.GGUF", &data),
+        ];
+        let start = write_llamafile(&path, &files)[1];
+        let inside = open(&path).unwrap();
+
+        let mut expected = separate.table().clone();
+        expected.files[0] = ModelFile {
+            name: "model.GGUF".to_owned(),
+            size_bytes: start + separate.size_bytes(),
+            model_start: start,
+        };
+        if expected.name == separate.files()[0].name {
+            expected.name = "model.GGUF".to_owned();
+        }
+        for entry in &mut expected.entries {
+            entry.offset_bytes += start;
+        }
+        assert_eq!(*inside.table(), expected, "{}", generated.label);
+        assert_eq!(inside.size_bytes(), separate.size_bytes());
+
+        let file = File::open(&path).unwrap();
+        let found = GgufData::find(OsStr::new("the.llamafile"), &file).unwrap();
+        let read = |vocabulary: Result<Vocabulary, _>| {
+            let words = |vocabulary: Vocabulary| vocabulary.get(20).map(<[u8]>::to_vec);
+            vocabulary.map(words).ok()
+        };
+        let vocabulary = read(Vocabulary::from_data(&found[0], &file));
+        assert_eq!(vocabulary, read(Vocabulary::read(&generated.files[0])));
+    }
+}
+
+#[test]
+fn encoder_in_a_llamafile_is_only_opened_without_a_model() {
+    let path = common::directory("several").join("several.llamafile");
+    let (encoder, model) = (model_of("clip"), model_of("llama"));
+    let encoder = ArchivedFile::stored("mmproj.gguf", &encoder);
+    let model = ArchivedFile::stored("text.gguf", &model);
+    for (files, expected) in [
+        (&[encoder, model][..], "text.gguf"),
+        (&[model, encoder], "text.gguf"),
+        (&[encoder], "mmproj.gguf"),
+    ] {
+        write_llamafile(&path, files);
+        assert_eq!(open(&path).unwrap().name(), expected);
+    }
+}
+
+#[test]
+fn llamafile_without_a_usable_model_is_rejected() {
+    let path = common::directory("unusable").join("unusable.llamafile");
+    let model = model_of("llama");
+    let split = [u32_entry("split.no", 0), u32_entry("split.count", 2)];
+    let split = header(&split, &[]);
+    let compressed = ArchivedFile {
+        method: 8,
+        ..ArchivedFile::stored("model.gguf", &model)
+    };
+    let none = "this llamafile contains no model";
+    for (file, expected) in [
+        (compressed, none),
+        (ArchivedFile::stored("model.bin", &model), none),
+        (
+            ArchivedFile::stored("model.gguf", &model[..model.len() - 1]),
+            "tensor llama extends past the end of the file",
+        ),
+        (
+            ArchivedFile::stored("model-00001-of-00002.gguf", &split),
+            "split models in a llamafile aren't supported",
+        ),
+    ] {
+        write_llamafile(&path, &[file]);
+        assert_eq!(open_error(&path), expected);
     }
 }
 

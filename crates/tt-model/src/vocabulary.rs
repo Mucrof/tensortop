@@ -1,13 +1,14 @@
 //! The vocabulary of a model, which maps token IDs to text.
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Seek};
 use std::path::Path;
 
-use crate::Error;
 use crate::header;
 use crate::input::{Input, read_error};
 use crate::metadata::for_each;
+use crate::{Error, GgufData};
 
 /// Stands for a space in vocabularies that store tokens as plain text.
 const SPACE_MARK: &str = "\u{2581}";
@@ -28,19 +29,17 @@ pub struct Vocabulary {
 }
 
 impl Vocabulary {
-    /// Reads the vocabulary from a model file. In a split model, only the first part has it.
+    /// Reads the vocabulary from a GGUF file. In a split model, only the first part has it.
     pub fn read(path: &Path) -> Result<Vocabulary, Error> {
         let file = File::open(path).map_err(|error| read_error(&error))?;
-        Vocabulary::from_file(&file)
+        Vocabulary::from_data(&GgufData::whole(OsStr::new(""), &file)?, &file)
     }
 
     /// Like [`Vocabulary::read`], but for a file that is already open. Its path may no longer
     /// exist.
-    pub fn from_file(mut file: &File) -> Result<Vocabulary, Error> {
-        // The caller may have read the header already.
-        file.rewind().map_err(|error| read_error(&error))?;
-        let metadata = file.metadata().map_err(|error| read_error(&error))?;
-        RawVocabulary::read(file, metadata.len())?.decode()
+    pub fn from_data(data: &GgufData, file: &File) -> Result<Vocabulary, Error> {
+        let size_bytes = data.seek(file)?;
+        RawVocabulary::read(file, size_bytes)?.decode()
     }
 
     /// Returns the bytes of a token, or `None` if there is no such token.

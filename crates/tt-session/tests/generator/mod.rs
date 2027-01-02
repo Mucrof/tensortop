@@ -284,6 +284,7 @@ impl Generator {
         let file = |size_bytes: &u64| ModelFile {
             name: format!("{size_bytes}.gguf"),
             size_bytes: size_bytes + 100,
+            model_start: 0,
         };
         TensorTable {
             name: "synthetic".to_owned(),

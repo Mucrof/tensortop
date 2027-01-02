@@ -84,7 +84,10 @@
 //! ```
 //!
 //! A `model` line comes before all other lines that refer to the model, and means that the engine
-//! has it. A tensor is `[name, ggml type number, shape, file, offset in that file, size]`. The
+//! has it. A file is `[name, size]`. If the model is inside a llamafile, this is `[name, end, start]`
+//! instead: where the model ends in the llamafile, and where it begins. Offsets and page numbers
+//! always count from the start of the file on disk.
+//! A tensor is `[name, ggml type number, shape, file, offset in that file, size]`. The
 //! shape has the same order as in the file, with the length of a row first. The tensors are sorted
 //! by their position in the files. `experts_used` is the number of experts of a layer that one
 //! token uses: a single number for all layers, one number per layer, or an empty list if the file

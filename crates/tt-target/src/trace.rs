@@ -576,9 +576,16 @@ fn trace_page_cache(
     if models.is_empty() {
         return Ok(now_ns());
     }
-    let mapped = models.iter().flat_map(|model| model.mappings(page_bytes));
-    let mapped: Vec<MappedFile> = mapped.collect();
-    let mut first = pages.add_files(&mapped)?.start;
+    let mut first = None;
+    // The same file can't be added twice at once, so the models in a llamafile are added one by one.
+    // They are next to each other in the list.
+    for models in models.chunk_by(|a, b| !a.shares_file_with(b)) {
+        let mapped = models.iter().flat_map(|model| model.mappings(page_bytes));
+        let mapped: Vec<MappedFile> = mapped.collect();
+        let files = pages.add_files(&mapped)?;
+        first.get_or_insert(files.start);
+    }
+    let mut first = first.unwrap_or_default();
     let since_ns = now_ns();
     for model in models {
         let own = first..first + model.mappings(page_bytes).count();

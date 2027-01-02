@@ -1,19 +1,23 @@
-//! Opens a model: a single GGUF file, or all parts of a split model.
+//! Opens a model: a single GGUF file, all parts of a split model, or a model inside a llamafile.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::Seek;
+use std::io::{Seek, SeekFrom};
+use std::ops::Range;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 
 use crate::error::escape_name;
 use crate::header::{self, Header, check_count};
 use crate::input::read_error;
+use crate::ollama::ENCODER;
 use crate::title::title;
+use crate::zip::{Compression, Member, is_llamafile, members};
 use crate::{Error, FileIndex, Model, ModelFile, TableEntry, TensorTable};
 
 /// Opens a model. If it is split, `path` can be any of its parts, and the others have to be in the
-/// same directory.
+/// same directory. If it's a llamafile with several models, this returns the first one that isn't an
+/// encoder for images or audio.
 pub fn open(path: &Path) -> Result<Model, Error> {
     let part = read_part(path)?;
     let mut parts = Vec::new();
@@ -32,14 +36,78 @@ fn read_part(path: &Path) -> Result<Part, Error> {
         return Err(Error::new("not a regular file"));
     }
     let file = File::open(path).map_err(|error| read_error(&error))?;
-    Part::read(path.file_name().unwrap_or_default(), &file)
+    let mut encoder = None;
+    for data in GgufData::find(path.file_name().unwrap_or_default(), &file)? {
+        let part = Part::read(&data, &file)?;
+        if part.header.metadata.text("general.architecture") != Ok(Some(ENCODER)) {
+            return Ok(part);
+        }
+        encoder.get_or_insert(part);
+    }
+    encoder.ok_or_else(|| Error::new("this llamafile contains no model"))
+}
+
+/// A GGUF file, which can be inside a llamafile.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct GgufData {
+    /// File name without the directory.
+    pub name: OsString,
+    /// Where it is in the file on disk.
+    pub bytes: Range<u64>,
+}
+
+/// Maximum number of models to read from a llamafile. Usually there is one, or a model and its
+/// encoder for images.
+const MAX_MODELS: usize = 16;
+
+impl GgufData {
+    /// The whole file, without a check that it's a GGUF file. `name` is its name without the
+    /// directory.
+    pub(crate) fn whole(name: &OsStr, file: &File) -> Result<GgufData, Error> {
+        let metadata = file.metadata().map_err(|error| read_error(&error))?;
+        let (name, bytes) = (name.to_owned(), 0..metadata.len());
+        Ok(GgufData { name, bytes })
+    }
+
+    /// Returns the models in an open file. This is the whole file, whatever it contains, unless it's
+    /// a llamafile. That can contain several models, or none. `name` is the name of the open file
+    /// without the directory.
+    pub fn find(name: &OsStr, file: &File) -> Result<Vec<GgufData>, Error> {
+        if !is_llamafile(file)? {
+            return Ok(vec![GgufData::whole(name, file)?]);
+        }
+        // An engine can't map a compressed model. The extension is also how a llamafile finds the
+        // model in another one.
+        // ENGINE(llamafile 0.10.7): llamafile/llamafile.c llamafile_open_zip
+        let is_model = |member: &Member| {
+            let extension = Path::new(&member.name).extension();
+            member.compression == Compression::None
+                && extension.is_some_and(|extension| extension.eq_ignore_ascii_case("gguf"))
+        };
+        let members = members(file)?;
+        let models = members.iter().filter(|member| is_model(member));
+        let data = |member: &Member| {
+            let name = Path::new(&member.name).file_name().unwrap_or_default();
+            let (name, bytes) = (name.to_owned(), member.data(file)?);
+            Ok(GgufData { name, bytes })
+        };
+        models.take(MAX_MODELS).map(data).collect()
+    }
+
+    /// Sets the position of the file to the start of the model. Returns its size.
+    pub(crate) fn seek(&self, mut file: &File) -> Result<u64, Error> {
+        let start = SeekFrom::Start(self.bytes.start);
+        file.seek(start).map_err(|error| read_error(&error))?;
+        Ok(self.bytes.end.saturating_sub(self.bytes.start))
+    }
 }
 
 /// A model file whose header has been read: a complete model, or one part of a split model. The
 /// part number comes from the metadata, so the file can have any name.
 pub struct Part {
     name: OsString,
-    size_bytes: u64,
+    /// Where it is in the file on disk. The tensors have offsets in the same file.
+    bytes: Range<u64>,
     header: Header,
     index: u64,
     count: u64,
@@ -47,12 +115,13 @@ pub struct Part {
 }
 
 impl Part {
-    /// Reads the header of an open file. `name` is the file name without the directory.
-    pub fn read(name: &OsStr, mut file: &File) -> Result<Part, Error> {
-        // The caller may have read the file before.
-        file.rewind().map_err(|error| read_error(&error))?;
-        let metadata = file.metadata().map_err(|error| read_error(&error))?;
-        let header = header::read(file, metadata.len())?;
+    /// Reads the header of a model in an open file.
+    pub fn read(data: &GgufData, file: &File) -> Result<Part, Error> {
+        let size_bytes = data.seek(file)?;
+        let mut header = header::read(file, size_bytes)?;
+        for tensor in &mut header.tensors {
+            tensor.offset_bytes = tensor.offset_bytes.saturating_add(data.bytes.start);
+        }
         let number = |key| header.metadata.number(key);
         let count = number("split.count")?.unwrap_or(1).max(1);
         let index = match count {
@@ -65,9 +134,12 @@ impl Part {
                 index.saturating_add(1)
             )));
         }
+        if count > 1 && data.bytes.start > 0 {
+            return Err(Error::new("split models in a llamafile aren't supported"));
+        }
         Ok(Part {
-            name: name.to_owned(),
-            size_bytes: metadata.len(),
+            name: data.name.clone(),
+            bytes: data.bytes.clone(),
             index,
             count,
             total_tensors: number("split.tensors.count")?,
@@ -90,17 +162,13 @@ impl Part {
         self.total_tensors
     }
 
-    pub fn size_bytes(&self) -> u64 {
-        self.size_bytes
-    }
-
     /// Whether this file has the same size and the same tensors as one file of a model.
     pub fn matches(&self, table: &TensorTable, file: FileIndex) -> bool {
         let index = usize::try_from(file.0).unwrap_or(usize::MAX);
-        let is_same_size = |known: &ModelFile| known.size_bytes == self.size_bytes;
+        let is_same_part = |known: &ModelFile| (known.model_start..known.size_bytes) == self.bytes;
         let known = table.entries.iter().filter(|entry| entry.file == file);
         let own = self.header.tensors.iter().cloned();
-        table.files.get(index).is_some_and(is_same_size)
+        table.files.get(index).is_some_and(is_same_part)
             && own
                 .map(|entry| TableEntry { file, ..entry })
                 .eq(known.cloned())
@@ -200,7 +268,8 @@ pub fn join_parts(mut parts: Vec<Part>) -> Result<Model, Error> {
     for (file, part) in (0..).map(FileIndex).zip(parts) {
         files.push(ModelFile {
             name: part.name.to_string_lossy().into_owned(),
-            size_bytes: part.size_bytes,
+            size_bytes: part.bytes.end,
+            model_start: part.bytes.start,
         });
         let tensors = part.header.tensors.into_iter();
         entries.extend(tensors.map(|entry| TableEntry { file, ..entry }));

@@ -156,6 +156,7 @@ mod tests {
         let file = ModelFile {
             name: "model.gguf".to_owned(),
             size_bytes: end,
+            model_start: 0,
         };
         let table = TensorTable {
             name: "model".to_owned(),

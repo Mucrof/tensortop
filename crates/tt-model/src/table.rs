@@ -9,7 +9,10 @@ pub struct ModelFile {
     /// File name without the directory. A full path can contain private information, such as the
     /// user name.
     pub name: String,
+    /// Size of the file. In a llamafile, this is where the model ends.
     pub size_bytes: u64,
+    /// Where the model begins in the file. 0, unless it's inside a llamafile.
+    pub model_start: u64,
 }
 
 /// Name, type, shape and location of a tensor.
@@ -21,7 +24,8 @@ pub struct TableEntry {
     /// number of experts is last.
     pub shape: Vec<u64>,
     pub file: FileIndex,
-    /// Relative to the start of the file, unlike the offsets in the file itself.
+    /// Relative to the start of the file, unlike the offsets in the file itself. This also applies to
+    /// a model inside a llamafile.
     pub offset_bytes: u64,
     pub size_bytes: u64,
 }
@@ -45,7 +49,7 @@ pub struct TensorTable {
 impl TensorTable {
     /// Returns the byte range of every tensor.
     ///
-    /// Fails if a tensor is outside its file, if tensors overlap, or if they are not in file order.
+    /// Fails if a tensor is outside its model, if tensors overlap, or if they are not in file order.
     /// It also checks that the total file size doesn't overflow, so sums of tensor sizes can't
     /// either.
     pub(crate) fn byte_ranges(&self) -> Result<Vec<ByteRange>, Error> {
@@ -89,6 +93,9 @@ impl TensorTable {
             .ok()
             .and_then(|file| self.files.get(file))
             .ok_or_else(|| wrong("is in an unknown file"))?;
+        if entry.offset_bytes < file.model_start {
+            return Err(wrong("begins before the model"));
+        }
         let end = entry
             .offset_bytes
             .checked_add(entry.size_bytes)

@@ -40,6 +40,7 @@ impl Tensors {
         let file = ModelFile {
             name: format!("{name}.gguf"),
             size_bytes: self.end,
+            model_start: 0,
         };
         Model::new(TensorTable {
             name: name.to_owned(),

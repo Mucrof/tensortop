@@ -191,6 +191,7 @@ fn with_skipped_tensors(mtp_layers: u32, projector_tensors: u32) -> Model {
     let file = ModelFile {
         name: "skipped.gguf".to_owned(),
         size_bytes: 4096 * u64::try_from(names.len()).unwrap(),
+        model_start: 0,
     };
     let entries = names
         .into_iter()

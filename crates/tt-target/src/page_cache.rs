@@ -39,8 +39,10 @@ struct CachedFile {
     /// Index of the model, in the order in which the models were added.
     model: usize,
     index: FileIndex,
-    pages: u64,
-    /// Covers whole blocks, so the last words can be past the end of the file.
+    /// The pages of the model. They begin at 0, unless it's inside a llamafile.
+    pages: PageRange,
+    /// Covers the file from its start to the end of the model, in whole blocks. So the last words can
+    /// be past the end.
     words: Vec<PageBits>,
     /// For each tensor, the pages that contain nothing else. In ascending order.
     own_pages: Vec<OwnPages>,
@@ -118,11 +120,14 @@ pub struct PageCache {
 
 impl CachedFile {
     fn new(model: usize, id: FileIndex, info: &Model, page: PageSize) -> CachedFile {
-        let size_bytes = usize::try_from(id.0)
+        let on_disk = usize::try_from(id.0)
             .ok()
             .and_then(|index| info.files().get(index));
-        let pages = size_bytes.map_or(0, |file| file.size_bytes.div_ceil(page.bytes()));
-        let blocks = usize::try_from(pages.div_ceil(PageProbes::PAGES_PER_BLOCK)).unwrap_or(0);
+        let pages = on_disk.map_or(NO_PAGES, |file| PageRange {
+            start: file.model_start / page.bytes(),
+            end: file.size_bytes.div_ceil(page.bytes()),
+        });
+        let blocks = usize::try_from(pages.end.div_ceil(PageProbes::PAGES_PER_BLOCK)).unwrap_or(0);
         let own = info.tensors().filter(|(_, t)| t.range.file == id);
         let inner = own.map(|(tensor, t)| OwnPages {
             tensor,
@@ -156,7 +161,7 @@ impl CachedFile {
     /// to the tables in `activity`, per tensor. `is_new` is set if all events are from after the
     /// start of the running query.
     fn apply(&mut self, word: &PageWord, is_new: bool, activity: &mut Activity, page_bytes: u64) {
-        // Can't fail, because the eBPF map also consists of whole blocks.
+        // Only fails for a direct read behind the model in a llamafile.
         let Some(state) = self.words.get_mut(word.index) else {
             return;
         };
@@ -266,8 +271,7 @@ impl CachedFile {
                 let from = rest.trailing_zeros();
                 let count = (rest >> from).trailing_ones();
                 let start = first_page(word.index) + u64::from(from);
-                let end = (start + u64::from(count)).min(self.pages);
-                self.add_listed(start..end, 0, &mut runs);
+                self.add_listed(start..start + u64::from(count), 0, &mut runs);
                 rest &= u64::MAX.checked_shl(from + count).unwrap_or(0);
             }
         }
@@ -281,15 +285,17 @@ impl CachedFile {
         while at < folio.end {
             let size = at.trailing_zeros().min((folio.end - at).ilog2()).min(30);
             let next = at + (1 << size);
-            self.add_listed(at..next.min(self.pages), size, runs);
+            self.add_listed(at..next, size, runs);
             at = next;
         }
     }
 
+    /// Adds these pages to the runs, except for unlisted ones and those outside of the model.
     fn add_listed(&self, pages: std::ops::Range<u64>, size: u32, runs: &mut Vec<PageRun>) {
         let order = u8::try_from(size).unwrap_or(0);
-        let mut at = pages.start;
-        while at < pages.end {
+        let end = pages.end.min(self.pages.end);
+        let mut at = pages.start.max(self.pages.start);
+        while at < end {
             let (word, bit) = (index(at / 64), at % 64);
             let unlisted = self.words.get(word).map_or(0, |word| word.unlisted) >> bit;
             let left = 64 - bit;
@@ -297,27 +303,28 @@ impl CachedFile {
                 at += u64::from(unlisted.trailing_ones());
                 continue;
             }
-            let end = (at + u64::from(unlisted.trailing_zeros()).min(left)).min(pages.end);
+            let next = (at + u64::from(unlisted.trailing_zeros()).min(left)).min(end);
             match runs.last_mut() {
                 Some(last) if last.pages.end == at && last.folio_order == order => {
-                    last.pages.end = end
+                    last.pages.end = next
                 }
                 _ => runs.push(PageRun {
                     file: self.index,
-                    pages: PageRange { start: at, end },
+                    pages: PageRange {
+                        start: at,
+                        end: next,
+                    },
                     folio_order: order,
                 }),
             }
-            at = end;
+            at = next;
         }
     }
 
-    /// Returns the bits of a word that are past the end of the file. A folio can extend beyond it.
-    fn past_end(&self, at: usize) -> u64 {
-        match self.pages.saturating_sub(first_page(at)) {
-            left @ 0..64 => u64::MAX << left,
-            _ => 0,
-        }
+    /// Returns the bits of a word that aren't pages of the model. A folio can contain both, also past
+    /// the end of the file.
+    fn outside(&self, at: usize) -> u64 {
+        !page_mask(self.pages, at)
     }
 }
 
@@ -344,7 +351,7 @@ impl PageCache {
     /// numbers, but have no pages.
     pub fn clear(&mut self, model: usize) {
         for file in self.files.iter_mut().filter(|file| file.model == model) {
-            (file.pages, file.words, file.own_pages) = (0, Vec::new(), Vec::new());
+            (file.pages, file.words, file.own_pages) = (NO_PAGES, Vec::new(), Vec::new());
         }
     }
 
@@ -433,9 +440,9 @@ impl PageCache {
             file.words
                 .iter_mut()
                 .for_each(|word| word.pending = u64::MAX);
-            blocks.extend(
-                (0..file.pages.div_ceil(PageProbes::PAGES_PER_BLOCK)).map(|block| (index, block)),
-            );
+            let first = file.pages.start / PageProbes::PAGES_PER_BLOCK;
+            let end = file.pages.end.div_ceil(PageProbes::PAGES_PER_BLOCK);
+            blocks.extend((first..end).map(|block| (index, block)));
         }
         blocks
     }
@@ -463,23 +470,25 @@ impl PageCache {
             };
             let (mut needs_retry, mut has_changes) = (false, false);
             for (at, pages) in (index(*block) * BLOCK_WORDS..).zip(pages) {
-                let past_end = file.past_end(at);
+                let outside = file.outside(at);
                 let Some(state) = file.words.get_mut(at) else {
                     break;
                 };
                 // `mincore` doesn't report pages past the end of the file.
-                let ram = pages.resident | pages.uptodate & past_end;
+                let ram = pages.resident | pages.uptodate & outside;
+                // There are no events for folios that are completely outside.
+                let known = state.known & !outside;
                 let matching = !(ram ^ pages.present)
                     & !(ram ^ pages.uptodate)
-                    & !(state.known & (state.in_ram ^ pages.present));
+                    & !(known & (state.in_ram ^ pages.present));
                 let reliable = if last {
                     state.pending
                 } else {
                     state.pending & matching
                 };
                 let present = (pages.present | ram) & reliable;
-                let differs = state.known & reliable & (state.in_ram ^ present);
-                result.corrected_pages += u64::from((differs & !past_end).count_ones());
+                let differs = known & reliable & (state.in_ram ^ present);
+                result.corrected_pages += u64::from(differs.count_ones());
                 has_changes |= reliable & !state.known != 0 || differs != 0;
                 has_changes |= present & (state.folio_starts ^ pages.folio_starts) != 0;
                 state.in_ram = state.in_ram & !reliable | present;
@@ -498,6 +507,8 @@ impl PageCache {
         result
     }
 }
+
+const NO_PAGES: PageRange = PageRange { start: 0, end: 0 };
 
 fn index(number: u64) -> usize {
     usize::try_from(number).unwrap_or(usize::MAX)
@@ -564,6 +575,7 @@ pub mod tests {
             files: vec![ModelFile {
                 name: "synthetic.gguf".to_owned(),
                 size_bytes: 200 * PAGE,
+                model_start: 0,
             }],
             entries: names.into_iter().zip(ends.windows(2)).map(entry).collect(),
             experts_used: Vec::new(),
@@ -914,6 +926,55 @@ pub mod tests {
         let result = cache.compare(&[(blocks[0], pages)], false);
         assert_eq!((result.retry.len(), result.corrected_pages), (0, 0));
         assert_eq!(tuples(&cache.in_ram(0).0), [(192, 200, 6)]);
+    }
+
+    /// In a llamafile, the same file also contains the program and can contain other models.
+    #[test]
+    fn pages_outside_of_the_model_are_ignored() {
+        // The model begins at page 40 of the third block.
+        const FIRST: u64 = 2 * 4096 + 40;
+        let mut table = model().table().clone();
+        table.files[0].model_start = FIRST * PAGE;
+        table.files[0].size_bytes += FIRST * PAGE;
+        for entry in &mut table.entries {
+            entry.offset_bytes += FIRST * PAGE;
+        }
+        let mut cache = PageCache::new(PageSize::new(PAGE).unwrap());
+        cache.add(&Model::new(table).unwrap());
+        cache.set_listed(0, |_| true);
+
+        // Both folios have 64 pages. Only a part of them belongs to the model.
+        let (first, last) = (2 * 64, 2 * 64 + 3);
+        let words = [word(first, u64::MAX, 0, 1), word(last, u64::MAX, 0, 1)];
+        let runs = [(FIRST, 2 * 4096 + 64, 6), (2 * 4096 + 192, FIRST + 200, 6)];
+        assert_eq!(tuples(&apply(&mut cache, &words).read), runs);
+        assert_eq!(tuples(&cache.in_ram(0).0), runs);
+
+        // Blocks without pages of the model aren't queried.
+        assert_eq!(cache.start_query(), [(0, 2)]);
+        // There was no event for the eviction of the pages before the model, and that is no error.
+        let mut pages = [QueriedPages::default(); BLOCK_WORDS];
+        let of_model = u64::MAX << 40;
+        for (at, present) in [(0, of_model), (3, u64::MAX)] {
+            pages[at] = QueriedPages {
+                resident: present,
+                present,
+                uptodate: present,
+                folio_starts: 1 << 40 & present | present & 1,
+            };
+        }
+        let result = cache.compare(&[((0, 2), pages)], false);
+        assert_eq!((result.retry.len(), result.corrected_pages), (0, 0));
+        let (pages, _) = cache.in_ram(0);
+        assert_eq!(pages[0].pages.start, FIRST);
+        // Reads with direct I/O are reported for the whole file.
+        let direct = |at, direct| PageWord {
+            direct,
+            ..word(at, 0, 0, 0)
+        };
+        let words = [direct(0, 1), direct(first, 0b11 << 39), direct(3 * 64, 1)];
+        let activity = apply(&mut cache, &words);
+        assert_eq!(tuples(&activity.direct), [(FIRST, FIRST + 1, 0)]);
     }
 
     /// Applying all reported changes must give the same state as `in_ram`.

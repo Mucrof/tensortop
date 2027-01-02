@@ -218,8 +218,18 @@ fn read_file(json: &mut Json) -> Result<ModelFile> {
     let name = json.string()?.into_owned();
     json.comma()?;
     let size_bytes = json.number()?;
+    let model_start = if json.begins_with(b',') {
+        json.comma()?;
+        json.number()?
+    } else {
+        0
+    };
     json.close()?;
-    Ok(ModelFile { name, size_bytes })
+    Ok(ModelFile {
+        name,
+        size_bytes,
+        model_start,
+    })
 }
 
 fn read_tensor(json: &mut Json) -> Result<TableEntry> {

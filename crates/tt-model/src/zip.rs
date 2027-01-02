@@ -16,7 +16,7 @@ use crate::input::read_error;
 /// COSMOPOLITAN(4.0.2): ape/specification.md, tool/build/apelink.c
 const FIRST_BYTES: [[u8; 8]; 2] = [*b"MZqFpD='", *b"\x7fELF\x02\x01\x01\x09"];
 /// Maximum size of the directory. It usually has about 20 KB. This is enough for 10,000 files.
-const MAX_DIRECTORY_BYTES: u64 = 1 << 20;
+pub const MAX_DIRECTORY_BYTES: u64 = 1 << 20;
 /// Size of the last record without the comment, which can follow it, and the size of the longest one.
 const END_BYTES: usize = 22;
 const MAX_COMMENT_BYTES: usize = 0xffff;

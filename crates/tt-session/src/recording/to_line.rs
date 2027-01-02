@@ -125,7 +125,11 @@ fn write_table(line: &mut Object, table: &TensorTable) {
     line.list("files", &table.files, |text, file| {
         text.push('[');
         push_string(text, &file.name);
-        push(text, format_args!(",{}]", file.size_bytes));
+        push(text, format_args!(",{}", file.size_bytes));
+        if file.model_start > 0 {
+            push(text, format_args!(",{}", file.model_start));
+        }
+        text.push(']');
     });
     line.list("tensors", &table.entries, |text, entry| {
         text.push('[');

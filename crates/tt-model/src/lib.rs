@@ -30,7 +30,7 @@ pub use error::Error;
 pub use kind::{AttentionPart, ReadPattern, TensorKind, is_token_table};
 pub use model::{ExpertSet, Layer, Model, OneTokenReads, Piece};
 pub use pages::{PageRange, PageSize};
-pub use read::{Part, join_parts, open};
+pub use read::{GgufData, Part, join_parts, open};
 pub use table::{ModelFile, TableEntry, TensorTable};
 pub use tensor::Tensor;
 pub use tensor_type::{Block, TensorType};

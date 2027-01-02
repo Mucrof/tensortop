@@ -153,9 +153,11 @@ impl Model {
         &self.table.files
     }
 
-    /// Total size of all files.
+    /// Total size of all files. Only the model itself counts if it's inside a llamafile.
     pub fn size_bytes(&self) -> u64 {
-        self.table.files.iter().map(|file| file.size_bytes).sum()
+        let files = self.table.files.iter();
+        let of_model = |file: &ModelFile| file.size_bytes.saturating_sub(file.model_start);
+        files.map(of_model).sum()
     }
 
     pub fn tensors(&self) -> impl Iterator<Item = (TensorId, &Tensor)> {

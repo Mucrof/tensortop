@@ -401,14 +401,15 @@ fn page_frame(pagemap: &File, page: u64) -> Option<u64> {
 fn find_targets(request: &CheckRequest, maps: &Mappings, page_bytes: u64) -> Vec<Target> {
     let mut targets = Vec::new();
     for mapping in maps.iter().filter(|mapping| mapping.file.is_some()) {
-        let mut files = request.files.iter();
-        let Some(file) = files.position(|file| *file == mapping.file) else {
+        if !request.files.contains(&mapping.file) {
             continue;
-        };
+        }
         let first = mapping.offset_bytes / page_bytes;
         let end = first + (mapping.end.0 - mapping.start.0) / page_bytes;
         for (index, page) in request.pages.iter().enumerate() {
-            if page.file == file && (first..end).contains(&page.page) {
+            // Several models can be in the same llamafile.
+            let file = request.files.get(page.file);
+            if file == Some(&mapping.file) && (first..end).contains(&page.page) {
                 let offset_bytes = (page.page - first) * page_bytes;
                 targets.push((index, mapping.start.0 + offset_bytes));
             }
@@ -547,11 +548,12 @@ mod tests {
             (2, 0),
             (2, 8),
             (2, 9),
+            (3, 1),
         ];
         let request = CheckRequest {
             id: 1,
-            // The second file was replaced.
-            files: vec![file(7), None, file(9)],
+            // The second file was replaced. The last two are models in the same llamafile.
+            files: vec![file(7), None, file(9), file(9)],
             pages: pages
                 .map(|(file, number)| page(file, number, [0, 9]))
                 .to_vec(),
@@ -562,6 +564,7 @@ mod tests {
             (2, 0x41000),
             (5, 0x50000),
             (6, 0x58000),
+            (8, 0x51000),
         ];
         assert_eq!(find_targets(&request, &maps, 4096), expected);
     }

@@ -286,6 +286,7 @@ mod tests {
         let file = ModelFile {
             name: "model.gguf".to_owned(),
             size_bytes: ends.max().unwrap(),
+            model_start: 0,
         };
         Model::new(TensorTable {
             name: "Tiny".to_owned(),
