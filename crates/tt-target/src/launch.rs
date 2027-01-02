@@ -160,13 +160,13 @@ impl LaunchedEngine {
         let begin = Instant::now();
         let mut signaled = HashSet::new();
         loop {
-            let (running, elapsed) = (self.running_processes(), begin.elapsed());
+            let (running, elapsed) = (self.running_processes(&signaled), begin.elapsed());
             if running.is_empty() || Instant::now() >= deadline {
                 return;
             }
             for entry in &running {
                 // A script can start further processes in the meantime.
-                let is_new = signaled.insert((entry.pid, entry.stat.started_ticks));
+                let is_new = signaled.insert(identity(entry));
                 if elapsed >= timeout {
                     send_signal(entry, libc::SIGKILL);
                 } else if is_new {
@@ -179,19 +179,28 @@ impl LaunchedEngine {
 
     /// Returns the process and everything that it has started, unless they have exited. Must not be
     /// called after waiting for the process, because its PID can be reused then.
-    fn running_processes(&self) -> Vec<ProcessEntry> {
+    ///
+    /// `known` contains processes that belong to it. If a process in another session loses its parent,
+    /// nothing else shows that.
+    fn running_processes(&self, known: &HashSet<(u32, u64)>) -> Vec<ProcessEntry> {
         let own = process::id();
         let adopts_orphans = system::is_subreaper();
         let mut all = select_processes(None);
         let started = all.iter().filter(|entry| {
             let is_orphan = adopts_orphans && entry.stat.parent == own;
-            entry.pid == self.pid || entry.stat.session == self.pid || is_orphan
+            let is_in_session = entry.pid == self.pid || entry.stat.session == self.pid;
+            is_in_session || is_orphan || known.contains(&identity(entry))
         });
         let mut started: HashSet<u32> = started.map(|entry| entry.pid).collect();
         add_descendants(&all, &mut started);
         all.retain(|entry| started.contains(&entry.pid) && !entry.stat.has_exited);
         all
     }
+}
+
+/// Returns the PID and the start time of a process. Together, they are unique.
+fn identity(entry: &ProcessEntry) -> (u32, u64) {
+    (entry.pid, entry.stat.started_ticks)
 }
 
 /// Sends a signal to exactly this process, even if it exits and its PID is reused at the same time.
@@ -391,6 +400,17 @@ mod tests {
         pids.push(child_of_timeout);
         assert_eq!(stop_signal(engine.stop().unwrap()), libc::SIGTERM);
         assert!(!pids.iter().any(|pid| is_running(pid)), "{pids:?}");
+    }
+
+    /// After the script has exited, this process is no longer one of its descendants.
+    #[test]
+    fn child_in_another_session_is_killed_if_it_ignores_sigterm() {
+        let script = "setsid sh -c 'trap \"\" TERM; echo $$; sleep 20' & wait";
+        let (engine, mut output) = launch(script, None);
+        let child = next_line(&mut output);
+        let exit = engine.stop_within(Duration::from_millis(100)).unwrap();
+        assert_eq!(stop_signal(exit), libc::SIGTERM);
+        assert!(!is_running(&child));
     }
 
     /// The engine of a script can take longer to exit than the script.
